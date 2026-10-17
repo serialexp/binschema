@@ -473,6 +473,72 @@ function getStaticFieldSize(field: Field, schema: BinarySchema): number {
   }
 }
 
+const LENGTH_TYPE_BITS: Record<string, number> = {
+  uint8: 8, uint16: 16, uint32: 32, uint64: 64, varlength: 8,
+};
+const PRIMITIVE_BITS: Record<string, number> = {
+  uint8: 8, int8: 8, bool: 8,
+  uint16: 16, int16: 16,
+  uint32: 32, int32: 32, float32: 32,
+  uint64: 64, int64: 64, float64: 64,
+  varlength: 8,
+};
+
+/**
+ * A lower bound on how many bits one value of `field` takes on the wire. It
+ * only ever sizes a decode reservation, so anything it cannot work out is 0:
+ * an underestimate merely reserves more, an overestimate would make the Vec
+ * grow. `seen` breaks cycles through recursive types.
+ */
+function minEncodedBits(field: any, schema: BinarySchema, seen: Set<string> = new Set()): number {
+  if (!field || field.conditional !== undefined) return 0;
+  const type: string = field.type;
+  if (PRIMITIVE_BITS[type] !== undefined) return PRIMITIVE_BITS[type];
+  switch (type) {
+    case "bit":
+    case "int":
+    case "bitfield":
+      return typeof field.size === "number" ? field.size : 0;
+    case "bytes":
+    case "string":
+      if (field.kind === "fixed") return (field.length || 0) * 8;
+      if (field.kind === "length_prefixed") return LENGTH_TYPE_BITS[field.length_type || "uint8"] || 0;
+      if (field.kind === "null_terminated") return 8;
+      return 0;
+    case "array":
+      if (field.kind === "fixed") return (field.length || 0) * minEncodedBits(field.items, schema, seen);
+      if (field.kind === "length_prefixed") return LENGTH_TYPE_BITS[field.length_type || "uint8"] || 0;
+      return 0;
+    case "optional":
+      return (field.presence_type || "uint8") === "bit" ? 1 : 8;
+  }
+  const typeDef = (schema.types as any)?.[type];
+  if (!typeDef || seen.has(type)) return 0;
+  const inner = new Set(seen).add(type);
+  if (Array.isArray(typeDef.sequence)) {
+    return typeDef.sequence.reduce((sum: number, member: any) => sum + minEncodedBits(member, schema, inner), 0);
+  }
+  if (typeDef.type === "discriminated_union" && Array.isArray(typeDef.variants) && typeDef.variants.length > 0) {
+    return Math.min(...typeDef.variants.map((variant: any) => minEncodedBits({ type: variant.type }, schema, inner)));
+  }
+  if (typeof typeDef.type === "string" && typeDef.type !== "discriminated_union") {
+    return minEncodedBits(typeDef, schema, inner);
+  }
+  return 0;
+}
+
+/**
+ * The reservation for `count` decoded items, where `count` comes from the
+ * input: capped at the bytes left, and at how many items those bytes could
+ * hold when each item takes at least two bytes.
+ */
+function capacityHint(count: string, items: any, schema: BinarySchema): string {
+  const minItemBytes = Math.floor(minEncodedBits(items, schema) / 8);
+  return minItemBytes > 1
+    ? `decoder.capacity_hint_sized(${count}, ${minItemBytes})`
+    : `decoder.capacity_hint(${count})`;
+}
+
 // ===== Parent Reference Helpers =====
 
 /**
@@ -7902,14 +7968,15 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   ];
 
   // Counts read from the input are untrusted, so reservations go through
-  // capacity_hint, which caps them at the bytes left in the input.
+  // capacityHint, which caps them at the bytes left in the input and, for
+  // items of two bytes or more, at how many items those bytes could hold.
   if (kind === "length_prefixed") {
     const lengthType = field.length_type || "uint8";
     lines.push(`${indent}let length = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
     if (bulkBytes) {
       return [...lines, ...readBulkBytes("length")];
     }
-    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(length));`);
+    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint("length", items, schema)});`);
     lines.push(`${indent}for _ in 0..length {`);
   } else if (kind === "field_referenced") {
     const lengthField = field.length_field;
@@ -7931,7 +7998,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
       if (bulkBytes) {
         return [...lines, ...readBulkBytes(`${lengthFieldRust} as usize`)];
       }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(${lengthFieldRust} as usize));`);
+      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${lengthFieldRust} as usize`, items, schema)});`);
       lines.push(`${indent}for _ in 0..${lengthFieldRust} {`);
     } else {
       // Field is in parent context - look it up from ctx. Strip the `_root.`
@@ -7947,7 +8014,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
       if (bulkBytes) {
         return [...lines, ...readBulkBytes(`${varName}_length`)];
       }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(${varName}_length));`);
+      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${varName}_length`, items, schema)});`);
       lines.push(`${indent}for _ in 0..${varName}_length {`);
     }
   } else if (kind === "fixed") {
@@ -8008,7 +8075,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     // Wrap the whole expression in parentheses before casting to usize,
     // otherwise `as usize` only applies to the last operand
     lines.push(`${indent}let count = (${countExpr}) as usize;`);
-    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(count));`);
+    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint("count", items, schema)});`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "packed_count") {
     // Thrift packed collection header: high nibble is the count (low nibble is
@@ -8021,7 +8088,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}} else {`);
     lines.push(`${indent}    ((packed_header >> 4) & 0x0F) as usize`);
     lines.push(`${indent}};`);
-    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(count));`);
+    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint("count", items, schema)});`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "signature_terminated") {
     // Read until a specific signature value is encountered by peeking ahead

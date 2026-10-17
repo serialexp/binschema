@@ -5,6 +5,14 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
+- **Rust encoders truncate over-long length prefixes.** A `length_prefixed`
+  array, string, or bytes field writes its count as `self.x.len() as u32`
+  (or `as u8`/`as u16` for the narrower `length_type`s), so a longer value
+  encodes a wrong count and bytes that decode as something else, with no
+  error. `encode` already returns `Result`; it should refuse the value
+  instead. Found 2026-10-17 from Wheat, whose wrappers now check the lengths
+  themselves; the other generators were not checked.
+
 - **Rust `compressed` decode trusts the input's sizes.** `DeflateCodec` and
   `GzipCodec` in `rust/src/codecs.rs` call `Vec::with_capacity(expected_size)`
   with a size read from the input, and `read_to_end` has no output limit, so a
