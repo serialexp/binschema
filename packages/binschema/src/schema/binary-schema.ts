@@ -1406,7 +1406,8 @@ const ArrayElementSchema = z.object({
     return ElementTypeSchema; // Recursive reference
   },
   length: z.number().int().min(1).optional(),
-  length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(),
+  length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
+  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   item_length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed_items: per-item length prefix type
   length_field: z.string().optional(), // For field_referenced: field name to read length from (supports dot notation)
   count_expr: z.string().optional(), // For computed_count: expression to compute array length
@@ -1453,7 +1454,8 @@ const StringElementSchema = z.object({
     description: "Byte order for multi-byte encodings (utf16). Overrides global config if specified."
   }),
   length: z.number().int().min(1).optional(), // For fixed length
-  length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed
+  length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed
+  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1479,7 +1481,7 @@ const BytesElementSchema = z.object({
   kind: ArrayKindSchema,
   length: z.number().int().min(0).optional(),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
-  length_encoding: z.enum(["der", "leb128", "ebml"]).optional(),
+  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
   terminator_value: z.number().optional(),
@@ -1571,7 +1573,7 @@ const ArrayFieldSchema = z.object({
   },
   length: z.number().int().min(0).optional(), // For fixed arrays
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed and byte_length_prefixed
-  length_encoding: z.enum(["der", "leb128", "ebml"]).optional(), // For varlength length_type: encoding format
+  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   item_length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed_items: per-item length prefix type
   length_field: z.string().optional(), // For field_referenced: field name to read item count from (supports dot notation like "flags.opcode")
   count_expr: z.string().optional(), // For computed_count: expression to compute array length (e.g., "(max - min + 1) * count")
@@ -1651,7 +1653,7 @@ const BytesFieldSchema = z.object({
   kind: ArrayKindSchema,
   length: z.number().int().min(0).optional(),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
-  length_encoding: z.enum(["der", "leb128", "ebml"]).optional(),
+  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
   terminator_value: z.number().optional(),
@@ -1733,7 +1735,8 @@ const StringFieldSchema = z.discriminatedUnion("kind", [
   // Length-prefixed string (encoder writes length automatically)
   StringFieldBaseSchema.extend({
     kind: z.literal("length_prefixed"),
-    length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]),
+    length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]),
+    length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   }).strict(),
 
   // Field-referenced string (length comes from another field)

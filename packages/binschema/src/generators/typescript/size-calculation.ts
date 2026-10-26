@@ -92,6 +92,26 @@ function generateVLQLengthSizeCalculation(valueExpr: string): string {
 }
 
 /**
+ * Runtime expression for the encoded byte width of a varlength value in the
+ * given encoding. DER: one byte below 128, else 0x80|N plus N big-endian bytes.
+ * LEB128 and VLQ: 7 value bits per byte. EBML: 7·n − 1 usable bits in n bytes
+ * (the all-ones value of each width is reserved).
+ */
+function generateVarlengthSizeExpr(encoding: string, valueExpr: string): string {
+  switch (encoding) {
+    case "der":
+      return `((v: number) => { if (v < 128) return 1; let n = 0; while (v > 0) { n++; v = Math.floor(v / 256); } return 1 + n; })(${valueExpr})`;
+    case "leb128":
+    case "vlq":
+      return `((v: number) => { let n = 1; while (v >= 128) { n++; v = Math.floor(v / 128); } return n; })(${valueExpr})`;
+    case "ebml":
+      return `((v: number) => { let n = 1; while (v >= Math.pow(2, 7 * n) - 1) n++; return n; })(${valueExpr})`;
+    default:
+      throw new Error(`Unknown varlength encoding: ${encoding}`);
+  }
+}
+
+/**
  * Generate size calculation code for a single field
  */
 export function generateFieldSizeCalculation(
@@ -308,20 +328,27 @@ export function generateFieldSizeCalculation(
       const encoding = fieldAny.encoding || "utf8";
       code += `${indent}// ${fieldName}: string (${encoding})\n`;
 
+      let byteLengthExpr: string;
       if (encoding === "utf8") {
         // UTF-8 can use multi-byte encoding, use TextEncoder for accurate byte count
-        code += `${indent}size += new TextEncoder().encode(${valuePrefix}${fieldName}).length;\n`;
+        byteLengthExpr = `new TextEncoder().encode(${valuePrefix}${fieldName}).length`;
       } else if (encoding === "ascii" || encoding === "latin1") {
         // ASCII and Latin-1 are 1:1 byte mappings, string length = byte length
-        code += `${indent}size += ${valuePrefix}${fieldName}.length;\n`;
+        byteLengthExpr = `${valuePrefix}${fieldName}.length`;
       } else {
         code += `${indent}throw new Error("Size calculation for ${encoding} string encoding not yet implemented");\n`;
+        break;
+      }
+      code += `${indent}size += ${byteLengthExpr};\n`;
+      // A length_prefixed string's prefix holds its byte length.
+      if (fieldAny.kind === "length_prefixed") {
+        code += emitCountPrefixSize(fieldAny.length_type || "uint8", fieldAny.length_encoding, byteLengthExpr, indent);
       }
       break;
     }
 
     case "array": {
-      code += generateArrayLikeSizeCalc(fieldAny, fieldAny.items, fieldName, indent, valuePrefix);
+      code += generateArrayLikeSizeCalc(fieldAny, fieldAny.items, fieldName, indent, valuePrefix, schema, globalEndianness);
       break;
     }
 
@@ -331,7 +358,7 @@ export function generateFieldSizeCalculation(
       // see generateEncodeFieldCore) and calculateSize stay in lockstep, instead
       // of falling through to the composite-type `new <Type>Encoder()` default
       // and emitting a non-existent `bytesEncoder`.
-      code += generateArrayLikeSizeCalc(fieldAny, { type: "uint8" }, fieldName, indent, valuePrefix);
+      code += generateArrayLikeSizeCalc(fieldAny, { type: "uint8" }, fieldName, indent, valuePrefix, schema, globalEndianness);
       break;
     }
 
@@ -493,10 +520,7 @@ function emitCountPrefixSize(
       return `${indent}size += 8; // length prefix (uint64)\n`;
     case "varlength": {
       const encoding = lengthEncoding || "der";
-      if (encoding === "der") {
-        return `${indent}size += ${generateDERLengthSizeCalculation(countExpr)}; // length prefix (DER)\n`;
-      }
-      return `${indent}throw new Error("Size calculation for ${encoding} varlength length prefix not yet implemented");\n`;
+      return `${indent}size += ${generateVarlengthSizeExpr(encoding, countExpr)}; // length prefix (${encoding})\n`;
     }
     default:
       return "";
@@ -517,7 +541,9 @@ function generateArrayLikeSizeCalc(
   items: any,
   fieldName: string,
   indent: string,
-  valuePrefix: string
+  valuePrefix: string,
+  schema: BinarySchema,
+  globalEndianness: Endianness
 ): string {
   const arrayKind = fieldAny.kind;
   const label = fieldAny.type === "bytes" ? "bytes" : "array";
@@ -555,6 +581,9 @@ function generateArrayLikeSizeCalc(
         code += `${indent}}\n`;
       } else {
         const itemTypeName = items.type;
+        if (isInlineVariableItem(items)) {
+          code += emitInlineItemsSize(items, fieldName, valuePrefix, schema, globalEndianness, indent, itemsSizeVar);
+        } else {
         code += `${indent}for (const item of ${valuePrefix}${fieldName}) {\n`;
         if (isBuiltInType(itemTypeName)) {
           code += `${indent}  ${itemsSizeVar} += ${getBuiltInTypeSize(itemTypeName)};\n`;
@@ -563,6 +592,7 @@ function generateArrayLikeSizeCalc(
           code += `${indent}  ${itemsSizeVar} += ${fieldName}_itemEncoder.calculateSize(item);\n`;
         }
         code += `${indent}}\n`;
+        }
       }
     }
 
@@ -594,6 +624,9 @@ function generateArrayLikeSizeCalc(
       code += `${indent}}\n`;
     } else {
       const itemTypeName = items.type;
+      if (isInlineVariableItem(items)) {
+        code += emitInlineItemsSize(items, fieldName, valuePrefix, schema, globalEndianness, indent, "size");
+      } else {
       code += `${indent}for (const item of ${valuePrefix}${fieldName}) {\n`;
       if (isBuiltInType(itemTypeName)) {
         code += `${indent}  size += ${getBuiltInTypeSize(itemTypeName)};\n`;
@@ -602,6 +635,7 @@ function generateArrayLikeSizeCalc(
         code += `${indent}  size += ${fieldName}_itemEncoder.calculateSize(item);\n`;
       }
       code += `${indent}}\n`;
+      }
     }
   } else {
     code += `${indent}throw new Error("Array items not defined for ${fieldName}");\n`;
@@ -620,6 +654,40 @@ function generateArrayLikeSizeCalc(
     );
   }
 
+  return code;
+}
+
+/**
+ * Array items whose size depends on their value and that have no encoder class
+ * of their own (inline strings, arrays, bytes and varlength integers).
+ */
+function isInlineVariableItem(items: any): boolean {
+  return items.type === "string" || items.type === "array" || items.type === "bytes" || items.type === "varlength";
+}
+
+/**
+ * Tally inline variable-size items with the field-size routine itself, treating
+ * each element as a field named `<field>_elem`. The inner code adds to `size`;
+ * when the tally belongs elsewhere it runs in a block with its own `size`.
+ */
+function emitInlineItemsSize(
+  items: any,
+  fieldName: string,
+  valuePrefix: string,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  indent: string,
+  targetVar: string
+): string {
+  const elemVar = `${fieldName.replace(/[^A-Za-z0-9_]/g, "_")}_elem`;
+  const inner = generateFieldSizeCalculation({ ...items, name: elemVar } as Field, schema, globalEndianness, indent + "    ", "");
+  let code = `${indent}for (const ${elemVar} of ${valuePrefix}${fieldName}) {\n`;
+  if (targetVar === "size") {
+    code += `${indent}  {\n${inner}${indent}  }\n`;
+  } else {
+    code += `${indent}  {\n${indent}    let size = 0;\n${inner}${indent}    ${targetVar} += size;\n${indent}  }\n`;
+  }
+  code += `${indent}}\n`;
   return code;
 }
 

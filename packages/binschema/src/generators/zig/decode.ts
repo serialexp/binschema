@@ -249,7 +249,7 @@ function emitStringDecode(field: any, ctx: EmitCtx, lhs: string, structVar: stri
   }
   if (kind === "length_prefixed") {
     const lenVar = uniqueVar("_len");
-    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent));
+    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(${lenVar});`);
     return lines;
   }
@@ -309,7 +309,7 @@ function emitTranscodedStringDecode(
 
   if (kind === "length_prefixed") {
     const lenVar = uniqueVar("_len");
-    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent));
+    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     const raw = uniqueVar("_raw");
     lines.push(`${indent}const ${raw} = try ${DEC}.readBytesSlice(${lenVar});`);
     lines.push(transcode(raw));
@@ -372,7 +372,7 @@ function emitBytesDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   }
   if (kind === "length_prefixed") {
     const lenVar = uniqueVar("_len");
-    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent));
+    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(${lenVar});`);
     return lines;
   }
@@ -419,7 +419,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   // exact bytes — so we read and discard it, matching the TS/Python reference.
   if (kind === "length_prefixed_items") {
     const lenVar = uniqueVar("_len");
-    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent));
+    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     const buf = uniqueVar("_buf");
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, @as(usize, ${lenVar}));`);
     // Free the slice if any element decode below fails (e.g. a truncated buffer).
@@ -571,7 +571,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     countExpr = `@as(usize, ${field.length})`;
   } else if (kind === "length_prefixed") {
     const lenVar = uniqueVar("_len");
-    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent));
+    lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     countExpr = `@as(usize, ${lenVar})`;
   } else if (kind === "field_referenced" && (field.length_field || field.count_field)) {
     countExpr = `@as(usize, @intCast(${siblingRef(field.length_field || field.count_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}))`;

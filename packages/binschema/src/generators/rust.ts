@@ -85,13 +85,7 @@ function generateInlineArrayEncode(
 
   // Length-prefix emission (mirrors the regular array path).
   if (kind === "length_prefixed") {
-    const lt = field.length_type || "uint8";
-    if (lt === "uint8") {
-      lines.push(`${indent}encoder.write_uint8(${accessor}.len() as u8);`);
-    } else {
-      const castType = lt === "uint16" ? "u16" : lt === "uint32" ? "u32" : "u64";
-      lines.push(`${indent}${emitEncoderWrite(lt, `${accessor}.len() as ${castType}`, rustEndianness, false)}`);
-    }
+    lines.push(`${indent}${emitLengthPrefixWrite(field, `${accessor}.len()`, rustEndianness, false)}`);
   }
   // Other kinds (fixed / eof_terminated / signature_terminated) need no prefix.
 
@@ -254,6 +248,63 @@ function emitDecoderRead(type: string, rustEndianness: string, byteAligned: bool
     case "float64": return `decoder.read_float64(Endianness::${rustEndianness})?`;
   }
   throw new Error(`Unsupported type for emitDecoderRead: ${type}`);
+}
+
+/**
+ * Emit the statement writing a length prefix (an element count, or a byte
+ * length for strings and bytes) of `field.length_type`: a fixed-width
+ * uint8..uint64, or a varlength integer in `field.length_encoding` (default
+ * DER). `lenExpr` is a usize expression.
+ */
+function emitLengthPrefixWrite(field: any, lenExpr: string, rustEndianness: string, byteAligned: boolean): string {
+  const lengthType = field.length_type || "uint8";
+  // Parenthesize compound expressions only, so simple `x.len()` casts read as before.
+  const operand = /^[\w.()]+$/.test(lenExpr) ? lenExpr : `(${lenExpr})`;
+  if (lengthType === "varlength") {
+    return `encoder.write_varlength(${operand} as u64, "${field.length_encoding || "der"}")?;`;
+  }
+  const castType = lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64";
+  return emitEncoderWrite(lengthType, `${operand} as ${castType}`, rustEndianness, byteAligned);
+}
+
+/**
+ * Emit the expression reading a length prefix of `field.length_type` (see
+ * emitLengthPrefixWrite). Callers cast it with `as usize`.
+ */
+function emitLengthPrefixRead(field: any, rustEndianness: string, byteAligned: boolean): string {
+  const lengthType = field.length_type || "uint8";
+  if (lengthType === "varlength") {
+    return `decoder.read_varlength("${field.length_encoding || "der"}")?`;
+  }
+  return emitDecoderRead(lengthType, rustEndianness, byteAligned);
+}
+
+/**
+ * Rust expression for the encoded byte width of length prefix `lenExpr`
+ * (a usize). Fixed widths are constants; a varlength prefix depends on the
+ * value: DER is one byte below 128, else 0x80|N plus N bytes; LEB128 and VLQ
+ * carry 7 bits per byte; EBML has 7·n − 1 usable bits in n bytes.
+ */
+function rustLengthPrefixSizeExpr(field: any, lenExpr: string): string {
+  const lengthType = field.length_type || "uint8";
+  switch (lengthType) {
+    case "uint8": return "1";
+    case "uint16": return "2";
+    case "uint32": return "4";
+    case "uint64": return "8";
+  }
+  const v = `((${lenExpr}) as u64)`;
+  switch (field.length_encoding || "der") {
+    case "der":
+      return `(if ${v} < 128 { 1usize } else { 1 + ((64 - ${v}.leading_zeros() as usize) + 7) / 8 })`;
+    case "leb128":
+    case "vlq":
+      return `(((64 - (${v} | 1).leading_zeros() as usize) + 6) / 7)`;
+    case "ebml":
+      return `({ let v = ${v}; let mut n = 1usize; while n < 8 && v >= (1u64 << (7 * n)) - 1 { n += 1; } n })`;
+    default:
+      throw new Error(`Unknown varlength length_encoding: ${field.length_encoding}`);
+  }
 }
 
 /**
@@ -4369,8 +4420,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
       // Account for length prefix
       const kind = fieldAny.kind;
       if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-        const lengthType = fieldAny.length_type || "uint8";
-        const lengthSize = lengthType === "uint8" ? 1 : lengthType === "uint16" ? 2 : lengthType === "uint32" ? 4 : lengthType === "uint64" ? 8 : 1;
+        const lengthSize = rustLengthPrefixSizeExpr(fieldAny, `self.${rustFieldName}.len()`);
         lines.push(`        ${rustFieldName}_offset += ${lengthSize}; // Account for length prefix`);
       }
 
@@ -6108,11 +6158,8 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
 
     switch (kind) {
       case "length_prefixed": {
-        const lengthType = field.length_type || "uint8";
         // Length is in bytes (code_units * 2)
-        const lenExpr = `(code_units.len() * 2)`;
-        const castType = lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64";
-        lines.push(`${indent}${emitEncoderWrite(lengthType, `${lenExpr} as ${castType}`, rustEndianness, aligned)}`);
+        lines.push(`${indent}${emitLengthPrefixWrite(field, `code_units.len() * 2`, rustEndianness, aligned)}`);
         lines.push(`${indent}for &cu in code_units.iter() {`);
         lines.push(`${indent}    ${emitEncoderWrite("uint16", "cu", stringRustEndianness, aligned)}`);
         lines.push(`${indent}}`);
@@ -6149,10 +6196,9 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
 
   switch (kind) {
     case "length_prefixed": {
-      const lengthType = field.length_type || "uint8";
       const lenExpr = generateStringLen(fieldName, encoding);
       // Write length prefix
-      lines.push(`${indent}${emitEncoderWrite(lengthType, `${lenExpr} as ${lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64"}`, rustEndianness, aligned)}`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness, aligned)}`);
       // Write bytes
       lines.push(...generateStringToBytes(fieldName, encoding, indent));
       lines.push(`${indent}for &b in string_bytes.iter() {`);
@@ -6217,21 +6263,7 @@ function generateEncodeArrayWithRef(field: any, valueVar: string, endianness: st
 
   // Write length prefix for length_prefixed and length_prefixed_items arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.write_uint8(${valueVar}.len() as u8);`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.write_uint16(${valueVar}.len() as u16, Endianness::${rustEndianness});`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.write_uint32(${valueVar}.len() as u32, Endianness::${rustEndianness});`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.write_uint64(${valueVar}.len() as u64, Endianness::${rustEndianness});`);
-        break;
-    }
+    lines.push(`${indent}${emitLengthPrefixWrite(field, `${valueVar}.len()`, rustEndianness, false)}`);
   }
 
   // Handle byte_length_prefixed arrays - need to write total byte length, not item count
@@ -6396,20 +6428,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
 
   // Write length prefix for length_prefixed and length_prefixed_items arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-      case "uint16":
-      case "uint32":
-      case "uint64":
-        lines.push(`${indent}${emitEncoderWrite(lengthType, `${fieldName}.len() as ${lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64"}`, rustEndianness, aligned)}`);
-        break;
-      case "varlength": {
-        const lengthEncoding = field.length_encoding || "der";
-        lines.push(`${indent}encoder.write_varlength(${fieldName}.len() as u64, "${lengthEncoding}")?;`);
-        break;
-      }
-    }
+    lines.push(`${indent}${emitLengthPrefixWrite(field, `${fieldName}.len()`, rustEndianness, aligned)}`);
   }
 
   // Write Thrift packed collection header: (count<<4)|element_type_tag, with a
@@ -6654,9 +6673,7 @@ function generateEncodeArrayItem(field: Field, itemVar: string, endianness: stri
       const writeByteCall = aligned ? "encoder.write_byte" : "encoder.write_uint8";
       switch (kind) {
         case "length_prefixed": {
-          const lengthType = (field as any).length_type || "uint8";
-          const castType = lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64";
-          lines.push(`${indent}${emitEncoderWrite(lengthType, `${itemVar}.len() as ${castType}`, rustEndianness, aligned)}`);
+          lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness, aligned)}`);
           lines.push(`${indent}for b in ${itemVar}.as_bytes() {`);
           lines.push(`${indent}    ${writeByteCall}(*b);`);
           lines.push(`${indent}}`);
@@ -6694,12 +6711,9 @@ function generateEncodeArrayItem(field: Field, itemVar: string, endianness: stri
       // Nested array - inline encoding
       const innerItems = (field as any).items;
       const innerKind = (field as any).kind;
-      const innerLengthType = (field as any).length_type || "uint8";
-
       // Write length prefix if length_prefixed
       if (innerKind === "length_prefixed") {
-        const castType = innerLengthType === "uint8" ? "u8" : innerLengthType === "uint16" ? "u16" : innerLengthType === "uint32" ? "u32" : "u64";
-        lines.push(`${indent}${emitEncoderWrite(innerLengthType, `${itemVar}.len() as ${castType}`, rustEndianness, aligned)}`);
+        lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness, aligned)}`);
       }
 
       // Encode inner items
@@ -6923,21 +6937,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
       const kind = (typeof rawValueType === "object" ? rawValueType.kind : undefined) || "fixed";
       const innerInd = `${indent}    `;
       if (kind === "length_prefixed") {
-        const lengthType = (typeof rawValueType === "object" ? rawValueType.length_type : undefined) || "uint8";
-        switch (lengthType) {
-          case "uint8":
-            lines.push(`${innerInd}encoder.write_uint8(v.len() as u8);`);
-            break;
-          case "uint16":
-            lines.push(`${innerInd}encoder.write_uint16(v.len() as u16, Endianness::${rustEndianness});`);
-            break;
-          case "uint32":
-            lines.push(`${innerInd}encoder.write_uint32(v.len() as u32, Endianness::${rustEndianness});`);
-            break;
-          case "uint64":
-            lines.push(`${innerInd}encoder.write_uint64(v.len() as u64, Endianness::${rustEndianness});`);
-            break;
-        }
+        lines.push(`${innerInd}${emitLengthPrefixWrite(rawValueType, "v.len()", rustEndianness, false)}`);
       }
       lines.push(`${innerInd}for b in v.iter() {`);
       lines.push(`${innerInd}    encoder.write_byte(*b);`);
@@ -7727,24 +7727,7 @@ function generateDecodeOptional(field: any, varName: string, endianness: string,
         const length = (typeof rawValueType === "object" ? rawValueType.length : 0) || 0;
         lines.push(`${innerInd}    Some(decoder.read_bytes_vec(${length})?)`);
       } else if (kind === "length_prefixed") {
-        const lengthType = (typeof rawValueType === "object" ? rawValueType.length_type : undefined) || "uint8";
-        let readLen: string;
-        switch (lengthType) {
-          case "uint8":
-            readLen = "decoder.read_uint8()? as usize";
-            break;
-          case "uint16":
-            readLen = `decoder.read_uint16(Endianness::${rustEndianness})? as usize`;
-            break;
-          case "uint32":
-            readLen = `decoder.read_uint32(Endianness::${rustEndianness})? as usize`;
-            break;
-          case "uint64":
-            readLen = `decoder.read_uint64(Endianness::${rustEndianness})? as usize`;
-            break;
-          default:
-            readLen = "decoder.read_uint8()? as usize";
-        }
+        const readLen = `${emitLengthPrefixRead(rawValueType, rustEndianness, false)} as usize`;
         lines.push(`${innerInd}    let len = ${readLen};`);
         // One bounds-checked read: the length is checked against the input
         // before anything is allocated.
@@ -7821,9 +7804,8 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
 
     switch (kind) {
       case "length_prefixed": {
-        const lengthType = field.length_type || "uint8";
         // Read byte count, then read code_units = byte_count / 2
-        lines.push(`${indent}let byte_length = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
+        lines.push(`${indent}let byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
         lines.push(`${indent}let num_units = byte_length / 2;`);
         lines.push(`${indent}let mut code_units = Vec::with_capacity(decoder.capacity_hint(num_units));`);
         lines.push(`${indent}for _ in 0..num_units {`);
@@ -7881,9 +7863,8 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
 
   switch (kind) {
     case "length_prefixed": {
-      const lengthType = field.length_type || "uint8";
       // Read length prefix
-      lines.push(`${indent}let length = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
+      lines.push(`${indent}let length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
       // Read bytes (bulk read)
       lines.push(`${indent}let bytes = decoder.read_bytes_vec(length)?;`);
       lines.push(generateBytesToString(varName, "bytes", encoding, indent));
@@ -7971,8 +7952,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   // capacityHint, which caps them at the bytes left in the input and, for
   // items of two bytes or more, at how many items those bytes could hold.
   if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
-    lines.push(`${indent}let length = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
+    lines.push(`${indent}let length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
     if (bulkBytes) {
       return [...lines, ...readBulkBytes("length")];
     }
@@ -8053,20 +8033,13 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}    }`);
   } else if (kind === "byte_length_prefixed") {
     // Read length in bytes, then decode items until we've consumed that many bytes
-    const lengthType = field.length_type || "uint8";
-    if (lengthType === "varlength") {
-      const lengthEncoding = field.length_encoding || "der";
-      lines.push(`${indent}let byte_length = decoder.read_varlength("${lengthEncoding}")? as usize;`);
-    } else {
-      lines.push(`${indent}let byte_length = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
-    }
+    lines.push(`${indent}let byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
     lines.push(`${indent}let start_pos = decoder.position();`);
     lines.push(`${indent}let mut ${varName}: Vec<${itemType}> = Vec::new();`);
     lines.push(`${indent}while decoder.position() < start_pos + byte_length {`);
   } else if (kind === "length_prefixed_items") {
     // Each item has a length prefix
-    const lengthType = field.length_type || "uint8";
-    lines.push(`${indent}let count = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
+    lines.push(`${indent}let count = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
     lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(count));`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "computed_count") {
@@ -8248,8 +8221,7 @@ function generateDecodeArrayItem(items: any, endianness: string, rustEndianness:
       const readByteExpr = aligned ? "decoder.read_byte()?" : "decoder.read_uint8()?";
       switch (kind) {
         case "length_prefixed": {
-          const lengthType = items.length_type || "uint8";
-          lines.push(`${indent}let str_len = ${emitDecoderRead(lengthType, rustEndianness, aligned)} as usize;`);
+          lines.push(`${indent}let str_len = ${emitLengthPrefixRead(items, rustEndianness, aligned)} as usize;`);
           lines.push(`${indent}let str_bytes = decoder.read_bytes_vec(str_len)?;`);
           lines.push(`${indent}let item = std::string::String::from_utf8(str_bytes).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;`);
           break;
@@ -8287,11 +8259,9 @@ function generateDecodeArrayItem(items: any, endianness: string, rustEndianness:
       // Nested array - inline decoding
       const innerItems = items.items;
       const innerKind = items.kind;
-      const innerLengthType = items.length_type || "uint8";
-
       // Read length prefix if length_prefixed
       if (innerKind === "length_prefixed") {
-        lines.push(`${indent}let inner_len = ${emitDecoderRead(innerLengthType, rustEndianness, aligned)} as usize;`);
+        lines.push(`${indent}let inner_len = ${emitLengthPrefixRead(items, rustEndianness, aligned)} as usize;`);
       } else {
         // For fixed arrays, use the length directly
         const fixedLen = items.length || 0;

@@ -479,7 +479,7 @@ function generateBytesEncode(field: any, fieldAccess: string, indent: string, en
   const kind = field.kind;
 
   if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixEncode(lengthType, `len(${fieldAccess})`, indent, endianness);
   } else if (kind === "fixed" && field.length !== undefined) {
     // Fixed length - pad or truncate
@@ -559,7 +559,7 @@ function generateStringEncode(field: any, fieldAccess: string, indent: string, e
       code += `${indent}encoder.write_uint8(${terminator})\n`;
     }
   } else if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += `${indent}_str_bytes = ${fieldAccess}.encode("${pyEncoding}")\n`;
     code += generateLengthPrefixEncode(lengthType, 'len(_str_bytes)', indent, endianness);
     code += `${indent}encoder.write_bytes(_str_bytes)\n`;
@@ -582,6 +582,15 @@ function generateStringEncode(field: any, fieldAccess: string, indent: string, e
   return code;
 }
 
+/**
+ * The prefix kind the length-prefix helpers switch on: the fixed width, or
+ * `varlength_<encoding>` for a varlength prefix (`length_encoding`, default DER).
+ */
+function pyLengthPrefixType(field: any): string {
+  const lengthType = field.length_type || "uint8";
+  return lengthType === "varlength" ? `varlength_${field.length_encoding || "der"}` : lengthType;
+}
+
 function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, indent: string, endianness: string): string {
   switch (prefixType) {
     case "uint8":
@@ -597,6 +606,10 @@ function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, inde
       return `${indent}encoder.write_varlength_der(${lengthExpr})\n`;
     case "varlength_leb128":
       return `${indent}encoder.write_varlength_leb128(${lengthExpr})\n`;
+    case "varlength_ebml":
+      return `${indent}encoder.write_varlength_ebml(${lengthExpr})\n`;
+    case "varlength_vlq":
+      return `${indent}encoder.write_varlength_vlq(${lengthExpr})\n`;
     default:
       return `${indent}encoder.write_uint8(${lengthExpr})\n`;
   }
@@ -653,7 +666,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
 
   // Length prefix based on kind
   if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixEncode(lengthType, `len(${fieldAccess})`, indent, endianness);
   } else if (kind === "packed_count") {
     // Thrift packed collection header: (count<<4)|element_type_tag, with a 0xF
@@ -666,7 +679,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     code += `${indent}    encoder.write_uint8(0xF0 | ${tag})\n`;
     code += `${indent}    encoder.write_varlength_leb128(len(${fieldAccess}))\n`;
   } else if (kind === "byte_length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     // Need to encode items first to measure byte length
     code += `${indent}_temp_encoder = BitStreamEncoder("${bitOrder}")\n`;
     code += `${indent}for _temp_item in ${fieldAccess}:\n`;
@@ -690,7 +703,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
       return code;
     }
   } else if (kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixEncode(lengthType, `len(${fieldAccess})`, indent, endianness);
 
     // Each item gets its own byte-length prefix
@@ -2128,7 +2141,7 @@ function generateStringDecode(field: any, fieldAssign: string, resultPath: strin
       code += `${indent}${fieldAssign} = _decode_text(bytes(_str_buf), "${pyEncoding}")\n`;
     }
   } else if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixDecode(lengthType, '_str_len', indent, endianness);
     code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
     code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
@@ -2163,7 +2176,7 @@ function generateBytesDecode(field: any, fieldAssign: string, resultPath: string
   if (kind === "fixed" && field.length !== undefined) {
     code += `${indent}${fieldAssign} = list(decoder.read_bytes_slice(${field.length}))\n`;
   } else if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixDecode(lengthType, '_bytes_len', indent, endianness);
     code += `${indent}${fieldAssign} = list(decoder.read_bytes_slice(_bytes_len))\n`;
   } else if (kind === "field_referenced" && field.length_field) {
@@ -2196,6 +2209,10 @@ function generateLengthPrefixDecode(prefixType: string, varName: string, indent:
       return `${indent}${varName} = decoder.read_varlength_der()\n`;
     case "varlength_leb128":
       return `${indent}${varName} = decoder.read_varlength_leb128()\n`;
+    case "varlength_ebml":
+      return `${indent}${varName} = decoder.read_varlength_ebml()\n`;
+    case "varlength_vlq":
+      return `${indent}${varName} = decoder.read_varlength_vlq()\n`;
     default:
       return `${indent}${varName} = decoder.read_uint8()\n`;
   }
@@ -2228,7 +2245,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}for ${iVar} in range(${field.length}):\n`;
     code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
   } else if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixDecode(lengthType, lenVar, indent, endianness);
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}for ${iVar} in range(${lenVar}):\n`;
@@ -2269,7 +2286,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}for ${iVar} in range(${countVar}):\n`;
     code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
   } else if (kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     const itemLengthType = field.item_length_type || "uint32";
     code += generateLengthPrefixDecode(lengthType, lenVar, indent, endianness);
     code += `${indent}${fieldAssign} = []\n`;
@@ -2278,7 +2295,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += generateLengthPrefixDecode(itemLengthType, itemByteLenVar, indent + '    ', endianness);
     code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
   } else if (kind === "byte_length_prefixed") {
-    const lengthType = field.length_type || "uint8";
+    const lengthType = pyLengthPrefixType(field);
     const byteLenVar = `_arr_byte_len_${uid}`;
     const endVar = `_arr_end_${uid}`;
     code += generateLengthPrefixDecode(lengthType, byteLenVar, indent, endianness);

@@ -6,6 +6,7 @@
 
 import { Endianness } from "../../schema/binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
+import { getVarlengthWriteMethod, getVarlengthReadMethod } from "./computed-fields.js";
 
 /**
  * Resolve the effective endianness for a string field.
@@ -81,6 +82,9 @@ export function generateEncodeString(
         break;
       case "uint64":
         code += `${indent}this.writeUint64(BigInt(${bytesVarName}.length), "${globalEndianness}");\n`;
+        break;
+      case "varlength":
+        code += `${indent}this.${getVarlengthWriteMethod(field.length_encoding || "der")}(${bytesVarName}.length);\n`;
         break;
     }
     // Write bytes
@@ -160,6 +164,9 @@ export function generateDecodeString(
         break;
       case "uint64":
         lengthRead = `Number(this.readUint64("${globalEndianness}"))`;
+        break;
+      case "varlength":
+        lengthRead = `this.${getVarlengthReadMethod(field.length_encoding || "der")}()`;
         break;
     }
 

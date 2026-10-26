@@ -5,6 +5,19 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
+- **TS encoder for a top-level `discriminated_union` type references an
+  undefined `<Name>Input` type.** Strict tsc rejects the generated output for
+  a named peek-discriminated union (any `length_type`, reproduced with
+  `uint8` prefixes too). Baselined in `typecheck-baseline.json` as
+  `varlength_prefix_peek_union`. Found 2026-10-26.
+
+- **Doc-only paths don't read `varlength` length prefixes.**
+  `schema/encoder.ts` (HTML doc example encoder) and
+  `schema/annotate-wire-format.ts` still assume fixed-width
+  `length_type`s for `length_prefixed` fields, and `binschema.schema.json`
+  is stale (it has no `length_encoding` at all). Generators are correct.
+  Found 2026-10-26.
+
 - **Rust encoders truncate over-long length prefixes.** A `length_prefixed`
   array, string, or bytes field writes its count as `self.x.len() as u32`
   (or `as u8`/`as u16` for the narrower `length_type`s), so a longer value

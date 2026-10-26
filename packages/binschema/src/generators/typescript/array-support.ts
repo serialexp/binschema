@@ -98,6 +98,9 @@ export function generateEncodeArray(
       case "uint64":
         code += `${indent}this.writeUint64(BigInt(${valuePath}.length), "${globalEndianness}");\n`;
         break;
+      case "varlength":
+        code += `${indent}this.${getVarlengthWriteMethod(field.length_encoding || "der")}(${valuePath}.length);\n`;
+        break;
     }
   }
 
@@ -572,6 +575,9 @@ export function generateDecodeArray(
         break;
       case "uint64":
         lengthRead = `Number(this.readUint64("${globalEndianness}"))`;
+        break;
+      case "varlength":
+        lengthRead = `this.${getVarlengthReadMethod(field.length_encoding || "der")}()`;
         break;
     }
     // Sanitize fieldName for use in variable name (replace dots with underscores)

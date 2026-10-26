@@ -797,6 +797,22 @@ func VarlengthLEB128Size(value uint64) int {
 	return size
 }
 
+// VarlengthVLQSize calculates the encoded byte size of a VLQ (MIDI-style)
+// value: 7 bits per byte, like LEB128 but most significant group first.
+func VarlengthVLQSize(value uint64) int {
+	return VarlengthLEB128Size(value)
+}
+
+// VarlengthEBMLSize calculates the encoded byte size of an EBML VINT: n bytes
+// hold 7*n value bits, of which the all-ones value is reserved.
+func VarlengthEBMLSize(value uint64) int {
+	size := 1
+	for size < 8 && value >= (uint64(1)<<(7*uint(size)))-1 {
+		size++
+	}
+	return size
+}
+
 // VarlengthZigZagSize calculates the encoded byte size of a zigzag-encoded
 // signed integer (zigzag transform then LEB128).
 func VarlengthZigZagSize(value int64) int {

@@ -280,7 +280,7 @@ function emitStringEncode(field: any, value: string, ctx: EmitCtx, indent: strin
     return lines;
   }
   if (kind === "length_prefixed") {
-    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent));
+    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
     lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
     return lines;
   }
@@ -322,7 +322,7 @@ function emitTranscodedStringEncode(
     return lines;
   }
   if (kind === "length_prefixed") {
-    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${wb}.len`, ctx, indent));
+    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${wb}.len`, ctx, indent, field.length_encoding));
     lines.push(`${indent}try ${ENC}.writeBytes(${wb});`);
     return lines;
   }
@@ -350,7 +350,7 @@ function emitBytesEncode(field: any, value: string, ctx: EmitCtx, indent: string
     return emitFixedBlobEncode(value, field.length, indent);
   }
   if (kind === "length_prefixed") {
-    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent));
+    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
     lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
     return lines;
   }
@@ -415,7 +415,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
       // branch below (after the item encoder is built), not an up-front prefix.
       break;
     case "length_prefixed":
-      lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent));
+      lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
       break;
     default:
       throw new ZigNotImplemented(`array kind '${kind}'`);
@@ -561,7 +561,7 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
 
   const lines: string[] = [];
   // Outer count prefix: number of elements.
-  lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent));
+  lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
 
   const itemVar = uniqueVar("_item");
   const itemField = typeof field.items === "string" ? { type: field.items } : { ...field.items };
@@ -583,7 +583,7 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
 // Length prefixes
 // ---------------------------------------------------------------------------
 
-function emitLengthPrefixEncode(prefixType: string, lenExpr: string, ctx: EmitCtx, indent: string): string[] {
+function emitLengthPrefixEncode(prefixType: string, lenExpr: string, ctx: EmitCtx, indent: string, encoding?: string): string[] {
   const e = zigEndianness(undefined, ctx.endianness);
   switch (prefixType) {
     case "uint8":
@@ -594,6 +594,9 @@ function emitLengthPrefixEncode(prefixType: string, lenExpr: string, ctx: EmitCt
       return [`${indent}try ${ENC}.writeUint32(@intCast(${lenExpr}), ${e});`];
     case "uint64":
       return [`${indent}try ${ENC}.writeUint64(@intCast(${lenExpr}), ${e});`];
+    case "varlength":
+      // Varlength length prefix (length_encoding, default DER).
+      return [`${indent}try ${ENC}.${varlengthWriteMethod({ type: "varlength", encoding })}(@intCast(${lenExpr}));`];
     default:
       throw new ZigNotImplemented(`length prefix type '${prefixType}'`);
   }

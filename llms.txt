@@ -218,6 +218,12 @@ Arrays have a `type` of `"array"`, a `kind` to specify sizing, and `items` to sp
 ```json5
 { "name": "records", "type": "array", "kind": "length_prefixed", "length_type": "uint16", "items": { "type": "Record" } }
 ```
+The prefix can also be a variable-length integer: `"length_type": "varlength"` with
+`"length_encoding"` one of `der` (default), `leb128`, `ebml`, `vlq`. The same works for
+`length_prefixed` strings and bytes, where the prefix holds the byte length:
+```json5
+{ "name": "name", "type": "string", "kind": "length_prefixed", "length_type": "varlength", "length_encoding": "leb128", "encoding": "utf8" }
+```
 
 **`length_prefixed_items`** - Element count prefix, then per-item length prefix + element:
 ```json5

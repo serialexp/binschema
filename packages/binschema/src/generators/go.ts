@@ -518,9 +518,7 @@ function generateComputedValue(
                 if (kind === "fixed") {
                   baseExpr = `${strTypeDef.length || 0}`;
                 } else if (kind === "length_prefixed") {
-                  const prefixType = strTypeDef.length_type || "uint8";
-                  const prefixSize = prefixType === "uint8" ? 1 : prefixType === "uint16" ? 2 : prefixType === "uint32" ? 4 : 8;
-                  baseExpr = `${prefixSize} + len([]byte(m.${goFieldName}))`;
+                  baseExpr = `${goLengthPrefixSizeExpr(strTypeDef, `len([]byte(m.${goFieldName}))`)} + len([]byte(m.${goFieldName}))`;
                 } else if (kind === "null_terminated") {
                   baseExpr = `len([]byte(m.${goFieldName})) + 1`;
                 } else {
@@ -2261,9 +2259,7 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
             if (strKind === "fixed") {
               dynamicOffsetParts.push(`${strDef.length || 0}`);
             } else if (strKind === "length_prefixed") {
-              const prefixType = strDef.length_type || "uint8";
-              const prefixSize = prefixType === "uint8" ? 1 : prefixType === "uint16" ? 2 : prefixType === "uint32" ? 4 : 8;
-              dynamicOffsetParts.push(`${prefixSize} + len([]byte(m.${goName}))`);
+              dynamicOffsetParts.push(`${goLengthPrefixSizeExpr(strDef, `len([]byte(m.${goName}))`)} + len([]byte(m.${goName}))`);
             } else if (strKind === "null_terminated") {
               dynamicOffsetParts.push(`len([]byte(m.${goName})) + 1`);
             } else {
@@ -2292,8 +2288,7 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
       // Account for length prefix if present
       const kind = fieldAny.kind;
       if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-        const lengthType = fieldAny.length_type || "uint8";
-        const lengthSize = lengthType === "uint8" ? 1 : lengthType === "uint16" ? 2 : lengthType === "uint32" ? 4 : lengthType === "uint64" ? 8 : 1;
+        const lengthSize = goLengthPrefixSizeExpr(fieldAny, `len(m.${goFieldName})`);
         lines.push(`\t${field.name}_offset += ${lengthSize} // Account for length prefix`);
       }
 
@@ -2708,8 +2703,7 @@ function generateFieldSizeForType(fieldType: string, valueExpr: string, schema: 
       if (kind === "null_terminated") {
         lines.push(`${indent}size += len(${valueExpr}) + 1 // ${fieldName} (null-terminated string)`);
       } else if (kind === "length_prefixed") {
-        const lengthType = fieldAny.length_type || "uint8";
-        const prefixSize = getPrimitiveSizeForType(lengthType);
+        const prefixSize = goLengthPrefixSizeExpr(fieldAny, `len(${valueExpr})`);
         lines.push(`${indent}size += ${prefixSize} + len(${valueExpr}) // ${fieldName} (length-prefixed string)`);
       } else if (kind === "field_referenced") {
         lines.push(`${indent}size += len(${valueExpr}) // ${fieldName} (field-referenced string)`);
@@ -2825,9 +2819,7 @@ function generateArraySizeCalculation(fieldAny: any, valueExpr: string, schema: 
 
   // Handle length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = fieldAny.length_type || "uint8";
-    const prefixSize = getPrimitiveSizeForType(lengthType);
-    lines.push(`${indent}size += ${prefixSize} // ${fieldName} length prefix`);
+    lines.push(`${indent}size += ${goLengthPrefixSizeExpr(fieldAny, `len(${valueExpr})`)} // ${fieldName} length prefix`);
   }
 
   // Handle Thrift packed collection header: 1 byte normally, or 1 + LEB128(count)
@@ -2878,12 +2870,7 @@ function generateArraySizeCalculation(fieldAny: any, valueExpr: string, schema: 
 
     // Add length prefix size based on type
     if (lengthType === "varlength") {
-      if (lengthEncoding === "der") {
-        lines.push(`${indent}size += runtime.VarlengthDERSize(uint64(${itemsSizeVar})) // ${fieldName} byte length prefix (DER)`);
-      } else {
-        lines.push(`${indent}// TODO: ${lengthEncoding} varlength size calculation`);
-        lines.push(`${indent}size += 1 // ${fieldName} byte length prefix (${lengthEncoding}) - approximate`);
-      }
+      lines.push(`${indent}size += ${goLengthPrefixSizeExpr(fieldAny, itemsSizeVar)} // ${fieldName} byte length prefix (${lengthEncoding})`);
     } else {
       const prefixSize = getPrimitiveSizeForType(lengthType);
       lines.push(`${indent}size += ${prefixSize} // ${fieldName} byte length prefix`);
@@ -3478,21 +3465,7 @@ function generateEncodeArrayWithCorresponding(
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.WriteUint8(uint8(len(${fieldName})))`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.WriteUint16(uint16(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.WriteUint32(uint32(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.WriteUint64(uint64(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-    }
+    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
   }
 
   lines.push(`${indent}// Encode choice array with corresponding<Type> tracking`);
@@ -3566,21 +3539,7 @@ function generateEncodeArrayWithIterationContext(
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.WriteUint8(uint8(len(${fieldName})))`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.WriteUint16(uint16(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.WriteUint32(uint32(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.WriteUint64(uint64(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-    }
+    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
   }
 
   lines.push(`${indent}// Encode array with iteration context for cross-array correlation`);
@@ -3629,21 +3588,7 @@ function generateEncodeArrayWithBackReference(
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.WriteUint8(uint8(len(${fieldName})))`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.WriteUint16(uint16(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.WriteUint32(uint32(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.WriteUint64(uint64(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-    }
+    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
   }
 
   // Track terminal variants for null_terminated arrays
@@ -3948,24 +3893,10 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
   // fieldName is empty (optional). Inline the byte encoding instead.
   if ((valueField as any).type === "bytes") {
     const kind = (valueField as any).kind || "fixed";
-    const lengthType = (valueField as any).length_type || "uint8";
     const inner = indent + "\t";
     const ref = `(*${fieldName})`;
     if (kind === "length_prefixed") {
-      switch (lengthType) {
-        case "uint8":
-          lines.push(`${inner}encoder.WriteUint8(uint8(len(${ref})))`);
-          break;
-        case "uint16":
-          lines.push(`${inner}encoder.WriteUint16(uint16(len(${ref})), runtime.${valueRuntimeEndianness})`);
-          break;
-        case "uint32":
-          lines.push(`${inner}encoder.WriteUint32(uint32(len(${ref})), runtime.${valueRuntimeEndianness})`);
-          break;
-        case "uint64":
-          lines.push(`${inner}encoder.WriteUint64(uint64(len(${ref})), runtime.${valueRuntimeEndianness})`);
-          break;
-      }
+      lines.push(goLengthPrefixWrite(valueField, `len(${ref})`, valueRuntimeEndianness, inner));
     }
     lines.push(`${inner}for _, b := range ${ref} {`);
     lines.push(`${inner}\tencoder.WriteUint8(b)`);
@@ -4012,22 +3943,8 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
 
     switch (kind) {
       case "length_prefixed": {
-        const lengthType = field.length_type || "uint8";
         // Length prefix is byte count (code units * 2)
-        switch (lengthType) {
-          case "uint8":
-            lines.push(`${indent}encoder.WriteUint8(uint8(len(${unitsVar}) * 2))`);
-            break;
-          case "uint16":
-            lines.push(`${indent}encoder.WriteUint16(uint16(len(${unitsVar}) * 2), runtime.${mapEndianness(endianness)})`);
-            break;
-          case "uint32":
-            lines.push(`${indent}encoder.WriteUint32(uint32(len(${unitsVar}) * 2), runtime.${mapEndianness(endianness)})`);
-            break;
-          case "uint64":
-            lines.push(`${indent}encoder.WriteUint64(uint64(len(${unitsVar}) * 2), runtime.${mapEndianness(endianness)})`);
-            break;
-        }
+        lines.push(goLengthPrefixWrite(field, `len(${unitsVar}) * 2`, mapEndianness(endianness), indent));
         // Write code units
         lines.push(`${indent}for _, cu := range ${unitsVar} {`);
         lines.push(`${indent}\tencoder.WriteUint16(cu, runtime.${runtimeEnd})`);
@@ -4086,22 +4003,8 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
 
   switch (kind) {
     case "length_prefixed": {
-      const lengthType = field.length_type || "uint8";
       // Write length prefix
-      switch (lengthType) {
-        case "uint8":
-          lines.push(`${indent}encoder.WriteUint8(uint8(len(${bytesVar})))`);
-          break;
-        case "uint16":
-          lines.push(`${indent}encoder.WriteUint16(uint16(len(${bytesVar})), runtime.${mapEndianness(endianness)})`);
-          break;
-        case "uint32":
-          lines.push(`${indent}encoder.WriteUint32(uint32(len(${bytesVar})), runtime.${mapEndianness(endianness)})`);
-          break;
-        case "uint64":
-          lines.push(`${indent}encoder.WriteUint64(uint64(len(${bytesVar})), runtime.${mapEndianness(endianness)})`);
-          break;
-      }
+      lines.push(goLengthPrefixWrite(field, `len(${bytesVar})`, mapEndianness(endianness), indent));
       // Write bytes
       lines.push(`${indent}for _, b := range ${bytesVar} {`);
       lines.push(`${indent}\tencoder.WriteUint8(b)`);
@@ -4155,21 +4058,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.WriteUint8(uint8(len(${fieldName})))`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.WriteUint16(uint16(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.WriteUint32(uint32(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.WriteUint64(uint64(len(${fieldName})), runtime.${runtimeEndianness})`);
-        break;
-    }
+    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
   }
 
   // Write Thrift packed collection header: (count<<4)|element_type_tag, with a
@@ -4741,8 +4630,11 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
         return lines;
       }
     }
-    // Type reference - nested struct
-    lines.push(...generateDecodeNestedStruct(field, fieldName, varName, indent));
+    // Type reference - nested struct. A named discriminated_union (peek
+    // discriminator) or choice decodes to its interface value, not a pointer.
+    const refKind = schema ? (schema.types[fieldType] as any)?.type : undefined;
+    const returnsInterface = refKind === "discriminated_union" || refKind === "choice";
+    lines.push(...generateDecodeNestedStruct(field, fieldName, varName, indent, returnsInterface));
     return lines; // Early return - nested struct handling includes assignment
   }
 
@@ -4973,7 +4865,6 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
   const valueIsBytes = (valueField as any).type === "bytes";
   if (valueIsBytes) {
     const kind = (valueField as any).kind || "fixed";
-    const lengthType = (valueField as any).length_type || "uint8";
     const inner = indent + "\t";
     if (kind === "fixed") {
       const length = (valueField as any).length || 0;
@@ -4984,23 +4875,7 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
       lines.push(`${inner}\t${valueVar}[i] = b`);
       lines.push(`${inner}}`);
     } else if (kind === "length_prefixed") {
-      let readLen: string;
-      switch (lengthType) {
-        case "uint8":
-          readLen = "decoder.ReadUint8()";
-          break;
-        case "uint16":
-          readLen = `decoder.ReadUint16(runtime.${valueRuntimeEndianness})`;
-          break;
-        case "uint32":
-          readLen = `decoder.ReadUint32(runtime.${valueRuntimeEndianness})`;
-          break;
-        case "uint64":
-          readLen = `decoder.ReadUint64(runtime.${valueRuntimeEndianness})`;
-          break;
-        default:
-          readLen = "decoder.ReadUint8()";
-      }
+      const readLen = goLengthPrefixReadCall(valueField, valueRuntimeEndianness);
       lines.push(`${inner}${valueVar}Len, err := ${readLen}`);
       lines.push(`${inner}if err != nil { return nil, fmt.Errorf("failed to decode ${field.name} length: %w", err) }`);
       lines.push(`${inner}${valueVar} := make([]byte, ${valueVar}Len)`);
@@ -5062,23 +4937,9 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
 
     switch (kind) {
       case "length_prefixed": {
-        const lengthType = field.length_type || "uint8";
         const lengthVarName = `${varName}Length`;
         // Read byte count
-        switch (lengthType) {
-          case "uint8":
-            lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint8()`);
-            break;
-          case "uint16":
-            lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint16(runtime.${mapEndianness(endianness)})`);
-            break;
-          case "uint32":
-            lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint32(runtime.${mapEndianness(endianness)})`);
-            break;
-          case "uint64":
-            lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint64(runtime.${mapEndianness(endianness)})`);
-            break;
-        }
+        lines.push(`${indent}${lengthVarName}, err := ${goLengthPrefixReadCall(field, mapEndianness(endianness))}`);
         lines.push(`${indent}if err != nil {`);
         lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
         lines.push(`${indent}}`);
@@ -5165,23 +5026,9 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
 
   switch (kind) {
     case "length_prefixed": {
-      const lengthType = field.length_type || "uint8";
       // Read length prefix - use unique variable name to avoid redeclaration
       const lengthVarName = `${varName}Length`;
-      switch (lengthType) {
-        case "uint8":
-          lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint8()`);
-          break;
-        case "uint16":
-          lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint16(runtime.${mapEndianness(endianness)})`);
-          break;
-        case "uint32":
-          lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint32(runtime.${mapEndianness(endianness)})`);
-          break;
-        case "uint64":
-          lines.push(`${indent}${lengthVarName}, err := decoder.ReadUint64(runtime.${mapEndianness(endianness)})`);
-          break;
-      }
+      lines.push(`${indent}${lengthVarName}, err := ${goLengthPrefixReadCall(field, mapEndianness(endianness))}`);
       lines.push(`${indent}if err != nil {`);
       lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
       lines.push(`${indent}}`);
@@ -5301,25 +5148,11 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
   // Read length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    const lengthType = field.length_type || "uint8";
     // Per-field length var (varName is unique per field): two length-prefixed
     // arrays in one struct would otherwise both emit `length, err :=` and the
     // second fails to compile ("no new variables on left side of :=").
     const lengthVar = `${varName}_length`;
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}${lengthVar}, err := decoder.ReadUint8()`);
-        break;
-      case "uint16":
-        lines.push(`${indent}${lengthVar}, err := decoder.ReadUint16(runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}${lengthVar}, err := decoder.ReadUint32(runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}${lengthVar}, err := decoder.ReadUint64(runtime.${runtimeEndianness})`);
-        break;
-    }
+    lines.push(`${indent}${lengthVar}, err := ${goLengthPrefixReadCall(field, runtimeEndianness)}`);
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
     lines.push(`${indent}}`);
@@ -5542,21 +5375,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     // Read inner array length
     if (innerKind === "length_prefixed") {
-      const innerLengthType = items.length_type || "uint8";
-      switch (innerLengthType) {
-        case "uint8":
-          lines.push(`${indent}\tinnerLength, err := decoder.ReadUint8()`);
-          break;
-        case "uint16":
-          lines.push(`${indent}\tinnerLength, err := decoder.ReadUint16(runtime.${runtimeEndianness})`);
-          break;
-        case "uint32":
-          lines.push(`${indent}\tinnerLength, err := decoder.ReadUint32(runtime.${runtimeEndianness})`);
-          break;
-        case "uint64":
-          lines.push(`${indent}\tinnerLength, err := decoder.ReadUint64(runtime.${runtimeEndianness})`);
-          break;
-      }
+      lines.push(`${indent}\tinnerLength, err := ${goLengthPrefixReadCall(items, runtimeEndianness)}`);
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode nested array length: %w", err)`);
       lines.push(`${indent}\t}`);
@@ -5849,7 +5668,7 @@ function generateDecodeLengthPrefixedItems(field: any, fieldName: string, endian
 /**
  * Generates decoding code for nested struct
  */
-function generateDecodeNestedStruct(field: Field, fieldName: string, varName: string, indent: string): string[] {
+function generateDecodeNestedStruct(field: Field, fieldName: string, varName: string, indent: string, returnsInterface: boolean = false): string[] {
   const lines: string[] = [];
   const typeName = toGoTypeName(field.type);
 
@@ -5859,7 +5678,7 @@ function generateDecodeNestedStruct(field: Field, fieldName: string, varName: st
   lines.push(`${indent}}`);
   // Only assign to result if fieldName is provided (not when decoding array items)
   if (fieldName) {
-    lines.push(`${indent}result.${fieldName} = *${varName}`);
+    lines.push(`${indent}result.${fieldName} = ${returnsInterface ? "" : "*"}${varName}`);
     lines.push(``);
   }
 
@@ -5946,6 +5765,66 @@ function getPrimitiveSize(typeName: string): number {
  * Maps a field to its Go type
  * @param parentTypeName - Optional parent type name for generating nested type names (e.g., bitfield structs)
  */
+/** Go encoder method for an unsigned varlength encoding (default DER). */
+function goVarlengthWriteMethod(encoding: string | undefined): string {
+  switch (encoding || "der") {
+    case "leb128": return "WriteVarlengthLEB128";
+    case "ebml": return "WriteVarlengthEBML";
+    case "vlq": return "WriteVarlengthVLQ";
+    default: return "WriteVarlengthDER";
+  }
+}
+
+/** Go decoder method for an unsigned varlength encoding (default DER). */
+function goVarlengthReadMethod(encoding: string | undefined): string {
+  switch (encoding || "der") {
+    case "leb128": return "ReadVarlengthLEB128";
+    case "ebml": return "ReadVarlengthEBML";
+    case "vlq": return "ReadVarlengthVLQ";
+    default: return "ReadVarlengthDER";
+  }
+}
+
+/**
+ * Statement writing a length prefix (an element count, or a byte length for
+ * strings and bytes) of `def.length_type`: a fixed-width uint8..uint64, or a
+ * varlength integer in `def.length_encoding` (default DER). `lenExpr` is an int.
+ */
+function goLengthPrefixWrite(def: any, lenExpr: string, runtimeEndianness: string, indent: string): string {
+  switch (def.length_type || "uint8") {
+    case "uint8": return `${indent}encoder.WriteUint8(uint8(${lenExpr}))`;
+    case "uint16": return `${indent}encoder.WriteUint16(uint16(${lenExpr}), runtime.${runtimeEndianness})`;
+    case "uint32": return `${indent}encoder.WriteUint32(uint32(${lenExpr}), runtime.${runtimeEndianness})`;
+    case "uint64": return `${indent}encoder.WriteUint64(uint64(${lenExpr}), runtime.${runtimeEndianness})`;
+    case "varlength": return `${indent}encoder.${goVarlengthWriteMethod(def.length_encoding)}(uint64(${lenExpr}))`;
+    default: throw new Error(`Unsupported length_type: ${def.length_type}`);
+  }
+}
+
+/**
+ * Decoder call reading a length prefix of `def.length_type` (see
+ * goLengthPrefixWrite). Returns `(value, error)`; callers convert to int.
+ */
+function goLengthPrefixReadCall(def: any, runtimeEndianness: string): string {
+  switch (def.length_type || "uint8") {
+    case "uint8": return `decoder.ReadUint8()`;
+    case "uint16": return `decoder.ReadUint16(runtime.${runtimeEndianness})`;
+    case "uint32": return `decoder.ReadUint32(runtime.${runtimeEndianness})`;
+    case "uint64": return `decoder.ReadUint64(runtime.${runtimeEndianness})`;
+    case "varlength": return `decoder.${goVarlengthReadMethod(def.length_encoding)}()`;
+    default: throw new Error(`Unsupported length_type: ${def.length_type}`);
+  }
+}
+
+/** Go int expression for the encoded byte width of a length prefix holding `lenExpr` (an int). */
+function goLengthPrefixSizeExpr(def: any, lenExpr: string): string {
+  const lengthType = def.length_type || "uint8";
+  if (lengthType === "varlength") {
+    return goVarlengthSizeExpr(def.length_encoding || "der", `uint64(${lenExpr})`);
+  }
+  return `${getPrimitiveSizeForType(lengthType)}`;
+}
+
 /**
  * Returns the Go expression computing the encoded byte size of a varlength
  * field, dispatched by encoding. Signed encodings (int64 value) use dedicated
@@ -5961,6 +5840,12 @@ function goVarlengthSizeExpr(encoding: string | undefined, valueExpr: string): s
   }
   if (encoding === "leb128") {
     return `runtime.VarlengthLEB128Size(${valueExpr})`;
+  }
+  if (encoding === "vlq") {
+    return `runtime.VarlengthVLQSize(${valueExpr})`;
+  }
+  if (encoding === "ebml") {
+    return `runtime.VarlengthEBMLSize(${valueExpr})`;
   }
   return `runtime.VarlengthDERSize(${valueExpr})`;
 }

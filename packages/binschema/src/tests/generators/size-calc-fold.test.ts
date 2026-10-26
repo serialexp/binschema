@@ -127,11 +127,11 @@ export function runSizeCalcFoldTests(): {
       /size \+= 4;/.test(body),
       `expected 'size += 4;' in:\n${body}`
     );
-    // b(2) + checksum(4) = 6 after the string
+    // label's uint8 length prefix(1) + b(2) + checksum(4) = 7 after the string bytes
     check(
       "trailing constant run folds to a single addend",
-      /size \+= 6;/.test(body),
-      `expected 'size += 6;' in:\n${body}`
+      /size \+= 7;/.test(body),
+      `expected 'size += 7;' in:\n${body}`
     );
     // The variable string expression must survive unfolded.
     check(
@@ -139,7 +139,7 @@ export function runSizeCalcFoldTests(): {
       /size \+= new TextEncoder\(\)\.encode\(value\.label\)\.length;/.test(body),
       `string size expression missing:\n${body}`
     );
-    // Exactly two folded constant addends remain (4 and 6), plus the string line.
+    // Exactly two folded constant addends remain (4 and 7), plus the string line.
     const constAddends = (body.match(/size \+= \d+;/g) || []).length;
     check(
       "mixed struct keeps exactly two folded constant addends",

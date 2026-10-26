@@ -106,7 +106,7 @@ Supports all array kinds: `fixed`, `length_prefixed`, `field_referenced`, `null_
 | Kind | Description |
 |------|-------------|
 | `fixed` | Fixed-length array (`length` property) |
-| `length_prefixed` | Count prefix before elements (`length_type` property) |
+| `length_prefixed` | Count prefix before elements (`length_type` property: `uint8`–`uint64`, or `varlength` with `length_encoding`) |
 | `byte_length_prefixed` | Byte-length prefix (ASN.1/DER style) |
 | `field_referenced` | Length from earlier field (`length_field` property) |
 | `null_terminated` | Read until 0x00 byte |
