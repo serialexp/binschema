@@ -634,7 +634,7 @@ const Int64FieldSchema = z.object({
 /**
  * Variable-length integer encoding schemes
  */
-export const VarlengthEncodingSchema = z.enum(["der", "leb128", "ebml", "vlq", "zigzag", "leb128_signed"]);
+export const VarlengthEncodingSchema = z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq", "zigzag", "leb128_signed"]);
 export type VarlengthEncoding = z.infer<typeof VarlengthEncodingSchema>;
 
 /**
@@ -655,7 +655,12 @@ export function isSignedVarlengthEncoding(encoding: string | undefined): boolean
  *
  * Supports several encoding schemes commonly used in binary protocols:
  * - "der": ASN.1 DER/BER length encoding (Kerberos, X.509, LDAP, SNMP)
- * - "leb128": Little Endian Base 128, unsigned (Protocol Buffers, WebAssembly, DWARF)
+ * - "leb128": Little Endian Base 128, unsigned (Protocol Buffers, WebAssembly, DWARF).
+ *   Decoding accepts over-long (padded) forms, as DWARF writes them.
+ * - "leb128_canonical": the same bytes as minimal "leb128", but decoding rejects
+ *   any over-long form (a multi-byte encoding ending in 0x00), so every value has
+ *   exactly one encoding. For content-addressed data, where two byte forms of one
+ *   value would give it two identities.
  * - "ebml": EBML variable-size integer (Matroska/WebM multimedia containers)
  * - "vlq": Variable Length Quantity - MSB-first, 7 bits/byte (MIDI, Git packfiles)
  * - "zigzag": zigzag transform then unsigned LEB128, signed (protobuf sint, Thrift compact)
@@ -669,7 +674,7 @@ const VarlengthFieldSchema = z.object({
     description: "Field type (always 'varlength')"
   }),
   encoding: VarlengthEncodingSchema.meta({
-    description: "Variable-length encoding scheme: 'der' (ASN.1 length), 'leb128' (protobuf-style), or 'ebml' (Matroska-style)"
+    description: "Variable-length encoding scheme: 'der' (ASN.1 length), 'leb128' (protobuf-style), 'leb128_canonical' (LEB128 that rejects over-long forms), 'ebml' (Matroska-style), 'vlq', 'zigzag' or 'leb128_signed'"
   }),
   max_bytes: z.number().int().min(1).max(10).optional().meta({
     description: "Maximum number of bytes for the encoded value (default: 4 for der, 5 for leb128, 8 for ebml; up to 10 for full 64-bit leb128/zigzag)"
@@ -1407,7 +1412,7 @@ const ArrayElementSchema = z.object({
   },
   length: z.number().int().min(1).optional(),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
-  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
+  length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   item_length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed_items: per-item length prefix type
   length_field: z.string().optional(), // For field_referenced: field name to read length from (supports dot notation)
   count_expr: z.string().optional(), // For computed_count: expression to compute array length
@@ -1455,7 +1460,7 @@ const StringElementSchema = z.object({
   }),
   length: z.number().int().min(1).optional(), // For fixed length
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed
-  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
+  length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1481,7 +1486,7 @@ const BytesElementSchema = z.object({
   kind: ArrayKindSchema,
   length: z.number().int().min(0).optional(),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
-  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(),
+  length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
   terminator_value: z.number().optional(),
@@ -1517,7 +1522,7 @@ const VarlengthElementSchema = z.object({
     description: "Element type (always 'varlength')"
   }),
   encoding: VarlengthEncodingSchema.meta({
-    description: "Variable-length encoding scheme (der, leb128, ebml, vlq, zigzag, leb128_signed)"
+    description: "Variable-length encoding scheme (der, leb128, leb128_canonical, ebml, vlq, zigzag, leb128_signed)"
   }),
   max_bytes: z.number().int().min(1).max(10).optional().meta({
     description: "Maximum number of bytes for the encoded value"
@@ -1573,7 +1578,7 @@ const ArrayFieldSchema = z.object({
   },
   length: z.number().int().min(0).optional(), // For fixed arrays
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed and byte_length_prefixed
-  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
+  length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   item_length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed_items: per-item length prefix type
   length_field: z.string().optional(), // For field_referenced: field name to read item count from (supports dot notation like "flags.opcode")
   count_expr: z.string().optional(), // For computed_count: expression to compute array length (e.g., "(max - min + 1) * count")
@@ -1653,7 +1658,7 @@ const BytesFieldSchema = z.object({
   kind: ArrayKindSchema,
   length: z.number().int().min(0).optional(),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(),
-  length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(),
+  length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
   terminator_value: z.number().optional(),
@@ -1736,7 +1741,7 @@ const StringFieldSchema = z.discriminatedUnion("kind", [
   StringFieldBaseSchema.extend({
     kind: z.literal("length_prefixed"),
     length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]),
-    length_encoding: z.enum(["der", "leb128", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
+    length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   }).strict(),
 
   // Field-referenced string (length comes from another field)

@@ -102,6 +102,7 @@ function generateVarlengthSizeExpr(encoding: string, valueExpr: string): string 
     case "der":
       return `((v: number) => { if (v < 128) return 1; let n = 0; while (v > 0) { n++; v = Math.floor(v / 256); } return 1 + n; })(${valueExpr})`;
     case "leb128":
+    case "leb128_canonical":
     case "vlq":
       return `((v: number) => { let n = 1; while (v >= 128) { n++; v = Math.floor(v / 128); } return n; })(${valueExpr})`;
     case "ebml":

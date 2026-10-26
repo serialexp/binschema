@@ -68,6 +68,7 @@ export function getVarlengthWriteMethod(encoding: string): string {
   const methodMap: Record<string, string> = {
     'der': 'writeVarlengthDER',
     'leb128': 'writeVarlengthLEB128',
+    'leb128_canonical': 'writeVarlengthLEB128',
     'ebml': 'writeVarlengthEBML',
     'vlq': 'writeVarlengthVLQ'
   };
@@ -399,6 +400,7 @@ export function getVarlengthReadMethod(encoding: string): string {
   const methodMap: Record<string, string> = {
     'der': 'readVarlengthDER',
     'leb128': 'readVarlengthLEB128',
+    'leb128_canonical': 'readVarlengthLEB128Canonical',
     'ebml': 'readVarlengthEBML',
     'vlq': 'readVarlengthVLQ'
   };

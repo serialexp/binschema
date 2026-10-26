@@ -521,6 +521,7 @@ function generateVarlengthEncode(field: any, fieldAccess: string, indent: string
     case "der":
       return `${indent}encoder.write_varlength_der(${fieldAccess})\n`;
     case "leb128":
+    case "leb128_canonical":
       return `${indent}encoder.write_varlength_leb128(${fieldAccess})\n`;
     case "ebml":
       return `${indent}encoder.write_varlength_ebml(${fieldAccess})\n`;
@@ -605,6 +606,7 @@ function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, inde
     case "varlength_der":
       return `${indent}encoder.write_varlength_der(${lengthExpr})\n`;
     case "varlength_leb128":
+    case "varlength_leb128_canonical":
       return `${indent}encoder.write_varlength_leb128(${lengthExpr})\n`;
     case "varlength_ebml":
       return `${indent}encoder.write_varlength_ebml(${lengthExpr})\n`;
@@ -1897,6 +1899,7 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
         const enc = field.encoding || "leb128";
         const methodMap: { [k: string]: string } = {
           der: "read_varlength_der", leb128: "read_varlength_leb128",
+          leb128_canonical: "read_varlength_leb128_canonical",
           ebml: "read_varlength_ebml", vlq: "read_varlength_vlq",
           zigzag: "read_varlength_zigzag", leb128_signed: "read_varlength_sleb128",
         };
@@ -2090,6 +2093,8 @@ function generateVarlengthDecode(field: any, fieldAssign: string, indent: string
       return `${indent}${fieldAssign} = decoder.read_varlength_der()\n`;
     case "leb128":
       return `${indent}${fieldAssign} = decoder.read_varlength_leb128()\n`;
+    case "leb128_canonical":
+      return `${indent}${fieldAssign} = decoder.read_varlength_leb128_canonical()\n`;
     case "ebml":
       return `${indent}${fieldAssign} = decoder.read_varlength_ebml()\n`;
     case "vlq":
@@ -2209,6 +2214,8 @@ function generateLengthPrefixDecode(prefixType: string, varName: string, indent:
       return `${indent}${varName} = decoder.read_varlength_der()\n`;
     case "varlength_leb128":
       return `${indent}${varName} = decoder.read_varlength_leb128()\n`;
+    case "varlength_leb128_canonical":
+      return `${indent}${varName} = decoder.read_varlength_leb128_canonical()\n`;
     case "varlength_ebml":
       return `${indent}${varName} = decoder.read_varlength_ebml()\n`;
     case "varlength_vlq":

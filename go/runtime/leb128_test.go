@@ -1,0 +1,69 @@
+package runtime
+
+import (
+	"errors"
+	"math"
+	"testing"
+)
+
+func readLEB(t *testing.T, bytes []byte, canonical bool) (uint64, error) {
+	t.Helper()
+	d := NewBitStreamDecoder(bytes, MSBFirst)
+	if canonical {
+		return d.ReadVarlengthLEB128Canonical()
+	}
+	return d.ReadVarlengthLEB128()
+}
+
+func isInvalidEncoding(err error) bool {
+	var bsErr *BinSchemaError
+	return errors.As(err, &bsErr) && bsErr.Code == ErrorInvalidEncoding
+}
+
+var u64MaxLEB = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
+
+func TestCanonicalLEB128RoundTripsMinimalForms(t *testing.T) {
+	for _, value := range []uint64{0, 127, 128, 16383, 16384, math.MaxUint64} {
+		e := NewBitStreamEncoder(MSBFirst)
+		e.WriteVarlengthLEB128(value)
+		got, err := readLEB(t, e.Finish(), true)
+		if err != nil || got != value {
+			t.Fatalf("value %d: got %d, %v", value, got, err)
+		}
+	}
+	if got, err := readLEB(t, u64MaxLEB, true); err != nil || got != math.MaxUint64 {
+		t.Fatalf("u64 max: got %d, %v", got, err)
+	}
+}
+
+func TestCanonicalLEB128RejectsOverLongForms(t *testing.T) {
+	for _, bytes := range [][]byte{{0x80, 0x00}, {0x81, 0x00}, {0xff, 0x00}, {0x80, 0x80, 0x00}} {
+		if _, err := readLEB(t, bytes, true); !isInvalidEncoding(err) {
+			t.Fatalf("% x: canonical error %v", bytes, err)
+		}
+		// Plain LEB128 accepts the padded form.
+		if _, err := readLEB(t, bytes, false); err != nil {
+			t.Fatalf("% x: plain error %v", bytes, err)
+		}
+	}
+}
+
+func TestLEB128RejectsValuesAbove64Bits(t *testing.T) {
+	tenthTooBig := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02}
+	paddedPastTen := []byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01}
+	for _, bytes := range [][]byte{tenthTooBig, paddedPastTen} {
+		for _, canonical := range []bool{false, true} {
+			if _, err := readLEB(t, bytes, canonical); !isInvalidEncoding(err) {
+				t.Fatalf("% x canonical=%v: error %v", bytes, canonical, err)
+			}
+		}
+	}
+	// An eleventh byte is never canonical, even one that carries no bits.
+	elevenBytes := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x00}
+	if _, err := readLEB(t, elevenBytes, true); !isInvalidEncoding(err) {
+		t.Fatalf("eleven bytes canonical: error %v", err)
+	}
+	if got, err := readLEB(t, elevenBytes, false); err != nil || got != math.MaxUint64 {
+		t.Fatalf("eleven bytes plain: got %d, %v", got, err)
+	}
+}

@@ -298,6 +298,7 @@ function rustLengthPrefixSizeExpr(field: any, lenExpr: string): string {
     case "der":
       return `(if ${v} < 128 { 1usize } else { 1 + ((64 - ${v}.leading_zeros() as usize) + 7) / 8 })`;
     case "leb128":
+    case "leb128_canonical":
     case "vlq":
       return `(((64 - (${v} | 1).leading_zeros() as usize) + 6) / 7)`;
     case "ebml":

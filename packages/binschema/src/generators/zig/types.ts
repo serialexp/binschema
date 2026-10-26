@@ -376,6 +376,8 @@ export function zigItemType(items: any, schema: BinarySchema): string {
 const VARLENGTH_WRITE: Record<string, string> = {
   der: "writeVarlengthDer",
   leb128: "writeVarlengthLeb128",
+  // The encoder always writes minimal LEB128, which is the canonical form.
+  leb128_canonical: "writeVarlengthLeb128",
   ebml: "writeVarlengthEbml",
   vlq: "writeVarlengthVlq",
   zigzag: "writeVarlengthZigzag",
@@ -385,6 +387,7 @@ const VARLENGTH_WRITE: Record<string, string> = {
 const VARLENGTH_READ: Record<string, string> = {
   der: "readVarlengthDer",
   leb128: "readVarlengthLeb128",
+  leb128_canonical: "readVarlengthLeb128Canonical",
   ebml: "readVarlengthEbml",
   vlq: "readVarlengthVlq",
   zigzag: "readVarlengthZigzag",

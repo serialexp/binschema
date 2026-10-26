@@ -1452,6 +1452,7 @@ function generateEncodeFieldCoreImpl(
       const methodMap: Record<string, string> = {
         'der': 'writeVarlengthDER',
         'leb128': 'writeVarlengthLEB128',
+        'leb128_canonical': 'writeVarlengthLEB128',
         'ebml': 'writeVarlengthEBML',
         'vlq': 'writeVarlengthVLQ',
         'zigzag': 'writeVarlengthZigZag',
@@ -2081,7 +2082,7 @@ function generateDecodeFieldCoreImpl(
       case "varlength": {
         const encoding = ('encoding' in field ? field.encoding : 'leb128') as string;
         const methodMap: Record<string, string> = {
-          'der': 'readVarlengthDER', 'leb128': 'readVarlengthLEB128', 'ebml': 'readVarlengthEBML',
+          'der': 'readVarlengthDER', 'leb128': 'readVarlengthLEB128', 'leb128_canonical': 'readVarlengthLEB128Canonical', 'ebml': 'readVarlengthEBML',
           'vlq': 'readVarlengthVLQ', 'zigzag': 'readVarlengthZigZag', 'leb128_signed': 'readVarlengthSLEB128',
         };
         readExpr = `this.${methodMap[encoding]}()`;
@@ -2153,6 +2154,7 @@ function generateDecodeFieldCoreImpl(
       const methodMap: Record<string, string> = {
         'der': 'readVarlengthDER',
         'leb128': 'readVarlengthLEB128',
+        'leb128_canonical': 'readVarlengthLEB128Canonical',
         'ebml': 'readVarlengthEBML',
         'vlq': 'readVarlengthVLQ',
         'zigzag': 'readVarlengthZigZag',

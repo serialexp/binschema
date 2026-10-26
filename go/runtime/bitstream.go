@@ -980,30 +980,48 @@ func (d *BitStreamDecoder) ReadVarlengthDER() (uint64, error) {
 // - MSB continuation bit, little-endian, 7 bits per byte
 // - Used in Protocol Buffers, WebAssembly, DWARF
 func (d *BitStreamDecoder) ReadVarlengthLEB128() (uint64, error) {
-	var result uint64
-	var shift uint
+	return d.readLEB128(false)
+}
 
-	for {
+// ReadVarlengthLEB128Canonical reads canonical LEB128: the bytes of minimal
+// LEB128 and nothing else. It rejects over-long forms (a multi-byte encoding
+// whose last byte is 0x00) and values above 64 bits, so each value has exactly
+// one encoding.
+func (d *BitStreamDecoder) ReadVarlengthLEB128Canonical() (uint64, error) {
+	return d.readLEB128(true)
+}
+
+// readLEB128 reads unsigned LEB128 limited to 64 bits. The tenth byte may only
+// carry bit 63; later bytes may only pad (plain form) and are an error in
+// canonical form.
+func (d *BitStreamDecoder) readLEB128(canonical bool) (uint64, error) {
+	var result uint64
+	for index := 0; ; index++ {
 		b, err := d.ReadUint8()
 		if err != nil {
 			return 0, err
 		}
-
-		value := uint64(b & 0x7F) // Get lower 7 bits
-		result |= value << shift
-		shift += 7
-
-		if (b & 0x80) == 0 {
-			// No continuation bit, we're done
-			break
+		payload := b & 0x7F
+		var allowed byte
+		switch {
+		case index < 9:
+			allowed = 0x7F
+		case index == 9:
+			allowed = 0x01
 		}
-
-		if shift > 64 {
+		if payload&^allowed != 0 || (canonical && index == 9 && b&0x80 != 0) {
 			return 0, NewError(ErrorInvalidEncoding, "LEB128 value too large (exceeds 64 bits)")
 		}
+		if index < 10 {
+			result |= uint64(payload) << (7 * uint(index))
+		}
+		if b&0x80 == 0 {
+			if canonical && b == 0 && index > 0 {
+				return 0, NewError(ErrorInvalidEncoding, "LEB128 encoding is not minimal (over-long form)")
+			}
+			return result, nil
+		}
 	}
-
-	return result, nil
 }
 
 // ReadVarlengthZigZag reads a zigzag-encoded signed integer (LEB128 then decode).

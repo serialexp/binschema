@@ -100,6 +100,20 @@ test-zig-debug filter="" report="":
 test-zig-runtime:
     cd zig && zig test runtime/binschema.zig
 
+# Run the Rust, Go and Python runtimes' own unit tests (decode cases the
+# cross-language harnesses can't express, e.g. rejected encodings in Rust)
+test-rust-runtime:
+    cd rust && cargo test --lib
+
+test-go-runtime:
+    cd go && go test ./runtime
+
+test-python-runtime:
+    cd python && uv run python -m unittest discover -s test -p 'test_*.py' -t .
+
+# All runtime unit tests
+test-runtimes: test-rust-runtime test-go-runtime test-python-runtime test-zig-runtime
+
 # ========== Website ==========
 
 # Regenerate website example code from the demo sensor schema

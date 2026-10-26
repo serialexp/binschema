@@ -658,17 +658,35 @@ class BitStreamDecoder:
         return value
 
     def read_varlength_leb128(self) -> int:
+        return self._read_leb128(canonical=False)
+
+    def read_varlength_leb128_canonical(self) -> int:
+        """Canonical LEB128: the bytes of minimal LEB128 and nothing else.
+
+        Rejects over-long forms (a multi-byte encoding whose last byte is 0x00)
+        and values above 64 bits, so each value has exactly one encoding.
+        """
+        return self._read_leb128(canonical=True)
+
+    def _read_leb128(self, canonical: bool) -> int:
+        # Unsigned LEB128 limited to 64 bits. The tenth byte may only carry
+        # bit 63; later bytes may only pad (plain form), and are an error in
+        # canonical form.
         result = 0
-        shift = 0
+        index = 0
         while True:
             byte = self.read_uint8()
-            result |= (byte & 0x7F) << shift
-            shift += 7
-            if (byte & 0x80) == 0:
-                break
-            if shift > 64:
+            payload = byte & 0x7F
+            allowed = 0x7F if index < 9 else (0x01 if index == 9 else 0x00)
+            if payload & ~allowed or (canonical and index == 9 and byte & 0x80):
                 raise BinSchemaError(ErrorCode.INVALID_ENCODING, "LEB128 value too large (exceeds 64 bits)")
-        return result
+            if index < 10:
+                result |= payload << (7 * index)
+            if (byte & 0x80) == 0:
+                if canonical and byte == 0 and index > 0:
+                    raise BinSchemaError(ErrorCode.INVALID_ENCODING, "LEB128 encoding is not minimal (over-long form)")
+                return result
+            index += 1
 
     def read_varlength_ebml(self) -> int:
         first_byte = self.read_uint8()

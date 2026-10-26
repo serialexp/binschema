@@ -181,6 +181,37 @@ function testLEB128Overflow() {
   if (err) throw new Error(err);
 }
 
+function testLEB128TenthByteOverflow() {
+  // The tenth byte carries only bit 63; 0x02 there would be bit 64.
+  const bytes = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+  for (const read of ["readVarlengthLEB128", "readVarlengthLEB128Canonical"] as const) {
+    const err = expectErrorCode(() => new BitStreamDecoder(bytes)[read](), ErrorCode.INVALID_ENCODING);
+    if (err) throw new Error(`${read}: ${err}`);
+  }
+}
+
+function testLEB128CanonicalRejectsOverLong() {
+  for (const form of [[0x80, 0x00], [0x81, 0x00], [0xff, 0x00], [0x80, 0x80, 0x00]]) {
+    const bytes = new Uint8Array(form);
+    const err = expectErrorCode(() => new BitStreamDecoder(bytes).readVarlengthLEB128Canonical(), ErrorCode.INVALID_ENCODING);
+    if (err) throw new Error(`${form}: ${err}`);
+    // Plain LEB128 accepts the padded form.
+    new BitStreamDecoder(bytes).readVarlengthLEB128();
+  }
+  // An eleventh byte is never canonical, even one that carries no bits.
+  const eleven = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x00]);
+  const err = expectErrorCode(() => new BitStreamDecoder(eleven).readVarlengthLEB128Canonical(), ErrorCode.INVALID_ENCODING);
+  if (err) throw new Error(`eleven bytes: ${err}`);
+}
+
+function testLEB128U64MaxIsExact() {
+  const bytes = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+  for (const read of ["readVarlengthLEB128", "readVarlengthLEB128Canonical"] as const) {
+    const value = new BitStreamDecoder(bytes)[read]() as unknown;
+    if (value !== 18446744073709551615n) throw new Error(`${read}: got ${String(value)}`);
+  }
+}
+
 function testEBMLNoMarker() {
   // 0x00 has no marker bit anywhere in the first byte.
   const d = new BitStreamDecoder(new Uint8Array([0x00]));
@@ -337,6 +368,9 @@ export function runErrorCodeTests(): { passed: number; failed: number; checks: T
     { name: "DER indefinite-length decode throws INVALID_ENCODING", fn: testDERIndefiniteRejected },
     { name: "DER long-form > 4 bytes throws INVALID_ENCODING", fn: testDERTooLong },
     { name: "LEB128 overflow decode throws INVALID_ENCODING", fn: testLEB128Overflow },
+    { name: "LEB128 tenth byte above bit 63 throws INVALID_ENCODING", fn: testLEB128TenthByteOverflow },
+    { name: "Canonical LEB128 over-long form throws INVALID_ENCODING", fn: testLEB128CanonicalRejectsOverLong },
+    { name: "LEB128 decodes u64::MAX exactly", fn: testLEB128U64MaxIsExact },
     { name: "EBML missing marker bit throws INVALID_ENCODING", fn: testEBMLNoMarker },
     { name: "VLQ decode > 4 bytes throws INVALID_ENCODING", fn: testVLQOverflowDecode },
     // ALIGNMENT_REQUIRED

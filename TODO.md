@@ -5,6 +5,21 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
+- **Rust and Zig harnesses skip decode-error cases.** A `should_error` test
+  case has no `value`; the Rust harness (`rust/tests/compile_batch.rs`) has no
+  decode-must-fail path, so it drops such suites, and the Zig harness skips
+  the cases. Only TS, Go and Python run them. `leb128_canonical_rejects`,
+  `leb128_canonical_prefix_rejects` and `leb128_plain_overflow` are covered
+  in Rust and Zig by runtime unit tests instead (`just test-runtimes`).
+  Found 2026-10-26.
+
+- **Other varint readers accept non-minimal forms.** Only `leb128_canonical`
+  rejects over-long encodings. The `der` reader accepts a long form for values
+  below 128 and leading zero length bytes, although DER requires the minimal
+  form; `zigzag`, `leb128_signed` and `vlq` accept padding too, and the
+  `zigzag`/`leb128_signed` readers still have their own 64-bit overflow
+  checks rather than the shared LEB128 one. Found 2026-10-26.
+
 - **TS encoder for a top-level `discriminated_union` type references an
   undefined `<Name>Input` type.** Strict tsc rejects the generated output for
   a named peek-discriminated union (any `length_type`, reproduced with

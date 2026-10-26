@@ -678,6 +678,7 @@ function generateComputedFieldWrite(field: Field, computedVarName: string, runti
       const methodMap: { [key: string]: string } = {
         'der': 'WriteVarlengthDER',
         'leb128': 'WriteVarlengthLEB128',
+        'leb128_canonical': 'WriteVarlengthLEB128',
         'ebml': 'WriteVarlengthEBML',
         'vlq': 'WriteVarlengthVLQ'
       };
@@ -1309,6 +1310,7 @@ function generateComputedFieldEncoding(
       const methodMap: { [key: string]: string } = {
         'der': 'WriteVarlengthDER',
         'leb128': 'WriteVarlengthLEB128',
+        'leb128_canonical': 'WriteVarlengthLEB128',
         'ebml': 'WriteVarlengthEBML',
         'vlq': 'WriteVarlengthVLQ'
       };
@@ -2165,6 +2167,7 @@ function generateFromAfterFieldEncoding(
       writeMethod = "WriteVarlengthDER";
       break;
     case "leb128":
+    case "leb128_canonical":
       writeMethod = "WriteVarlengthLEB128";
       break;
     case "ebml":
@@ -3788,6 +3791,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
       const methodMap: { [key: string]: string } = {
         'der': 'WriteVarlengthDER',
         'leb128': 'WriteVarlengthLEB128',
+        'leb128_canonical': 'WriteVarlengthLEB128',
         'ebml': 'WriteVarlengthEBML',
         'vlq': 'WriteVarlengthVLQ',
         'zigzag': 'WriteVarlengthZigZag',
@@ -4126,6 +4130,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
         const methodMap: { [key: string]: string } = {
           'der': 'WriteVarlengthDER',
           'leb128': 'WriteVarlengthLEB128',
+          'leb128_canonical': 'WriteVarlengthLEB128',
           'ebml': 'WriteVarlengthEBML',
           'vlq': 'WriteVarlengthVLQ'
         };
@@ -4576,6 +4581,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
         const varlengthEncoding = (field as any).encoding || "leb128";
         const methodMap: { [key: string]: string } = {
           'der': 'ReadVarlengthDER', 'leb128': 'ReadVarlengthLEB128',
+          'leb128_canonical': 'ReadVarlengthLEB128Canonical',
           'ebml': 'ReadVarlengthEBML', 'vlq': 'ReadVarlengthVLQ',
           'zigzag': 'ReadVarlengthZigZag', 'leb128_signed': 'ReadVarlengthSLEB128',
         };
@@ -4735,6 +4741,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       const methodMap: { [key: string]: string } = {
         'der': 'ReadVarlengthDER',
         'leb128': 'ReadVarlengthLEB128',
+        'leb128_canonical': 'ReadVarlengthLEB128Canonical',
         'ebml': 'ReadVarlengthEBML',
         'vlq': 'ReadVarlengthVLQ',
         'zigzag': 'ReadVarlengthZigZag',
@@ -5267,6 +5274,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
         const methodMap: { [key: string]: string } = {
           'der': 'ReadVarlengthDER',
           'leb128': 'ReadVarlengthLEB128',
+          'leb128_canonical': 'ReadVarlengthLEB128Canonical',
           'ebml': 'ReadVarlengthEBML',
           'vlq': 'ReadVarlengthVLQ'
         };
@@ -5768,7 +5776,7 @@ function getPrimitiveSize(typeName: string): number {
 /** Go encoder method for an unsigned varlength encoding (default DER). */
 function goVarlengthWriteMethod(encoding: string | undefined): string {
   switch (encoding || "der") {
-    case "leb128": return "WriteVarlengthLEB128";
+    case "leb128": case "leb128_canonical": return "WriteVarlengthLEB128";
     case "ebml": return "WriteVarlengthEBML";
     case "vlq": return "WriteVarlengthVLQ";
     default: return "WriteVarlengthDER";
@@ -5779,6 +5787,7 @@ function goVarlengthWriteMethod(encoding: string | undefined): string {
 function goVarlengthReadMethod(encoding: string | undefined): string {
   switch (encoding || "der") {
     case "leb128": return "ReadVarlengthLEB128";
+    case "leb128_canonical": return "ReadVarlengthLEB128Canonical";
     case "ebml": return "ReadVarlengthEBML";
     case "vlq": return "ReadVarlengthVLQ";
     default: return "ReadVarlengthDER";
@@ -5838,7 +5847,7 @@ function goVarlengthSizeExpr(encoding: string | undefined, valueExpr: string): s
   if (encoding === "leb128_signed") {
     return `runtime.VarlengthSLEB128Size(${valueExpr})`;
   }
-  if (encoding === "leb128") {
+  if (encoding === "leb128" || encoding === "leb128_canonical") {
     return `runtime.VarlengthLEB128Size(${valueExpr})`;
   }
   if (encoding === "vlq") {
