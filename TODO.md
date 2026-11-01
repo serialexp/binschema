@@ -97,7 +97,7 @@ Found by comparing what each harness (`go/test`, `rust/tests`, `python/test`,
 exported corpus (`packages/binschema/.generated/tests-json`, 386 files, 911
 cases). Work through in order; each item is one commit.
 
-- [ ] **T1 Go harness exits 0 with failing cases.** Per-case failures only
+- [x] **T1 Go harness exits 0 with failing cases.** Per-case failures only
   become `t.Errorf` when `VERBOSE` is set (`go/test/runner_batch_test.go`), so
   `just test-go` is green with failures. Make any failing case fail the test
   unconditionally.

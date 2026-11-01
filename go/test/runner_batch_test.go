@@ -78,9 +78,7 @@ func TestBinSchema(t *testing.T) {
 				}
 			} else {
 				failed++
-				if verbose {
-					t.Errorf("  ✗ %s: %s - %s", suite.Name, result.Description, result.Error)
-				}
+				t.Errorf("  ✗ %s: %s - %s", suite.Name, result.Description, result.Error)
 			}
 		}
 
