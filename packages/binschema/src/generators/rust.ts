@@ -5835,6 +5835,10 @@ function generateInstanceFieldDecoding(
   lines.push(`${indent}let saved_position = decoder.position();`);
   lines.push(``);
 
+  // Composite instances decoded so far, in order: a later instance may reference
+  // their scalar fields as `<instance>.<field>` (e.g. `end_of_central_dir.total_entries`).
+  const decodedInstances: { name: string; rustName: string; type: string }[] = [];
+
   for (const instance of instances) {
     const instanceType = instance.type;
 
@@ -5882,10 +5886,22 @@ function generateInstanceFieldDecoding(
             lines.push(`${indent}__instance_ctx.insert("${sf.name}".to_string(), ${sfRust} as u64);`);
           }
         }
+        for (const prev of decodedInstances) {
+          const prevSequence = schema.types[prev.type] && "sequence" in schema.types[prev.type]
+            ? (schema.types[prev.type] as any).sequence as Field[]
+            : [];
+          for (const sub of prevSequence) {
+            if (!sub.name) continue;
+            const subType = sub.type as string;
+            if (!["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(subType)) continue;
+            lines.push(`${indent}__instance_ctx.insert("${prev.name}.${sub.name}".to_string(), ${prev.rustName}.${toRustFieldName(sub.name)} as u64);`);
+          }
+        }
         lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder_and_context(decoder, Some(&__instance_ctx))?;`);
       } else {
         lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder(decoder)?;`);
       }
+      decodedInstances.push({ name: instance.name, rustName: fieldName, type: instanceType });
     } else if (typeDef && "variants" in typeDef) {
       // Discriminated union
       lines.push(`${indent}let ${fieldName} = ${rustTypeName}::decode_with_decoder(decoder)?;`);
@@ -6871,9 +6887,48 @@ function generateDecodeCompressed(field: Field, varName: string, defaultEndianne
 }
 
 /**
+ * Inline optional value types with a primitive wire shape. Such a value type
+ * carries its own endianness, length prefix and encoding, so it is coded as the
+ * synthetic field it describes (the TypeScript generator does the same).
+ */
+const INLINE_OPTIONAL_PRIMITIVE_TYPES = new Set([
+  "uint8", "uint16", "uint32", "uint64",
+  "int8", "int16", "int32", "int64",
+  "float32", "float64", "bool", "bit", "int", "varlength", "string",
+]);
+
+function isInlinePrimitiveOptional(rawValueType: any): boolean {
+  return typeof rawValueType === "object" && rawValueType !== null && INLINE_OPTIONAL_PRIMITIVE_TYPES.has(rawValueType.type);
+}
+
+/** The field an inline optional value type describes, named after the optional. */
+function inlineOptionalSyntheticField(field: any): Field {
+  return { ...field.value_type, name: field.name, endianness: field.value_type.endianness ?? field.endianness } as Field;
+}
+
+/**
+ * Encodes an optional whose inline value type is a primitive (see
+ * INLINE_OPTIONAL_PRIMITIVE_TYPES).
+ */
+function generateEncodeOptionalInlinePrimitive(field: any, fieldName: string, endianness: string, indent: string): string[] {
+  const presenceType = field.presence_type || "uint8";
+  const lines: string[] = [];
+  lines.push(`${indent}if let Some(ref v) = ${fieldName} {`);
+  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1);` : `${indent}    encoder.write_uint8(1);`);
+  lines.push(...generateEncodeFieldWithValue(inlineOptionalSyntheticField(field), "v", endianness, `${indent}    `));
+  lines.push(`${indent}} else {`);
+  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1);` : `${indent}    encoder.write_uint8(0);`);
+  lines.push(`${indent}}`);
+  return lines;
+}
+
+/**
  * Generates encoding code for optional field
  */
 function generateEncodeOptional(field: any, fieldName: string, endianness: string, indent: string): string[] {
+  if (isInlinePrimitiveOptional(field.value_type)) {
+    return generateEncodeOptionalInlinePrimitive(field, fieldName, endianness, indent);
+  }
   const lines: string[] = [];
   const rawValueType = field.value_type;
   // Support inline type objects: resolve to the effective type string
@@ -7659,7 +7714,30 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
 /**
  * Generates decoding code for optional field
  */
+/**
+ * Decodes an optional whose inline value type is a primitive (see
+ * INLINE_OPTIONAL_PRIMITIVE_TYPES): the value is read as the synthetic field.
+ */
+function generateDecodeOptionalInlinePrimitive(field: any, varName: string, endianness: string, indent: string, schema: BinarySchema): string[] {
+  const presenceType = field.presence_type || "uint8";
+  const lines: string[] = [];
+  lines.push(presenceType === "bit" ? `${indent}let has_value = decoder.read_bits(1)? != 0;` : `${indent}let has_value = decoder.read_uint8()? != 0;`);
+  lines.push(`${indent}let ${varName} = if has_value {`);
+  // The synthetic field binds `${varName}` inside the branch; the outer binding
+  // only exists after the `if`, so the shadowing is local to this branch.
+  const syntheticField = inlineOptionalSyntheticField(field);
+  lines.push(...generateDecodeField(syntheticField, endianness, `${indent}    `, "", schema));
+  lines.push(`${indent}    Some(${varName})`);
+  lines.push(`${indent}} else {`);
+  lines.push(`${indent}    None`);
+  lines.push(`${indent}};`);
+  return lines;
+}
+
 function generateDecodeOptional(field: any, varName: string, endianness: string, indent: string, schema: BinarySchema): string[] {
+  if (isInlinePrimitiveOptional(field.value_type)) {
+    return generateDecodeOptionalInlinePrimitive(field, varName, endianness, indent, schema);
+  }
   const lines: string[] = [];
   const rawValueType = field.value_type;
   // Support inline type objects: resolve to the effective type string

@@ -166,13 +166,13 @@ cases). Work through in order; each item is one commit.
 - [ ] **T16 No recursion-depth guard in generated decoders** beyond the 128-entry
   position stack (TS/Python/Rust/Zig). Unverified: no recursive types in the
   corpus (see the TS self-recursion item under Known bugs).
-- [ ] **T17 Rust generator ignores inline `optional` value type config.**
+- [x] **T17 Rust generator ignores inline `optional` value type config.**
   `packages/binschema/src/generators/rust.ts` (~8395–8410 encode, ~8623–8650
   decode) maps only the type of an inline `value_type` object, dropping
   endianness, length_type and kind. Fails `optional_builtin_inline_uint16`
   (endianness: got `[1,1,1,44]`, want `[1,1,44,1]`) and
   `optional_builtin_inline_string` (length prefix missing).
-- [ ] **T18 Rust decode loses instance/`_root` context for `zip_minimal` and
+- [x] **T18 Rust decode loses instance/`_root` context for `zip_minimal` and
   `zip_like_format`.** Decode fails with `SCHEMA_MISMATCH` "Context missing
   required field: end_of_central_d…" / "end_record.num_f…".
 
