@@ -1298,6 +1298,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
       type: "string",
       ...typeDef
     };
+    emitEncodeMeasuring(lines, false);
     lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
     lines.push(`        let mut encoder = BitStreamEncoder::new(BitOrder::${bitOrder});`);
     lines.push(`        self.encode_into(&mut encoder)?;`);
@@ -1375,6 +1376,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
     lines.push(``);
     lines.push(`impl ${name} {`);
 
+    emitEncodeMeasuring(lines, true);
     // Generate encode method - delegates to encode_with_context
     lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
     lines.push(`        self.encode_with_context(&EncodeContext::new())`);
@@ -1607,6 +1609,7 @@ function generateRustEnumType(name: string, typeDef: any, defaultEndianness: str
   lines.push(`    }`);
   lines.push(``);
 
+  emitEncodeMeasuring(lines, false);
   // encode
   lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
   lines.push(`        let mut encoder = BitStreamEncoder::new(BitOrder::${bitOrder});`);
@@ -1785,6 +1788,7 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
   // Generate encode method
   // For variants with simple types (no Input/Output separation), we can call encode() directly
   // For composite types wrapped in Output, encode all their fields inline
+  emitEncodeMeasuring(lines, anyVariantNeedsEncodeContext);
   if (anyVariantNeedsEncodeContext) {
     lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
     lines.push(`        let mut encoder = BitStreamEncoder::new(BitOrder::${bitOrder});`);
@@ -1894,9 +1898,9 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
                 const compositeRustName = toRustTypeName(targetType!);
                 const compositeNeedsSuffix = typeNeedsInputOutputSuffix(targetType!, schema);
                 if (compositeNeedsSuffix) {
-                  lines.push(`                let ${computedVarName} = ${compositeRustName}Input::from(v.${targetRust}.clone()).encode()?.len();`);
+                  lines.push(`                let ${computedVarName} = ${compositeRustName}Input::from(v.${targetRust}.clone()).encode_measuring()?.len();`);
                 } else {
-                  lines.push(`                let ${computedVarName} = v.${targetRust}.encode()?.len();`);
+                  lines.push(`                let ${computedVarName} = v.${targetRust}.encode_measuring()?.len();`);
                 }
               } else {
                 // Array, string, or primitive - use .len()
@@ -2323,6 +2327,41 @@ function convertConditionalToRust(condition: string | any, basePath: string, all
 }
 
 /**
+ * Emits `encode_measuring`, for callers that encode a value only to learn its size (a
+ * length_of target, the offsets preceding an array) and discard the bytes. It runs in a
+ * measuring context, where a selector lookup that cannot resolve yet yields a placeholder
+ * instead of an error. Every other encode is strict: see `EncodeContext::corresponding_position`.
+ *
+ * @param needsContext - the type has `encode_with_context`
+ * @param delegate - expression that encodes in measuring mode, replacing the default body
+ */
+function emitEncodeMeasuring(lines: string[], needsContext: boolean, options: { ensureDict?: boolean; delegate?: string } = {}): void {
+  lines.push(`    pub fn encode_measuring(&self) -> Result<Vec<u8>> {`);
+  if (options.delegate) {
+    lines.push(`        ${options.delegate}`);
+  } else if (!needsContext) {
+    lines.push(`        self.encode()`);
+  } else if (options.ensureDict) {
+    lines.push(`        let mut ctx = EncodeContext::measuring();`);
+    lines.push(`        ctx.ensure_compression_dict();`);
+    lines.push(`        self.encode_with_context(&ctx)`);
+  } else {
+    lines.push(`        self.encode_with_context(&EncodeContext::measuring())`);
+  }
+  lines.push(`    }`);
+  lines.push(``);
+}
+
+/**
+ * Arm for a corresponding<T> sub-field lookup (length_of, crc32_of) that found no array or
+ * item. Only a measuring encode may continue, since the context is not filled yet; for the
+ * real encode the target does not exist, so it fails as the TypeScript generator does.
+ */
+function correspondingMissingArm(ctxRef: string, arrayPath: string, filterType: string): string {
+  return `if ${ctxRef}.is_measuring() { 0 } else { return Err(binschema_runtime::BinSchemaError::InvalidValue("corresponding<${filterType}> selector found no item in '${arrayPath}'".to_string())) }`;
+}
+
+/**
  * Collects all inline choice and discriminated_union types from the schema
  * Returns a map of enum name -> array of variant type names
  */
@@ -2425,6 +2464,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
   lines.push(`impl ${enumName} {`);
 
   // Generate encode method - delegates to encode_with_context if any variant needs context
+  emitEncodeMeasuring(lines, anyVariantNeedsEncodeContext);
   if (anyVariantNeedsEncodeContext) {
     lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
     lines.push(`        let mut encoder = BitStreamEncoder::new(BitOrder::${bitOrder});`);
@@ -2533,15 +2573,15 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
 
               if (targetType === "discriminated_union") {
                 // Discriminated union - encode variant to get byte length
-                lines.push(`                let ${computedVarName} = v.${targetRust}.encode()?.len();`);
+                lines.push(`                let ${computedVarName} = v.${targetRust}.encode_measuring()?.len();`);
               } else if (isCompositeTarget) {
                 // Composite type - convert Output to Input and encode to measure byte length
                 const compositeRustName = toRustTypeName(targetType!);
                 const compositeNeedsSuffix = typeNeedsInputOutputSuffix(targetType!, schema);
                 if (compositeNeedsSuffix) {
-                  lines.push(`                let ${computedVarName} = ${compositeRustName}Input::from(v.${targetRust}.clone()).encode()?.len();`);
+                  lines.push(`                let ${computedVarName} = ${compositeRustName}Input::from(v.${targetRust}.clone()).encode_measuring()?.len();`);
                 } else {
-                  lines.push(`                let ${computedVarName} = v.${targetRust}.encode()?.len();`);
+                  lines.push(`                let ${computedVarName} = v.${targetRust}.encode_measuring()?.len();`);
                 }
               } else {
                 // Array, string, or primitive - use .len()
@@ -2597,7 +2637,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
               lines.push(`                let ${computedVarName}_corr_idx = if ${computedVarName}_type_idx > 0 { ${computedVarName}_type_idx - 1 } else { 0 };`);
 
               if (computed.type === "position_of") {
-                lines.push(`                let ${computedVarName} = ctx.get_position("${positionKey}", ${computedVarName}_corr_idx).unwrap_or(0xFFFFFFFF);`);
+                lines.push(`                let ${computedVarName} = ctx.corresponding_position("${positionKey}", ${computedVarName}_corr_idx)?;`);
               } else if (computed.type === "length_of") {
                 // length_of with corresponding selector: look up sub-field from Items in parent context
                 const { remainingPath } = correspondingInfo;
@@ -2614,10 +2654,10 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
                   lines.push(`                                item_fields.get("_encoded_size").map(|v| v.length_of_value()).unwrap_or(0)`);
                   lines.push(`                            },`);
                 }
-                lines.push(`                            None => 0,`);
+                lines.push(`                            None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
                 lines.push(`                        }`);
                 lines.push(`                    },`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
                 lines.push(`                };`);
               } else if (computed.type === "crc32_of") {
                 // crc32_of with corresponding selector: look up sub-field bytes from Items
@@ -2635,10 +2675,10 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
                   lines.push(`                                item_fields.get("_encoded_size").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
                   lines.push(`                            },`);
                 }
-                lines.push(`                            None => 0,`);
+                lines.push(`                            None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
                 lines.push(`                        }`);
                 lines.push(`                    },`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
                 lines.push(`                };`);
               } else if (computed.type === "sum_of_type_sizes") {
                 // sum_of_type_sizes with corresponding selector
@@ -3392,6 +3432,7 @@ function generateOutputEncodeDelegation(name: string, fields: Field[], schema: B
   const needsContext = hasParentRefs || hasNestedStructs || fieldsContainBackRef;
 
   // Generate encode() delegation
+  emitEncodeMeasuring(lines, needsContext, { delegate: `${name}Input::from(self.clone()).encode_measuring()` });
   lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
   lines.push(`        ${name}Input::from(self.clone()).encode()`);
   lines.push(`    }`);
@@ -3672,7 +3713,7 @@ function generateComputeComputedValue(
       // the Output's len field will be 0 — which is wrong, but the subsequent
       // encode() recomputes it correctly via the encoder path. The From path
       // is purely for inspection.
-      lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode().map(|b| b.len()).unwrap_or(0);`);
+      lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
     } else if ((targetField.type as string) === "string") {
       const encoding = (targetField as any).encoding || "utf8";
       if (encoding === "latin1" || encoding === "ascii") {
@@ -3685,9 +3726,9 @@ function generateComputeComputedValue(
       const targetTypeName = targetField.type as string;
       if (typeNeedsInputOutputSuffix(targetTypeName, schema) && selfRef !== "self") {
         // In From<Input> for Output, the input field is an Input type — has encode().
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode().map(|b| b.len()).unwrap_or(0);`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
       } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode().map(|b| b.len()).unwrap_or(0);`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
       }
     } else if ((targetField.type as string) === "array") {
       lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.len();`);
@@ -3840,7 +3881,7 @@ function generateFieldByteSizeExpr(
     default: {
       if (schema.types && schema.types[t]) {
         // Composite — call .encode() on Input field.
-        return `${accessor}.encode().map(|b| b.len()).unwrap_or(0)`;
+        return `${accessor}.encode_measuring().map(|b| b.len()).unwrap_or(0)`;
       }
       return null;
     }
@@ -4196,6 +4237,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
 
   const needsContext = hasParentRefs || hasNestedStructs || fieldsContainBackRef;
 
+  emitEncodeMeasuring(lines, needsContext, { ensureDict: fieldsContainBackRef });
   if (needsContext) {
     // Generate encode() that delegates to encode_into_with_context()
     lines.push(`    pub fn encode(&self) -> Result<Vec<u8>> {`);
@@ -4270,7 +4312,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
           lines.push(`        {`);
           lines.push(`            let mut items_data: Vec<(std::string::String, HashMap<std::string::String, FieldValue>)> = Vec::new();`);
           lines.push(`            for item in &self.${rustFieldName} {`);
-          lines.push(`                let item_bytes = item.encode().unwrap_or_default();`);
+          lines.push(`                let item_bytes = item.encode_measuring()?;`);
           lines.push(`                let mut item_fields: HashMap<std::string::String, FieldValue> = HashMap::new();`);
           lines.push(`                item_fields.insert("_encoded_size".to_string(), FieldValue::U64(item_bytes.len() as u64));`);
           // Match on the enum to extract sub-field values from each variant's Output struct
@@ -4314,7 +4356,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
           const itemBinding = itemsNeedCtx ? "_" : "item";
           lines.push(`            for ${itemBinding} in &self.${rustFieldName} {`);
           if (!itemsNeedCtx) {
-            lines.push(`                let item_bytes = item.encode()?;`);
+            lines.push(`                let item_bytes = item.encode_measuring()?;`);
           } else {
             lines.push(`                let item_bytes = Vec::<u8>::new(); // Items need context, skip encoding for now`);
           }
@@ -4401,9 +4443,9 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
             (typeHasParentReferences((pTypeDef as any).sequence as Field[]) ||
              hasNestedStructFields((pTypeDef as any).sequence as Field[], schema));
           if (pNeedsContext && hasNestedStructs) {
-            dynamicParts.push(`self.${prustFieldName}.encode_with_context(&child_ctx)?.len()`);
+            dynamicParts.push(`self.${prustFieldName}.encode_with_context(&child_ctx.as_measuring())?.len()`);
           } else {
-            dynamicParts.push(`self.${prustFieldName}.encode()?.len()`);
+            dynamicParts.push(`self.${prustFieldName}.encode_measuring()?.len()`);
           }
         }
       }
@@ -4439,7 +4481,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
           lines.push(`            }`);
         }
         lines.push(`            // Advance offset by item size`);
-        lines.push(`            ${rustFieldName}_offset += prepass_item.encode()?.len();`);
+        lines.push(`            ${rustFieldName}_offset += prepass_item.encode_measuring()?.len();`);
         lines.push(`        }`);
       } else {
         // Single-type array
@@ -4447,7 +4489,7 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
         if (typesToTrack.has(itemTypeName)) {
           lines.push(`        for prepass_item in &self.${rustFieldName} {`);
           lines.push(`            ${hasNestedStructs ? "child_ctx" : ctxVarName}.track_position("${field.name}_${itemTypeName}", ${rustFieldName}_offset);`);
-          lines.push(`            ${rustFieldName}_offset += prepass_item.encode()?.len();`);
+          lines.push(`            ${rustFieldName}_offset += prepass_item.encode_measuring()?.len();`);
           lines.push(`        }`);
         }
       }
@@ -5134,10 +5176,10 @@ function generateEncodeComputedField(
         lines.push(`${indent}                item_fields.get("_encoded_size").map(|v| v.length_of_value()).unwrap_or(0)`);
         lines.push(`${indent}            },`);
       }
-      lines.push(`${indent}            None => 0,`);
+      lines.push(`${indent}            None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
       lines.push(`${indent}        }`);
       lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => 0,`);
+      lines.push(`${indent}    None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
       lines.push(`${indent}};`);
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;
@@ -5187,13 +5229,13 @@ function generateEncodeComputedField(
 
     if (targetField && (targetField.type as string) === "discriminated_union") {
       // Discriminated union - encode variant to get byte length
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode()?.len();`);
+      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode_measuring()?.len();`);
     } else if (isString && (stringEncoding === "latin1" || stringEncoding === "ascii")) {
       // Latin-1/ASCII: char count equals byte count
       lines.push(`${indent}let ${computedVarName} = ${targetPath}.chars().count();`);
     } else if (targetField && schema && schema.types && schema.types[targetField.type as string]) {
       // Composite type - encode to get byte length
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode()?.len();`);
+      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode_measuring()?.len();`);
     } else {
       // UTF-8 strings: .len() gives byte count; arrays: .len() gives element count
       lines.push(`${indent}let ${computedVarName} = ${targetPath}.len();`);
@@ -5274,10 +5316,10 @@ function generateEncodeComputedField(
         lines.push(`${indent}                item_fields.get("_encoded_size").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
         lines.push(`${indent}            },`);
       }
-      lines.push(`${indent}            None => 0,`);
+      lines.push(`${indent}            None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
       lines.push(`${indent}        }`);
       lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => 0,`);
+      lines.push(`${indent}    None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
       lines.push(`${indent}};`);
       lines.push(`${indent}encoder.write_uint32(${computedVarName}, Endianness::${rustEndianness});`);
       return lines;
@@ -5382,7 +5424,7 @@ function generateEncodeComputedField(
       // The counter was incremented before encoding, so subtract 1
       lines.push(`${indent}let ${computedVarName}_type_idx = ${ctxRef}.get_type_index("${arrayPath}_${field.name}");`);
       lines.push(`${indent}let ${computedVarName}_corr_idx = if ${computedVarName}_type_idx > 0 { ${computedVarName}_type_idx - 1 } else { 0 };`);
-      lines.push(`${indent}let ${computedVarName} = ${ctxRef}.get_position("${positionKey}", ${computedVarName}_corr_idx).unwrap_or(0xFFFFFFFF);`);
+      lines.push(`${indent}let ${computedVarName} = ${ctxRef}.corresponding_position("${positionKey}", ${computedVarName}_corr_idx)?;`);
 
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;

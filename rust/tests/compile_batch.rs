@@ -374,6 +374,7 @@ fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     let mut dropped_error_cases = 0usize;
     let mut decode_only_cases = 0usize;
     let mut decode_only_names: Vec<String> = Vec::new();
+    let mut not_run_names: Vec<String> = Vec::new();
     let mut decode_unchecked_cases = 0usize;
     let mut harness = String::from(
         r#"// Generated test harness
@@ -437,10 +438,19 @@ fn main() {
                 continue;
             }
 
-            // Encode-error cases pass a computed field the Input type does not have,
-            // so they cannot be expressed in Rust. Counted, never reported as passing.
-            if tc.should_error_on_encode.unwrap_or(false) {
+            // An encode-error case whose value supplies a computed field cannot be expressed
+            // in Rust: the Input type has no such field. Counted, never reported as passing.
+            // Every other encode-error case is run, and encoding must fail.
+            if tc.should_error_on_encode.unwrap_or(false)
+                && value_supplies_computed(&tc.value, &suite.test_type, &suite.schema)
+            {
                 not_run_cases += 1;
+                let reason = if top_level_supplies_computed(&tc.value, &suite.test_type, &suite.schema) {
+                    "compile-time: the Input type has no such field"
+                } else {
+                    "DIVERGES: a nested Output type accepts the field and the encoder ignores it"
+                };
+                not_run_names.push(format!("{}: {} [{}]", suite.name, tc.description, reason));
                 continue;
             }
 
@@ -575,12 +585,10 @@ fn main() {
                 harness.push_str("            match test_value.encode() {\n");
 
                 if should_error_on_encode {
-                    // In Rust, computed fields are excluded from Input types, so users
-                    // can't provide invalid computed values. If encoding succeeds, that's
-                    // architecturally correct — treat as pass. If it fails, also pass
-                    // (the error was expected).
+                    // The value is expressible in the Input type (see value_supplies_computed),
+                    // so an Ok here means the expected encode error was not raised.
                     harness.push_str("                Ok(_encoded) => {\n");
-                    harness.push_str("                    result.pass = true;\n");
+                    harness.push_str("                    result.error = Some(\"expected encode error, got Ok\".to_string());\n");
                     harness.push_str("                    results.push(result);\n");
                     harness.push_str("                }\n");
                     harness.push_str("                Err(_e) => {\n");
@@ -726,6 +734,9 @@ fn main() {
     println!("Cases decoded but value not compared: {}", decode_unchecked_cases);
     for name in &decode_only_names {
         println!("  decode-only: {}", name);
+    }
+    for name in &not_run_names {
+        println!("  not generated: {}", name);
     }
     harness
 }
@@ -887,6 +898,59 @@ thread_local! {
     /// absent or cannot be stated. The literal is then dropped and the case is
     /// reported as not value-checked.
     static EXPECTED_GAP: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// True when the expected value, at any depth, supplies a computed field of its type.
+/// Rust's Input types have no such field, so such a value cannot be encoded in Rust.
+fn value_supplies_computed(value: &serde_json::Value, type_name: &str, schema: &Schema) -> bool {
+    let Some(TypeDef::Sequence { sequence, .. }) = schema.types.get(type_name) else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    sequence.iter().any(|field| {
+        let Some(name) = field.name.as_deref() else {
+            return false;
+        };
+        match obj.get(name) {
+            Some(field_value) => {
+                field.computed.is_some() || field_supplies_computed(field_value, field, schema)
+            }
+            None => false,
+        }
+    })
+}
+
+/// True when the value sets a computed field of the test type itself. Rust's Input type has
+/// no such field, so this is rejected at compile time. A computed field set only in a nested
+/// value goes through that type's Output struct, which does have the field.
+fn top_level_supplies_computed(value: &serde_json::Value, type_name: &str, schema: &Schema) -> bool {
+    let (Some(TypeDef::Sequence { sequence, .. }), Some(obj)) = (schema.types.get(type_name), value.as_object()) else {
+        return false;
+    };
+    sequence.iter().any(|field| {
+        field.computed.is_some() && field.name.as_deref().map_or(false, |name| obj.contains_key(name))
+    })
+}
+
+/// `value_supplies_computed` for one field's value. Recurses through arrays, inline
+/// choices and unions (the variant is the value's `type`), and named types.
+fn field_supplies_computed(value: &serde_json::Value, field: &Field, schema: &Schema) -> bool {
+    match field.field_type.as_str() {
+        "array" => match (&field.items, value.as_array()) {
+            (Some(items), Some(elements)) => {
+                elements.iter().any(|element| field_supplies_computed(element, items, schema))
+            }
+            _ => false,
+        },
+        "choice" | "discriminated_union" => match value.get("type").and_then(|t| t.as_str()) {
+            // The payload is either under `value` or the variant's fields are flat.
+            Some(variant) => value_supplies_computed(value.get("value").unwrap_or(value), variant, schema),
+            None => false,
+        },
+        named => value_supplies_computed(value, named, schema),
+    }
 }
 
 /// Rust field name of an instance, as the generator names it: snake_case with one

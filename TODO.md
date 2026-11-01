@@ -115,9 +115,8 @@ cases). Work through in order; each item is one commit.
 - [ ] **T4 Rust never checks decoded values.** Every Rust case now compares
   `decoded` with the expected Output value (`decoded_value`, else `value`;
   computed, const and instance fields stated). The harness lists any case it
-  cannot state; the Rust run reports 0 such cases. The 12 `should_error_on_encode`
-  cases are not generated and are tracked under T5. Kept open until Bart closes
-  it.
+  cannot state; the Rust run reports 0 such cases. The `should_error_on_encode`
+  cases are tracked under T5. Kept open until Bart closes it.
 - [x] **T19 Rust generator skipped inline discriminated-union instances.** An
   instance whose `type` is an inline union is now generated like an inline union
   field: an enum named `<Parent><Instance>` (`collectInlineUnionTypes`), an Output
@@ -127,8 +126,23 @@ cases). Work through in order; each item is one commit.
   comparison. Also fixed on the way: the `_has_nested_instances` marker is stated
   like any other instance (it is a real `uint8` value in the corpus), and a
   primitive newtype (`Uint8 = uint8`) is formatted as `{ value: n }`.
-- [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
-  and `Err` set `pass = true`. Either express the case or record it as not run.
+- [ ] **T5 Rust `should_error_on_encode` always passed** (12 cases). Fixed to run
+  what Rust can express (`value_supplies_computed` in `rust/tests/compile_batch.rs`):
+  the 5 `context_error_*` cases now run and encoding must fail (5/5 pass). Three of
+  them failed because a `corresponding<T>` lookup that found nothing was encoded as
+  a `0xFFFFFFFF` placeholder. Now `EncodeContext` carries a `measuring` flag, every
+  generated type has `encode_measuring()` (size-only call sites use it), and
+  `corresponding_position` / the `length_of`/`crc32_of` corresponding arms error
+  unless measuring. Unit tests in `rust/src/context.rs`. The other 7 cases supply a
+  computed field and are listed as "not generated": 6 are compile-time errors (the
+  Input type has no such field), 1 DIVERGES: `error_user_provides_nested_computed`
+  sets it through a nested `HeaderOutput`, which carries the field; the encoder
+  recomputes it and ignores the value, where TypeScript throws. That one needs an
+  API decision (a unified struct holding Output types accepts computed values).
+  Not fixed, same class: `first<T>`/`last<T>` `length_of`/`crc32_of` fallbacks
+  (`None => 0`), TypeScript throws there too; `From<Input> for Output` sizes use
+  `unwrap_or(0)` because `From` cannot fail; and `item.encode()?` snapshots in
+  `emitItemFieldInserts` still run strict.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
   missing `value` to `None`, so `encode(None)` raises and the `should_error`
   branch passes without the decoder running (`python/test/run_tests.py`).

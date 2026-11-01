@@ -472,6 +472,22 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    the harness counts the suite as passing-ish and the gap hides. A throw makes
    the per-suite skip honest and greppable (`<LANG>_TEST_REPORT=skips`).
 
+7. **A size-only encode is not a real encode — flag it, don't paper over it.**
+   Generators encode a value just to learn its size (a `length_of` target, the
+   offsets preceding a tracked array) and discard the bytes. At that point the
+   context is not filled yet, so a `corresponding<T>` lookup legitimately finds
+   nothing. If the lookup falls back to a placeholder (Rust: `0xFFFFFFFF`) in
+   *every* encode, a genuinely missing target is encoded as a bogus offset instead
+   of the error the reference throws (`context_error_array_index_out_of_bounds`,
+   `_missing_array_context`, `_type_mismatch_corresponding`). The first fix
+   attempt, making the lookup strict everywhere, failed 18 valid ZIP-style suites
+   for exactly that reason. Fix: the context carries a `measuring` flag, every
+   type has `encode_measuring()`, size-only call sites use it, and
+   `corresponding_position` returns the placeholder only while measuring. A
+   second trap in the same place: `.encode().unwrap_or_default()` on those
+   size-only calls turned any failure into a size of `0` and mis-sized the ZIP end
+   record without an error. Never swallow the error there.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are
