@@ -6848,6 +6848,14 @@ function generateEncodeCompressed(field: Field, fieldName: string, defaultEndian
 }
 
 /**
+ * Rewrites a `count_expr` so each field reference is widened to i64 before the
+ * arithmetic. Integer literals and operators are left as they are.
+ */
+function widenCountExpr(countExpr: string): string {
+  return countExpr.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (name) => `(${toRustFieldName(name)} as i64)`);
+}
+
+/**
  * Generates decoding code for a compressed field, binding `let <varName> = ...`.
  */
 function generateDecodeCompressed(field: Field, varName: string, defaultEndianness: string, indent: string, schema: BinarySchema): string[] {
@@ -8122,11 +8130,10 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(count));`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "computed_count") {
-    // Count is computed from another expression
+    // Count is computed from another expression, evaluated in i64 so that
+    // `max - min + 1` over uint8 fields does not wrap at the field width.
     const countExpr = field.count_expr || "0";
-    // Wrap the whole expression in parentheses before casting to usize,
-    // otherwise `as usize` only applies to the last operand
-    lines.push(`${indent}let count = (${countExpr}) as usize;`);
+    lines.push(`${indent}let count = usize::try_from(${widenCountExpr(countExpr)}).map_err(|_| binschema_runtime::BinSchemaError::InvalidValue("computed count is negative".to_string()))?;`);
     lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint("count", items, schema)});`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "packed_count") {
