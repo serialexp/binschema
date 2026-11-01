@@ -2440,6 +2440,17 @@ function foldConstantSizeLinesGo(
   return { lines: out, sole };
 }
 
+/**
+ * A field whose wire size is not a function of its schema alone: a compressed
+ * region depends on the codec's output, and a back_reference is either a
+ * pointer or the literal target depending on the message's dictionary.
+ */
+function fieldHasContextDependentSize(field: Field): boolean {
+  const fieldAny = field as any;
+  const types = [fieldAny.type, fieldAny.items?.type, fieldAny.value_type?.type];
+  return types.some((t) => t === "compressed" || t === "back_reference");
+}
+
 function generateCalculateSizeMethod(name: string, fields: Field[], schema: BinarySchema): string[] {
   const lines: string[] = [];
 
@@ -2448,12 +2459,14 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
     const fieldAny = f as any;
     return fieldAny.computed?.type === "length_of" && fieldAny.computed?.from_after_field;
   });
+  const hasContextDependentField = fields.some(fieldHasContextDependentSize);
 
   lines.push(`func (m *${name}) CalculateSize() int {`);
 
-  if (hasFromAfterField) {
-    // For types with from_after_field, just encode and return length
-    lines.push(`\t// This type uses from_after_field - encode to get exact size`);
+  if (hasFromAfterField || hasContextDependentField) {
+    // Sizes that aren't static (from_after_field, compressed, back_reference)
+    // are measured by encoding the value
+    lines.push(`\t// Size is not static for this type - encode to get exact size`);
     lines.push(`\tbytes, _ := m.Encode()`);
     lines.push(`\treturn len(bytes)`);
   } else {
@@ -2738,10 +2751,10 @@ function generateFieldSizeForType(fieldType: string, valueExpr: string, schema: 
     case "padding":
     case "back_reference":
     case "compressed":
-      // Handled before this function is reached: `optional` and `padding` by
-      // the guards in generateFieldSizeCalculation, `back_reference` and
-      // `compressed` by their own size paths. Arriving here means one of those
-      // callers changed without updating this switch.
+      // Handled by generateCalculateSizeMethod, which measures any type with a
+      // context-dependent field by encoding it (fieldHasContextDependentSize),
+      // and `optional`/`padding` by the guards in generateFieldSizeCalculation.
+      // Arriving here means a caller bypassed the encode-measure path.
       throw new Error(
         `generateFieldSizeForType: '${fieldType}' is handled by the caller and must not reach the per-type size switch`,
       );

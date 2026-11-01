@@ -101,7 +101,7 @@ cases). Work through in order; each item is one commit.
   become `t.Errorf` when `VERBOSE` is set (`go/test/runner_batch_test.go`), so
   `just test-go` is green with failures. Make any failing case fail the test
   unconditionally.
-- [ ] **T2 Go generator crashes on `compressed` and `back_reference`.**
+- [x] **T2 Go generator crashes on `compressed` and `back_reference`.**
   `generateFieldSizeForType` (`packages/binschema/src/generators/go.ts:2745`)
   throws for both, reached from `generateCalculateSizeMethod`. 22 DNS-compression
   and `compressed` cases fail because of it (see `just test-go '' failing-tests`).
