@@ -90,6 +90,72 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   schema validator already permits these cycles (`findCircularDependency`
   skips weak edges through DU/choice/optional/array/conditional).
 
+## Cross-language test integrity and robustness audit (2026-11-01)
+
+Found by comparing what each harness (`go/test`, `rust/tests`, `python/test`,
+`zig/test`, `packages/binschema/src/test-runner`) asserts against the same
+exported corpus (`packages/binschema/.generated/tests-json`, 386 files, 911
+cases). Work through in order; each item is one commit.
+
+- [ ] **T1 Go harness exits 0 with failing cases.** Per-case failures only
+  become `t.Errorf` when `VERBOSE` is set (`go/test/runner_batch_test.go`), so
+  `just test-go` is green with failures. Make any failing case fail the test
+  unconditionally.
+- [ ] **T2 Go generator crashes on `compressed` and `back_reference`.**
+  `generateFieldSizeForType` (`packages/binschema/src/generators/go.ts:2745`)
+  throws for both, reached from `generateCalculateSizeMethod`. 22 DNS-compression
+  and `compressed` cases fail because of it (see `just test-go '' failing-tests`).
+- [ ] **T3 Rust harness silently drops 17 non-validation suites (41 cases).**
+  `load_test_suite` fails on them (typed model in `rust/src/test_schema.rs`) and
+  the error is recorded but never reported; the summary says "Failed: 0".
+  Report load errors and fail the run; fix the model so the suites load.
+- [ ] **T4 Rust never checks decoded values.** For types without computed/const
+  fields the harness asserts bytes and decode success only (`let _ = decoded`
+  in `rust/tests/compile_batch.rs`): 783 + 16 instance cases. `decoded_value`
+  (254 corpus cases) is never read.
+- [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
+  and `Err` set `pass = true`. Either express the case or record it as not run.
+- [ ] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
+  missing `value` to `None`, so `encode(None)` raises and the `should_error`
+  branch passes without the decoder running (`python/test/run_tests.py`).
+  Verified with valid bytes marked `should_error`: still `pass: True`.
+- [ ] **T7 Zig silently skips 25 cases and never compares decoded values.**
+  12 encode-error and 12 decode-error cases plus `optional_builtin_bit` are
+  construct-skipped (`zig/test/run_tests.ts`). Non-instance cases compare only
+  re-encoded bytes. Contradicts "0 skipped" in CURRENT_TASK.md.
+- [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
+  read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
+  Needs a cross-language error identity in the corpus (decision pending).
+- [ ] **T9 Gates omit languages.** `just test` runs `test-ts`, `test-ts-tsc`,
+  `test-go` only. Zig is not in `.github/workflows/ci.yml` at all.
+- [ ] **T10 Root `bun test` is red and scans `dist/`.** `go.test.ts:156` expects
+  an `"io"` import the generator no longer emits; `dist/tests/**` is collected
+  (stale `dns-protocol` test). `just test-ts` is the first step of `just test`.
+- [ ] **T11 Length prefixes silently wrap on encode.** A 300-element `uint8`-
+  prefixed array encodes with prefix 44 and decodes 44 items, no error, in TS
+  (`writeUint8` masks `& 0xFF`), Python (same) and Go (`uint8(len(...))`). Rust
+  is in "Known bugs" above; Zig panics in safe builds and is undefined in
+  ReleaseFast (`@intCast`). Encoders should refuse out-of-range values.
+- [ ] **T12 Go preallocates from wire lengths.** `make([]T, length)` runs before
+  any element is read (`go.ts` ~5166, ~5190). A 5-byte input with `uint32`
+  length `0xFFFFFFFF` requests 32 GiB; under a 4 GiB address-space cap it is a
+  fatal, unrecoverable `out of memory`. Rust already caps via
+  `capacity_hint_sized`; apply the same bound to Go (and Zig `alloc` sites).
+- [ ] **T13 Decompression has no output cap.** Go, Python, TS, Zig and Rust
+  inflate fully before the declared `uncompressed_size` is checked. Go also
+  preallocates `expectedSize` from the wire; Zig's codecs ignore `expected_size`.
+  Bound output to the declared size in every codec.
+- [ ] **T14 Float edge cases untested.** NaN is skipped in
+  `primitives/floats.test.ts`. The Rust harness maps JSON `null` to ±infinity and
+  takes the sign from whether the description contains "negative"; Python's
+  `values_equal` uses a relative tolerance and treats any truthy value as `true`.
+- [ ] **T15 No cross-language interop test** (decision pending): every harness
+  checks its own encoder/decoder against pinned bytes; nothing encodes in one
+  language and decodes in another.
+- [ ] **T16 No recursion-depth guard in generated decoders** beyond the 128-entry
+  position stack (TS/Python/Rust/Zig). Unverified: no recursive types in the
+  corpus (see the TS self-recursion item under Known bugs).
+
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 
 **Status: complete for the cases the test corpus currently exercises.**
