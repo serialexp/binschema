@@ -539,7 +539,7 @@ just test-rust-debug  # Recipe handles cleanup internally
 **Testing:**
 - `src/run-tests.ts` - Main test runner with auto-discovery
 - `src/test-runner/runner.ts` - Test execution engine
-- `src/test-runner/export-tests.ts` - Exports TypeScript tests to JSON
+- `src/run-tests.ts` - Exports TypeScript tests to JSON5 (the corpus writer)
 - `go/test/compile_batch.go` - Batched compilation system for Go tests (5-10s vs 60s)
 - `go/test/test_summary.go` - Test result reporting with environment variable flags
 
