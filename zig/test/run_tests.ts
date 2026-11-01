@@ -401,6 +401,10 @@ interface SuiteResult {
   emittedCases: number;
   /** Cases skipped because the harness couldn't build the Zig value (not error cases). */
   constructSkips?: number;
+  /** Error-expecting cases (`error`, `should_error`, `should_error_on_encode`), not run. */
+  errorCases?: number;
+  /** Emitted cases that compare only re-encoded bytes, never the decoded value. */
+  reencodeOnly?: number;
 }
 
 function main() {
@@ -461,10 +465,15 @@ function main() {
 
     let emitted = 0;
     let constructSkips = 0;
+    let errorCases = 0;
+    let reencodeOnly = 0;
     for (let ci = 0; ci < suite.test_cases.length; ci++) {
       const tc = suite.test_cases[ci];
-      // Error-expecting cases are exercised in a later phase.
-      if (tc.error || tc.should_error_on_encode) continue;
+      // Error-expecting cases are exercised in a later phase; counted, never run.
+      if (tc.error || tc.should_error || tc.should_error_on_encode) {
+        errorCases++;
+        continue;
+      }
 
       // Instance suites: decode the full bytes and deep-compare to the expected
       // value (sequence fields + instance fields), no encode/re-encode.
@@ -546,9 +555,10 @@ function main() {
       block.push(`}`);
       testBlocks.push(block.join("\n"));
       emitted++;
+      reencodeOnly++;
     }
 
-    results.push({ name: suite.name, status: "ok", cases: suite.test_cases.length, emittedCases: emitted, constructSkips });
+    results.push({ name: suite.name, status: "ok", cases: suite.test_cases.length, emittedCases: emitted, constructSkips, errorCases, reencodeOnly });
     suiteIdx++;
   }
 
@@ -610,12 +620,20 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   // generated/skip denominator so the numbers reflect real feature coverage.
   const codegenTotal = results.length - validation.length;
   const emittedCases = ok.reduce((n, r) => n + r.emittedCases, 0);
+  const constructSkipTotal = ok.reduce((n, r) => n + (r.constructSkips ?? 0), 0);
+  const errorCaseTotal = ok.reduce((n, r) => n + (r.errorCases ?? 0), 0);
+  const reencodeOnlyTotal = ok.reduce((n, r) => n + (r.reencodeOnly ?? 0), 0);
+  const codegenSkippedCases = skipped.reduce((n, r) => n + r.cases, 0);
   const { passed, failed, failNames, compiled } = parseZigOutput(output);
 
   if (REPORT === "json") {
     console.log(JSON.stringify({
       suites: { total: results.length, codegenTotal, ok: ok.length, codegen_skip: skipped.length, error: errored.length, validation: validation.length },
-      cases: { emitted: emittedCases, passed, failed },
+      cases: {
+        emitted: emittedCases, passed, failed,
+        not_run: { error_cases: errorCaseTotal, not_constructible: constructSkipTotal, in_codegen_skipped_suites: codegenSkippedCases },
+        decoded_value_not_compared: reencodeOnlyTotal,
+      },
       compiled,
       exitCode,
       failures: failNames,
@@ -626,6 +644,8 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   const validationNote = validation.length > 0 ? ` (+${validation.length} validation-only, not codegen targets)` : "";
   console.log(`\nZig harness: ${codegenTotal} codegen suites — ${ok.length} generated, ${skipped.length} codegen-skipped, ${errored.length} errored${validationNote}`);
   console.log(`Test cases: ${emittedCases} emitted, ${passed} passed, ${failed} failed (zig exit ${exitCode})`);
+  console.log(`Not run: ${errorCaseTotal} error-expecting, ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
+  console.log(`Decoded value not compared (re-encoded bytes only): ${reencodeOnlyTotal}`);
 
   if (REPORT === "coverage") {
     // Suites that generated but emitted fewer cases than they have (excluding

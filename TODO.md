@@ -126,7 +126,10 @@ cases). Work through in order; each item is one commit.
 - [ ] **T7 Zig silently skips 25 cases and never compares decoded values.**
   12 encode-error and 12 decode-error cases plus `optional_builtin_bit` are
   construct-skipped (`zig/test/run_tests.ts`). Non-instance cases compare only
-  re-encoded bytes. Contradicts "0 skipped" in CURRENT_TASK.md.
+  re-encoded bytes. Contradicts "0 skipped" in CURRENT_TASK.md. Visible now: the
+  summary prints "Not run" (24 error-expecting, 1 not constructible) and
+  "Decoded value not compared" (853 cases, re-encoded bytes only). The 12
+  decode-error cases are now counted as error-expecting, not construct-skipped.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
