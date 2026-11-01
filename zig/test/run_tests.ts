@@ -347,12 +347,32 @@ function arrayValue(items: any, value: any, schema: any, alias: string): string 
   return `&[_]${elemType}{ ${parts.join(", ")} }`;
 }
 
+/**
+ * Set only while building an expected decoded literal (see decodedStructValueExpr):
+ * computed fields are then emitted from the value, not omitted as encode input.
+ */
+let emitComputedFields = false;
+
 function structValue(typeName: string, typeDef: any, value: any, schema: any, alias: string): string {
   if (!typeDef || !typeDef.sequence) throw new UnsupportedValue("non-struct value");
   const parts: string[] = [];
   for (const field of typeDef.sequence) {
     // Computed/const fields are omitted from the encode input.
-    if (field.computed || field.const !== undefined) continue;
+    if (field.computed || field.const !== undefined) {
+      if (!emitComputedFields) continue;
+      // The decoded struct carries these: a const is its schema value, a computed
+      // field is whatever the expected decoded value states.
+      const fv = field.const !== undefined ? field.const : value?.[field.name];
+      // A conditional computed field whose condition is false is absent (null), as
+      // for any conditional field below.
+      if ((fv === undefined || fv === null) && field.conditional) {
+        parts.push(`.${zigFieldName(field.name)} = null`);
+        continue;
+      }
+      if (fv === undefined) throw new UnsupportedValue(`computed field ${field.name} has no decoded value`);
+      parts.push(`.${zigFieldName(field.name)} = ${valueExpr(field, fv, schema, alias)}`);
+      continue;
+    }
     // Padding is a pure wire spacer — not a struct member, not in the value.
     if (field.type === "padding") continue;
     const fv = value?.[field.name];
@@ -378,6 +398,16 @@ function structValue(typeName: string, typeDef: any, value: any, schema: any, al
 /** Top-level struct value for a suite's test_type. */
 function structValueExpr(alias: string, suite: Suite, value: any): string {
   return structValue(suite.test_type, suite.schema.types[suite.test_type], value, suite.schema, alias);
+}
+
+/** Expected decoded literal: like structValueExpr, but computed fields are included. */
+function decodedStructValueExpr(alias: string, suite: Suite, value: any): string {
+  emitComputedFields = true;
+  try {
+    return structValueExpr(alias, suite, value);
+  } finally {
+    emitComputedFields = false;
+  }
 }
 
 function zigStr(s: string): string {
@@ -524,6 +554,18 @@ function main() {
         constructSkips++;
         continue; // value shape not yet constructible by the harness
       }
+      // The decoded value must equal the expected value (`decoded_value` when the
+      // wire form carries computed fields, otherwise `value`). If it cannot be
+      // built, the case still checks its bytes but is counted as not value-checked.
+      let expectedDecodedExpr: string | undefined;
+      try {
+        const dv = tc.decoded_value ?? tc.value;
+        expectedDecodedExpr = ttIsStruct
+          ? decodedStructValueExpr(alias, suite, dv)
+          : valueExpr({ type: suite.test_type }, dv, suite.schema, alias);
+      } catch (e:any) {
+        if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(decoded) ${suite.name}#${ci}: ${e?.message}`);
+      }
       const expected = tc.bytes ?? [];
       const testName = `${suite.name}__${ci}: ${zigStr(tc.description ?? "")}`;
       const block: string[] = [];
@@ -532,12 +574,17 @@ function main() {
       block.push(`    const v = ${valueExprStr};`);
       block.push(`    const bytes = try ${encodeCall};`);
       block.push(`    defer a.free(bytes);`);
+      // Expected-value check, emitted right after each decode (below).
+      const checkDecoded = expectedDecodedExpr === undefined
+        ? []
+        : [`    const expectedDecoded = ${expectedDecodedExpr};`, `    try std.testing.expectEqualDeep(expectedDecoded, decoded);`];
       if (tc.round_trip_only) {
         // No byte pinning (output not stable across impls, e.g. real deflate):
         // assert encode -> decode -> re-encode reproduces the first encoding.
         block.push(`    var arena = std.heap.ArenaAllocator.init(a);`);
         block.push(`    defer arena.deinit();`);
         block.push(`    const decoded = try ${decodeCall};`);
+        block.push(...checkDecoded);
         block.push(`    const rebytes = try ${reencodeCall};`);
         block.push(`    defer a.free(rebytes);`);
         block.push(`    try std.testing.expectEqualSlices(u8, bytes, rebytes);`);
@@ -548,6 +595,7 @@ function main() {
         block.push(`    var arena = std.heap.ArenaAllocator.init(a);`);
         block.push(`    defer arena.deinit();`);
         block.push(`    const decoded = try ${decodeCall};`);
+        block.push(...checkDecoded);
         block.push(`    const rebytes = try ${reencodeCall};`);
         block.push(`    defer a.free(rebytes);`);
         block.push(`    try std.testing.expectEqualSlices(u8, &expected, rebytes);`);
@@ -555,7 +603,7 @@ function main() {
       block.push(`}`);
       testBlocks.push(block.join("\n"));
       emitted++;
-      reencodeOnly++;
+      if (expectedDecodedExpr === undefined) reencodeOnly++;
     }
 
     results.push({ name: suite.name, status: "ok", cases: suite.test_cases.length, emittedCases: emitted, constructSkips, errorCases, reencodeOnly });

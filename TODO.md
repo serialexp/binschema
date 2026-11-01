@@ -130,6 +130,10 @@ cases). Work through in order; each item is one commit.
   summary prints "Not run" (24 error-expecting, 1 not constructible) and
   "Decoded value not compared" (853 cases, re-encoded bytes only). The 12
   decode-error cases are now counted as error-expecting, not construct-skipped.
+  Decoded values are now compared for every emitted case (886/886, zero
+  re-encode-only); the expected literal includes const and computed fields.
+  Still open: the 24 error-expecting cases are not run (see T5/T8) and
+  `optional_builtin_bit` is construct-skipped (`optional presence 'bit'`).
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
