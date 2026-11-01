@@ -299,14 +299,16 @@ def run_single_test(
             }
         return {"description": description, "pass": True}
 
-    # Test encoding (skipped for types with instance fields - decode-only)
-    if not skip_encoding or should_error or should_error_encode:
+    # Test encoding. Decode-error cases (should_error) carry no value, so they
+    # must not reach the encoder: a failing encode would pass them without the
+    # decoder ever running. Instance types are decode-only (skip_encoding).
+    if should_error_encode or (not skip_encoding and not should_error):
         try:
             encoder = encoder_class()
             encoded = encoder.encode(value)
             encoded_list = list(encoded)
 
-            if should_error or should_error_encode:
+            if should_error_encode:
                 return {
                     "description": description,
                     "pass": False,
@@ -320,7 +322,7 @@ def run_single_test(
                     "error": f"Encode mismatch: expected {expected_bytes}, got {encoded_list}",
                 }
         except Exception as e:
-            if should_error or should_error_encode:
+            if should_error_encode:
                 return {"description": description, "pass": True}
             return {
                 "description": description,

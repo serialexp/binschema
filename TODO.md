@@ -115,7 +115,7 @@ cases). Work through in order; each item is one commit.
   (254 corpus cases) is never read.
 - [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
   and `Err` set `pass = true`. Either express the case or record it as not run.
-- [ ] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
+- [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
   missing `value` to `None`, so `encode(None)` raises and the `should_error`
   branch passes without the decoder running (`python/test/run_tests.py`).
   Verified with valid bytes marked `should_error`: still `pass: True`.
