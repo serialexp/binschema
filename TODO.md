@@ -112,11 +112,19 @@ cases). Work through in order; each item is one commit.
   `test_cases` at the corpus writer (`packages/binschema/src/run-tests.ts`), the
   model accepts inline `value_type` objects, and `just test-rust` propagates
   cargo's exit status (`pipefail`). Remaining case failures are T17 and T18.
-- [ ] **T4 Rust never checks decoded values.** For types without computed/const
-  fields the harness asserts bytes and decode success only (`let _ = decoded`
-  in `rust/tests/compile_batch.rs`): 783 + 16 instance cases. `decoded_value`
-  (254 corpus cases) is never read. Visible now: the harness prints
-  "decoded but value not compared" (794) and "decode-only" (33) counts each run.
+- [ ] **T4 Rust never checks decoded values.** Mostly closed: every non-instance
+  case now compares `decoded` with the expected Output value (`decoded_value`,
+  else `value`; computed and const fields stated), and instance fields are
+  compared too. The harness lists any case it cannot state. Still open: 12
+  instance cases blocked by T19 (`decode-only` lines in the Rust output).
+- [ ] **T19 Rust generator skips inline discriminated-union instances.** An
+  instance whose `type` is an inline union (`{ discriminator, variants }`) is
+  dropped from both the decoder and the Output struct
+  (`generateInstanceFieldDecoding` and `generateOutputStruct` in
+  `packages/binschema/src/generators/rust.ts`, "Skip inline discriminated unions
+  for now"). Decode succeeds and the instance data is silently absent. Affects
+  `instance_field_union` (2 cases) and `pcf_full` (10 cases). TypeScript passes
+  these.
 - [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
   and `Err` set `pass = true`. Either express the case or record it as not run.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a

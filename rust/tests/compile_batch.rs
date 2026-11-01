@@ -5,7 +5,7 @@
 #![allow(unused_variables)]
 #![allow(unused_imports)]
 
-use binschema_runtime::test_schema::{TestCase, TestSuite, Schema, TypeDef, Field};
+use binschema_runtime::test_schema::{TestCase, TestSuite, Schema, TypeDef, Field, Instance};
 use serde::Serialize;
 use serde_json;
 use std::collections::HashMap;
@@ -373,6 +373,7 @@ fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     // Cases that reach the binary but assert less than a full value round-trip.
     let mut dropped_error_cases = 0usize;
     let mut decode_only_cases = 0usize;
+    let mut decode_only_names: Vec<String> = Vec::new();
     let mut decode_unchecked_cases = 0usize;
     let mut harness = String::from(
         r#"// Generated test harness
@@ -495,7 +496,20 @@ fn main() {
                     }
                 }
             } else if has_instances {
-                decode_only_cases += 1;
+                // The expected decoded value, instance fields included; None when it cannot be stated.
+                let expected_code = generate_expected_output(
+                    &output_type,
+                    tc.decoded_value.as_ref().unwrap_or(&tc.value),
+                    "expected_decoded",
+                    &suite.schema,
+                    prefix,
+                    &suite.test_type,
+                    &tc.description,
+                );
+                if expected_code.is_none() {
+                    decode_only_cases += 1;
+                    decode_only_names.push(format!("{}: {}", suite.name, tc.description));
+                }
                 // Types with instance fields: skip encoding, test decode-only from expected bytes
                 // This matches TypeScript's behavior (encoding is skipped for types with instances)
                 if let Some(bytes) = &effective_bytes {
@@ -511,9 +525,21 @@ fn main() {
                         "            match {}::decode(&expected) {{\n",
                         output_type
                     ));
-                    harness.push_str("                Ok(_decoded) => {\n");
-                    harness.push_str("                    result.pass = true;\n");
-                    harness.push_str("                    results.push(result);\n");
+                    harness.push_str("                Ok(decoded) => {\n");
+                    if let Some(code) = &expected_code {
+                        harness.push_str(code);
+                        harness.push_str("                    if decoded != expected_decoded {\n");
+                        harness.push_str("                        result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
+                        harness.push_str("                        results.push(result);\n");
+                        harness.push_str("                    } else {\n");
+                        harness.push_str("                        result.pass = true;\n");
+                        harness.push_str("                        results.push(result);\n");
+                        harness.push_str("                    }\n");
+                    } else {
+                        harness.push_str("                    let _ = decoded;\n");
+                        harness.push_str("                    result.pass = true;\n");
+                        harness.push_str("                    results.push(result);\n");
+                    }
                     harness.push_str("                }\n");
                     harness.push_str("                Err(e) => {\n");
                     harness.push_str("                    result.error = Some(format!(\"decode error: {}\", e));\n");
@@ -527,6 +553,20 @@ fn main() {
                 }
             } else {
                 // Normal test: construct value, encode, compare bytes, decode
+                // The expected decoded value; None when it cannot be stated (counted here).
+                let expected_code = generate_expected_output(
+                    &output_type,
+                    tc.decoded_value.as_ref().unwrap_or(&tc.value),
+                    "expected_decoded",
+                    &suite.schema,
+                    prefix,
+                    &suite.test_type,
+                    &tc.description,
+                );
+                if expected_code.is_none() {
+                    decode_unchecked_cases += 1;
+                }
+
                 // Generate value construction using Input type for composite types
                 // Pass test description to help determine negative infinity
                 harness.push_str(&generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type, &tc.description));
@@ -571,6 +611,13 @@ fn main() {
                             output_type
                         ));
                         harness.push_str("                            Ok(decoded) => {\n");
+                        if let Some(code) = &expected_code {
+                            harness.push_str(code);
+                            harness.push_str("                                if decoded != expected_decoded {\n");
+                            harness.push_str("                                    result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
+                            harness.push_str("                                    results.push(result);\n");
+                            harness.push_str("                                } else {\n");
+                        }
                         if uses_input_output {
                             // Verify From<Input> for Output populates computed/const fields
                             // identically to what decode produces. The assertion runs
@@ -589,10 +636,12 @@ fn main() {
                             harness.push_str("                                    results.push(result);\n");
                             harness.push_str("                                }\n");
                         } else {
-                            decode_unchecked_cases += 1;
                             harness.push_str("                                let _ = decoded;\n");
                             harness.push_str("                                result.pass = true;\n");
                             harness.push_str("                                results.push(result);\n");
+                        }
+                        if expected_code.is_some() {
+                            harness.push_str("                                }\n");
                         }
                         harness.push_str("                            }\n");
                         harness.push_str("                            Err(e) => {\n");
@@ -609,6 +658,13 @@ fn main() {
                             output_type
                         ));
                         harness.push_str("                        Ok(decoded) => {\n");
+                        if let Some(code) = &expected_code {
+                            harness.push_str(code);
+                            harness.push_str("                            if decoded != expected_decoded {\n");
+                            harness.push_str("                                result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
+                            harness.push_str("                                results.push(result);\n");
+                            harness.push_str("                            } else {\n");
+                        }
                         harness.push_str(&format!(
                             "                            let via_into: {} = test_value.clone().into();\n",
                             output_type
@@ -620,6 +676,9 @@ fn main() {
                         harness.push_str("                                result.pass = true;\n");
                         harness.push_str("                                results.push(result);\n");
                         harness.push_str("                            }\n");
+                        if expected_code.is_some() {
+                            harness.push_str("                            }\n");
+                        }
                         harness.push_str("                        }\n");
                         harness.push_str("                        Err(e) => {\n");
                         harness.push_str("                            result.error = Some(format!(\"decode error: {}\", e));\n");
@@ -665,6 +724,9 @@ fn main() {
     println!("Cases dropped (error cases, not run): {}", dropped_error_cases);
     println!("Cases decode-only, no value comparison (instance types): {}", decode_only_cases);
     println!("Cases decoded but value not compared: {}", decode_unchecked_cases);
+    for name in &decode_only_names {
+        println!("  decode-only: {}", name);
+    }
     harness
 }
 
@@ -818,6 +880,131 @@ fn generate_value_construction(
 
     result.push_str("            };\n");
     result
+}
+
+thread_local! {
+    /// Set while formatting an expected Output literal when a value it must state is
+    /// absent or cannot be stated. The literal is then dropped and the case is
+    /// reported as not value-checked.
+    static EXPECTED_GAP: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// The test-runner marker instance that requests decode-only mode. It is not a field.
+const MARKER_INSTANCE: &str = "_has_nested_instances";
+
+/// Instance fields of an expected Output literal, as `(rust field, expression)`.
+/// A composite instance is stated as its nested Output literal. Anything else
+/// cannot be stated, so it marks the expectation as a gap.
+fn format_expected_instances(
+    value_map: &serde_json::Map<String, serde_json::Value>,
+    instances: &[Instance],
+    schema: &Schema,
+    prefix: &str,
+) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for instance in instances {
+        if instance.name == MARKER_INSTANCE {
+            continue;
+        }
+        let field_name = escape_rust_keyword(&to_snake_case(&instance.name));
+        let instance_type = match instance.instance_type.as_str() {
+            Some(name) => name,
+            None => {
+                EXPECTED_GAP.with(|g| g.set(true));
+                continue;
+            }
+        };
+        match (value_map.get(&instance.name), schema.types.get(instance_type)) {
+            (Some(value), Some(TypeDef::Sequence { .. })) => {
+                let formatted = format_nested_struct_with_suffix(value, instance_type, schema, prefix, "Output");
+                fields.push((field_name, formatted));
+            }
+            (Some(value), Some(TypeDef::DiscriminatedUnion { .. })) => {
+                let formatted = format_discriminated_union_value(value, instance_type, schema, prefix);
+                // The formatter's fallback is not valid Rust; treat it as a gap.
+                if formatted.starts_with("/*") {
+                    EXPECTED_GAP.with(|g| g.set(true));
+                } else {
+                    fields.push((field_name, formatted));
+                }
+            }
+            _ => EXPECTED_GAP.with(|g| g.set(true)),
+        }
+    }
+    fields
+}
+
+/// Expected decoded value for a case, as an Output-typed literal bound to
+/// `var_name`. Built from `decoded_value` when present, else `value`. Unlike
+/// `generate_value_construction` (an Input value), it states computed and const
+/// fields, because the decoded value carries them. Returns None when the expected
+/// value cannot be stated; the caller then reports the case as not value-checked.
+fn generate_expected_output(
+    output_type: &str,
+    expected: &serde_json::Value,
+    var_name: &str,
+    schema: &Schema,
+    prefix: &str,
+    current_type_name: &str,
+    test_description: &str,
+) -> Option<String> {
+    EXPECTED_GAP.with(|g| g.set(false));
+    let (sequence, instances) = match schema.types.get(current_type_name)? {
+        TypeDef::Sequence { sequence, instances, .. } => (sequence, instances.as_deref().unwrap_or(&[])),
+        // Non-struct types have no computed or const fields, so their Input and
+        // Output forms are the same type.
+        _ => {
+            return Some(generate_value_construction(
+                output_type, expected, var_name, schema, prefix, current_type_name, test_description,
+            ))
+        }
+    };
+    let value_map = expected.as_object()?;
+
+    let mut result = format!("            let {} = {} {{\n", var_name, output_type);
+    for field in sequence {
+        let field_name = match &field.name {
+            Some(name) => name.as_str(),
+            None => continue,
+        };
+        if field.field_type == "padding" {
+            continue;
+        }
+        let rust_field_name = escape_rust_keyword(&to_snake_case(field_name));
+
+        // Const fields are fixed by the schema; the decoded value carries them.
+        if let Some(const_value) = &field.r#const {
+            let formatted = format_value_with_field_and_suffix(
+                const_value, field, schema, prefix, current_type_name, "Output", test_description,
+            );
+            result.push_str(&format!("                {}: {},\n", rust_field_name, formatted));
+            continue;
+        }
+
+        match value_map.get(field_name) {
+            Some(field_value) => {
+                let formatted = format_value_with_field_and_suffix(
+                    field_value, field, schema, prefix, current_type_name, "Output", test_description,
+                );
+                result.push_str(&format!("                {}: {},\n", rust_field_name, formatted));
+            }
+            None if field.field_type == "optional" || field.conditional.is_some() => {
+                result.push_str(&format!("                {}: None,\n", rust_field_name));
+            }
+            // A required field the expected value does not state.
+            None => return None,
+        }
+    }
+
+    // Instance fields (position-based) are part of the decoded value.
+    for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix) {
+        result.push_str(&format!("                {}: {},\n", name, formatted));
+    }
+    result.push_str("            };\n");
+    if EXPECTED_GAP.with(|g| g.get()) {
+        return None;
+    }
+    Some(result)
 }
 
 /// Fallback: generate value construction by iterating JSON keys
@@ -1351,18 +1538,30 @@ fn format_nested_struct_with_suffix(
             continue;
         }
 
-        // Handle computed fields - for Output types, include them with default values
-        // This is a workaround to allow compilation; actual values would need decoded_value
+        // Computed fields: the Output (decoded) form carries them. The expected value
+        // states them from the case's JSON; a conditional one that is absent is None.
+        // A required computed field that is absent falls back to a placeholder, which
+        // makes the comparison fail rather than pass by accident.
         if field.computed.is_some() {
             if suffix == "Output" {
-                // Infer default value based on field type
-                let default_val = match field.field_type.as_str() {
-                    "uint8" | "uint16" | "uint32" | "uint64" | "int8" | "int16" | "int32" | "int64" => "0",
-                    "float32" => "0.0f32",
-                    "float64" => "0.0f64",
-                    _ => "0",  // Default for unknown types
-                };
-                result.push_str(&format!("{}: {}, ", rust_field_name, default_val));
+                match value_map.get(field_name_lower) {
+                    Some(val) => {
+                        let formatted_value = format_value_with_field_and_suffix(val, field, schema, prefix, type_name, "Output", "");
+                        result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
+                    }
+                    None if field.conditional.is_some() => {
+                        result.push_str(&format!("{}: None, ", rust_field_name));
+                    }
+                    None => {
+                        EXPECTED_GAP.with(|g| g.set(true));
+                        let default_val = match field.field_type.as_str() {
+                            "float32" => "0.0f32",
+                            "float64" => "0.0f64",
+                            _ => "0",
+                        };
+                        result.push_str(&format!("{}: {}, ", rust_field_name, default_val));
+                    }
+                }
             }
             // For Input types (suffix != "Output"), skip computed fields
             continue;
@@ -1381,6 +1580,9 @@ fn format_nested_struct_with_suffix(
                     // correct construction is None — never the type's default
                     // literal (which wouldn't even type-check against Option<T>).
                     result.push_str(&format!("{}: None, ", rust_field_name));
+                } else if suffix == "Output" && field.field_type != "padding" {
+                    // A required field of the decoded value that the case does not state.
+                    EXPECTED_GAP.with(|g| g.set(true));
                 }
                 // Other fields are just skipped (they might be optional in the test)
                 continue;
@@ -1393,6 +1595,17 @@ fn format_nested_struct_with_suffix(
         let child_suffix = if needs_split { suffix } else { "Output" };
         let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, type_name, child_suffix, "");
         result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
+    }
+
+    // Instance fields are part of the decoded (Output) value only.
+    if suffix == "Output" {
+        let instances: &[Instance] = match type_def {
+            TypeDef::Sequence { instances: Some(instances), .. } => instances,
+            _ => &[],
+        };
+        for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix) {
+            result.push_str(&format!("{}: {}, ", name, formatted));
+        }
     }
 
     result.push_str("}");
@@ -2281,7 +2494,7 @@ regex = "1.10"
             // Only show first 3 failures per suite to avoid spam
             for r in suite_results.iter().filter(|r| !r.pass).take(3) {
                 let err_msg = r.error.as_ref().map(|e| {
-                    if e.len() > 80 { format!("{}...", &e[..80]) } else { e.clone() }
+                    if e.len() > 1500 { format!("{}...", &e[..1500]) } else { e.clone() }
                 }).unwrap_or_default();
                 println!("    - {}: {}", r.description, err_msg);
             }
