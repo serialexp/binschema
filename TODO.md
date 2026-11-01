@@ -115,7 +115,8 @@ cases). Work through in order; each item is one commit.
 - [ ] **T4 Rust never checks decoded values.** For types without computed/const
   fields the harness asserts bytes and decode success only (`let _ = decoded`
   in `rust/tests/compile_batch.rs`): 783 + 16 instance cases. `decoded_value`
-  (254 corpus cases) is never read.
+  (254 corpus cases) is never read. Visible now: the harness prints
+  "decoded but value not compared" (794) and "decode-only" (33) counts each run.
 - [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
   and `Err` set `pass = true`. Either express the case or record it as not run.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
