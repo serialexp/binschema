@@ -2366,6 +2366,13 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, string[]>
       for (const field of (typeDef as any).sequence) {
         visitField(field, typeName);
       }
+      // Inline discriminated union instances get an enum named after the parent and
+      // the instance, the same shape as an inline union field
+      for (const instance of (typeDef as any).instances || []) {
+        if (typeof instance.type === "object" && Array.isArray(instance.type.variants)) {
+          unionEnums[inlineEnumName(typeName, instance.name)] = instance.type.variants.map((v: any) => v.type);
+        }
+      }
     }
   }
 
@@ -3070,10 +3077,8 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
   // Add instance fields (position-based, decode-only)
   if (instances && instances.length > 0) {
     for (const instance of instances) {
-      // Skip inline discriminated unions for now
-      if (typeof instance.type === "object") continue;
       const fieldName = toRustFieldName(instance.name);
-      const rustType = getInstanceFieldRustType(instance, schema);
+      const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
       lines.push(`    pub ${fieldName}: ${rustType},`);
     }
   }
@@ -3132,9 +3137,8 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
   // Add instance fields (position-based, decode-only)
   if (instances && instances.length > 0) {
     for (const instance of instances) {
-      if (typeof instance.type === "object") continue;
       const fieldName = toRustFieldName(instance.name);
-      const rustType = getInstanceFieldRustType(instance, schema);
+      const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
       lines.push(`    pub ${fieldName}: ${rustType},`);
     }
   }
@@ -5736,12 +5740,8 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
   }
 
   // Generate instance field decoding (position-based)
-  // Only generate if there are non-inline-union instances
   if (hasInstances) {
-    const simpleInstances = instances!.filter((i: any) => typeof i.type !== "object");
-    if (simpleInstances.length > 0) {
-      lines.push(...generateInstanceFieldDecoding(simpleInstances, fields, schema, defaultEndianness, "        "));
-    }
+    lines.push(...generateInstanceFieldDecoding(instances!, name, fields, schema, defaultEndianness, "        "));
   }
 
   // Construct the result - only include named, non-padding fields in the struct
@@ -5763,8 +5763,6 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
   // Include instance fields in the struct
   if (hasInstances) {
     for (const instance of instances!) {
-      // Skip inline discriminated unions for now
-      if (typeof instance.type === "object") continue;
       const fieldName = toRustFieldName(instance.name);
       lines.push(`            ${fieldName},`);
     }
@@ -5819,6 +5817,7 @@ function generatePositionResolution(position: number | string, indent: string): 
  */
 function generateInstanceFieldDecoding(
   instances: any[],
+  containingTypeName: string,
   sequenceFields: Field[],
   schema: BinarySchema,
   defaultEndianness: string,
@@ -5841,10 +5840,6 @@ function generateInstanceFieldDecoding(
 
   for (const instance of instances) {
     const instanceType = instance.type;
-
-    // Skip inline discriminated unions for now
-    if (typeof instanceType === "object") continue;
-
     const fieldName = toRustFieldName(instance.name);
 
     lines.push(`${indent}// Instance field: ${instance.name}`);
@@ -5862,6 +5857,20 @@ function generateInstanceFieldDecoding(
 
     // Seek to position
     lines.push(`${indent}decoder.seek(position)?;`);
+
+    if (typeof instanceType === "object") {
+      // Inline discriminated union: the variant is picked by the discriminator, as for an
+      // inline union field, decoded from the position just sought to
+      const unionField = {
+        name: instance.name,
+        type: "discriminated_union",
+        discriminator: instanceType.discriminator,
+        variants: instanceType.variants,
+      } as Field;
+      lines.push(...generateDecodeField(unionField, defaultEndianness, indent, containingTypeName, schema, sequenceFields));
+      lines.push(``);
+      continue;
+    }
 
     // Decode the type at that position
     const rustTypeName = toRustTypeName(instanceType);
@@ -5915,72 +5924,6 @@ function generateInstanceFieldDecoding(
 
   // Restore position
   lines.push(`${indent}decoder.seek(saved_position)?;`);
-
-  return lines;
-}
-
-/**
- * Generates code to decode an inline discriminated union for an instance field.
- * Handles both field-based and peek-based discriminators.
- */
-function generateInstanceInlineUnionDecode(
-  unionDef: any,
-  targetFieldName: string,
-  schema: BinarySchema,
-  defaultEndianness: string,
-  indent: string
-): string[] {
-  const lines: string[] = [];
-  const discriminator = unionDef.discriminator;
-  const variants = unionDef.variants;
-
-  // Get discriminator value
-  if (discriminator.peek) {
-    const peekType = discriminator.peek;
-    lines.push(`${indent}let discriminator_value = decoder.peek_uint8()?;`);
-  } else if (discriminator.field) {
-    // Field-based discriminator - reference the already-decoded field
-    const fieldName = toRustFieldName(discriminator.field);
-    lines.push(`${indent}let discriminator_value = ${fieldName};`);
-  }
-
-  // Generate match cases
-  // For inline unions, we'll use serde_json::Value to wrap the result
-  lines.push(`${indent}let ${targetFieldName} = {`);
-
-  for (let i = 0; i < variants.length; i++) {
-    const variant = variants[i];
-    const variantType = variant.type;
-    const rustVariantType = toRustTypeName(variantType);
-
-    if (variant.when) {
-      // Extract the value from "value == 0x01"
-      const match = variant.when.match(/value\s*==\s*(.+)$/);
-      if (match) {
-        const value = match[1].trim();
-        if (i === 0) {
-          lines.push(`${indent}    if discriminator_value == ${value} {`);
-        } else {
-          lines.push(`${indent}    } else if discriminator_value == ${value} {`);
-        }
-      }
-    }
-
-    const typeDef = schema.types[variantType];
-    if (typeDef && "sequence" in typeDef) {
-      const varNeedsSplit = typeNeedsInputOutputSplit(variantType, schema);
-      const varDecodeType = varNeedsSplit ? `${rustVariantType}Output` : rustVariantType;
-      lines.push(`${indent}        let v = ${varDecodeType}::decode_with_decoder(decoder)?;`);
-    } else {
-      lines.push(`${indent}        let v = ${rustVariantType}::decode_with_decoder(decoder)?;`);
-    }
-    lines.push(`${indent}        serde_json::json!({"type": "${variantType}", "value": v})`);
-  }
-
-  lines.push(`${indent}    } else {`);
-  lines.push(`${indent}        return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("Unknown discriminator value: {}", discriminator_value)));`);
-  lines.push(`${indent}    }`);
-  lines.push(`${indent}};`);
 
   return lines;
 }
@@ -8574,14 +8517,14 @@ function isCompositeType(typeName: string, schema: BinarySchema): boolean {
 
 /**
  * Gets the Rust type for an instance field.
- * Instance fields can be simple type references or inline discriminated unions.
+ * Instance fields can be simple type references or inline discriminated unions
+ * (whose enum is named after the parent type and the instance).
  */
-function getInstanceFieldRustType(instance: any, schema: BinarySchema): string {
+function getInstanceFieldRustType(instance: any, schema: BinarySchema, parentTypeName: string): string {
   const instanceType = instance.type;
 
-  // Inline discriminated unions are skipped (caller should check for typeof === "object" first)
   if (typeof instanceType === "object") {
-    return "()"; // Should not be reached
+    return inlineEnumName(parentTypeName, instance.name);
   }
 
   // Named type reference

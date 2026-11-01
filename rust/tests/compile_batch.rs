@@ -889,8 +889,24 @@ thread_local! {
     static EXPECTED_GAP: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
-/// The test-runner marker instance that requests decode-only mode. It is not a field.
-const MARKER_INSTANCE: &str = "_has_nested_instances";
+/// Rust field name of an instance, as the generator names it: snake_case with one
+/// leading underscore dropped (`_has_nested_instances` becomes `has_nested_instances`).
+fn instance_rust_field_name(name: &str) -> String {
+    let snake = to_snake_case(name);
+    escape_rust_keyword(snake.strip_prefix('_').unwrap_or(&snake))
+}
+
+/// Variant type names of an inline discriminated union instance type, or None when
+/// the instance type is not one.
+fn inline_union_variant_types(instance_type: &serde_json::Value) -> Option<Vec<String>> {
+    let variants = instance_type.get("variants")?.as_array()?;
+    Some(
+        variants
+            .iter()
+            .filter_map(|v| v.get("type")?.as_str().map(String::from))
+            .collect(),
+    )
+}
 
 /// Instance fields of an expected Output literal, as `(rust field, expression)`.
 /// A composite instance is stated as its nested Output literal. Anything else
@@ -900,21 +916,35 @@ fn format_expected_instances(
     instances: &[Instance],
     schema: &Schema,
     prefix: &str,
+    parent_type_name: &str,
 ) -> Vec<(String, String)> {
     let mut fields = Vec::new();
     for instance in instances {
-        if instance.name == MARKER_INSTANCE {
-            continue;
-        }
-        let field_name = escape_rust_keyword(&to_snake_case(&instance.name));
+        let field_name = instance_rust_field_name(&instance.name);
         let instance_type = match instance.instance_type.as_str() {
             Some(name) => name,
             None => {
-                EXPECTED_GAP.with(|g| g.set(true));
+                // Inline discriminated union: an enum named after the parent and the instance
+                match (value_map.get(&instance.name), inline_union_variant_types(&instance.instance_type)) {
+                    (Some(value), Some(variant_types)) => {
+                        let formatted = format_inline_discriminated_union_value(
+                            value, &variant_types, schema, prefix, parent_type_name, &instance.name,
+                        );
+                        if formatted.starts_with("/*") {
+                            EXPECTED_GAP.with(|g| g.set(true));
+                        } else {
+                            fields.push((field_name, formatted));
+                        }
+                    }
+                    _ => EXPECTED_GAP.with(|g| g.set(true)),
+                }
                 continue;
             }
         };
         match (value_map.get(&instance.name), schema.types.get(instance_type)) {
+            (Some(value), Some(TypeDef::Direct { .. })) => {
+                fields.push((field_name, format_value_as_newtype(value, instance_type, prefix, schema)));
+            }
             (Some(value), Some(TypeDef::Sequence { .. })) => {
                 let formatted = format_nested_struct_with_suffix(value, instance_type, schema, prefix, "Output");
                 fields.push((field_name, formatted));
@@ -997,7 +1027,7 @@ fn generate_expected_output(
     }
 
     // Instance fields (position-based) are part of the decoded value.
-    for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix) {
+    for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix, current_type_name) {
         result.push_str(&format!("                {}: {},\n", name, formatted));
     }
     result.push_str("            };\n");
@@ -1396,6 +1426,16 @@ fn format_value_as_newtype(
                     }
                 }
 
+                // Primitive wrapper (e.g. `Uint8 = uint8`): the generated struct holds the
+                // primitive itself in `value`
+                if matches!(
+                    wrapped_type.as_str(),
+                    "uint8" | "uint16" | "uint32" | "uint64" | "int8" | "int16" | "int32" | "int64"
+                        | "float32" | "float64" | "bool"
+                ) {
+                    return format!("{} {{ value: {} }}", rust_type, format_value_simple(value));
+                }
+
                 // Non-composite wrapper - recursively format the inner value
                 let inner = format_value_as_newtype(value, wrapped_type, prefix, schema);
                 return format!("{} {{ value: {} }}", rust_type, inner);
@@ -1603,7 +1643,7 @@ fn format_nested_struct_with_suffix(
             TypeDef::Sequence { instances: Some(instances), .. } => instances,
             _ => &[],
         };
-        for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix) {
+        for (name, formatted) in format_expected_instances(value_map, instances, schema, prefix, type_name) {
             result.push_str(&format!("{}: {}, ", name, formatted));
         }
     }

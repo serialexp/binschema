@@ -112,19 +112,21 @@ cases). Work through in order; each item is one commit.
   `test_cases` at the corpus writer (`packages/binschema/src/run-tests.ts`), the
   model accepts inline `value_type` objects, and `just test-rust` propagates
   cargo's exit status (`pipefail`). Remaining case failures are T17 and T18.
-- [ ] **T4 Rust never checks decoded values.** Mostly closed: every non-instance
-  case now compares `decoded` with the expected Output value (`decoded_value`,
-  else `value`; computed and const fields stated), and instance fields are
-  compared too. The harness lists any case it cannot state. Still open: 12
-  instance cases blocked by T19 (`decode-only` lines in the Rust output).
-- [ ] **T19 Rust generator skips inline discriminated-union instances.** An
-  instance whose `type` is an inline union (`{ discriminator, variants }`) is
-  dropped from both the decoder and the Output struct
-  (`generateInstanceFieldDecoding` and `generateOutputStruct` in
-  `packages/binschema/src/generators/rust.ts`, "Skip inline discriminated unions
-  for now"). Decode succeeds and the instance data is silently absent. Affects
-  `instance_field_union` (2 cases) and `pcf_full` (10 cases). TypeScript passes
-  these.
+- [ ] **T4 Rust never checks decoded values.** Every Rust case now compares
+  `decoded` with the expected Output value (`decoded_value`, else `value`;
+  computed, const and instance fields stated). The harness lists any case it
+  cannot state; the Rust run reports 0 such cases. The 12 `should_error_on_encode`
+  cases are not generated and are tracked under T5. Kept open until Bart closes
+  it.
+- [x] **T19 Rust generator skipped inline discriminated-union instances.** An
+  instance whose `type` is an inline union is now generated like an inline union
+  field: an enum named `<Parent><Instance>` (`collectInlineUnionTypes`), an Output
+  field of that enum, and a decode that seeks to the instance position and picks
+  the variant from the sibling discriminator. The harness states the expected
+  enum value. `instance_field_union` (2) and `pcf_full` (10) now pass with value
+  comparison. Also fixed on the way: the `_has_nested_instances` marker is stated
+  like any other instance (it is a real `uint8` value in the corpus), and a
+  primitive newtype (`Uint8 = uint8`) is formatted as `{ value: n }`.
 - [ ] **T5 Rust `should_error_on_encode` always passes** (12 cases): both `Ok`
   and `Err` set `pass = true`. Either express the case or record it as not run.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
