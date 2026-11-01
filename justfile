@@ -49,6 +49,7 @@ test-go-debug filter="" report="":
 #   just test-rust primitives summary
 test-rust filter="" report="":
     #!/usr/bin/env bash
+    set -o pipefail
     cd rust && rm -rf tmp-rust
     RUST_TESTS=1 RUST_TEST_FILTER="{{filter}}" RUST_TEST_REPORT="{{report}}" \
         cargo test test_compile_and_run_all -- --nocapture 2>&1 | tee test-output.txt

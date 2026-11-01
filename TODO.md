@@ -105,10 +105,13 @@ cases). Work through in order; each item is one commit.
   `generateFieldSizeForType` (`packages/binschema/src/generators/go.ts:2745`)
   throws for both, reached from `generateCalculateSizeMethod`. 22 DNS-compression
   and `compressed` cases fail because of it (see `just test-go '' failing-tests`).
-- [ ] **T3 Rust harness silently drops 17 non-validation suites (41 cases).**
-  `load_test_suite` fails on them (typed model in `rust/src/test_schema.rs`) and
-  the error is recorded but never reported; the summary says "Failed: 0".
-  Report load errors and fail the run; fix the model so the suites load.
+- [x] **T3 Rust harness silently drops 17 non-validation suites (41 cases).**
+  `load_test_suite` failed on them (typed model in `rust/src/test_schema.rs`) and
+  the error was recorded but never reported; the summary said "Failed: 0".
+  Now: load and generation errors fail the run, `tests` is normalised to
+  `test_cases` at the corpus writer (`packages/binschema/src/run-tests.ts`), the
+  model accepts inline `value_type` objects, and `just test-rust` propagates
+  cargo's exit status (`pipefail`). Remaining case failures are T17 and T18.
 - [ ] **T4 Rust never checks decoded values.** For types without computed/const
   fields the harness asserts bytes and decode success only (`let _ = decoded`
   in `rust/tests/compile_batch.rs`): 783 + 16 instance cases. `decoded_value`
@@ -155,6 +158,15 @@ cases). Work through in order; each item is one commit.
 - [ ] **T16 No recursion-depth guard in generated decoders** beyond the 128-entry
   position stack (TS/Python/Rust/Zig). Unverified: no recursive types in the
   corpus (see the TS self-recursion item under Known bugs).
+- [ ] **T17 Rust generator ignores inline `optional` value type config.**
+  `packages/binschema/src/generators/rust.ts` (~8395–8410 encode, ~8623–8650
+  decode) maps only the type of an inline `value_type` object, dropping
+  endianness, length_type and kind. Fails `optional_builtin_inline_uint16`
+  (endianness: got `[1,1,1,44]`, want `[1,1,44,1]`) and
+  `optional_builtin_inline_string` (length prefix missing).
+- [ ] **T18 Rust decode loses instance/`_root` context for `zip_minimal` and
+  `zip_like_format`.** Decode fails with `SCHEMA_MISMATCH` "Context missing
+  required field: end_of_central_d…" / "end_record.num_f…".
 
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 

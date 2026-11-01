@@ -68,7 +68,14 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
         (suite as any).schema_validation_error
           ? (suite as any).schema
           : monomorphizeTemplates((suite as any).schema);
-      const exportedSuite = { ...suite, schema: exportedSchema };
+      // The TS schema accepts `tests` as an alias for `test_cases`; export one
+      // key so every harness reads the same field.
+      const { tests: aliasTests, ...suiteWithoutAlias } = suite as any;
+      const exportedSuite = {
+        ...suiteWithoutAlias,
+        test_cases: suiteWithoutAlias.test_cases ?? aliasTests,
+        schema: exportedSchema,
+      };
 
       // Use JSON5 to support Infinity, -Infinity, NaN
       const json = JSON5.stringify(exportedSuite, (key, value) => {

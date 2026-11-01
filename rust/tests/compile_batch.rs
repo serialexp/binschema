@@ -83,6 +83,15 @@ fn load_test_suite(path: &Path) -> Result<(TestSuite, String), Box<dyn std::erro
     Ok((suite, raw_schema_json))
 }
 
+/// True for suites whose `schema_validation_error` flag is set.
+fn is_schema_validation_suite(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| json5::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|value| value.get("schema_validation_error").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
 /// Find all .test.json files recursively
 fn find_test_files(dir: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -360,6 +369,7 @@ fn bits_to_bytes(bits: &[u8], bit_order: &str) -> Vec<u8> {
 
 /// Generate the test harness main function
 fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
+    let mut not_run_cases = 0usize;
     let mut harness = String::from(
         r#"// Generated test harness
 use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, BinSchemaError};
@@ -421,6 +431,13 @@ fn main() {
                 continue;
             }
 
+            // Encode-error cases pass a computed field the Input type does not have,
+            // so they cannot be expressed in Rust. Counted, never reported as passing.
+            if tc.should_error_on_encode.unwrap_or(false) {
+                not_run_cases += 1;
+                continue;
+            }
+
             let should_error_on_encode = tc.should_error_on_encode.unwrap_or(false);
             let round_trip_only = tc.round_trip_only.unwrap_or(false);
 
@@ -445,7 +462,34 @@ fn main() {
                 tc.description.replace("\"", "\\\"")
             ));
 
-            if has_instances {
+            if tc.should_error.unwrap_or(false) {
+                // Decode-error case: the bytes must not decode (no value to encode).
+                match &effective_bytes {
+                    Some(bytes) => {
+                        harness.push_str(&format!(
+                            "            let expected: Vec<u8> = vec![{}];\n",
+                            bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")
+                        ));
+                        harness.push_str(&format!(
+                            "            match {}::decode(&expected) {{\n",
+                            output_type
+                        ));
+                        harness.push_str("                Ok(_decoded) => {\n");
+                        harness.push_str("                    result.error = Some(\"expected decode error but got a value\".to_string());\n");
+                        harness.push_str("                    results.push(result);\n");
+                        harness.push_str("                }\n");
+                        harness.push_str("                Err(_e) => {\n");
+                        harness.push_str("                    result.pass = true;\n");
+                        harness.push_str("                    results.push(result);\n");
+                        harness.push_str("                }\n");
+                        harness.push_str("            }\n");
+                    }
+                    None => {
+                        harness.push_str("            result.error = Some(\"decode-error case has no bytes\".to_string());\n");
+                        harness.push_str("            results.push(result);\n");
+                    }
+                }
+            } else if has_instances {
                 // Types with instance fields: skip encoding, test decode-only from expected bytes
                 // This matches TypeScript's behavior (encoding is skipped for types with instances)
                 if let Some(bytes) = &effective_bytes {
@@ -610,6 +654,7 @@ fn main() {
 "#,
     );
 
+    println!("Cases not generated (not expressible in Rust Input types): {}", not_run_cases);
     harness
 }
 
@@ -823,7 +868,7 @@ fn format_value_with_field_and_suffix(
 
     // Handle optional fields - look at value_type and wrap in Some(...)
     if field_type == "optional" {
-        if let Some(ref value_type) = field.value_type {
+        if let Some(value_type) = field.value_type_name() {
             // Check if the inner type is a named type in the schema
             if let Some(type_def) = schema.types.get(value_type) {
                 match type_def {
@@ -900,7 +945,7 @@ fn format_value_with_field_and_suffix(
     // Handle compressed fields - the constructed value is the inner type
     // (the uncompressed_size/length framing is consumed, not part of the value).
     if field_type == "compressed" {
-        if let Some(ref value_type) = field.value_type {
+        if let Some(value_type) = field.value_type_name() {
             if let Some(type_def) = schema.types.get(value_type) {
                 match type_def {
                     TypeDef::Sequence { .. } => {
@@ -1613,8 +1658,8 @@ fn get_field_type(schema: &Schema, type_name: &str, field_name: &str) -> Option<
                     if field.name.as_deref() == Some(field_name) {
                         // For optional fields, return the value_type
                         if field.field_type == "optional" {
-                            if let Some(ref value_type) = field.value_type {
-                                return Some(value_type.clone());
+                            if let Some(value_type) = field.value_type_name() {
+                                return Some(value_type.to_string());
                             }
                         }
                         return Some(field.field_type.clone());
@@ -2024,12 +2069,22 @@ fn test_compile_and_run_all() {
     let mut codegen_success: Vec<(String, TestSuite, String)> = Vec::new();
     let mut codegen_failures: Vec<(String, String)> = Vec::new();
 
+    // Schema-validation suites test that the TS validator rejects an invalid
+    // schema; they have no generated code, so they are skipped explicitly.
+    let mut validation_skipped = 0usize;
+
     // Try to generate code for each suite
     for path in &test_files {
+        if is_schema_validation_suite(path) {
+            validation_skipped += 1;
+            continue;
+        }
         let (suite, raw_schema_json) = match load_test_suite(path) {
             Ok(s) => s,
             Err(e) => {
                 let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                println!("Load error in {}: {}", name, e);
+                codegen_failures.push((name.clone(), format!("load error: {}", e)));
                 suite_results.push((name.clone(), SuiteResult::CodeGenError(format!("Load error: {}", e))));
                 continue;
             }
@@ -2062,8 +2117,7 @@ fn test_compile_and_run_all() {
     }
 
     if codegen_success.is_empty() {
-        println!("\nNo suites generated - cannot run tests");
-        return;
+        panic!("No suites generated - cannot run tests");
     }
 
     println!("\nTesting {} files", codegen_success.len());
@@ -2159,8 +2213,7 @@ regex = "1.10"
         println!("Tests run:           0");
         println!("Tests passed:        0");
 
-        // Don't panic - just report failure
-        return;
+        panic!("Rust harness: compilation of generated code failed");
     }
 
     println!("Compilation: OK");
@@ -2184,7 +2237,7 @@ regex = "1.10"
         println!("Compilation:         OK");
         println!("Execution:           FAILED");
 
-        return;
+        panic!("Rust harness: generated test binary failed");
     }
 
     // Parse results
@@ -2195,7 +2248,7 @@ regex = "1.10"
         Err(e) => {
             println!("Failed to parse results: {}", e);
             println!("Output was: {}", stdout);
-            return;
+            panic!("Rust harness: could not parse test results");
         }
     };
 
@@ -2245,6 +2298,15 @@ regex = "1.10"
         if total_passed + total_failed > 0 {
             100.0 * total_passed as f64 / (total_passed + total_failed) as f64
         } else { 0.0 });
+    println!("Schema-validation suites skipped: {}", validation_skipped);
+
+    if !codegen_failures.is_empty() || total_failed > 0 {
+        panic!(
+            "Rust harness failed: {} suite(s) failed to load or generate, {} case(s) failed",
+            codegen_failures.len(),
+            total_failed
+        );
+    }
 }
 
 /// Helper to recursively copy a directory

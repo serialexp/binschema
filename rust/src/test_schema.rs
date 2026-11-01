@@ -94,6 +94,13 @@ pub enum TypeDef {
     },
 }
 
+impl Field {
+    /// The `value_type` when it names a type; `None` for an inline type object.
+    pub fn value_type_name(&self) -> Option<&str> {
+        self.value_type.as_ref().and_then(|v| v.as_str())
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Field {
     #[serde(default)]
@@ -119,7 +126,7 @@ pub struct Field {
     #[serde(default)]
     pub endianness: Option<String>,
     #[serde(default)]
-    pub value_type: Option<String>,  // For optional fields
+    pub value_type: Option<serde_json::Value>,  // Type name, or an inline type object (optional/compressed)
     #[serde(default)]
     pub presence_type: Option<String>,  // For optional fields: "uint8" or "bit"
     #[serde(default)]
@@ -160,9 +167,9 @@ pub struct Instance {
     #[serde(rename = "type")]
     pub instance_type: serde_json::Value,  // Can be a string or inline union definition
     #[serde(default)]
-    pub position: Option<String>,
+    pub position: Option<serde_json::Value>,  // Number, or a field reference string
     #[serde(default)]
-    pub size: Option<String>,
+    pub size: Option<serde_json::Value>,  // Number, or a field reference string
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -189,7 +196,11 @@ pub struct UnionVariant {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct TestCase {
     pub description: String,
+    // Absent on decode-error cases (should_error), which carry only bytes.
+    #[serde(default)]
     pub value: serde_json::Value,
+    #[serde(default)]
+    pub should_error: Option<bool>,
     #[serde(default)]
     pub decoded_value: Option<serde_json::Value>,  // For decode comparison (includes computed fields)
     #[serde(default)]
