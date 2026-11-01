@@ -370,6 +370,10 @@ fn bits_to_bytes(bits: &[u8], bit_order: &str) -> Vec<u8> {
 /// Generate the test harness main function
 fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     let mut not_run_cases = 0usize;
+    // Cases that reach the binary but assert less than a full value round-trip.
+    let mut dropped_error_cases = 0usize;
+    let mut decode_only_cases = 0usize;
+    let mut decode_unchecked_cases = 0usize;
     let mut harness = String::from(
         r#"// Generated test harness
 use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, BinSchemaError};
@@ -428,6 +432,7 @@ fn main() {
         for tc in &suite.test_cases {
             // Skip tests that expect errors for now
             if tc.error.is_some() {
+                dropped_error_cases += 1;
                 continue;
             }
 
@@ -490,6 +495,7 @@ fn main() {
                     }
                 }
             } else if has_instances {
+                decode_only_cases += 1;
                 // Types with instance fields: skip encoding, test decode-only from expected bytes
                 // This matches TypeScript's behavior (encoding is skipped for types with instances)
                 if let Some(bytes) = &effective_bytes {
@@ -583,6 +589,7 @@ fn main() {
                             harness.push_str("                                    results.push(result);\n");
                             harness.push_str("                                }\n");
                         } else {
+                            decode_unchecked_cases += 1;
                             harness.push_str("                                let _ = decoded;\n");
                             harness.push_str("                                result.pass = true;\n");
                             harness.push_str("                                results.push(result);\n");
@@ -655,6 +662,9 @@ fn main() {
     );
 
     println!("Cases not generated (not expressible in Rust Input types): {}", not_run_cases);
+    println!("Cases dropped (error cases, not run): {}", dropped_error_cases);
+    println!("Cases decode-only, no value comparison (instance types): {}", decode_only_cases);
+    println!("Cases decoded but value not compared: {}", decode_unchecked_cases);
     harness
 }
 
