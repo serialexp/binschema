@@ -1988,6 +1988,9 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
             lines.push(...generateInlineArrayEncode(field as any, `v.${fieldName}`, "                ", defaultEndianness, fieldEndianness, schema));
             break;
           }
+          case "optional":
+            lines.push(...generateInlineOptionalEncode(field, `v.${fieldName}`, (field as any).endianness || defaultEndianness, "                ", schema));
+            break;
           default: {
             const typeDef2 = schema.types[field.type];
             const needsSuffix2 = typeNeedsInputOutputSuffix(field.type, schema);
@@ -2788,6 +2791,9 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
             lines.push(...generateInlineArrayEncode(field as any, `v.${fieldName}`, "                ", defaultEndianness, fieldEndianness, schema));
             break;
           }
+          case "optional":
+            lines.push(...generateInlineOptionalEncode(field, `v.${fieldName}`, (field as any).endianness || defaultEndianness, "                ", schema));
+            break;
           default: {
             // Check if it's a named type reference with encode method
             const typeDef2 = schema.types[field.type];
@@ -6913,6 +6919,30 @@ function generateEncodeOptionalInlinePrimitive(field: any, fieldName: string, en
   lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1);` : `${indent}    encoder.write_uint8(0);`);
   lines.push(`${indent}}`);
   return lines;
+}
+
+/**
+ * Encodes a built-in `optional` field of a union variant arm, where the arm's
+ * struct is an Output type. A value type with an Input/Output split is held as
+ * its Output type there, so it is converted to Input before encoding (the
+ * plain optional encoder would call `encode_into` on the Output, which has
+ * none); every other value type encodes exactly as it does outside a union.
+ */
+function generateInlineOptionalEncode(field: any, accessor: string, endianness: string, indent: string, schema: BinarySchema): string[] {
+  const valueType = field.value_type;
+  if (typeof valueType === "string" && schema.types[valueType] && typeNeedsInputOutputSuffix(valueType, schema)) {
+    const presenceType = field.presence_type || "uint8";
+    const rustName = toRustTypeName(valueType);
+    return [
+      `${indent}if let Some(ref inner) = ${accessor} {`,
+      presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1);` : `${indent}    encoder.write_uint8(1);`,
+      `${indent}    ${rustName}Input::from(inner.clone()).encode_into(encoder)?;`,
+      `${indent}} else {`,
+      presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1);` : `${indent}    encoder.write_uint8(0);`,
+      `${indent}}`,
+    ];
+  }
+  return generateEncodeOptional(field, accessor, endianness, indent);
 }
 
 /**

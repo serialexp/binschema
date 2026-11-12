@@ -596,3 +596,205 @@ export const variantInlinedOptionalGenericChoiceTestSuite = defineTestSuite({
     },
   ],
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 7. choice — built-in `optional` inside a variant struct
+// ─────────────────────────────────────────────────────────────────────────────
+export const variantInlinedBuiltinOptionalChoiceTestSuite = defineTestSuite({
+  name: "variant_inlined_builtin_optional_choice",
+  description:
+    "choice arm whose variant struct contains a built-in `optional` field " +
+    "(not the Optional<T> generic). Catches the choice inliner's case table " +
+    "missing 'optional', which made encoding the arm NotImplemented.",
+
+  schema: {
+    config: { endianness: "little_endian" },
+    types: {
+      "Claimed": {
+        sequence: [
+          { name: "kind", type: "uint8", const: 0x01 },
+          { name: "city", type: "optional", value_type: { type: "uint32" } },
+          { name: "x", type: "uint16" },
+        ],
+      },
+      "Released": {
+        sequence: [
+          { name: "kind", type: "uint8", const: 0x02 },
+          { name: "marker", type: "uint8" },
+        ],
+      },
+      "Update": {
+        sequence: [
+          {
+            name: "update",
+            type: "choice",
+            choices: [
+              { type: "Claimed" },
+              { type: "Released" },
+            ],
+          },
+        ],
+      },
+    },
+  },
+
+  test_type: "Update",
+
+  test_cases: [
+    {
+      description: "Claimed, city 0 present",
+      value: { update: { type: "Claimed", city: 0, x: 0x0102 } },
+      decoded_value: { update: { type: "Claimed", kind: 0x01, city: 0, x: 0x0102 } },
+      bytes: [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01],
+    },
+    {
+      description: "Claimed, city absent",
+      value: { update: { type: "Claimed", x: 0x0102 } },
+      decoded_value: { update: { type: "Claimed", kind: 0x01, x: 0x0102 } },
+      bytes: [0x01, 0x00, 0x02, 0x01],
+    },
+    {
+      description: "Released",
+      value: { update: { type: "Released", marker: 0xFF } },
+      decoded_value: { update: { type: "Released", kind: 0x02, marker: 0xFF } },
+      bytes: [0x02, 0xFF],
+    },
+  ],
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 8. discriminated_union — built-in `optional` inside a variant struct
+// ─────────────────────────────────────────────────────────────────────────────
+export const variantInlinedBuiltinOptionalDiscriminatedTestSuite = defineTestSuite({
+  name: "variant_inlined_builtin_optional_discriminated",
+  description:
+    "discriminated_union arm whose variant struct contains a built-in " +
+    "`optional` field. Same gap as the choice inliner, other code path.",
+
+  schema: {
+    config: { endianness: "little_endian" },
+    types: {
+      "Claimed": {
+        sequence: [
+          { name: "city", type: "optional", value_type: { type: "uint32" } },
+          { name: "x", type: "uint16" },
+        ],
+      },
+      "Released": {
+        sequence: [
+          { name: "marker", type: "uint8" },
+        ],
+      },
+      "Update": {
+        sequence: [
+          { name: "tag", type: "uint8" },
+          {
+            name: "body",
+            type: "discriminated_union",
+            discriminator: { field: "tag" },
+            variants: [
+              { when: "value == 0x01", type: "Claimed" },
+              { when: "value == 0x02", type: "Released" },
+            ],
+          },
+        ],
+      },
+    },
+  },
+
+  test_type: "Update",
+
+  test_cases: [
+    {
+      description: "Claimed, city 0 present",
+      value: { tag: 0x01, body: { type: "Claimed", value: { city: 0, x: 0x0102 } } },
+      bytes: [0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01],
+    },
+    {
+      description: "Claimed, city absent",
+      value: { tag: 0x01, body: { type: "Claimed", value: { x: 0x0102 } } },
+      bytes: [0x01, 0x00, 0x02, 0x01],
+    },
+    {
+      description: "Released",
+      value: { tag: 0x02, body: { type: "Released", value: { marker: 0xFF } } },
+      bytes: [0x02, 0xFF],
+    },
+  ],
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 9. choice — built-in `optional` of named structs inside a variant struct
+// ─────────────────────────────────────────────────────────────────────────────
+export const variantInlinedBuiltinOptionalStructChoiceTestSuite = defineTestSuite({
+  name: "variant_inlined_builtin_optional_struct_choice",
+  description:
+    "choice arm holding built-in `optional`s of named structs: one with an " +
+    "Input/Output split (it has a const field, so the arm holds its Output " +
+    "type and must convert to Input to encode) and one without.",
+
+  schema: {
+    config: { endianness: "little_endian" },
+    types: {
+      "Stamp": {
+        sequence: [
+          { name: "magic", type: "uint8", const: 0x5A },
+          { name: "at", type: "uint16" },
+        ],
+      },
+      "Point": {
+        sequence: [
+          { name: "x", type: "uint8" },
+          { name: "y", type: "uint8" },
+        ],
+      },
+      "Marked": {
+        sequence: [
+          { name: "kind", type: "uint8", const: 0x01 },
+          { name: "stamp", type: "optional", value_type: "Stamp" },
+          { name: "origin", type: "optional", value_type: "Point" },
+        ],
+      },
+      "Blank": {
+        sequence: [
+          { name: "kind", type: "uint8", const: 0x02 },
+        ],
+      },
+      "Event": {
+        sequence: [
+          {
+            name: "event",
+            type: "choice",
+            choices: [
+              { type: "Marked" },
+              { type: "Blank" },
+            ],
+          },
+        ],
+      },
+    },
+  },
+
+  test_type: "Event",
+
+  test_cases: [
+    {
+      description: "Marked, both present",
+      value: { event: { type: "Marked", stamp: { at: 0x0304 }, origin: { x: 7, y: 9 } } },
+      decoded_value: { event: { type: "Marked", kind: 0x01, stamp: { magic: 0x5A, at: 0x0304 }, origin: { x: 7, y: 9 } } },
+      bytes: [0x01, 0x01, 0x5A, 0x04, 0x03, 0x01, 0x07, 0x09],
+    },
+    {
+      description: "Marked, both absent",
+      value: { event: { type: "Marked" } },
+      decoded_value: { event: { type: "Marked", kind: 0x01 } },
+      bytes: [0x01, 0x00, 0x00],
+    },
+    {
+      description: "Blank",
+      value: { event: { type: "Blank" } },
+      decoded_value: { event: { type: "Blank", kind: 0x02 } },
+      bytes: [0x02],
+    },
+  ],
+});

@@ -147,6 +147,8 @@
     "variant_inlined_array_int32_choice",
     "variant_inlined_array_uint64_choice",
     "variant_inlined_bool_choice",
+    "variant_inlined_builtin_optional_choice",
+    "variant_inlined_builtin_optional_struct_choice",
     "variant_inlined_bytes_choice",
     "variant_inlined_optional_generic_choice",
     "variant_inlined_optional_generic_discriminated",

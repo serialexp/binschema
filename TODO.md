@@ -5,6 +5,19 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
+- **`bun test` fails "Go Code Generator > generates package and imports
+  correctly".** The generated Go for a one-field struct does not contain what
+  the test expects (it has `package main` and imports `fmt` and the runtime).
+  Seen 2026-11-12 while landing the Rust `optional`-in-union-arm fix, which
+  does not touch the Go generator; not investigated. The Go harness
+  (`just test-go`) could not be run on that machine (no `go` on PATH).
+
+- **TS generator: choice Input types have no `type` discriminator.** Every
+  `variant_inlined_*_choice` suite fails strict tsc with "Property 'type' does
+  not exist on type 'AInput | BInput'" and is baselined in
+  `typecheck-baseline.json` (2026-11-12 added the two
+  `variant_inlined_builtin_optional_*choice` suites for the same reason).
+
 - **Rust and Zig harnesses skip decode-error cases.** A `should_error` test
   case has no `value`; the Rust harness (`rust/tests/compile_batch.rs`) has no
   decode-must-fail path, so it drops such suites, and the Zig harness skips
