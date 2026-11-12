@@ -12,6 +12,14 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   does not touch the Go generator; not investigated. The Go harness
   (`just test-go`) could not be run on that machine (no `go` on PATH).
 
+- **Rust: a `choice` field inside a union variant arm is NotImplemented.**
+  The arm inliners (`generateUnionEnum`, both choice and discriminated_union)
+  have no case for a nested `choice`, so encoding that arm returns
+  `NotImplemented`. citybuilder's `FramePayload` has three such arms
+  (`ClaimSpotResult.result`, `CommandResult.result`, a `command` choice); it
+  encodes messages through the payload structs, so they are never hit. Needs a
+  `variant_inlined_choice_*` suite first. Found 2026-11-12.
+
 - **TS generator: choice Input types have no `type` discriminator.** Every
   `variant_inlined_*_choice` suite fails strict tsc with "Property 'type' does
   not exist on type 'AInput | BInput'" and is baselined in
