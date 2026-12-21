@@ -5,13 +5,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **`bun test` fails "Go Code Generator > generates package and imports
-  correctly".** The generated Go for a one-field struct does not contain what
-  the test expects (it has `package main` and imports `fmt` and the runtime).
-  Seen 2026-11-12 while landing the Rust `optional`-in-union-arm fix, which
-  does not touch the Go generator; not investigated. The Go harness
-  (`just test-go`) could not be run on that machine (no `go` on PATH).
-
 - **Rust: a `choice` field inside a union variant arm is NotImplemented.**
   The arm inliners (`generateUnionEnum`, both choice and discriminated_union)
   have no case for a nested `choice`, so encoding that arm returns
@@ -168,39 +161,43 @@ cases). Work through in order; each item is one commit.
   missing `value` to `None`, so `encode(None)` raises and the `should_error`
   branch passes without the decoder running (`python/test/run_tests.py`).
   Verified with valid bytes marked `should_error`: still `pass: True`.
-- [ ] **T7 Zig silently skips 25 cases and never compares decoded values.**
-  12 encode-error and 12 decode-error cases plus `optional_builtin_bit` are
-  construct-skipped (`zig/test/run_tests.ts`). Non-instance cases compare only
-  re-encoded bytes. Contradicts "0 skipped" in CURRENT_TASK.md. Visible now: the
-  summary prints "Not run" (24 error-expecting, 1 not constructible) and
-  "Decoded value not compared" (853 cases, re-encoded bytes only). The 12
-  decode-error cases are now counted as error-expecting, not construct-skipped.
-  Decoded values are now compared for every emitted case (886/886, zero
-  re-encode-only); the expected literal includes const and computed fields.
-  Still open: the 24 error-expecting cases are not run (see T5/T8) and
-  `optional_builtin_bit` is construct-skipped (`optional presence 'bit'`).
+- [ ] **T7 Error-case coverage gaps across non-TS harnesses.**
+  Zig decoded-value comparison is done (886/886), and Rust now runs generic
+  decode-error cases (`rust/tests/compile_batch.rs:481`). Still open: Zig
+  skips the 24 error-expecting cases plus `optional_builtin_bit` (`optional
+  presence 'bit'`), and Go skips explicit encode/decode error cases
+  (`go/test/compile_batch.go:404`). Also see `C1` for Zig codegen crash masking.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
-- [ ] **T9 Gates omit languages.** `just test` runs `test-ts`, `test-ts-tsc`,
-  `test-go` only. Zig is not in `.github/workflows/ci.yml` at all.
-- [ ] **T10 Root `bun test` is red and scans `dist/`.** `go.test.ts:156` expects
-  an `"io"` import the generator no longer emits; `dist/tests/**` is collected
-  (stale `dns-protocol` test). `just test-ts` is the first step of `just test`.
-- [ ] **T11 Length prefixes silently wrap on encode.** A 300-element `uint8`-
-  prefixed array encodes with prefix 44 and decodes 44 items, no error, in TS
-  (`writeUint8` masks `& 0xFF`), Python (same) and Go (`uint8(len(...))`). Rust
-  is in "Known bugs" above; Zig panics in safe builds and is undefined in
-  ReleaseFast (`@intCast`). Encoders should refuse out-of-range values.
-- [ ] **T12 Go preallocates from wire lengths.** `make([]T, length)` runs before
-  any element is read (`go.ts` ~5166, ~5190). A 5-byte input with `uint32`
-  length `0xFFFFFFFF` requests 32 GiB; under a 4 GiB address-space cap it is a
-  fatal, unrecoverable `out of memory`. Rust already caps via
-  `capacity_hint_sized`; apply the same bound to Go (and Zig `alloc` sites).
-- [ ] **T13 Decompression has no output cap.** Go, Python, TS, Zig and Rust
-  inflate fully before the declared `uncompressed_size` is checked. Go also
-  preallocates `expectedSize` from the wire; Zig's codecs ignore `expected_size`.
-  Bound output to the declared size in every codec.
+- [ ] **T9 Gates omit languages.** Zig is now wired into `.github/workflows/ci.yml`
+  (via `R8`), but default `just test` (`justfile:9`) still runs only `test-ts`,
+  `test-ts-tsc`, and `test-go`, omitting Rust, Python, and Zig.
+- [x] **T10 Root `bun test` is red and scans `dist/`.** Fixed in `R7` (`a0267ce`):
+  updated `go.test.ts` and added `packages/binschema/bunfig.toml`.
+- [ ] **T11 Length prefixes silently wrap or trap on encode (all 5 targets).**
+  A 300-element `uint8`-prefixed array encodes with prefix 44 and decodes 44
+  items, no error, in TS (`writeUint8` masks `& 0xFF`), Python (same), Go
+  (`uint8(len(...))`, `go.ts:6005`), and Rust (`as u8/u16/u32`); Zig emits
+  unchecked `@intCast` (`zig/encode.ts:606`) which traps in safe builds and is
+  UB in ReleaseFast. Check representability through a common prefix writer
+  before emitting payload bytes.
+- [ ] **T12 Go allocates slices directly from untrusted counts.** Count-prefixed,
+  field-referenced, computed, packed, and nested arrays pass decoded counts
+  directly into `make([]T, count)` before decoding elements (`go.ts:5365`,
+  `:5429`, `:5444`, `:5593`). An oversized count OOMs and a negative/overflowing
+  count can panic. Use checked conversion, bound counts against remaining input
+  where min element width > 0, and enforce a count budget for zero-width items
+  (Rust already caps via `capacity_hint_sized`; Zig capped wire-length allocs in
+  `R4`, with zero-width count budget tracked in `C8`).
+- [ ] **T13 Decompression has no output cap (all 5 runtimes).** Go (`go/runtime/codecs.go:53`)
+  and Rust (`rust/src/codecs.rs:53`) preallocate directly from the untrusted
+  wire-declared size, and all five runtimes (TS `codecs.ts:40`, Python
+  `codecs.py:58`, Zig `codecs.zig:64`, Go, Rust) inflate without an output
+  ceiling. Note: bounding solely by the wire-declared size is insufficient
+  because that size is untrusted — enforce a caller-configurable hard output
+  ceiling before reserving memory and during inflation, then verify exact
+  declared size.
 - [ ] **T14 Float edge cases untested.** NaN is skipped in
   `primitives/floats.test.ts`. The Rust harness maps JSON `null` to ±infinity and
   takes the sign from whether the description contains "negative"; Python's
@@ -249,6 +246,179 @@ New findings beyond `T1`–`T19` above, ordered by impact.
   Added `schemaNeedsEncodeContext` in `go.ts` and `python.ts` (plus per-method `usesChildCtx`/`usesCtx` elision in Go): flat and non-context schemas emit zero `parentFields` maps, `ExtendWithParent`, `NewEncodingContext`, `WithByteOffset` in Go and zero `_ctx` / `field_offset_stacks` / `_resolve_deferred_patches` allocations in Python, locked in by a regression test in `packages/binschema/src/generators/go.test.ts`.
 - [x] **R12 Stale `binschema.schema.json`, outdated `GAPS.md`/`llms.txt`, and dead files.**
   Updated `binschema.schema.json` (and `json-schema-validation.test.ts`) with modern field types/properties (`bool`, `bytes`, `choice`, `padding`, `compressed`, `packed_count`, `transform`, `field_id_delta`, `length_encoding`, `value_type`, etc.); refreshed `GAPS.md` and `llms.txt` to reflect Zig, signed/zigzag varlengths, `packed_count`, `field_id_delta`, `compressed`, and current generator status; removed fixed bug docs (`BUG-nested-union-named-field-ts.md`, `bugs/2026-05-26-rust-codegen-three-bugs.md`), `.bak`/`.disabled` files, unused `src/runtime/readers/`, `go/debug_*.go`, and empty `benchmarks/benchmarks/`.
+
+## Codex independent review audit (2026-12-21)
+
+Findings from an independent read-only Codex review across all five runtimes,
+all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
+(ordered by severity; items broadening `T7`–`T13` are also reflected above).
+
+### High severity
+
+- [x] **C0 Defunct Portainer deployment webhook embedded in CI.**
+  Removed the dead webhook step from `.github/workflows/ci.yml` (`0a90966`).
+- [ ] **C1 Zig CI can pass after code generation crashes.**
+  `zig/test/run_tests.ts:468`, `:623` record unexpected generator exceptions and
+  then exit based solely on `zig test`, allowing broken suites to silently
+  disappear while CI stays green. Fail on unexpected codegen errors and on zero
+  emitted cases in an unfiltered run.
+- [ ] **C2 Byte-length-prefixed arrays can overrun their frame or infinite-loop (all 5 generators).**
+  `typescript/array-support.ts:714`, `go.ts:5495`, `python.ts:2377`,
+  `rust.ts:8217`, and `zig/decode.ts:547` check cursor position before each item
+  on the enclosing decoder instead of decoding against a bounded sub-frame. An
+  item can consume past the declared byte length, and a zero-width item loops
+  forever. Decode inside a bounded frame, require progress on the full bit
+  cursor, and verify exact consumption.
+- [ ] **C3 Quadratic copying & re-decoding in TypeScript's streaming decoder.**
+  `packages/binschema/src/runtime/stream-decoder.ts:117` allocates a new buffer
+  and copies the entire pending item on every non-empty chunk, and the greedy
+  retry loop restarts decoding from byte 0 on `INCOMPLETE_DATA` (`:498`, `:506`).
+  Use bounded, amortized buffering and avoid $O(n^2)$ copying/re-decoding on
+  fragmented streams.
+- [ ] **C4 Semantic validator accepts unresolved aliases and unconditional self-cycles.**
+  `packages/binschema/src/schema/validator.ts:141` skips ordinary references in
+  alias validation, and cycle detection (`:1871`, `:1917`) explicitly ignores
+  direct `Node → Node` hard self-edges, letting invalid recursive definitions
+  reach codegen. Validate alias targets and traverse all hard edges including
+  self-edges while preserving terminating recursion.
+- [ ] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**
+  - Zig (`zig/runtime/codecs.zig:23`, `:168`, `:183`): `resolveCodec` returns a
+    copied raw `ctx` pointer after unlocking; unregister/replace + freeing old
+    state can cause UAF. Return a retained/scoped handle or enforce lifetime
+    synchronization until released.
+  - Go (`go/runtime/codecs.go:98`): concurrent registration and lookup touch an
+    unsynchronized plain map (process crash). Guard with a `sync.RWMutex`.
+  - Rust (`rust/src/codecs.rs:101`): replacing a codec drops the old `Arc` while
+    holding the registry mutex (deadlock if a custom `Drop` re-enters). Drop the
+    replaced `Arc` after releasing the guard.
+
+### Medium severity
+
+- [ ] **C6 TypeScript varlength return typing & writer/reader domain mismatches.**
+  - `packages/binschema/src/runtime/bit-stream.ts:888`, `:939`, `:954`, `:988`,
+    `:1020` declare `number` return types while returning `bigint` outside
+    `MAX_SAFE_INTEGER`, risking runtime `TypeError` on caller arithmetic. Expose
+    accurate types and use checked conversion at length/count/offset boundaries.
+  - Writers (`:290`, `:316`, `:325`) disagree with reader domains (`:924`,
+    `:969`): LEB128/SLEB128 writers emit values outside 64-bit reader bounds,
+    and ZigZag silently folds out-of-range values into 64 bits. Validate ranges
+    and safe-integer inputs before writing any bytes.
+- [ ] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.**
+  - Zig DER reader caps at 4 length octets (`zig/runtime/bitstream.zig:557`)
+    while writer (`:180`) and all other runtimes handle 8. Also enforce minimal
+    DER length encoding (reject non-minimal forms like `81 7F`) across Go
+    (`go/runtime/bitstream.go:963`), Python (`python/runtime/bitstream.py:646`),
+    Rust (`rust/src/bitstream.rs:880`), and Zig.
+  - Go EBML writer accepts values $> 2^{56}-2$, corrupting the width marker
+    (`go/runtime/bitstream.go:903`); Python LEB128 writer accepts $\ge 2^{64}$
+    (`python/runtime/bitstream.py:351`). Validate ranges before writing.
+  - Zig `view()` swallows append OOM errors and clears the pending byte
+    (`zig/runtime/bitstream.zig:56`); `writeBit()` leaves `bit_offset == 8` if
+    append fails so a subsequent write can trap (`:375`). Propagate errors and
+    commit bit state only after append succeeds.
+  - Go bit reads/writes accept widths outside `1..64` (`go/runtime/bitstream.go:239`,
+    `:353`), silently discarding bits on read or appending unbounded padding on
+    write. Validate `1..64` and return a typed range error.
+  - Python `read_bytes_slice` and lookahead accept negative counts/offsets
+    (`python/runtime/bitstream.py:559`, `:798`), rewinding the cursor or indexing
+    from buffer end; Python raw DEFLATE (`python/runtime/codecs.py:58`) never
+    checks `decompressor.eof` and leaks raw zlib errors instead of
+    `BinSchemaError`.
+  - TypeScript `seek()` accepts `NaN` and fractional coordinates
+    (`packages/binschema/src/runtime/bit-stream.ts:1076`, `:1096`). Validate
+    integrality before mutating cursor state.
+- [ ] **C8 Zig partial-decode cleanup leaks nested child allocations & zero-width lazy count budget.**
+  `packages/binschema/src/generators/zig/decode.ts:624`, `:640` and
+  `zig/index.ts:320`: `errdefer` frees outer container storage without freeing
+  previously decoded heap-owning elements or earlier struct fields on failure;
+  lazy counted-array path caps only initial reservation, not total count for
+  zero-width items. Emit recursive cleanup (or arena-owned decode results) and
+  enforce a zero-width item budget.
+- [ ] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
+  - Both TS (`typescript/size-calculation.ts:269`) and Go (`go.ts:2563`) check
+    `if` instead of `conditional`; TS also sizes fixed strings from content
+    instead of wire width, omits null terminators, and omits framing for
+    `packed_count` / `length_prefixed_items` (`:322`, `:639`); Go skips
+    alignment padding (`go.ts:2590`).
+  - TS `calculateSize` accepts `<Name>` (which aliases `<Name>Output`) instead
+    of `<Name>Input` (`size-calculation.ts:826`, `interface-generation.ts:381`),
+    breaking strict `tsc` when callers omit computed fields.
+  - Add tests asserting `calculateSize(input) === encode(input).length` across
+    all framing shapes.
+- [ ] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
+  - `go.ts:3254`, `:6473`: inline instance decoder parses `when` by slicing
+    after `==`, turning non-`==` predicates into comments and breaking compound
+    predicates. Reuse ordinary union dispatch with instance discriminator and
+    context.
+  - `go.ts:6785`: inline union encoder still emits duplicate type-switch cases
+    when multiple discriminators map to the same payload type. Deduplicate
+    encode cases while preserving every decode predicate.
+- [ ] **C11 `const` fixed-array validation & Zig decode verification.**
+  Zig writes `const` arrays (`zig/encode.ts:138`) without verifying decoded
+  values (`zig/decode.ts:73`); Go (`go.ts:3411`) and Rust (`rust.ts:5776`) emit
+  literal elements without checking literal length against declared fixed
+  length. Validate `const` array kind/length/element range centrally and verify
+  decoded constants in Zig.
+- [ ] **C12 Cross-target expression & conditional semantics divergence.**
+  Python `//` floors while TS truncates toward zero (`python.ts:2340`,
+  `expression-evaluator.ts:179`); Go and Rust emit unguarded division that can
+  panic on zero (`go.ts:1360`, `rust.ts:8231`); Zig casts each operand to
+  `usize` before evaluating, failing on valid expressions with negative
+  intermediates (`zig/decode.ts:778`); Go conditionals fail to compile on
+  mixed-width integer comparisons (`go.ts:4697`); Rust normalizes bitmask
+  truthiness only at top level (`rust.ts:2269`). Parse expressions once, lower
+  with schema types, and use checked arithmetic with a shared rounding rule.
+- [ ] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
+  - `packages/binschema/src/schema/binary-schema.ts:1954`, `:2049`: the first
+    union arm accepts any `type` string with `.passthrough()`, letting invalid
+    built-in field properties clear validation. Validate the underlying field
+    with its real schema while preserving `conditional`.
+  - `binschema.schema.json:133`, `:203` vs `binary-schema.ts:2354`: JSON Schema
+    accepts sequence fields without `type` and advertises `protocol.header_type`
+    while Zod requires `protocol.header`, `discriminator`, and non-empty
+    `messages`. Align both and run shared positive/negative fixtures through AJV
+    and Zod.
+- [ ] **C14 Clean `npm pack` tarball omits bundled runtimes.**
+  `packages/binschema/package.json:17`, `:30`: runtime staging runs in
+  `prepublishOnly` instead of `prepack`, so `npm pack` omits runtime
+  directories. Move staging to `prepack` and smoke-test an installed tarball
+  outside the monorepo.
+
+### Low severity, performance & coverage
+
+- [ ] **C15 Test/CI gate blind spots (`typecheck-output.ts`, `no-todo-codegen.test.ts`, `examples-matrix.test.ts`).**
+  - `packages/binschema/src/test-runner/typecheck-output.ts:117`, `:160`, `:229`:
+    skips failed imports, discards fileless diagnostics, and baselines only by
+    suite name (allowing new errors inside any of the 121 baselined suites).
+    Fail on discovery/global errors, track checked suite count, and ratchet
+    per-suite diagnostics.
+  - `no-todo-codegen.test.ts:64` & `python.ts:862`: Python emits silent
+    `pass # unknown item type` without the word `TODO`. Replace with a
+    generation error and broaden stub detection.
+  - `examples-matrix.test.ts:59`, `:94`, `:203`: Rust output gets no compile or
+    syntax check, and missing Go/Python/Zig binaries silently pass; qualify the
+    100% parity claims in `GAPS.md:123` and `llms.txt:719` accordingly and
+    compile representative emitted examples in each language's CI job.
+- [ ] **C16 Per-type context elision & Python $O(n^2)$ `corresponding<T>` lookup.**
+  `go.ts:2215`, `:4318`; `python.ts:687`, `:1687`: one context-dependent type
+  still enables tracking schema-wide in Python and per-item offset contexts on
+  ordinary Go struct arrays; Python's `corresponding<T>` rescans the target
+  array from index 0 on every lookup (quadratic on correlated arrays). Scope
+  context requirements per type/call-site and index Python positions by variant
+  and occurrence.
+- [ ] **C17 Small runtime bugs & hot-loop allocations.**
+  - Node file helpers can leak an FD if `fstatSync` throws before reader
+    ownership (`packages/binschema/src/runtime/node-file.ts:20-21`, `:55-56`).
+  - TypeScript allocates an `ArrayBuffer` + `DataView` on every float write and
+    unaligned float read (`packages/binschema/src/runtime/bit-stream.ts:224`,
+    `:237`, `:828`, `:849`); reuse a single 8-byte scratch view per
+    encoder/decoder.
+  - Python `finish_bits()` misses byte-aligned `write_uint8()` writes because
+    that path never increments the bit counter (`python/runtime/bitstream.py:269`,
+    `:481`).
+  - Zig (`zig/runtime/bitstream.zig:673`) and Python
+    (`python/runtime/bitstream.py:756`) `push/pop` position save only byte
+    offset, losing sub-byte bit offset.
 
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 
