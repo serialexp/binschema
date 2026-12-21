@@ -48,6 +48,33 @@ class Leb128Test(unittest.TestCase):
         self.assert_invalid(eleven_bytes, True)
         self.assertEqual(read_leb(eleven_bytes, False), U64_MAX)
 
+    def test_sleb128_i64_extremes_and_overflow(self):
+        i64_min = -(1 << 63)
+        i64_max = (1 << 63) - 1
+        for value in [i64_min, i64_max, -1, 0]:
+            enc = BitStreamEncoder()
+            enc.write_varlength_sleb128(value)
+            dec = BitStreamDecoder(enc.finish())
+            self.assertEqual(dec.read_varlength_sleb128(), value)
+        for bad in [
+            [0x80] * 9 + [0x01],
+            [0xFF] * 9 + [0x7E],
+            [0x80] * 10 + [0x00],
+        ]:
+            with self.assertRaises(BinSchemaError) as raised:
+                BitStreamDecoder(bad).read_varlength_sleb128()
+            self.assertEqual(raised.exception.code, ErrorCode.INVALID_ENCODING)
+
+    def test_der_up_to_8_bytes(self):
+        for value in [0x80000000, 0x100000000, U64_MAX]:
+            enc = BitStreamEncoder()
+            enc.write_varlength_der(value)
+            dec = BitStreamDecoder(enc.finish())
+            self.assertEqual(dec.read_varlength_der(), value)
+        with self.assertRaises(BinSchemaError) as raised:
+            BitStreamDecoder([0x89] + [0] * 9).read_varlength_der()
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_ENCODING)
+
 
 if __name__ == "__main__":
     unittest.main()

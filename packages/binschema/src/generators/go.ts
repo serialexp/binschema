@@ -3073,7 +3073,9 @@ function generateInstanceFieldDecoding(
     }
 
     // Seek to position
-    lines.push(`${indent}\tdecoder.Seek(position)`);
+    lines.push(`${indent}\tif err := decoder.Seek(position); err != nil {`);
+    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to seek to instance ${instance.name}: %w", err)`);
+    lines.push(`${indent}\t}`);
 
     // Decode the type at that position
     if (typeof instanceType === "object" && instanceType.discriminator && instanceType.variants) {
@@ -3138,7 +3140,9 @@ function generateInstanceFieldDecoding(
   }
 
   // Restore position (for sequential parsing after instance fields)
-  lines.push(`${indent}decoder.Seek(savedPosition)`);
+  lines.push(`${indent}if err := decoder.Seek(savedPosition); err != nil {`);
+  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to restore decoder position: %w", err)`);
+  lines.push(`${indent}}`);
 
   return lines;
 }
@@ -4543,7 +4547,9 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     lines.push(`${indent}{`);
     lines.push(`${indent}\tcurrentPos := decoder.Position()`);
     lines.push(`${indent}\tpaddingBytes := (${alignTo} - (currentPos % ${alignTo})) % ${alignTo}`);
-    lines.push(`${indent}\tdecoder.SkipBytes(paddingBytes)`);
+    lines.push(`${indent}\tif err := decoder.SkipBytes(paddingBytes); err != nil {`);
+    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to skip alignment padding: %w", err)`);
+    lines.push(`${indent}\t}`);
     lines.push(`${indent}}`);
     lines.push(``);
     return lines;
@@ -6536,10 +6542,14 @@ function generateDecodeBackReference(
   lines.push(`${indent}savedPos := decoder.Position()`);
 
   if (offsetFrom === "current_position") {
-    lines.push(`${indent}decoder.Seek(savedPos + int(offset))`);
+    lines.push(`${indent}if err := decoder.Seek(savedPos + int(offset)); err != nil {`);
+    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to seek back_reference: %w", err)`);
+    lines.push(`${indent}}`);
   } else {
     // message_start
-    lines.push(`${indent}decoder.Seek(int(offset))`);
+    lines.push(`${indent}if err := decoder.Seek(int(offset)); err != nil {`);
+    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to seek back_reference: %w", err)`);
+    lines.push(`${indent}}`);
   }
   lines.push(``);
 
@@ -6552,7 +6562,9 @@ function generateDecodeBackReference(
   lines.push(``);
 
   // Restore position
-  lines.push(`${indent}decoder.Seek(savedPos)`);
+  lines.push(`${indent}if err := decoder.Seek(savedPos); err != nil {`);
+  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to restore position after back_reference: %w", err)`);
+  lines.push(`${indent}}`);
   lines.push(``);
 
   if (fieldName) {

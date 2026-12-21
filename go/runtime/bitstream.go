@@ -132,15 +132,26 @@ func (d *BitStreamDecoder) Position() int {
 	return d.byteOffset
 }
 
-// SkipBytes skips the specified number of bytes
-func (d *BitStreamDecoder) SkipBytes(n int) {
+// SkipBytes skips the specified number of bytes, returning an error if out of bounds.
+func (d *BitStreamDecoder) SkipBytes(n int) error {
+	if n < 0 {
+		return NewErrorf(ErrorInvalidValue, "cannot skip negative bytes: %d", n)
+	}
+	if n > len(d.bytes)-d.byteOffset {
+		return NewErrorAt(ErrorIncompleteData, "unexpected end of stream while skipping bytes", d.byteOffset)
+	}
 	d.byteOffset += n
+	return nil
 }
 
-// Seek sets the current byte offset to an absolute position
-func (d *BitStreamDecoder) Seek(offset int) {
+// Seek sets the current byte offset to an absolute position, returning an error if out of bounds.
+func (d *BitStreamDecoder) Seek(offset int) error {
+	if offset < 0 || offset > len(d.bytes) {
+		return NewErrorf(ErrorOutOfBounds, "seek offset %d out of bounds (valid range: 0-%d)", offset, len(d.bytes))
+	}
 	d.byteOffset = offset
 	d.bitOffset = 0 // Reset bit offset when seeking
+	return nil
 }
 
 // Len returns the total length of the underlying byte slice
@@ -160,7 +171,10 @@ func (d *BitStreamDecoder) ReadBytesSlice(n int) ([]byte, error) {
 	if d.bitOffset != 0 {
 		return nil, NewError(ErrorAlignmentRequired, "ReadBytesSlice requires byte alignment")
 	}
-	if d.byteOffset+n > len(d.bytes) {
+	if n < 0 {
+		return nil, NewErrorf(ErrorInvalidValue, "invalid slice length: %d", n)
+	}
+	if n > len(d.bytes)-d.byteOffset {
 		return nil, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
 	}
 	slice := d.bytes[d.byteOffset : d.byteOffset+n]
@@ -894,11 +908,11 @@ func (e *BitStreamEncoder) WriteVarlengthEBML(value uint64) {
 	// etc.
 
 	width := 1
-	maxVal := uint64((1 << 7) - 2) // -2 because marker bit takes one value
+	maxVal := (uint64(1) << 7) - 2 // -2 because marker bit takes one value
 
 	for value > maxVal && width < 8 {
 		width++
-		maxVal = uint64((1 << (width * 7)) - 2)
+		maxVal = (uint64(1) << (width * 7)) - 2
 	}
 
 	// Set marker bit: leading zeros followed by 1
@@ -1034,31 +1048,34 @@ func (d *BitStreamDecoder) ReadVarlengthZigZag() (int64, error) {
 	return int64(u>>1) ^ -int64(u&1), nil
 }
 
-// ReadVarlengthSLEB128 reads a signed LEB128 (SLEB128) integer with sign extension.
+// ReadVarlengthSLEB128 reads a signed LEB128 (SLEB128) integer limited to 64 bits with sign extension.
 func (d *BitStreamDecoder) ReadVarlengthSLEB128() (int64, error) {
-	var result int64
-	var shift uint
-	var b uint8
-	for {
-		var err error
-		b, err = d.ReadUint8()
+	var result uint64
+	for index := uint(0); ; index++ {
+		b, err := d.ReadUint8()
 		if err != nil {
 			return 0, err
 		}
-		result |= int64(b&0x7F) << shift
-		shift += 7
+		payload := b & 0x7F
+		if index == 9 {
+			// Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+			if (b&0x80) != 0 || (payload != 0x00 && payload != 0x7F) {
+				return 0, NewError(ErrorInvalidEncoding, "SLEB128 value too large (exceeds 64 bits)")
+			}
+			if payload == 0x7F {
+				result |= uint64(1) << 63
+			}
+			return int64(result), nil
+		}
+		result |= uint64(payload) << (7 * index)
 		if (b & 0x80) == 0 {
-			break
-		}
-		if shift > 70 {
-			return 0, NewError(ErrorInvalidEncoding, "SLEB128 value too large (exceeds 64 bits)")
+			shift := 7 * (index + 1)
+			if (b & 0x40) != 0 {
+				result |= ^uint64(0) << shift
+			}
+			return int64(result), nil
 		}
 	}
-	// Sign-extend if the sign bit (0x40) of the final byte is set.
-	if shift < 64 && (b&0x40) != 0 {
-		result |= -1 << shift
-	}
-	return result, nil
 }
 
 // ReadVarlengthEBML reads a variable-length integer using EBML VINT encoding

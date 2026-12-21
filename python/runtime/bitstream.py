@@ -341,6 +341,8 @@ class BitStreamEncoder:
             while temp > 0:
                 num_bytes += 1
                 temp = temp // 256
+            if num_bytes > 8:
+                raise BinSchemaError(ErrorCode.INVALID_VALUE, f"DER length too large: {num_bytes} bytes (max 8 supported)")
 
             self.write_uint8(0x80 | num_bytes)
             for i in range(num_bytes - 1, -1, -1):
@@ -649,8 +651,8 @@ class BitStreamDecoder:
         num_bytes = first_byte & 0x7F
         if num_bytes == 0:
             raise BinSchemaError(ErrorCode.INVALID_ENCODING, "DER indefinite length (0x80) not supported")
-        if num_bytes > 4:
-            raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"DER length too large: {num_bytes} bytes (max 4 supported)")
+        if num_bytes > 8:
+            raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"DER length too large: {num_bytes} bytes (max 8 supported)")
 
         value = 0
         for _ in range(num_bytes):
@@ -717,36 +719,29 @@ class BitStreamDecoder:
         return result
 
     def read_varlength_zigzag(self) -> int:
-        # Read LEB128 unsigned then undo ZigZag transform
-        encoded = 0
-        shift = 0
-        while True:
-            byte = self.read_uint8()
-            encoded |= (byte & 0x7F) << shift
-            shift += 7
-            if (byte & 0x80) == 0:
-                break
-            if shift > 64:
-                raise BinSchemaError(ErrorCode.INVALID_ENCODING, "ZigZag value too large (exceeds 64 bits)")
-        encoded &= 0xFFFFFFFFFFFFFFFF
+        # Reuse the 64-bit LEB128 reader so bit-64 overflow is caught uniformly.
+        encoded = self._read_leb128(canonical=False)
         return (encoded >> 1) ^ -(encoded & 1)
 
     def read_varlength_sleb128(self) -> int:
         result = 0
-        shift = 0
-        byte = 0
+        index = 0
         while True:
             byte = self.read_uint8()
-            result |= (byte & 0x7F) << shift
-            shift += 7
+            payload = byte & 0x7F
+            if index == 9:
+                # Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+                if (byte & 0x80) or payload not in (0x00, 0x7F):
+                    raise BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)")
+                if payload == 0x7F:
+                    result |= -(1 << 63)
+                return result
+            result |= payload << (7 * index)
             if (byte & 0x80) == 0:
-                break
-            if shift > 64:
-                raise BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)")
-        # Sign-extend if the sign bit of the last byte is set
-        if shift < 64 and (byte & 0x40):
-            result |= -(1 << shift)
-        return result
+                if byte & 0x40:
+                    result |= -(1 << (7 * (index + 1)))
+                return result
+            index += 1
 
     @property
     def position(self) -> int:

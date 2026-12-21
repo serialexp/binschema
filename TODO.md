@@ -225,14 +225,14 @@ cases). Work through in order; each item is one commit.
 
 New findings beyond `T1`–`T19` above, ordered by impact.
 
-- [ ] **R1 TS & Python `readVarlengthSLEB128` corrupt 10-byte negative `i64` values.**
-  `shift < 64` skips sign-extension when `shift == 70` (`i64::MIN` decodes as `+1.17e+21` in TS and `+1171354717830656527616` in Python).
-- [ ] **R2 TS `DER` and `EBML` varlength codecs suffer 32-bit JS bitwise truncation.**
-  `writeVarlengthDER` (`>>`), `readVarlengthDER` (4-byte cap + signed `<< 8`), `writeVarlengthEBML` (`1 << (width * 7)` wraps at width 5), and `readVarlengthEBML` (`<< 8`) corrupt or reject values past 28–31 bits. Also `readLEB128` returns a `bigint` cast `as unknown as number` above `MAX_SAFE_INTEGER`.
-- [ ] **R3 Rust varlength decoder bugs (`sleb128`, `der`, `ebml`).**
-  `read_varlength_sleb128` shifts by `70` on an 11-byte input before checking `shift > 70` (panics in debug builds); `read_varlength_der` accepts `0x80` indefinite length as `0`; `read_varlength_ebml` has `while width < 8` making `if width > 8` dead code so `0x00` decodes as an 8-byte VINT instead of `InvalidEncoding`.
-- [ ] **R4 Go `WriteVarlengthEBML`/`WriteVarlengthVLQ` silently corrupt out-of-range values, and runtime bounds safety (`ReadBytesSlice`/`Seek`/`SkipBytes`/Zig `@intCast`/Zig `peekUint*`).**
-  Go `Seek`/`SkipBytes` have no bounds checks and `ReadBytesSlice` panics on negative/overflowing `n`; TS `readBytesSlice(n < 0)` rewinds `byteOffset`; Zig `readBytesSlice` overflows `byte_offset + n`, Zig `peekUint*` returns `OutOfBounds` instead of `IncompleteData`, and Zig `decode.ts` uses unchecked `@intCast` + untrusted `allocator.alloc(T, count)` + missing `errdefer` for struct fields/element internals.
+- [x] **R1 TS & Python `readVarlengthSLEB128` corrupt 10-byte negative `i64` values.**
+  Fixed exact 64-bit 10-byte sign-extension and overflow checks in TS, Python, Go, Rust, and Zig runtimes.
+- [x] **R2 TS `DER` and `EBML` varlength codecs suffer 32-bit JS bitwise truncation.**
+  Switched TS `DER`, `EBML`, and `ZigZag` codecs to `BigInt` (8-byte DER cap matching other runtimes) and aligned Python DER cap to 8 bytes.
+- [x] **R3 Rust varlength decoder bugs (`sleb128`, `der`, `ebml`).**
+  Fixed 10-byte `sleb128` shift-before-check overflow, rejected DER `0x80` indefinite length, and fixed EBML `0x00` zero-byte rejection.
+- [ ] **R4 Remaining Zig `decode.ts` safety (`@intCast`, untrusted `allocator.alloc`, `errdefer`) & Go `WriteVarlengthVLQ` range check.**
+  Done: Go `WriteVarlengthEBML` 64-bit shift, Go `Seek`/`SkipBytes`/`ReadBytesSlice` bounds checks (plus Go generator call sites), TS `readBytesSlice` bounds check, Zig `readBytesSlice` overflow check, Zig `peekUint*` `IncompleteData` error. Remaining: Zig `decode.ts` unchecked `@intCast` + untrusted `allocator.alloc(T, count)` + missing `errdefer` for struct fields/element internals.
 - [ ] **R5 Eliminate silent `TODO: unsupported` codegen and add a regression test.**
   `python.ts` (5 sites) emits `# TODO: unsupported ...` comments and skips fields silently; `rust.ts:4861` emits `let target_len = 0usize; // TODO: unsupported ...`; dead `generateSizeComputation` in `typescript/computed-fields.ts` has `// TODO` stubs and broken width guessing. Replace with explicit errors and add a test failing on any `TODO: unsupported` in generators.
 - [ ] **R6 Fix all shipped `examples/*.schema.json` across every generator and add an examples × generators matrix test.**

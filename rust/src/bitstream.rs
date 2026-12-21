@@ -843,28 +843,36 @@ impl<'a> BitStreamDecoder<'a> {
         Ok(((u >> 1) as i64) ^ -((u & 1) as i64))
     }
 
-    /// Signed LEB128 (SLEB128) decoding with sign extension.
+    /// Signed LEB128 (SLEB128) decoding limited to 64-bit signed range with sign extension.
     #[inline]
     fn read_varlength_sleb128(&mut self) -> Result<i64> {
-        let mut result: i64 = 0;
-        let mut shift: u32 = 0;
-        let mut byte: u8;
+        let mut result: u64 = 0;
+        let mut index: u32 = 0;
         loop {
-            byte = self.read_uint8()?;
-            result |= ((byte & 0x7F) as i64) << shift;
-            shift += 7;
+            let byte = self.read_uint8()?;
+            let payload = byte & 0x7F;
+            if index == 9 {
+                // Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+                if (byte & 0x80) != 0 || (payload != 0x00 && payload != 0x7F) {
+                    return Err(BinSchemaError::InvalidEncoding(
+                        "SLEB128 value too large (exceeds 64 bits)".to_string(),
+                    ));
+                }
+                if payload == 0x7F {
+                    result |= 1u64 << 63;
+                }
+                return Ok(result as i64);
+            }
+            result |= (payload as u64) << (7 * index);
             if (byte & 0x80) == 0 {
-                break;
+                let shift = 7 * (index + 1);
+                if (byte & 0x40) != 0 {
+                    result |= !0u64 << shift;
+                }
+                return Ok(result as i64);
             }
-            if shift > 70 {
-                return Err(BinSchemaError::InvalidEncoding("SLEB128 value too large".to_string()));
-            }
+            index += 1;
         }
-        // Sign-extend if the sign bit (0x40) of the final byte is set.
-        if shift < 64 && (byte & 0x40) != 0 {
-            result |= -1i64 << shift;
-        }
-        Ok(result)
     }
 
     /// DER encoding: Short form (0-127) or long form (0x80+N followed by N bytes)
@@ -875,6 +883,11 @@ impl<'a> BitStreamDecoder<'a> {
             Ok(first as u64)
         } else {
             let num_bytes = (first & 0x7F) as usize;
+            if num_bytes == 0 {
+                return Err(BinSchemaError::InvalidEncoding(
+                    "DER indefinite length (0x80) not supported".to_string(),
+                ));
+            }
             if num_bytes > 8 {
                 return Err(BinSchemaError::InvalidEncoding("DER variable length too large".to_string()));
             }
@@ -937,7 +950,7 @@ impl<'a> BitStreamDecoder<'a> {
         let mut width = 1u8;
         let mut mask = 0x80u8;
 
-        while (first_byte & mask) == 0 && width < 8 {
+        while width <= 8 && (first_byte & mask) == 0 {
             width += 1;
             mask >>= 1;
         }
@@ -1332,5 +1345,43 @@ mod tests {
         enc_generic.write_uint64(0x0102030405060708, Endianness::LittleEndian);
 
         assert_eq!(enc_aligned.finish(), enc_generic.finish());
+    }
+
+    #[test]
+    fn sleb128_i64_extremes_and_overflow_do_not_panic() {
+        for value in [i64::MIN, i64::MAX, -1, 0] {
+            let mut enc = BitStreamEncoder::new(BitOrder::MsbFirst);
+            enc.write_varlength_signed(value, "leb128_signed").unwrap();
+            let bytes = enc.finish();
+            let mut dec = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+            assert_eq!(dec.read_varlength_signed("leb128_signed").unwrap(), value);
+        }
+        // 10th-byte overflow and 11-byte continuation must return InvalidEncoding, never panic.
+        for bad in [
+            vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+            vec![0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e],
+            vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00],
+        ] {
+            let mut dec = BitStreamDecoder::new(&bad, BitOrder::MsbFirst);
+            assert!(matches!(
+                dec.read_varlength_signed("leb128_signed"),
+                Err(BinSchemaError::InvalidEncoding(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn der_rejects_indefinite_length_and_ebml_rejects_zero() {
+        let mut dec = BitStreamDecoder::new(&[0x80], BitOrder::MsbFirst);
+        assert!(matches!(
+            dec.read_varlength("der"),
+            Err(BinSchemaError::InvalidEncoding(_))
+        ));
+
+        let mut dec2 = BitStreamDecoder::new(&[0x00, 0, 0, 0, 0, 0, 0, 0], BitOrder::MsbFirst);
+        assert!(matches!(
+            dec2.read_varlength("ebml"),
+            Err(BinSchemaError::InvalidEncoding(_))
+        ));
     }
 }

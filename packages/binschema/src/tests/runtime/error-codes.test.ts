@@ -166,8 +166,81 @@ function testDERIndefiniteRejected() {
 }
 
 function testDERTooLong() {
-  const d = new BitStreamDecoder(new Uint8Array([0x85, 0, 0, 0, 0, 0]));
+  const d = new BitStreamDecoder(new Uint8Array([0x89, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
   const err = expectErrorCode(() => d.readVarlengthDER(), ErrorCode.INVALID_ENCODING);
+  if (err) throw new Error(err);
+}
+
+function testDER64BitRoundTrip() {
+  for (const val of [0x80000000n, 0x100000000n, 0x123456789abcn, 0xffffffffffffffffn]) {
+    const enc = new BitStreamEncoder();
+    enc.writeVarlengthDER(val);
+    const dec = new BitStreamDecoder(enc.finish());
+    const got = dec.readVarlengthDER() as number | bigint;
+    const expected = val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : val;
+    if (got !== expected) {
+      throw new Error(`DER round-trip ${val}: got ${String(got)}, want ${String(expected)}`);
+    }
+  }
+}
+
+function testEBML64BitRoundTrip() {
+  for (const val of [1n << 28n, (1n << 35n) - 2n, (1n << 56n) - 2n]) {
+    const enc = new BitStreamEncoder();
+    enc.writeVarlengthEBML(val);
+    const dec = new BitStreamDecoder(enc.finish());
+    const got = dec.readVarlengthEBML() as number | bigint;
+    const expected = val <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(val) : val;
+    if (got !== expected) {
+      throw new Error(`EBML round-trip ${val}: got ${String(got)}, want ${String(expected)}`);
+    }
+  }
+}
+
+function testSLEB128ExtremesAndOverflow() {
+  const i64Min = -(1n << 63n);
+  const i64Max = (1n << 63n) - 1n;
+  for (const val of [i64Min, i64Max, -1n, 0n]) {
+    const enc = new BitStreamEncoder();
+    enc.writeVarlengthSLEB128(val);
+    const dec = new BitStreamDecoder(enc.finish());
+    const got = dec.readVarlengthSLEB128() as number | bigint;
+    const expected = (val >= BigInt(Number.MIN_SAFE_INTEGER) && val <= BigInt(Number.MAX_SAFE_INTEGER)) ? Number(val) : val;
+    if (got !== expected) {
+      throw new Error(`SLEB128 round-trip ${val}: got ${String(got)}, want ${String(expected)}`);
+    }
+  }
+  for (const bad of [
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], // +2^63
+    [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e], // -2^63 - 1
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00], // 11 bytes
+  ]) {
+    const err = expectErrorCode(() => new BitStreamDecoder(new Uint8Array(bad)).readVarlengthSLEB128(), ErrorCode.INVALID_ENCODING);
+    if (err) throw new Error(`SLEB128 bad ${bad}: ${err}`);
+  }
+}
+
+function testZigZagExtremesAndOverflow() {
+  const i64Min = -(1n << 63n);
+  const i64Max = (1n << 63n) - 1n;
+  for (const val of [i64Min, i64Max]) {
+    const enc = new BitStreamEncoder();
+    enc.writeVarlengthZigZag(val);
+    const dec = new BitStreamDecoder(enc.finish());
+    const got = dec.readVarlengthZigZag() as number | bigint;
+    if (got !== val) {
+      throw new Error(`ZigZag round-trip ${val}: got ${String(got)}, want ${String(val)}`);
+    }
+  }
+  const bad = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]);
+  const err = expectErrorCode(() => new BitStreamDecoder(bad).readVarlengthZigZag(), ErrorCode.INVALID_ENCODING);
+  if (err) throw new Error(err);
+}
+
+function testReadBytesSliceNegative() {
+  const d = new BitStreamDecoder(new Uint8Array([1, 2, 3]));
+  d.readUint8();
+  const err = expectErrorCode(() => d.readBytesSlice(-1), ErrorCode.INVALID_VALUE);
   if (err) throw new Error(err);
 }
 
@@ -366,7 +439,12 @@ export function runErrorCodeTests(): { passed: number; failed: number; checks: T
     { name: "VLQ encoder overflow throws INVALID_VALUE", fn: testVLQOverflowEncode },
     // INVALID_ENCODING
     { name: "DER indefinite-length decode throws INVALID_ENCODING", fn: testDERIndefiniteRejected },
-    { name: "DER long-form > 4 bytes throws INVALID_ENCODING", fn: testDERTooLong },
+    { name: "DER long-form > 8 bytes throws INVALID_ENCODING", fn: testDERTooLong },
+    { name: "DER 4..8 byte values round-trip without 32-bit truncation", fn: testDER64BitRoundTrip },
+    { name: "EBML 5..8 byte values round-trip without 32-bit wrap", fn: testEBML64BitRoundTrip },
+    { name: "SLEB128 i64 extremes round-trip and >64-bit throws INVALID_ENCODING", fn: testSLEB128ExtremesAndOverflow },
+    { name: "ZigZag i64 extremes round-trip and >64-bit throws INVALID_ENCODING", fn: testZigZagExtremesAndOverflow },
+    { name: "readBytesSlice negative length throws INVALID_VALUE", fn: testReadBytesSliceNegative },
     { name: "LEB128 overflow decode throws INVALID_ENCODING", fn: testLEB128Overflow },
     { name: "LEB128 tenth byte above bit 63 throws INVALID_ENCODING", fn: testLEB128TenthByteOverflow },
     { name: "Canonical LEB128 over-long form throws INVALID_ENCODING", fn: testLEB128CanonicalRejectsOverLong },

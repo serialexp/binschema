@@ -249,22 +249,26 @@ export class BitStreamEncoder {
    * - Long form: 0x80+N followed by N bytes big-endian (values 128+)
    */
   writeVarlengthDER(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
+    const val = typeof value === 'bigint' ? value : BigInt(value);
 
-    if (val < 0) {
+    if (val < 0n) {
       throw new BinSchemaError(ErrorCode.INVALID_VALUE, `DER length encoding requires non-negative value, got ${val}`);
     }
 
-    if (val < 128) {
+    if (val < 128n) {
       // Short form: single byte
-      this.writeUint8(val);
+      this.writeUint8(Number(val));
     } else {
-      // Long form: determine number of bytes needed
+      // Long form: determine number of bytes needed (BigInt avoids 32-bit shift truncation)
       let numBytes = 0;
       let temp = val;
-      while (temp > 0) {
+      while (temp > 0n) {
         numBytes++;
-        temp = Math.floor(temp / 256);
+        temp >>= 8n;
+      }
+
+      if (numBytes > 8) {
+        throw new BinSchemaError(ErrorCode.INVALID_VALUE, `DER length too large: ${numBytes} bytes (max 8 supported)`);
       }
 
       // Write length-of-length byte
@@ -272,7 +276,7 @@ export class BitStreamEncoder {
 
       // Write length bytes in big-endian order
       for (let i = numBytes - 1; i >= 0; i--) {
-        this.writeUint8((val >> (i * 8)) & 0xFF);
+        this.writeUint8(Number((val >> BigInt(i * 8)) & 0xFFn));
       }
     }
   }
@@ -340,42 +344,32 @@ export class BitStreamEncoder {
    * - Used in Matroska/WebM
    */
   writeVarlengthEBML(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
+    const val = typeof value === 'bigint' ? value : BigInt(value);
 
-    if (val < 0) {
+    if (val < 0n) {
       throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT encoding requires non-negative value, got ${val}`);
     }
 
-    // Determine width needed (including marker bit)
-    // 1 byte: 0-126 (7 bits data)
-    // 2 bytes: 127-16382 (14 bits data)
-    // 3 bytes: 16383-2097151 (21 bits data)
-    // etc.
-
+    // Determine width needed (including marker bit) using BigInt so widths 5..8
+    // don't wrap JS's 32-bit shift count.
     let width = 1;
-    let maxVal = (1 << 7) - 2; // -2 because marker bit takes one value
+    let maxVal = (1n << 7n) - 2n; // -2 because all-ones is reserved
 
     while (val > maxVal && width < 8) {
       width++;
-      maxVal = (1 << (width * 7)) - 2;
+      maxVal = (1n << BigInt(width * 7)) - 2n;
     }
 
     if (val > maxVal) {
       throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT value ${val} too large for 8-byte encoding`);
     }
 
-    // Set marker bit: leading zeros followed by 1
-    // Width 1: 1xxxxxxx (0x80 | value) -> bit 7
-    // Width 2: 01xxxxxx xxxxxxxx (0x4000 | value) -> bit 14
-    // Width 3: 001xxxxx xxxxxxxx xxxxxxxx (0x200000 | value) -> bit 21
-    // Pattern: bit position = width * 7
-
-    const markerBit = 1 << (width * 7);
+    const markerBit = 1n << BigInt(width * 7);
     const encoded = markerBit | val;
 
     // Write bytes in big-endian order
     for (let i = width - 1; i >= 0; i--) {
-      this.writeUint8((encoded >> (i * 8)) & 0xFF);
+      this.writeUint8(Number((encoded >> BigInt(i * 8)) & 0xFFn));
     }
   }
 
@@ -703,7 +697,10 @@ export class BitStreamDecoder {
     if (this.bitOffset !== 0) {
       throw new BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, "readBytesSlice requires byte alignment", { position: this.byteOffset });
     }
-    if (this.byteOffset + n > this._bytes.length) {
+    if (n < 0 || !Number.isInteger(n)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid slice length: ${n}`, { position: this.byteOffset });
+    }
+    if (n > this._bytes.length - this.byteOffset) {
       throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
     }
     const slice = this._bytes.subarray(this.byteOffset, this.byteOffset + n);
@@ -877,17 +874,18 @@ export class BitStreamDecoder {
       throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "DER indefinite length (0x80) not supported", { position: this.byteOffset });
     }
 
-    if (numBytes > 4) {
-      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `DER length too large: ${numBytes} bytes (max 4 supported)`, { position: this.byteOffset });
+    if (numBytes > 8) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `DER length too large: ${numBytes} bytes (max 8 supported)`, { position: this.byteOffset });
     }
 
-    // Read length bytes in big-endian order
-    let value = 0;
+    // Read length bytes in big-endian order using BigInt so 4-byte high-bit
+    // and 5..8-byte values don't overflow 32-bit signed shifts.
+    let value = 0n;
     for (let i = 0; i < numBytes; i++) {
-      value = (value << 8) | this.readUint8();
+      value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value;
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : (value as unknown as number);
   }
 
   /**
@@ -945,43 +943,49 @@ export class BitStreamDecoder {
    * Read zigzag-encoded signed varint (unsigned LEB128 then zigzag-decode).
    */
   readVarlengthZigZag(): number {
-    // Read the unsigned LEB128 payload as a bigint (no precision loss).
-    let u = 0n;
-    let shift = 0;
-    while (true) {
-      const byte = this.readUint8();
-      u |= BigInt(byte & 0x7F) << BigInt(shift);
-      shift += 7;
-      if ((byte & 0x80) === 0) break;
-      if (shift > 64) {
-        throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "zigzag value too large (exceeds 64 bits)", { position: this.byteOffset });
-      }
-    }
+    // Reuse the 64-bit LEB128 reader so bit-64 overflow is caught uniformly.
+    const raw = this.readLEB128(false) as number | bigint;
+    const u = typeof raw === 'bigint' ? raw : BigInt(raw);
     // zigzag decode: (u >> 1) ^ -(u & 1)
     const signed = (u >> 1n) ^ -(u & 1n);
-    return Number(signed);
+    if (signed >= BigInt(Number.MIN_SAFE_INTEGER) && signed <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return Number(signed);
+    }
+    return signed as unknown as number;
   }
 
   /**
-   * Read signed LEB128 (SLEB128) with sign extension.
+   * Read signed LEB128 (SLEB128) limited to 64-bit signed range with sign extension.
    */
   readVarlengthSLEB128(): number {
     let result = 0n;
-    let shift = 0n;
-    let byte = 0;
-    do {
-      byte = this.readUint8();
-      result |= BigInt(byte & 0x7F) << shift;
-      shift += 7n;
-      if (shift > 70n) {
-        throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)", { position: this.byteOffset });
+    let index = 0;
+    while (true) {
+      const byte = this.readUint8();
+      const payload = byte & 0x7F;
+      if (index === 9) {
+        // Tenth byte carries only bit 63 (sign bit) + 6 sign-extension bits.
+        if ((byte & 0x80) !== 0 || (payload !== 0x00 && payload !== 0x7F)) {
+          throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "SLEB128 value too large (exceeds 64 bits)", { position: this.byteOffset });
+        }
+        if (payload === 0x7F) {
+          result |= (~0n) << 63n;
+        }
+        break;
       }
-    } while ((byte & 0x80) !== 0);
-    // Sign-extend if the sign bit (0x40) of the final byte is set.
-    if (shift < 64n && (byte & 0x40) !== 0) {
-      result |= (~0n) << shift;
+      result |= BigInt(payload) << BigInt(7 * index);
+      if ((byte & 0x80) === 0) {
+        if ((byte & 0x40) !== 0) {
+          result |= (~0n) << BigInt(7 * (index + 1));
+        }
+        break;
+      }
+      index++;
     }
-    return Number(result);
+    if (result >= BigInt(Number.MIN_SAFE_INTEGER) && result <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return Number(result);
+    }
+    return result as unknown as number;
   }
 
   /**
@@ -1005,15 +1009,15 @@ export class BitStreamDecoder {
       throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "EBML VINT: no marker bit found in first byte", { position: this.byteOffset });
     }
 
-    // Start with first byte, removing marker bit
-    let value = firstByte & (mask - 1);
+    // Start with first byte, removing marker bit (BigInt avoids 32-bit shift truncation)
+    let value = BigInt(firstByte & (mask - 1));
 
     // Read remaining bytes
     for (let i = 1; i < width; i++) {
-      value = (value << 8) | this.readUint8();
+      value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value;
+    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : (value as unknown as number);
   }
 
   /**

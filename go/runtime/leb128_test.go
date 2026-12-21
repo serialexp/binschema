@@ -67,3 +67,44 @@ func TestLEB128RejectsValuesAbove64Bits(t *testing.T) {
 		t.Fatalf("eleven bytes plain: got %d, %v", got, err)
 	}
 }
+
+func TestSLEB128ExtremesAndOverflow(t *testing.T) {
+	for _, value := range []int64{math.MinInt64, math.MaxInt64, -1, 0} {
+		e := NewBitStreamEncoder(MSBFirst)
+		e.WriteVarlengthSLEB128(value)
+		d := NewBitStreamDecoder(e.Finish(), MSBFirst)
+		got, err := d.ReadVarlengthSLEB128()
+		if err != nil || got != value {
+			t.Fatalf("sleb128 %d: got %d, %v", value, got, err)
+		}
+	}
+	for _, bad := range [][]byte{
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01},
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7e},
+		{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00},
+	} {
+		d := NewBitStreamDecoder(bad, MSBFirst)
+		if _, err := d.ReadVarlengthSLEB128(); !isInvalidEncoding(err) {
+			t.Fatalf("sleb128 bad % x: got err %v", bad, err)
+		}
+	}
+}
+
+func TestBoundsSafety(t *testing.T) {
+	d := NewBitStreamDecoder([]byte{1, 2, 3}, MSBFirst)
+	if err := d.Seek(-1); err == nil {
+		t.Fatalf("expected error on negative seek")
+	}
+	if err := d.Seek(4); err == nil {
+		t.Fatalf("expected error on seek past end")
+	}
+	if err := d.SkipBytes(-1); err == nil {
+		t.Fatalf("expected error on negative skip")
+	}
+	if err := d.SkipBytes(4); err == nil {
+		t.Fatalf("expected error on skip past end")
+	}
+	if _, err := d.ReadBytesSlice(-1); err == nil {
+		t.Fatalf("expected error on negative ReadBytesSlice")
+	}
+}
