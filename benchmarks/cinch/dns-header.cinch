@@ -1,0 +1,119 @@
+-- Handwritten codec for benchmarks/schemas/dns_header.json.
+import data/bytes
+import data/option (Some, None)
+import prim/machine
+import relation/eq
+import relation/ord
+import algebra/arithmetic
+
+data DnsHeader = {
+  id: U16,
+  qr: Bool, opcode: U16, aa: Bool, tc: Bool, rd: Bool,
+  ra: Bool, z: U16, rcode: U16,
+  qdcount: U16, ancount: U16, nscount: U16, arcount: U16
+}
+
+word: U8 -> U8 -> U16
+word hi lo = bit-or-u16 (wrapping-shl-u16 (u8-to-u16 hi) 8) (u8-to-u16 lo)
+
+flag: U16 -> U16 -> Bool
+flag bits mask = eq-u16 (bit-and-u16 bits mask) mask
+
+decode: Bytes -> Option DnsHeader
+decode b =
+  if bytes-len b /= 12 then None else
+    let
+      bits = word (bytes-get-u8 b 2) (bytes-get-u8 b 3)
+    in Some (DnsHeader {
+      id = word (bytes-get-u8 b 0) (bytes-get-u8 b 1),
+      qr = flag bits 32768, opcode = bit-and-u16 (wrapping-shr-u16 bits 11) 15,
+      aa = flag bits 1024, tc = flag bits 512, rd = flag bits 256,
+      ra = flag bits 128, z = bit-and-u16 (wrapping-shr-u16 bits 4) 7,
+      rcode = bit-and-u16 bits 15,
+      qdcount = word (bytes-get-u8 b 4) (bytes-get-u8 b 5),
+      ancount = word (bytes-get-u8 b 6) (bytes-get-u8 b 7),
+      nscount = word (bytes-get-u8 b 8) (bytes-get-u8 b 9),
+      arcount = word (bytes-get-u8 b 10) (bytes-get-u8 b 11)
+    })
+
+pack: DnsHeader -> U16
+pack h =
+  let
+    a = bit-or-u16 (if h.qr then 32768 else 0) (wrapping-shl-u16 h.opcode 11)
+    b = bit-or-u16 (if h.aa then 1024 else 0) (if h.tc then 512 else 0)
+    c = bit-or-u16 (if h.rd then 256 else 0) (if h.ra then 128 else 0)
+    d = bit-or-u16 (wrapping-shl-u16 h.z 4) h.rcode
+  in bit-or-u16 (bit-or-u16 a b) (bit-or-u16 c d)
+
+hi-byte: U16 -> U8
+hi-byte x = wrapping-u16-to-u8 (wrapping-shr-u16 x 8)
+
+-- The caller can reuse the same 12-byte output for an entire batch.
+encode-into: DnsHeader -> Bytes -> Bool
+encode-into h b =
+  if bytes-len b /= 12 then False else
+  if not (le-u16 h.opcode 15 && le-u16 h.z 7 && le-u16 h.rcode 15) then False else
+    let
+      bits = pack h
+      _ = bytes-set-u8 b 0 (hi-byte h.id)
+      _ = bytes-set-u8 b 1 (wrapping-u16-to-u8 h.id)
+      _ = bytes-set-u8 b 2 (hi-byte bits)
+      _ = bytes-set-u8 b 3 (wrapping-u16-to-u8 bits)
+      _ = bytes-set-u8 b 4 (hi-byte h.qdcount)
+      _ = bytes-set-u8 b 5 (wrapping-u16-to-u8 h.qdcount)
+      _ = bytes-set-u8 b 6 (hi-byte h.ancount)
+      _ = bytes-set-u8 b 7 (wrapping-u16-to-u8 h.ancount)
+      _ = bytes-set-u8 b 8 (hi-byte h.nscount)
+      _ = bytes-set-u8 b 9 (wrapping-u16-to-u8 h.nscount)
+      _ = bytes-set-u8 b 10 (hi-byte h.arcount)
+      _ = bytes-set-u8 b 11 (wrapping-u16-to-u8 h.arcount)
+    in True
+
+-- Verify both directions independently against the schema fixtures.
+fixture: DnsHeader -> Bytes -> Bool
+fixture h wire =
+  let out = bytes-new 12
+  in encode-into h out && bytes-content-eq out wire &&
+    case decode wire of
+      None -> False
+      Some x -> x.id == h.id && x.qr == h.qr && x.opcode == h.opcode &&
+        x.aa == h.aa && x.tc == h.tc && x.rd == h.rd && x.ra == h.ra &&
+        x.z == h.z && x.rcode == h.rcode && x.qdcount == h.qdcount &&
+        x.ancount == h.ancount && x.nscount == h.nscount && x.arcount == h.arcount
+
+-- Run the schema's 100,000 iterations, covering every flags word before wrap.
+round-trips: Int -> U16 -> Bytes -> Bytes -> Bool
+round-trips left bits wire out =
+  if left <= 0 then True else
+  if bytes-len wire /= 12 then False else
+    let
+      _ = bytes-set-u8 wire 2 (hi-byte bits)
+      _ = bytes-set-u8 wire 3 (wrapping-u16-to-u8 bits)
+    in case decode wire of
+      None -> False
+      Some h -> if encode-into h out && bytes-content-eq out wire then
+        round-trips (left - 1) (wrapping-add-u16 bits 1) wire out
+        else False
+
+reject-size: DnsHeader -> Bytes -> Bool
+reject-size h wire = case decode wire of
+  Some _ -> False
+  None -> not (encode-into h wire)
+
+main: Int
+main =
+  let
+    query = DnsHeader { id = 4660, qr = False, opcode = 0, aa = False, tc = False,
+      rd = True, ra = False, z = 0, rcode = 0, qdcount = 1, ancount = 0, nscount = 0, arcount = 0 }
+    response = DnsHeader { ..query, qr = True, aa = True, ra = True, ancount = 5, nscount = 2, arcount = 3 }
+    mixed = DnsHeader { ..query, id = 65535, opcode = 10, tc = True, rd = False, z = 5,
+      rcode = 9, qdcount = 256, ancount = 65535, nscount = 32768, arcount = 513 }
+    out = bytes-new 12
+  in if not (fixture query [18,52,1,0,0,1,0,0,0,0,0,0]) then 1
+     else if not (fixture response [18,52,133,128,0,1,0,5,0,2,0,3]) then 2
+     else if not (fixture mixed [255,255,82,89,1,0,255,255,128,0,2,1]) then 3
+     else if not (reject-size query (bytes-new 11) && reject-size query (bytes-new 13)) then 4
+     else if encode-into (DnsHeader { ..query, opcode = 16 }) out then 5
+     else if encode-into (DnsHeader { ..query, z = 8 }) out then 6
+     else if encode-into (DnsHeader { ..query, rcode = 16 }) out then 7
+     else if round-trips 100000 0 [18,52,0,0,0,1,0,5,0,2,0,3] out then 0 else 8
