@@ -163,7 +163,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
 
     const hasVecType = result.code.includes("pub magic: Vec<u8>");
     const hasLoopEncode = result.code.includes("for item in self.magic.iter()");
-    const hasBulkDecode = result.code.includes("let magic = decoder.read_bytes_vec(4)?;");
+    const hasBulkDecode = result.code.includes("let magic_ = decoder.read_bytes_vec(4)?;");
 
     if (hasVecType && hasLoopEncode && hasBulkDecode) {
       passed++;
@@ -376,7 +376,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "Envelope");
 
     const hasWhileLoop = result.code.includes("while decoder.position() < decoder.bytes_len()");
-    const hasVecDecl = result.code.includes("let mut data: Vec<u8> = Vec::new()");
+    const hasVecDecl = result.code.includes("let mut data_: Vec<u8> = Vec::new()");
     const hasNoLengthPrefix = !result.code.includes("encoder.write_length(");
 
     if (hasWhileLoop && hasVecDecl && hasNoLengthPrefix) {
@@ -581,7 +581,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
       },
     };
     const result = generateRust(schema, "Digest");
-    const bulkRead = result.code.includes("let bytes = decoder.read_bytes_vec(32)?;");
+    const bulkRead = result.code.includes("let bytes_ = decoder.read_bytes_vec(32)?;");
     const perByteLoop = result.code.includes("for _ in 0..32");
 
     if (bulkRead && !perByteLoop) {
@@ -826,15 +826,15 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "Lists");
     // Item is at least 4 + 1 bytes (an absent optional is its presence byte).
     const cappedPrefixed = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(length, 5))");
-    const cappedReferenced = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(count as usize, 2))");
+    const cappedReferenced = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(count_ as usize, 2))");
     // One-byte items are capped by the bytes left alone.
-    const cappedSigned = result.code.includes("let mut signed = Vec::with_capacity(decoder.capacity_hint(length));");
-    const cappedTree = result.code.includes("let mut tree = Vec::with_capacity(decoder.capacity_hint_sized(length, 39));");
-    const bulkBlob = result.code.includes("let blob = decoder.read_bytes_vec(length)?;");
+    const cappedSigned = result.code.includes("let mut signed_ = Vec::with_capacity(decoder.capacity_hint(length));");
+    const cappedTree = result.code.includes("let mut tree_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 39));");
+    const bulkBlob = result.code.includes("let blob_ = decoder.read_bytes_vec(length)?;");
     // Delta-transformed bytes keep the per-item running sum.
-    const deltaNotBulk = !result.code.includes("let deltas = decoder.read_bytes_vec")
+    const deltaNotBulk = !result.code.includes("let deltas_ = decoder.read_bytes_vec")
       && result.code.includes("item_delta_run");
-    const uncapped = /Vec::with_capacity\((length|count as usize)\)/.test(result.code);
+    const uncapped = /Vec::with_capacity\((length|count_ as usize)\)/.test(result.code);
 
     if (cappedPrefixed && cappedReferenced && cappedSigned && cappedTree && bulkBlob && deltaNotBulk && !uncapped) {
       passed++;

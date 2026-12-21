@@ -6115,33 +6115,18 @@ function toGoFieldPath(path: string): string {
   return path.split(".").map(toGoFieldName).join(".");
 }
 
-// Go reserved words that cannot be used as variable names
-const GO_RESERVED_WORDS = new Set([
-  "break", "case", "chan", "const", "continue",
-  "default", "defer", "else", "fallthrough", "for", "func", "go", "goto",
-  "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch",
-  "type", "var",
-]);
-
 /**
- * Converts a field name to Go local variable name (camelCase)
- * Escapes Go reserved words by appending underscore
+ * Name of the Go local variable that holds a field while its struct is decoded
+ * (camelCase with a trailing underscore).
+ *
+ * Generated code never ends a variable of its own in an underscore, so a field called
+ * `result`, `len`, `string` or `runtime` cannot hide a variable, builtin or package,
+ * and one called `range` is not a keyword.
  */
 function toGoVarName(name: string): string {
-  const parts = name.split(/[_-]/);
-  if (parts.length === 0) return name;
-
-  // First part lowercase, rest capitalized
-  let result = parts[0].toLowerCase() + parts.slice(1)
-    .map(part => part.charAt(0).toUpperCase() + part.slice(1))
-    .join("");
-
-  // Escape Go reserved words
-  if (GO_RESERVED_WORDS.has(result)) {
-    result = result + "_";
-  }
-
-  return result;
+  const [first, ...rest] = name.split(/[_-]/);
+  const capitalized = rest.map(part => part.charAt(0).toUpperCase() + part.slice(1));
+  return first.charAt(0).toLowerCase() + first.slice(1) + capitalized.join("") + "_";
 }
 
 /**

@@ -2166,16 +2166,6 @@ function isFieldConditional(field: Field): boolean {
   return 'conditional' in fieldAny && fieldAny.conditional != null;
 }
 
-// Rust reserved keywords that need r# prefix in conditions (must be defined before usage)
-const RUST_RESERVED_KEYWORDS = new Set([
-  'as', 'break', 'const', 'continue', 'crate', 'else', 'enum', 'extern',
-  'false', 'fn', 'for', 'if', 'impl', 'in', 'let', 'loop', 'match', 'mod',
-  'move', 'mut', 'pub', 'ref', 'return', 'self', 'Self', 'static', 'struct',
-  'super', 'trait', 'true', 'type', 'unsafe', 'use', 'where', 'while',
-  'async', 'await', 'dyn', 'abstract', 'become', 'box', 'do', 'final',
-  'macro', 'override', 'priv', 'typeof', 'unsized', 'virtual', 'yield', 'try'
-]);
-
 /**
  * Convert conditional expression to Rust code
  * E.g., "flags & 0x01" -> "self.flags & 0x01 != 0"
@@ -2233,9 +2223,9 @@ function convertConditionalToRust(condition: string | any, basePath: string, all
       // Split the path into components
       const parts = fieldPath.split('.');
 
-      // Escape reserved keywords in all parts
-      const escapedParts = parts.map((part: string) =>
-        RUST_RESERVED_KEYWORDS.has(part) ? `r#${part}` : part
+      // While decoding, the leading field is a local variable, not a struct field
+      const escapedParts = parts.map((part: string, i: number) =>
+        i === 0 && basePath === "" ? toRustLocalName(part) : toRustFieldName(part)
       );
 
       // Check if the first component is a conditional field (Option type)
@@ -2258,7 +2248,7 @@ function convertConditionalToRust(condition: string | any, basePath: string, all
   // Process Option access markers
   // Pattern: __OPTION_ACCESS__self.header__SEP__flags__END__ & 0x01
   // Should become: self.header.as_ref().map_or(false, |h| h.flags & 0x01 != 0)
-  const optionAccessPattern = /__OPTION_ACCESS__([^_]+)__SEP__([^_]+)__END__/;
+  const optionAccessPattern = /__OPTION_ACCESS__(.+?)__SEP__(.+?)__END__/;
   const optionMatch = withBasePath.match(optionAccessPattern);
 
   if (optionMatch) {
@@ -2999,15 +2989,14 @@ function generateBitfieldStruct(structName: string, bitfieldDef: BitfieldDef, de
   // Generate decode method - reads each sub-field in order
   lines.push(`    pub fn decode(decoder: &mut BitStreamDecoder) -> Result<Self> {`);
   for (const subField of bitfieldDef.fields) {
-    const fieldName = toRustFieldName(subField.name);
+    const fieldName = toRustLocalName(subField.name);
     const rustType = getBitfieldSubFieldType(subField.size);
     lines.push(`        let ${fieldName} = decoder.read_bits(${subField.size})? as ${rustType};`);
   }
   // Construct the result
   lines.push(`        Ok(Self {`);
   for (const subField of bitfieldDef.fields) {
-    const fieldName = toRustFieldName(subField.name);
-    lines.push(`            ${fieldName},`);
+    lines.push(`            ${toRustFieldName(subField.name)}: ${toRustLocalName(subField.name)},`);
   }
   lines.push(`        })`);
   lines.push(`    }`);
@@ -5835,18 +5824,18 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
       continue;
     }
     const fieldName = toRustFieldName(field.name);
+    const localName = toRustLocalName(field.name);
     // Box-wrap recursive fields so the struct has a fixed size (E0072).
     if (fieldIsRecursive(schemaTypeName, field, schema)) {
-      lines.push(`            ${fieldName}: Box::new(${fieldName}),`);
+      lines.push(`            ${fieldName}: Box::new(${localName}),`);
     } else {
-      lines.push(`            ${fieldName},`);
+      lines.push(`            ${fieldName}: ${localName},`);
     }
   }
   // Include instance fields in the struct
   if (hasInstances) {
     for (const instance of instances!) {
-      const fieldName = toRustFieldName(instance.name);
-      lines.push(`            ${fieldName},`);
+      lines.push(`            ${toRustFieldName(instance.name)}: ${toRustLocalName(instance.name)},`);
     }
   }
   lines.push(`        })`);
@@ -5876,12 +5865,12 @@ function generatePositionResolution(position: number | string, indent: string): 
     const parts = position.split(".");
     if (parts.length === 1) {
       // Simple field reference like "data_offset"
-      const fieldName = toRustFieldName(parts[0]);
+      const fieldName = toRustLocalName(parts[0]);
       lines.push(`${indent}let position = ${fieldName} as usize;`);
     } else {
       // Nested path like "end_record.dir_offset" or "index.data_offset"
       // Build access path from decoded locals
-      let accessPath = toRustFieldName(parts[0]);
+      let accessPath = toRustLocalName(parts[0]);
       for (let i = 1; i < parts.length; i++) {
         accessPath += `.${toRustFieldName(parts[i])}`;
       }
@@ -5922,7 +5911,7 @@ function generateInstanceFieldDecoding(
 
   for (const instance of instances) {
     const instanceType = instance.type;
-    const fieldName = toRustFieldName(instance.name);
+    const fieldName = toRustLocalName(instance.name);
 
     lines.push(`${indent}// Instance field: ${instance.name}`);
 
@@ -5969,7 +5958,7 @@ function generateInstanceFieldDecoding(
         lines.push(`${indent}let mut __instance_ctx: HashMap<std::string::String, u64> = HashMap::new();`);
         for (const sf of sequenceFields) {
           if (!sf.name) continue;
-          const sfRust = toRustFieldName(sf.name);
+          const sfRust = toRustLocalName(sf.name);
           const sfType = sf.type as string;
           if (["uint8", "uint16", "uint32", "uint64"].includes(sfType)) {
             lines.push(`${indent}__instance_ctx.insert("${sf.name}".to_string(), ${sfRust} as u64);`);
@@ -6708,8 +6697,7 @@ function generateEncodeCompressed(field: Field, fieldName: string, defaultEndian
  */
 function widenCountExpr(countExpr: string): string {
   return countExpr.replace(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g, (path) => {
-    const rustPath = path.split(".").map(toRustFieldName).join(".");
-    return `(${rustPath} as i64)`;
+    return `(${toRustLocalName(path)} as i64)`;
   });
 }
 
@@ -6729,10 +6717,10 @@ function generateDecodeCompressed(field: Field, varName: string, defaultEndianne
   const lengthType: string = f.length_type || "uint32";
   const rustEndianness = mapEndianness(defaultEndianness);
   const bitOrder = mapBitOrder(schema.config?.bit_order || "msb_first");
-  const uSizeVar = `usize_${varName}`;
-  const cLenVar = `clen_${varName}`;
-  const decompVar = `decomp_${varName}`;
-  const innerDecoderVar = `inner_decoder_${varName}`;
+  const uSizeVar = `${varName}usize`;
+  const cLenVar = `${varName}clen`;
+  const decompVar = `${varName}decomp`;
+  const innerDecoderVar = `${varName}inner_decoder`;
 
   const lines: string[] = [];
   lines.push(`${indent}// Compressed region: read framing, decompress, decode inner type`);
@@ -6915,7 +6903,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
 function generateDecodeFieldIdDelta(field: Field, varName: string, rustEndianness: string, indent: string, aligned: boolean): string[] {
   const lines: string[] = [];
   const rustType = mapFieldToRustType(field);
-  const deltaVar = `${varName}_delta`;
+  const deltaVar = `${varName}delta`;
   switch (field.type) {
     case "uint8":
     case "uint16":
@@ -6938,7 +6926,7 @@ function generateDecodeFieldIdDelta(field: Field, varName: string, rustEndiannes
 
 function generateDecodeField(field: Field, defaultEndianness: string, indent: string, containingTypeName: string, schema: BinarySchema, allFields?: Field[], hasContext?: boolean, byteAligned?: boolean): string[] {
   const lines: string[] = [];
-  const varName = toRustFieldName(field.name);
+  const varName = toRustLocalName(field.name);
   const endianness = (field as any).endianness || defaultEndianness;
   const rustEndianness = mapEndianness(endianness);
   const aligned = byteAligned === true;
@@ -6963,7 +6951,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     // Generate the decode for the inner value
     const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);
     lines.push(...innerLines);
-    lines.push(`${indent}    Some(${varName}_inner)`);
+    lines.push(`${indent}    Some(${varName}inner_)`);
     lines.push(`${indent}} else {`);
     lines.push(`${indent}    None`);
     lines.push(`${indent}};`);
@@ -7096,7 +7084,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       // If byte_budget, create a sub-decoder from budget-sized slice
       const decoderArgForVariants = byteBudget ? "&mut sub_decoder" : "decoder";
       if (byteBudget) {
-        const budgetFieldName = toRustFieldName(byteBudget.field);
+        const budgetFieldName = toRustLocalName(byteBudget.field);
         lines.push(`${indent}// byte_budget: read exactly ${byteBudget.field} bytes for variant decoding`);
         lines.push(`${indent}let budget_slice = decoder.read_bytes_slice(${budgetFieldName} as usize)?;`);
         lines.push(`${indent}let mut sub_decoder = decoder.enter_region(budget_slice, BitOrder::${mapBitOrder(fieldAny.bit_order || schema.config?.bit_order || "msb_first")});`);
@@ -7105,7 +7093,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       if (discriminator.field) {
         // Field-based discriminator - generate inline if-else chain
         // Generates: let varName = if cond { Enum::Variant(decode...) } else { ... };
-        const discriminatorFieldName = toRustFieldName(discriminator.field);
+        const discriminatorFieldName = toRustLocalName(discriminator.field);
         const fallbackVariant = variants.find((v: any) => !v.when);
         const conditionalVariants = variants.filter((v: any) => v.when);
 
@@ -7124,7 +7112,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
               for (const prevField of allFields) {
                 if (prevField.name === field.name) break;
                 if (!prevField.name) continue;
-                const rustPrevFieldName = toRustFieldName(prevField.name);
+                const rustPrevFieldName = toRustLocalName(prevField.name);
                 if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(prevField.type as string)) {
                   ctxLines.push(`${vi}union_ctx.insert("${prevField.name}".to_string(), ${rustPrevFieldName} as u64);`);
                 }
@@ -7210,7 +7198,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
           for (const prevField of allFields) {
             if (prevField.name === field.name) break;
             if (!prevField.name) continue;
-            const rustFieldName = toRustFieldName(prevField.name);
+            const rustFieldName = toRustLocalName(prevField.name);
             if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(prevField.type as string)) {
               lines.push(`${indent}union_ctx.insert("${prevField.name}".to_string(), ${rustFieldName} as u64);`);
             }
@@ -7241,7 +7229,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
         (refTypeDef as any).discriminator?.field
       ) {
         const duName = toRustTypeName(field.type);
-        const discriminatorRustField = toRustFieldName((refTypeDef as any).discriminator.field);
+        const discriminatorRustField = toRustLocalName((refTypeDef as any).discriminator.field);
         const variants = ((refTypeDef as any).variants ?? []) as any[];
         const fallback = variants.find((v) => !v.when);
         const conditional = variants.filter((v) => v.when);
@@ -7363,7 +7351,7 @@ function generateDecodeTypeReferenceField(
     (typeDef as any).discriminator?.field
   ) {
     const duName = typeName;
-    const discriminatorRustField = toRustFieldName((typeDef as any).discriminator.field);
+    const discriminatorRustField = toRustLocalName((typeDef as any).discriminator.field);
     const variants = ((typeDef as any).variants ?? []) as any[];
     const fallback = variants.find((v) => !v.when);
     const conditional = variants.filter((v) => v.when);
@@ -7410,11 +7398,11 @@ function generateDecodeTypeReferenceField(
 
 /**
  * Generates decoding code for a field's inner value (used for conditional fields)
- * Uses a _inner suffix for the variable name to avoid conflicts
+ * Uses an inner_ suffix for the variable name to avoid conflicts
  */
 function generateDecodeFieldInner(field: Field, defaultEndianness: string, indent: string, containingTypeName: string, schema: BinarySchema, byteAligned?: boolean): string[] {
   const lines: string[] = [];
-  const varName = `${toRustFieldName(field.name)}_inner`;
+  const varName = `${toRustLocalName(field.name)}inner_`;
   const endianness = (field as any).endianness || defaultEndianness;
   const rustEndianness = mapEndianness(endianness);
   const aligned = byteAligned === true;
@@ -7824,7 +7812,7 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
       }
       case "field_referenced": {
         const lengthField = field.length_field;
-        const lengthFieldRust = toRustFieldName(lengthField);
+        const lengthFieldRust = toRustLocalName(lengthField);
         lines.push(`${indent}let num_units = ${lengthFieldRust} as usize / 2;`);
         lines.push(`${indent}let mut code_units = Vec::with_capacity(decoder.capacity_hint(num_units));`);
         lines.push(`${indent}for _ in 0..num_units {`);
@@ -7875,7 +7863,7 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
     case "field_referenced": {
       // Length is determined by another field that was already decoded
       const lengthField = field.length_field;
-      const lengthFieldRust = toRustFieldName(lengthField);
+      const lengthFieldRust = toRustLocalName(lengthField);
       lines.push(`${indent}let bytes = decoder.read_bytes_vec(${lengthFieldRust} as usize)?;`);
       lines.push(generateBytesToString(varName, "bytes", encoding, indent));
       break;
@@ -7929,7 +7917,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   // Items that may take no input: no count or terminator bounds how many follow.
   // (A byte_length_prefixed array checks this in its frame.)
   const guardsProgress = kind !== "fixed" && kind !== "byte_length_prefixed" && minArrayItemBits(field, schema) === 0;
-  const cursorVar = `${varName}_cursor`;
+  const cursorVar = `${varName}cursor`;
   if (guardsProgress) {
     lines.push(`${indent}let mut ${cursorVar} = None;`);
   }
@@ -7960,7 +7948,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     if (fieldIsLocal) {
       // Field is local - access directly. Safe to compute the Rust identifier
       // here because _root references take the parent-context branch below.
-      const lengthFieldRust = toRustFieldName(lengthField);
+      const lengthFieldRust = toRustLocalName(lengthField);
       if (bulkBytes) {
         return [...lines, ...readBulkBytes(`${lengthFieldRust} as usize`)];
       }
@@ -7973,15 +7961,15 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
       // those bare names.
       const ctxKey = isRootRef ? lengthField.slice("_root.".length) : lengthField;
       lines.push(`${indent}// Length field "${lengthField}" is from parent context`);
-      lines.push(`${indent}let ${varName}_length = ctx`);
+      lines.push(`${indent}let ${varName}length = ctx`);
       lines.push(`${indent}    .and_then(|c| c.get("${ctxKey}"))`);
       lines.push(`${indent}    .copied()`);
       lines.push(`${indent}    .ok_or_else(|| binschema_runtime::BinSchemaError::ContextMissing("${ctxKey}".to_string()))? as usize;`);
       if (bulkBytes) {
-        return [...lines, ...readBulkBytes(`${varName}_length`)];
+        return [...lines, ...readBulkBytes(`${varName}length`)];
       }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${varName}_length`, items, schema)});`);
-      lines.push(`${indent}for _ in 0..${varName}_length {`);
+      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${varName}length`, items, schema)});`);
+      lines.push(`${indent}for _ in 0..${varName}length {`);
     }
   } else if (kind === "fixed") {
     const length = field.length || 0;
@@ -8019,10 +8007,10 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}    }`);
   } else if (kind === "byte_length_prefixed") {
     // The items have to fill the declared bytes exactly, and cannot read past them
-    lines.push(`${indent}let ${varName}_byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
-    lines.push(`${indent}let mut ${varName}_frame = decoder.enter_frame(${varName}_byte_length)?;`);
+    lines.push(`${indent}let ${varName}byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
+    lines.push(`${indent}let mut ${varName}frame = decoder.enter_frame(${varName}byte_length)?;`);
     lines.push(`${indent}let mut ${varName}: Vec<${itemType}> = Vec::new();`);
-    lines.push(`${indent}while decoder.next_in_frame(&mut ${varName}_frame)? {`);
+    lines.push(`${indent}while decoder.next_in_frame(&mut ${varName}frame)? {`);
   } else if (kind === "length_prefixed_items") {
     // Each item has a length prefix
     lines.push(`${indent}let count = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
@@ -8151,7 +8139,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
 
   lines.push(`${indent}}`);
   if (kind === "byte_length_prefixed") {
-    lines.push(`${indent}decoder.leave_frame(${varName}_frame)?;`);
+    lines.push(`${indent}decoder.leave_frame(${varName}frame)?;`);
   }
 
   return lines;
@@ -8724,6 +8712,15 @@ const RUST_KEYWORDS = new Set([
   'macro', 'override', 'priv', 'typeof', 'unsized', 'virtual', 'yield', 'try'
 ]);
 
+// Path keywords, which Rust does not accept as raw identifiers
+const RUST_PATH_KEYWORDS = new Set(['self', 'super', 'crate']);
+
+/** Make a snake_case name usable as a Rust identifier. */
+function escapeRustIdent(name: string): string {
+  if (RUST_PATH_KEYWORDS.has(name)) return `${name}_`;
+  return RUST_KEYWORDS.has(name) ? `r#${name}` : name;
+}
+
 /**
  * Converts a field name to Rust field name (snake_case)
  */
@@ -8751,10 +8748,7 @@ function toRustFieldName(name: string | undefined): string {
         .replace(/([A-Z])/g, '_$1')
         .toLowerCase()
         .replace(/^_/, '');
-      if (RUST_KEYWORDS.has(result)) {
-        return `r#${result}`;
-      }
-      return result;
+      return escapeRustIdent(result);
     });
     return rustParts.join('.');
   }
@@ -8766,11 +8760,19 @@ function toRustFieldName(name: string | undefined): string {
     .toLowerCase()
     .replace(/^_/, '');
 
-  // Escape Rust reserved keywords with r# prefix
-  if (RUST_KEYWORDS.has(result)) {
-    return `r#${result}`;
-  }
-  return result;
+  return escapeRustIdent(result);
+}
+
+/**
+ * Name of the local variable that holds a field while its struct is decoded. For a
+ * dotted path, only the leading field is a local; the rest are struct fields.
+ *
+ * Generated code never ends a variable of its own in an underscore, so a field called
+ * `decoder`, `length` or `ctx` cannot shadow one, nor be shadowed by one.
+ */
+function toRustLocalName(name: string | undefined): string {
+  const [head, ...rest] = toRustFieldName(name).split(".");
+  return [`${head.replace(/^r#/, "")}_`, ...rest].join(".");
 }
 
 /**

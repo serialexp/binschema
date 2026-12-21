@@ -2228,10 +2228,14 @@ fn format_choice_value(
 /// Escape Rust reserved keywords
 fn escape_rust_keyword(name: &str) -> String {
     match name {
+        // Path keywords cannot be raw identifiers
+        "self" | "super" | "crate" => format!("{}_", name),
         "type" | "struct" | "enum" | "fn" | "let" | "mut" | "ref" | "const" | "static" |
-        "pub" | "mod" | "use" | "self" | "super" | "crate" | "as" | "break" | "continue" |
+        "pub" | "mod" | "use" | "as" | "break" | "continue" | "true" | "false" |
         "else" | "for" | "if" | "in" | "loop" | "match" | "move" | "return" | "trait" |
-        "where" | "while" | "async" | "await" | "dyn" | "impl" | "extern" | "unsafe" => {
+        "where" | "while" | "async" | "await" | "dyn" | "impl" | "extern" | "unsafe" |
+        "abstract" | "become" | "box" | "do" | "final" | "macro" | "override" | "priv" |
+        "typeof" | "unsized" | "virtual" | "yield" | "try" => {
             format!("r#{}", name)
         }
         _ => name.to_string()

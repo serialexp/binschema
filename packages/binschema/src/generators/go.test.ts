@@ -28,7 +28,7 @@ describe("Go Code Generator", () => {
 
     // Should generate Decode function
     expect(result.code).toContain("func DecodeSimpleMessage(bytes []byte) (*SimpleMessage, error)");
-    expect(result.code).toContain("value, err := decoder.ReadUint8()");
+    expect(result.code).toContain("value_, err := decoder.ReadUint8()");
   });
 
   test("generates code for uint16 with endianness", () => {
@@ -47,7 +47,7 @@ describe("Go Code Generator", () => {
 
     expect(result.code).toContain("Value uint16");
     expect(result.code).toContain("encoder.WriteUint16(m.Value, runtime.BigEndian)");
-    expect(result.code).toContain("value, err := decoder.ReadUint16(runtime.BigEndian)");
+    expect(result.code).toContain("value_, err := decoder.ReadUint16(runtime.BigEndian)");
   });
 
   test("generates code for little endian uint32", () => {

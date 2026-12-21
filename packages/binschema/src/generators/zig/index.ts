@@ -344,7 +344,7 @@ function generateStructCode(
     // Seed the effective root: self at the entry (inherited `root_in` is null),
     // otherwise the inherited root. Descendants read `_root.…` through it.
     lines.push(`        const ${ROOT}: ?*const anyopaque = ${PARENT_ROOT} orelse @as(*const anyopaque, @ptrCast(&result));`);
-    if (!decBody.some((l) => /\broot\b/.test(l))) {
+    if (!usesIdentifier(decBody, ROOT)) {
       lines.push(`        _ = ${ROOT};`);
     }
   }
@@ -470,6 +470,15 @@ function emitContentFirstBody(fields: any[], emit: EmitCtx, encVar: string, inde
 }
 
 /**
+ * Whether any line refers to the variable `name`. A struct field (`self.ctx`) or a
+ * string that happens to spell the same is not a reference to it.
+ */
+function usesIdentifier(body: string[], name: string): boolean {
+  const re = new RegExp(`(?<![.\\w])${name}\\b`);
+  return body.some((l) => re.test(l.replace(/"(?:[^"\\]|\\.)*"/g, '""')));
+}
+
+/**
  * For each (token, paramName) pair, emit `_ = paramName;` iff no body line
  * references the token as a whole word. Prevents both unused-param and
  * pointless-discard compile errors.
@@ -477,8 +486,7 @@ function emitContentFirstBody(fields: any[], emit: EmitCtx, encVar: string, inde
 function discardsFor(body: string[], params: [string, string][], indent = "        "): string[] {
   const out: string[] = [];
   for (const [token, paramName] of params) {
-    const re = new RegExp(`\\b${token}\\b`);
-    if (!body.some((l) => re.test(l))) out.push(`${indent}_ = ${paramName};`);
+    if (!usesIdentifier(body, token)) out.push(`${indent}_ = ${paramName};`);
   }
   return out;
 }
