@@ -190,9 +190,16 @@ export function runJsonSchemaValidationTests(): { passed: number; failed: number
     { type: "float64", extra: {} },
     { type: "bit", extra: { size: 4 } },
     { type: "string", extra: { kind: "null_terminated" } },
+    { type: "bool", extra: {} },
+    { type: "bytes", extra: { kind: "length_prefixed", length_type: "varlength", length_encoding: "leb128_canonical" } },
     { type: "array", extra: { items: "uint8", kind: "fixed", count: 10 } },
+    { type: "array", extra: { items: { type: "varlength", encoding: "zigzag" }, kind: "packed_count", element_type_tag: 5, transform: "delta" } },
     { type: "varlength", extra: { encoding: "leb128" } },
+    { type: "varlength", extra: { encoding: "leb128_signed" } },
     { type: "optional", extra: { inner_type: "uint8" } },
+    { type: "padding", extra: { align_to: 4 } },
+    { type: "compressed", extra: { codec: "deflate", size_type: "uint32", length_type: "uint32", value_type: "Payload" } },
+    { type: "uint8", extra: { computed: { type: "field_id_delta", id: 3 } } },
   ];
 
   for (const { type, extra } of fieldTypeTests) {

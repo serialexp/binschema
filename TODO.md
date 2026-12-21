@@ -247,8 +247,8 @@ New findings beyond `T1`–`T19` above, ordered by impact.
   `zig/runtime/codecs.zig` hardcodes `enum { store, deflate, gzip }` with no custom codec registration.
 - [ ] **R11 Hot-path allocation waste in generated Go and Python encoders.**
   Go `EncodeWithContext` allocates `parentFields := map[string]interface{}{...}` and clones context even on flat structs with no nested types/context refs; Python `encode` allocates `_ctx` and per-field offset dicts even with no computed/parent refs.
-- [ ] **R12 Stale `binschema.schema.json`, `validator.ts` gaps, outdated `GAPS.md`/`llms.txt`, and dead files.**
-  `binschema.schema.json` is missing `bytes`, `compressed`, `delta`, `packed_count`, `field_id_delta`, `length_encoding`, `leb128_canonical`, `zigzag`, `leb128_signed`, `utf16`, `latin1`, `eof_terminated`; `validator.ts` skips several of these; `GAPS.md` lists shipped features as missing; `llms.txt` omits Zig and newer features; fixed bug docs (`BUG-nested-union-named-field-ts.md`, `bugs/2026-05-26-rust-codegen-three-bugs.md`) and dead files (`src/runtime/readers/`, `*.bak`, `*.disabled`, `go/debug_*.go`, empty `rust/rust/`, duplicate `benchmarks/benchmarks/`) linger in the repo.
+- [x] **R12 Stale `binschema.schema.json`, outdated `GAPS.md`/`llms.txt`, and dead files.**
+  Updated `binschema.schema.json` (and `json-schema-validation.test.ts`) with modern field types/properties (`bool`, `bytes`, `choice`, `padding`, `compressed`, `packed_count`, `transform`, `field_id_delta`, `length_encoding`, `value_type`, etc.); refreshed `GAPS.md` and `llms.txt` to reflect Zig, signed/zigzag varlengths, `packed_count`, `field_id_delta`, `compressed`, and current generator status; removed fixed bug docs (`BUG-nested-union-named-field-ts.md`, `bugs/2026-05-26-rust-codegen-three-bugs.md`), `.bak`/`.disabled` files, unused `src/runtime/readers/`, `go/debug_*.go`, and empty `benchmarks/benchmarks/`.
 
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 
