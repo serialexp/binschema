@@ -153,7 +153,7 @@ describe("Go Code Generator", () => {
     expect(result.code).toContain("package main");
     expect(result.code).toContain('import (');
     expect(result.code).toContain('"fmt"');
-    expect(result.code).toContain('"io"');
+    expect(result.code).not.toContain('"io"');
     expect(result.code).toContain('"github.com/serialexp/binschema/runtime"');
   });
 

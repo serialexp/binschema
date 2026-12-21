@@ -68,9 +68,13 @@ async function handleHelp(command: HelpCommand): Promise<void> {
 async function handleLlm(): Promise<void> {
   const __dirname = dirname(fileURLToPath(import.meta.url));
   const packageRoot = resolve(__dirname, "..", "..");
-  const llmsPath = join(packageRoot, "llms.txt");
-  if (!existsSync(llmsPath)) {
-    console.error("llms.txt not found. If running from source, copy llms.txt into the package root.");
+  const candidates = [
+    join(packageRoot, "llms.txt"),
+    resolve(packageRoot, "..", "..", "llms.txt"),
+  ];
+  const llmsPath = candidates.find((p) => existsSync(p));
+  if (!llmsPath) {
+    console.error("llms.txt not found in package root or repository root.");
     process.exitCode = 1;
     return;
   }
@@ -191,7 +195,31 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
     console.warn("Watch mode for code generation is not implemented yet; proceeding with a single build.");
   }
 
-  let schema = loadSchema(command.schemaPath);
+  const rawSchema = loadSchema(command.schemaPath);
+
+  // Validate schema structurally (Zod) and semantically before code generation
+  const { BinarySchemaSchema } = await import("../schema/binary-schema.js");
+  const parsedResult = BinarySchemaSchema.safeParse(rawSchema);
+  if (!parsedResult.success) {
+    console.error("Schema parse error:");
+    for (const issue of parsedResult.error.issues) {
+      const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
+      console.error(`  ${path}: ${issue.message}`);
+    }
+    process.exitCode = 1;
+    return;
+  }
+
+  let schema: BinarySchema = parsedResult.data;
+
+  const { validateSchema, formatValidationErrors } = await import("../schema/validator.js");
+  const validation = validateSchema(schema);
+  if (!validation.valid) {
+    console.error("Schema validation failed:");
+    console.error(formatValidationErrors(validation));
+    process.exitCode = 1;
+    return;
+  }
 
   // If schema has a protocol section, transform it into binary types (Frame + MessageCode)
   if (schema.protocol) {
@@ -415,7 +443,7 @@ async function runGoGenerator(opts: { schema: BinarySchema; typeName: string; ou
   const runtimeDestDir = join(opts.outputDir, "runtime");
   mkdirSync(runtimeDestDir, { recursive: true });
 
-  const runtimeFiles = readdirSync(runtimeSrcDir).filter(f => f.endsWith(".go"));
+  const runtimeFiles = readdirSync(runtimeSrcDir).filter(f => f.endsWith(".go") && !f.endsWith("_test.go"));
   for (const file of runtimeFiles) {
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeDestDir, file), "go/runtime/");
   }

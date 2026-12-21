@@ -1957,10 +1957,13 @@ const ConditionalFieldSchema = z.object({
   }),
   type: z.string(),
   conditional: z.string(), // Expression like "flags.present == 1"
+  computed: ComputedFieldSchema.optional().meta({
+    description: "Optional computed metadata when a field is both conditional and computed (e.g., field_id_delta)"
+  }),
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
-}).meta({
+}).passthrough().meta({
   title: "Conditional Field",
   description: "Field that is only present on the wire if a condition evaluates to true. Condition references earlier fields.",
   use_for: "Protocol extensions, optional sections, feature-flagged data",

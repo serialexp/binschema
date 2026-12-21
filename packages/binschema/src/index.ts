@@ -131,6 +131,12 @@ export {
 
 export { crc32 } from './runtime/crc32.js';
 
+export {
+  type Codec,
+  registerCodec,
+  resolveCodec,
+} from './runtime/codecs.js';
+
 // =============================================================================
 // Protocol Layer (for documentation generation)
 // =============================================================================
