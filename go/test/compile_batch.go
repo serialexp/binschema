@@ -402,17 +402,38 @@ func main() {
 		harness += "\t\tresults := []TestResult{}\n\n"
 
 		for j, tc := range suite.TestCases {
-			// Skip encode-specific or decode-specific error tests (still not supported)
-			if tc.ShouldErrorOnEncode || tc.ShouldErrorOnDecode {
+			// The generated struct carries computed fields for decoding, and Encode
+			// recomputes them. Go cannot tell "supplied" from the zero value, so an
+			// error case that supplies one is not expressible: reported, never passed.
+			if tc.ShouldErrorOnEncode && valueSuppliesComputed(tc.Value, map[string]interface{}{"type": suite.TestType}, suite.Schema) {
+				fmt.Fprintf(os.Stderr, "Not run: %s: %s (supplies a computed field, which Encode recomputes)\n", suite.Name, tc.Description)
 				continue
 			}
 
 			harness += fmt.Sprintf("\t\t// Test case %d: %s\n", j, tc.Description)
 			harness += "\t\tfunc() {\n"
 			harness += fmt.Sprintf("\t\t\tresult := TestResult{Description: %q}\n", tc.Description)
-			harness += "\t\t\tdefer func() { results = append(results, result) }()\n\n"
+			harness += "\t\t\tdefer func() {\n"
+			harness += "\t\t\t\tif r := recover(); r != nil {\n"
+			harness += "\t\t\t\t\tresult.Pass = false\n"
+			harness += "\t\t\t\t\tresult.Error = fmt.Sprintf(\"panic: %v\", r)\n"
+			harness += "\t\t\t\t}\n"
+			harness += "\t\t\t\tresults = append(results, result)\n"
+			harness += "\t\t\t}()\n\n"
 
-			// Handle should_error tests (general error expected)
+			// Encode-error case: the value must not encode.
+			if tc.ShouldErrorOnEncode {
+				harness += generateValueConstructionWithSchema(prefixedType, tc.Value, "testValue", suite, typePrefix)
+				harness += "\t\t\tif _, encErr := testValue.Encode(); encErr == nil {\n"
+				harness += "\t\t\t\tresult.Error = \"expected encode error but got none\"\n"
+				harness += "\t\t\t\treturn\n"
+				harness += "\t\t\t}\n"
+				harness += "\t\t\tresult.Pass = true\n"
+				harness += "\t\t}()\n\n"
+				continue
+			}
+
+			// Decode-error case: the bytes must not decode.
 			if tc.ShouldError {
 				harness += fmt.Sprintf("\t\t\texpectedBytes := []byte{%s}\n", formatByteSlice(tc.Bytes))
 				harness += fmt.Sprintf("\t\t\t_, decErr := Decode%s(expectedBytes)\n", prefixedType)
@@ -518,6 +539,56 @@ func main() {
 `
 
 	return harness
+}
+
+// valueSuppliesComputed reports whether a value sets a computed field anywhere.
+func valueSuppliesComputed(value interface{}, field map[string]interface{}, schema map[string]interface{}) bool {
+	fieldType, _ := field["type"].(string)
+	if elements, ok := value.([]interface{}); ok {
+		items, _ := field["items"].(map[string]interface{})
+		for _, element := range elements {
+			if items != nil && valueSuppliesComputed(element, items, schema) {
+				return true
+			}
+		}
+		return false
+	}
+	object, ok := value.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	if fieldType == "choice" || fieldType == "discriminated_union" {
+		variant, _ := object["type"].(string)
+		payload := value
+		if inner, ok := object["value"].(map[string]interface{}); ok {
+			payload = inner // unions nest the payload; choice fields are flat
+		}
+		return variant != "" && valueSuppliesComputed(payload, map[string]interface{}{"type": variant}, schema)
+	}
+	types, _ := schema["types"].(map[string]interface{})
+	typeDef, ok := types[fieldType].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	sequence, ok := typeDef["sequence"].([]interface{})
+	if !ok {
+		if aliasOf, _ := typeDef["type"].(string); aliasOf != fieldType {
+			return valueSuppliesComputed(value, typeDef, schema)
+		}
+		return false
+	}
+	for _, entry := range sequence {
+		member, _ := entry.(map[string]interface{})
+		name, _ := member["name"].(string)
+		memberValue, supplied := object[name]
+		if !supplied {
+			continue
+		}
+		if member["computed"] != nil || valueSuppliesComputed(memberValue, member, schema) {
+			return true
+		}
+	}
+	return false
 }
 
 func generateValueConstructionWithSchema(typeName string, value interface{}, varName string, suite *TestSuite, typePrefix string) string {

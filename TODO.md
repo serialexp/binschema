@@ -149,12 +149,16 @@ cases). Work through in order; each item is one commit.
   missing `value` to `None`, so `encode(None)` raises and the `should_error`
   branch passes without the decoder running (`python/test/run_tests.py`).
   Verified with valid bytes marked `should_error`: still `pass: True`.
-- [ ] **T7 Error-case coverage gaps across non-TS harnesses.**
-  Zig decoded-value comparison is done (886/886), and Rust now runs generic
-  decode-error cases (`rust/tests/compile_batch.rs:481`). Still open: Zig
-  skips the 24 error-expecting cases plus `optional_builtin_bit` (`optional
-  presence 'bit'`), and Go skips explicit encode/decode error cases
-  (`go/test/compile_batch.go:404`). Also see `C1` for Zig codegen crash masking.
+- [x] **T7 Error-case coverage gaps across non-TS harnesses.**
+  Every harness runs decode-error and encode-error cases. The only cases not run
+  are the seven that supply a computed field, which Go, Rust and Zig values
+  cannot express (each harness names or counts them). The new Zig cases caught
+  `corresponding<T>` without a partner encoding a sentinel/zero instead of
+  failing; unresolved deferred patches are now an encode error.
+- [ ] **T19 `length_of`/`crc32_of` over `first<T>`/`last<T>` with no match
+  diverges.** TS and Zig raise an encode error; Python writes `0xFFFFFFFF`
+  (length, `python.ts` `generateSelectorLength`) or 0 (crc,
+  `generateSelectorCrc32`). Go and Rust unchecked. Needs a TestSuite.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).

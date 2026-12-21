@@ -40,10 +40,8 @@ type TestCase struct {
 	Bytes               []byte      `json:"bytes"`
 	Bits                []int       `json:"bits,omitempty"`
 	ChunkSizes          []int       `json:"chunkSizes,omitempty"`
-	Error               *string     `json:"error,omitempty"`
-	ShouldError         bool        `json:"should_error,omitempty"`         // General error expected (decode or encode)
-	ShouldErrorOnEncode bool        `json:"should_error_on_encode,omitempty"`
-	ShouldErrorOnDecode bool        `json:"should_error_on_decode,omitempty"`
+	ShouldError         bool        `json:"should_error,omitempty"`           // Bytes must not decode
+	ShouldErrorOnEncode bool        `json:"should_error_on_encode,omitempty"` // Value must not encode
 	RoundTripOnly       bool        `json:"round_trip_only,omitempty"` // Skip byte assertion; only assert encode->decode == value (non-deterministic codecs)
 }
 

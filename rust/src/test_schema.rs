@@ -208,11 +208,7 @@ pub struct TestCase {
     #[serde(default)]
     pub bits: Option<Vec<u8>>,
     #[serde(default)]
-    pub error: Option<String>,
-    #[serde(default)]
     pub should_error_on_encode: Option<bool>,
-    #[serde(default)]
-    pub should_error_on_decode: Option<bool>,
     #[serde(default)]
     pub round_trip_only: Option<bool>,  // Skip byte assertion; only assert encode->decode == value
 }

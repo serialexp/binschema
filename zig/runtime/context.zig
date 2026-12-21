@@ -357,10 +357,12 @@ pub const EncodeContext = struct {
         }
     }
 
-    /// Resolve every deferred patch against current ctx state, writing resolved
-    /// ones into `enc`. Patches that still can't resolve are retained.
+    /// Resolve every deferred patch against current ctx state, writing the values
+    /// into `enc`. Runs once, after the whole tree is encoded, so a patch that
+    /// can't resolve now never will: its target is missing (no parent array, no
+    /// N-th element for `corresponding<T>`), and leaving the zero placeholder in
+    /// the output would encode a wrong value silently.
     pub fn resolveDeferredPatches(self: *EncodeContext, enc: *BitStreamEncoder) Error!void {
-        var remaining: std.ArrayListUnmanaged(Patch) = .empty;
         for (self.deferred_patches.items) |p| {
             const resolved: ?u64 = switch (p) {
                 .parent_position => |pp| blk: {
@@ -426,14 +428,11 @@ pub const EncodeContext = struct {
                 },
             };
 
-            if (resolved) |value| {
-                const off, const width, const e = patchTarget(p);
-                writePatch(enc, off, width, value, e);
-            } else {
-                try remaining.append(self.alloc(), p);
-            }
+            const value = resolved orelse return error.InvalidValue;
+            const off, const width, const e = patchTarget(p);
+            writePatch(enc, off, width, value, e);
         }
-        self.deferred_patches = remaining;
+        self.deferred_patches = .empty;
     }
 
     fn patchTarget(p: Patch) struct { usize, PatchWidth, Endianness } {
@@ -505,8 +504,10 @@ pub const EncodeContext = struct {
         return applyAlignment(e.offset, sp.alignment);
     }
 
-    fn resolveSelectorCorresponding(self: *EncodeContext, sp: anytype) u64 {
-        const e = self.selectorEntry(sp.array_name, sp.filter_type, .corresponding, sp.occurrence) orelse return 0xFFFFFFFF;
+    /// Unlike first/last, whose "no such element" is encoded as 0xFFFFFFFF, a
+    /// correlation without a partner is an error (null here).
+    fn resolveSelectorCorresponding(self: *EncodeContext, sp: anytype) ?u64 {
+        const e = self.selectorEntry(sp.array_name, sp.filter_type, .corresponding, sp.occurrence) orelse return null;
         return applyAlignment(e.offset, sp.alignment);
     }
 

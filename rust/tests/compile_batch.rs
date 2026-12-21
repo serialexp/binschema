@@ -371,7 +371,6 @@ fn bits_to_bytes(bits: &[u8], bit_order: &str) -> Vec<u8> {
 fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     let mut not_run_cases = 0usize;
     // Cases that reach the binary but assert less than a full value round-trip.
-    let mut dropped_error_cases = 0usize;
     let mut decode_only_cases = 0usize;
     let mut decode_only_names: Vec<String> = Vec::new();
     let mut not_run_names: Vec<String> = Vec::new();
@@ -432,12 +431,6 @@ fn main() {
         harness.push_str("        let mut results: Vec<TestResult> = Vec::new();\n\n");
 
         for tc in &suite.test_cases {
-            // Skip tests that expect errors for now
-            if tc.error.is_some() {
-                dropped_error_cases += 1;
-                continue;
-            }
-
             // An encode-error case whose value supplies a computed field cannot be expressed
             // in Rust: the Input type has no such field. Counted, never reported as passing.
             // Every other encode-error case is run, and encoding must fail.
@@ -729,7 +722,6 @@ fn main() {
     );
 
     println!("Cases not generated (not expressible in Rust Input types): {}", not_run_cases);
-    println!("Cases dropped (error cases, not run): {}", dropped_error_cases);
     println!("Cases decode-only, no value comparison (instance types): {}", decode_only_cases);
     println!("Cases decoded but value not compared: {}", decode_unchecked_cases);
     for name in &decode_only_names {

@@ -83,7 +83,7 @@ interface TestCase {
   decoded_value?: any;
   bytes?: number[];
   bits?: number[];
-  error?: any;
+  should_error?: boolean;
   should_error_on_encode?: boolean;
   round_trip_only?: boolean;
 }
@@ -223,9 +223,6 @@ function compressedInner(field: any): any {
 
 /** The inner value field of an optional (`value_type` as a field object). */
 function optionalInner(field: any): any {
-  if (field.presence_type && field.presence_type !== "uint8") {
-    throw new UnsupportedValue(`optional presence '${field.presence_type}'`);
-  }
   const vt = field.value_type;
   return typeof vt === "string" ? { type: vt } : { ...vt };
 }
@@ -419,6 +416,61 @@ function byteArrayLiteral(bytes: number[]): string {
   return `[_]u8{ ${bytes.map((b) => String(b & 0xff)).join(", ")} }`;
 }
 
+/**
+ * Any error passes except OutOfMemory: running out of memory on a forged length
+ * is the bug such a case is there to catch, not a rejection of the input.
+ */
+const EXPECT_REJECTED = [
+  `    } else |e| {`,
+  `        const err: anyerror = e;`,
+  `        try std.testing.expect(err != error.OutOfMemory);`,
+  `    }`,
+];
+
+/** The bytes must not decode. */
+function decodeErrorTest(testName: string, decodeFn: string, bytes: number[]): string {
+  return [
+    `test "${zigStr(testName)}" {`,
+    `    const bytes = ${byteArrayLiteral(bytes)};`,
+    `    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);`,
+    `    defer arena.deinit();`,
+    `    if (${decodeFn}(arena.allocator(), &bytes)) |_| {`,
+    `        return error.ExpectedDecodeError;`,
+    ...EXPECT_REJECTED,
+    `}`,
+  ].join("\n");
+}
+
+/** The value must not encode. */
+function encodeErrorTest(testName: string, value: string, encodeCall: string): string {
+  return [
+    `test "${zigStr(testName)}" {`,
+    `    const a = std.testing.allocator;`,
+    `    const v = ${value};`,
+    `    if (${encodeCall}) |bytes| {`,
+    `        a.free(bytes);`,
+    `        return error.ExpectedEncodeError;`,
+    ...EXPECT_REJECTED,
+    `}`,
+  ].join("\n");
+}
+
+/** Whether a value sets a computed field anywhere (see SuiteResult.inexpressible). */
+function valueSuppliesComputed(field: any, value: any, schema: any): boolean {
+  if (value == null || typeof value !== "object") return false;
+  if (field.type === "array") {
+    return Array.isArray(value) && value.some((v) => valueSuppliesComputed(itemField(field.items), v, schema));
+  }
+  if (field.type === "choice" || field.type === "discriminated_union") {
+    return value.type !== undefined && valueSuppliesComputed({ type: value.type }, value.value ?? value, schema);
+  }
+  const def = resolveAlias(schema, field.type);
+  if (!def) return false;
+  if (!def.sequence) return def.type !== field.type && valueSuppliesComputed(def, value, schema);
+  return def.sequence.some((f: any) =>
+    value[f.name] !== undefined && (f.computed !== undefined || valueSuppliesComputed(f, value[f.name], schema)));
+}
+
 // ---------------------------------------------------------------------------
 // Generation
 // ---------------------------------------------------------------------------
@@ -431,8 +483,9 @@ interface SuiteResult {
   emittedCases: number;
   /** Cases skipped because the harness couldn't build the Zig value (not error cases). */
   constructSkips?: number;
-  /** Error-expecting cases (`error`, `should_error`, `should_error_on_encode`), not run. */
-  errorCases?: number;
+  /** Encode-error cases that supply a computed field: `encode` recomputes it, so
+   *  the Zig value cannot express the mistake. Named, never reported as passing. */
+  inexpressible?: string[];
   /** Emitted cases that compare only re-encoded bytes, never the decoded value. */
   reencodeOnly?: number;
 }
@@ -495,13 +548,33 @@ function main() {
 
     let emitted = 0;
     let constructSkips = 0;
-    let errorCases = 0;
+    const inexpressible: string[] = [];
     let reencodeOnly = 0;
     for (let ci = 0; ci < suite.test_cases.length; ci++) {
       const tc = suite.test_cases[ci];
-      // Error-expecting cases are exercised in a later phase; counted, never run.
-      if (tc.error || tc.should_error || tc.should_error_on_encode) {
-        errorCases++;
+      if (tc.should_error || tc.should_error_on_encode) {
+        const testName = `${suite.name}__${ci}: ${zigStr(tc.description ?? "")}`;
+        if (tc.should_error) {
+          const decodeCall = ttIsStruct ? `${alias}.${tn}.decode` : `${alias}.decode${tn}`;
+          testBlocks.push(decodeErrorTest(testName, decodeCall, tc.bytes ?? []));
+        } else if (valueSuppliesComputed({ type: suite.test_type }, tc.value, suite.schema)) {
+          inexpressible.push(tc.description ?? `#${ci}`);
+          continue;
+        } else {
+          let value: string;
+          try {
+            value = ttIsStruct
+              ? structValueExpr(alias, suite, tc.value)
+              : valueExpr({ type: suite.test_type }, tc.value, suite.schema, alias);
+          } catch (e: any) {
+            if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(error) ${suite.name}#${ci}: ${e?.message}`);
+            constructSkips++;
+            continue;
+          }
+          const encodeCall = ttIsStruct ? `v.encode(a)` : `${alias}.encode${tn}(v, a)`;
+          testBlocks.push(encodeErrorTest(testName, value, encodeCall));
+        }
+        emitted++;
         continue;
       }
 
@@ -606,7 +679,7 @@ function main() {
       if (expectedDecodedExpr === undefined) reencodeOnly++;
     }
 
-    results.push({ name: suite.name, status: "ok", cases: suite.test_cases.length, emittedCases: emitted, constructSkips, errorCases, reencodeOnly });
+    results.push({ name: suite.name, status: "ok", cases: suite.test_cases.length, emittedCases: emitted, constructSkips, inexpressible, reencodeOnly });
     suiteIdx++;
   }
 
@@ -644,6 +717,9 @@ function harnessFailures(results: SuiteResult[], zigExit: number): string[] {
   for (const r of results) {
     if (r.status === "error") reasons.push(`codegen crashed for ${r.name}: ${r.reason}`);
     if (r.status === "codegen_skip") reasons.push(`codegen not implemented for ${r.name}: ${r.reason}`);
+    if ((r.constructSkips ?? 0) > 0) {
+      reasons.push(`${r.constructSkips} case(s) of ${r.name} not constructible by the harness (DEBUG_CONSTRUCT=1 for why)`);
+    }
   }
   const emitted = results.reduce((n, r) => n + r.emittedCases, 0);
   if (!FILTER_RE && emitted === 0) {
@@ -688,7 +764,7 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   const codegenTotal = results.length - validation.length;
   const emittedCases = ok.reduce((n, r) => n + r.emittedCases, 0);
   const constructSkipTotal = ok.reduce((n, r) => n + (r.constructSkips ?? 0), 0);
-  const errorCaseTotal = ok.reduce((n, r) => n + (r.errorCases ?? 0), 0);
+  const inexpressible = ok.flatMap((r) => (r.inexpressible ?? []).map((d) => `${r.name}: ${d}`));
   const reencodeOnlyTotal = ok.reduce((n, r) => n + (r.reencodeOnly ?? 0), 0);
   const codegenSkippedCases = skipped.reduce((n, r) => n + r.cases, 0);
   const { passed, failed, failNames, compiled } = parseZigOutput(output);
@@ -698,7 +774,7 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
       suites: { total: results.length, codegenTotal, ok: ok.length, codegen_skip: skipped.length, error: errored.length, validation: validation.length },
       cases: {
         emitted: emittedCases, passed, failed,
-        not_run: { error_cases: errorCaseTotal, not_constructible: constructSkipTotal, in_codegen_skipped_suites: codegenSkippedCases },
+        not_run: { inexpressible, not_constructible: constructSkipTotal, in_codegen_skipped_suites: codegenSkippedCases },
         decoded_value_not_compared: reencodeOnlyTotal,
       },
       compiled,
@@ -711,7 +787,7 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   const validationNote = validation.length > 0 ? ` (+${validation.length} validation-only, not codegen targets)` : "";
   console.log(`\nZig harness: ${codegenTotal} codegen suites — ${ok.length} generated, ${skipped.length} codegen-skipped, ${errored.length} errored${validationNote}`);
   console.log(`Test cases: ${emittedCases} emitted, ${passed} passed, ${failed} failed (zig exit ${exitCode})`);
-  console.log(`Not run: ${errorCaseTotal} error-expecting, ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
+  console.log(`Not run: ${inexpressible.length} supplying a computed field (encode recomputes it), ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
   console.log(`Decoded value not compared (re-encoded bytes only): ${reencodeOnlyTotal}`);
 
   const failures = harnessFailures(results, exitCode);
@@ -722,7 +798,7 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
 
   if (REPORT === "coverage") {
     // Suites that generated but emitted fewer cases than they have (excluding
-    // error-expecting cases) — a value-construction gap worth surfacing.
+    // inexpressible cases) — a value-construction gap worth surfacing.
     console.log(`\n--- Partially-emitted generated suites ---`);
     let any = false;
     for (const r of ok) {

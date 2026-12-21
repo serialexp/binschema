@@ -265,7 +265,6 @@ def run_single_test(
     decoded_value = tc["decoded_value"] if tc.get("decoded_value") is not None else value
     should_error = tc.get("should_error", False)
     should_error_encode = tc.get("should_error_on_encode", False)
-    should_error_decode = tc.get("should_error_on_decode", False)
     round_trip_only = tc.get("round_trip_only", False)
 
     # round_trip_only: no byte pin (e.g. real deflate is non-deterministic
@@ -346,7 +345,7 @@ def run_single_test(
                 "error": "No decoder available",
             }
 
-        if should_error or should_error_decode:
+        if should_error:
             return {
                 "description": description,
                 "pass": False,
@@ -360,7 +359,7 @@ def run_single_test(
                 "error": f"Decode mismatch: expected {decoded_value}, got {decoded}",
             }
     except Exception as e:
-        if should_error or should_error_decode:
+        if should_error:
             return {"description": description, "pass": True}
         return {
             "description": description,
