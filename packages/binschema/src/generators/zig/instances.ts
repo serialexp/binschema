@@ -14,7 +14,7 @@
 // central-directory offset read from the end-of-central-directory record). Each
 // instance can carry an `alignment` the resolved offset must satisfy.
 
-import { DEC, ERR } from "./context.js";
+import { DEC, ERR, RT } from "./context.js";
 import { zigFieldName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, resolveAlias, classifyTypeDef } from "./types.js";
 import { unionTypeName, unionTypeBody } from "./union.js";
@@ -89,7 +89,9 @@ export function collectInstanceUnionTypes(schema: any): Array<{ name: string; bo
 function resolveInstancePosition(position: any): string {
   if (typeof position === "number") {
     if (Number.isInteger(position)) {
-      return position >= 0 ? `@as(usize, ${position})` : `${DEC}.bytes.len - ${Math.abs(position)}`;
+      return position >= 0
+        ? `@as(usize, ${position})`
+        : `(std.math.sub(usize, ${DEC}.bytes.len, ${Math.abs(position)}) catch return error.OutOfBounds)`;
     }
     throw new ZigNotImplemented(`instance position ${position}`);
   }
@@ -98,7 +100,7 @@ function resolveInstancePosition(position: any): string {
       throw new ZigNotImplemented(`instance position '_root' path '${position}'`);
     }
     const segs = position.split(".").map((s) => zigFieldName(s));
-    return `@as(usize, @intCast(result.${segs.join(".")}))`;
+    return `try ${RT}.checkedUsize(result.${segs.join(".")})`;
   }
   throw new ZigNotImplemented(`instance position ${JSON.stringify(position)}`);
 }

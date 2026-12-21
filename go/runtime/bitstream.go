@@ -929,7 +929,11 @@ func (e *BitStreamEncoder) WriteVarlengthEBML(value uint64) {
 // - MSB-first (big-endian), 7 bits per byte, MSB is continuation bit
 // - Used in MIDI files, Git packfiles
 // - Max 4 bytes (28 bits), max value 0x0FFFFFFF
-func (e *BitStreamEncoder) WriteVarlengthVLQ(value uint64) {
+func (e *BitStreamEncoder) WriteVarlengthVLQ(value uint64) error {
+	if value > 0x0FFFFFFF {
+		return NewErrorf(ErrorInvalidValue, "VLQ value %d exceeds maximum (0x0FFFFFFF)", value)
+	}
+
 	// Collect bytes in reverse order (LSB first)
 	var bytes [4]uint8
 	numBytes := 0
@@ -950,6 +954,7 @@ func (e *BitStreamEncoder) WriteVarlengthVLQ(value uint64) {
 	for i := numBytes - 1; i >= 0; i-- {
 		e.WriteUint8(bytes[i])
 	}
+	return nil
 }
 
 // ReadVarlengthDER reads a variable-length integer using DER encoding

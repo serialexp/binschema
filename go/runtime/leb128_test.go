@@ -107,4 +107,12 @@ func TestBoundsSafety(t *testing.T) {
 	if _, err := d.ReadBytesSlice(-1); err == nil {
 		t.Fatalf("expected error on negative ReadBytesSlice")
 	}
+
+	e := NewBitStreamEncoder(MSBFirst)
+	if err := e.WriteVarlengthVLQ(0x0FFFFFFF); err != nil {
+		t.Fatalf("expected max VLQ value to succeed, got %v", err)
+	}
+	if err := e.WriteVarlengthVLQ(0x10000000); err == nil {
+		t.Fatalf("expected error for VLQ value > 0x0FFFFFFF")
+	}
 }

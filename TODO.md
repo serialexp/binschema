@@ -231,8 +231,8 @@ New findings beyond `T1`–`T19` above, ordered by impact.
   Switched TS `DER`, `EBML`, and `ZigZag` codecs to `BigInt` (8-byte DER cap matching other runtimes) and aligned Python DER cap to 8 bytes.
 - [x] **R3 Rust varlength decoder bugs (`sleb128`, `der`, `ebml`).**
   Fixed 10-byte `sleb128` shift-before-check overflow, rejected DER `0x80` indefinite length, and fixed EBML `0x00` zero-byte rejection.
-- [ ] **R4 Remaining Zig `decode.ts` safety (`@intCast`, untrusted `allocator.alloc`, `errdefer`) & Go `WriteVarlengthVLQ` range check.**
-  Done: Go `WriteVarlengthEBML` 64-bit shift, Go `Seek`/`SkipBytes`/`ReadBytesSlice` bounds checks (plus Go generator call sites), TS `readBytesSlice` bounds check, Zig `readBytesSlice` overflow check, Zig `peekUint*` `IncompleteData` error. Remaining: Zig `decode.ts` unchecked `@intCast` + untrusted `allocator.alloc(T, count)` + missing `errdefer` for struct fields/element internals.
+- [x] **R4 Zig decoder safety (`@intCast`, untrusted `allocator.alloc`, `errdefer`) & Go `WriteVarlengthVLQ` range check.**
+  Added `remainingBytes`, `checkedUsize`, `checkedIntCast` in `zig/runtime/bitstream.zig`, replaced unchecked `@intCast` across `zig/decode.ts`, `zig/union.ts`, and `zig/instances.ts`, bounded wire-length array allocations against `dec.remainingBytes()` (with capped lazy `ArrayList` fallback for 0-byte items), added `errdefer` cleanup on all `ArrayList` loops + UTF-16 null-terminated decode, and added `> 0x0FFFFFFF` range check on Go `WriteVarlengthVLQ` (plus all `go.ts` call sites).
 - [x] **R5 Eliminate silent `TODO: unsupported` codegen and add a regression test.**
   Replaced silent `TODO:` emissions across Python, Rust, TypeScript, and Go generators with explicit errors or exact size-calculation logic (`generateVarlengthSizeExpr` for all encodings), and added `packages/binschema/src/tests/generators/no-todo-codegen.test.ts` (auto-run by `run-tests.ts`).
 - [x] **R6 Fix all shipped `examples/*.schema.json` across every generator and add an examples × generators matrix test.**

@@ -684,7 +684,11 @@ function generateComputedFieldWrite(field: Field, computedVarName: string, runti
         'vlq': 'WriteVarlengthVLQ'
       };
       const method = methodMap[encoding] || 'WriteVarlengthDER';
-      lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
+      if (method === 'WriteVarlengthVLQ') {
+        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${computedVarName})); err != nil { return nil, err }`);
+      } else {
+        lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
+      }
       break;
     }
     default:
@@ -1316,7 +1320,11 @@ function generateComputedFieldEncoding(
         'vlq': 'WriteVarlengthVLQ'
       };
       const method = methodMap[encoding] || 'WriteVarlengthDER';
-      lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
+      if (method === 'WriteVarlengthVLQ') {
+        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${computedVarName})); err != nil { return nil, err }`);
+      } else {
+        lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
+      }
       break;
     }
     default:
@@ -2184,7 +2192,11 @@ function generateFromAfterFieldEncoding(
   }
 
   lines.push(`${indent}// Write the computed length (${encoding}) to ${targetEncoder}`);
-  lines.push(`${indent}${targetEncoder}.${writeMethod}(uint64(len(${contentBytesVar})))`);
+  if (writeMethod === "WriteVarlengthVLQ") {
+    lines.push(`${indent}if err := ${targetEncoder}.WriteVarlengthVLQ(uint64(len(${contentBytesVar}))); err != nil { return nil, err }`);
+  } else {
+    lines.push(`${indent}${targetEncoder}.${writeMethod}(uint64(len(${contentBytesVar})))`);
+  }
   lines.push(``);
 
   lines.push(`${indent}// Write the buffered content to ${targetEncoder}`);
@@ -3852,7 +3864,11 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
         'leb128_signed': 'WriteVarlengthSLEB128'
       };
       const method = methodMap[varlengthEncoding] || 'WriteVarlengthDER';
-      lines.push(`${indent}encoder.${method}(${fieldName})`);
+      if (method === 'WriteVarlengthVLQ') {
+        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(${fieldName}); err != nil { return nil, err }`);
+      } else {
+        lines.push(`${indent}encoder.${method}(${fieldName})`);
+      }
       break;
     }
 
@@ -4189,7 +4205,11 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
           'vlq': 'WriteVarlengthVLQ'
         };
         const writeMethod = methodMap[lengthEncoding] || 'WriteVarlengthDER';
-        lines.push(`${indent}encoder.${writeMethod}(uint64(${byteLengthExpr}))`);
+        if (writeMethod === 'WriteVarlengthVLQ') {
+          lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${byteLengthExpr})); err != nil { return nil, err }`);
+        } else {
+          lines.push(`${indent}encoder.${writeMethod}(uint64(${byteLengthExpr}))`);
+        }
         break;
       }
     }
@@ -5938,7 +5958,12 @@ function goLengthPrefixWrite(def: any, lenExpr: string, runtimeEndianness: strin
     case "uint16": return `${indent}encoder.WriteUint16(uint16(${lenExpr}), runtime.${runtimeEndianness})`;
     case "uint32": return `${indent}encoder.WriteUint32(uint32(${lenExpr}), runtime.${runtimeEndianness})`;
     case "uint64": return `${indent}encoder.WriteUint64(uint64(${lenExpr}), runtime.${runtimeEndianness})`;
-    case "varlength": return `${indent}encoder.${goVarlengthWriteMethod(def.length_encoding)}(uint64(${lenExpr}))`;
+    case "varlength": {
+      const m = goVarlengthWriteMethod(def.length_encoding);
+      return m === "WriteVarlengthVLQ"
+        ? `${indent}if err := encoder.WriteVarlengthVLQ(uint64(${lenExpr})); err != nil { return nil, err }`
+        : `${indent}encoder.${m}(uint64(${lenExpr}))`;
+    }
     default: throw new Error(`Unsupported length_type: ${def.length_type}`);
   }
 }

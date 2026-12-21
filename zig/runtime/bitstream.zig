@@ -716,10 +716,26 @@ pub const BitStreamDecoder = struct {
         return self.bytes[self.byte_offset + offset];
     }
 
+    pub fn remainingBytes(self: *const BitStreamDecoder) usize {
+        return self.bytes.len - self.byte_offset;
+    }
+
     pub fn hasMore(self: *const BitStreamDecoder) bool {
         return self.byte_offset < self.bytes.len or self.bit_offset > 0;
     }
 };
+
+/// Safely cast any integer value to `usize`, returning `error.InvalidValue` if
+/// negative or out of range (instead of panicking via unchecked `@intCast`).
+pub fn checkedUsize(value: anytype) Error!usize {
+    return std.math.cast(usize, value) orelse return error.InvalidValue;
+}
+
+/// Safely cast any integer value to `Dst`, returning `error.InvalidValue` if
+/// out of range.
+pub fn checkedIntCast(comptime Dst: type, value: anytype) Error!Dst {
+    return std.math.cast(Dst, value) orelse return error.InvalidValue;
+}
 
 // ---------------------------------------------------------------------------
 // Tests — round-trip the encoder against the decoder for every primitive so
@@ -891,6 +907,21 @@ test "readBytesSlice overflow and peek IncompleteData" {
     try testing.expectError(error.IncompleteData, dec.readBytesSlice(std.math.maxInt(usize)));
     try testing.expectError(error.IncompleteData, dec.peekUint16(.big_endian));
     try testing.expectError(error.IncompleteData, dec.peekUint32(.big_endian));
+}
+
+test "checkedUsize, checkedIntCast, and remainingBytes" {
+    try testing.expectEqual(@as(usize, 42), try checkedUsize(@as(i32, 42)));
+    try testing.expectEqual(@as(usize, 0), try checkedUsize(@as(u8, 0)));
+    try testing.expectError(error.InvalidValue, checkedUsize(@as(i32, -1)));
+    try testing.expectError(error.InvalidValue, checkedUsize(@as(i64, -100)));
+    try testing.expectEqual(@as(u8, 255), try checkedIntCast(u8, @as(u64, 255)));
+    try testing.expectError(error.InvalidValue, checkedIntCast(u8, @as(u64, 256)));
+    try testing.expectError(error.InvalidValue, checkedIntCast(u16, @as(i32, -1)));
+
+    var dec = BitStreamDecoder.init(&.{ 1, 2, 3, 4 }, .msb_first);
+    try testing.expectEqual(@as(usize, 4), dec.remainingBytes());
+    _ = try dec.readUint16(.big_endian);
+    try testing.expectEqual(@as(usize, 2), dec.remainingBytes());
 }
 
 test "crc32 matches known vector" {

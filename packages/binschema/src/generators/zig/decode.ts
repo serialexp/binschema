@@ -98,8 +98,8 @@ function emitFieldIdDeltaDecode(field: any, ctx: EmitCtx, lhs: string, indent: s
     `${DEC}.readUint64(${e})`;
   return [
     `${indent}const ${delta} = try ${read};`,
-    `${indent}const ${idv}: u64 = ${FIELD_ID_ACC} + ${delta};`,
-    `${indent}${lhs} = @as(${zigInt}, @intCast(${idv}));`,
+    `${indent}const ${idv}: u64 = std.math.add(u64, ${FIELD_ID_ACC}, ${delta}) catch return error.InvalidValue;`,
+    `${indent}${lhs} = try ${RT}.checkedIntCast(${zigInt}, ${idv});`,
     `${indent}${FIELD_ID_ACC} = ${idv};`,
   ];
 }
@@ -259,11 +259,11 @@ function emitStringDecode(field: any, ctx: EmitCtx, lhs: string, structVar: stri
     return lines;
   }
   if (kind === "field_referenced" && field.length_field) {
-    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(@intCast(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
+    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(try ${RT}.checkedUsize(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
     return lines;
   }
   if (field.length_field) {
-    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(@intCast(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
+    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(try ${RT}.checkedUsize(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
     return lines;
   }
   // Greedy: consume the rest of the buffer.
@@ -332,8 +332,8 @@ function emitTranscodedStringDecode(
       const list = uniqueVar("_u16");
       const b0 = uniqueVar("_b0");
       const b1 = uniqueVar("_b1");
-      const raw = uniqueVar("_raw");
       lines.push(`${indent}var ${list} = std.ArrayList(u8).empty;`);
+      lines.push(`${indent}defer ${list}.deinit(${ALLOC});`);
       lines.push(`${indent}while (true) {`);
       lines.push(`${indent}    const ${b0} = try ${DEC}.readUint8();`);
       lines.push(`${indent}    const ${b1} = try ${DEC}.readUint8();`);
@@ -341,15 +341,14 @@ function emitTranscodedStringDecode(
       lines.push(`${indent}    try ${list}.append(${ALLOC}, ${b0});`);
       lines.push(`${indent}    try ${list}.append(${ALLOC}, ${b1});`);
       lines.push(`${indent}}`);
-      lines.push(`${indent}const ${raw} = try ${list}.toOwnedSlice(${ALLOC});`);
-      lines.push(transcode(raw));
+      lines.push(transcode(`${list}.items`));
     }
     return lines;
   }
 
   if (field.length_field) {
     const raw = uniqueVar("_raw");
-    lines.push(`${indent}const ${raw} = try ${DEC}.readBytesSlice(@intCast(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
+    lines.push(`${indent}const ${raw} = try ${DEC}.readBytesSlice(try ${RT}.checkedUsize(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
     lines.push(transcode(raw));
     return lines;
   }
@@ -382,7 +381,7 @@ function emitBytesDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     return lines;
   }
   if (kind === "field_referenced" && field.length_field) {
-    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(@intCast(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
+    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(try ${RT}.checkedUsize(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
     return lines;
   }
   if (field.length !== undefined) {
@@ -390,7 +389,7 @@ function emitBytesDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     return lines;
   }
   if (field.length_field) {
-    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(@intCast(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
+    lines.push(`${indent}${lhs} = try ${DEC}.readBytesSlice(try ${RT}.checkedUsize(${siblingRef(field.length_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}));`);
     return lines;
   }
   const rem = uniqueVar("_rem");
@@ -422,11 +421,17 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   // its per-item byte-length prefix and decode the (self-describing) item. The
   // per-item length is informational here — the item's own decode consumes the
   // exact bytes — so we read and discard it, matching the TS/Python reference.
+  const minElemBytes = minElementBytes(itemField, ctx.schema);
+
   if (kind === "length_prefixed_items") {
     const lenVar = uniqueVar("_len");
+    const cntVar = uniqueVar("_cnt");
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
+    lines.push(`${indent}const ${cntVar}: usize = try ${RT}.checkedUsize(${lenVar});`);
+    const minItemBytes = minLengthPrefixBytes(field.item_length_type || "uint32") + minElemBytes;
+    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minItemBytes}) return error.IncompleteData;`);
     const buf = uniqueVar("_buf");
-    lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, @as(usize, ${lenVar}));`);
+    lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
     // Free the slice if any element decode below fails (e.g. a truncated buffer).
     lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
     const ilen = uniqueVar("_ilen");
@@ -442,6 +447,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   if (kind === "eof_terminated") {
     // Unknown count: accumulate until the buffer is exhausted.
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (${DEC}.hasMore()) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
@@ -462,6 +468,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     }
     const arms = terminals.map((t) => `${indent}        .${zigTypeName(t)} => break,`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
@@ -485,6 +492,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     const term = field.terminator !== undefined ? field.terminator : 0;
     const terminals: string[] = field.terminal_variants || [];
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${DEC}.peekUint8()) == ${term}) {`);
@@ -522,6 +530,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
       null;
     if (peek === null) throw new ZigNotImplemented(`signature terminator type '${tt}'`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${peek}) == ${tv}) break;`);
@@ -537,10 +546,14 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   // until the decoder reaches start+len.
   if (kind === "byte_length_prefixed") {
     const lenVar = uniqueVar("_blen");
+    const lenUsize = uniqueVar("_blen_u");
     const endVar = uniqueVar("_bend");
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
-    lines.push(`${indent}const ${endVar} = ${DEC}.position() + @as(usize, ${lenVar});`);
+    lines.push(`${indent}const ${lenUsize}: usize = try ${RT}.checkedUsize(${lenVar});`);
+    lines.push(`${indent}if (${lenUsize} > ${DEC}.remainingBytes()) return error.IncompleteData;`);
+    lines.push(`${indent}const ${endVar} = ${DEC}.position() + ${lenUsize};`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (${DEC}.position() < ${endVar}) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
@@ -555,71 +568,172 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   if (kind === "packed_count") {
     const hdr = uniqueVar("_phdr");
     const cnt = uniqueVar("_pcnt");
-    const buf = uniqueVar("_buf");
-    const i = uniqueVar("_i");
     lines.push(`${indent}const ${hdr} = try ${DEC}.readUint8();`);
     lines.push(`${indent}var ${cnt}: usize = (@as(usize, ${hdr}) >> 4) & 0x0F;`);
-    lines.push(`${indent}if (${cnt} == 0x0F) ${cnt} = @intCast(try ${DEC}.readVarlengthLeb128());`);
-    lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cnt});`);
-    // Free the slice if any element decode below fails (e.g. a truncated buffer).
-    lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
-    lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
-    lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
-    lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = ${buf};`);
+    lines.push(`${indent}if (${cnt} == 0x0F) ${cnt} = try ${RT}.checkedUsize(try ${DEC}.readVarlengthLeb128());`);
+    lines.push(...emitCountedArrayLoop(cnt, itemField, itemType, minElemBytes, false, ctx, lhs, structVar, indent));
     return lines;
   }
 
-  // Known count: read N, allocate, fill.
+  // Known count: read N, bound against remaining input, allocate, fill.
   let countExpr: string;
   if (kind === "fixed" && field.length !== undefined) {
     countExpr = `@as(usize, ${field.length})`;
   } else if (kind === "length_prefixed") {
     const lenVar = uniqueVar("_len");
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
-    countExpr = `@as(usize, ${lenVar})`;
+    countExpr = `try ${RT}.checkedUsize(${lenVar})`;
   } else if (kind === "field_referenced" && (field.length_field || field.count_field)) {
-    countExpr = `@as(usize, @intCast(${siblingRef(field.length_field || field.count_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)}))`;
+    countExpr = `try ${RT}.checkedUsize(${siblingRef(field.length_field || field.count_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)})`;
   } else if (kind === "computed_count" && field.count_expr) {
     countExpr = translateCountExpr(field.count_expr, structVar);
   } else {
     throw new ZigNotImplemented(`array kind '${kind}'`);
   }
 
-  const buf = uniqueVar("_buf");
-
-  // Delta transform: each wire element is a delta; reconstruct the absolute via a
-  // loop-local running accumulator (starting at 0) and store the running sum.
-  if (field.transform === "delta") {
-    const runVar = uniqueVar("_delta_run");
-    const it = uniqueVar("_dit");
-    lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
-    lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${countExpr});`);
-    // Free the slice if any element decode below fails (e.g. a truncated buffer).
-    lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
-    lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
-    lines.push(`${indent}    var ${it}: ${itemType} = undefined;`);
-    lines.push(...emitDecodeValue(itemField, ctx, it, structVar, indent + "    "));
-    lines.push(`${indent}    ${runVar} += ${it};`);
-    lines.push(`${indent}    ${buf}[${i}] = ${runVar};`);
-    lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = ${buf};`);
-    return lines;
-  }
-
-  lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${countExpr});`);
-  // Free the slice if any element decode below fails (e.g. a truncated buffer).
-  lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
-  lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
-  lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
-  lines.push(`${indent}}`);
-  lines.push(`${indent}${lhs} = ${buf};`);
+  const cntVar = uniqueVar("_cnt");
+  lines.push(`${indent}const ${cntVar}: usize = ${countExpr};`);
+  lines.push(...emitCountedArrayLoop(cntVar, itemField, itemType, minElemBytes, field.transform === "delta", ctx, lhs, structVar, indent));
   return lines;
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function emitCountedArrayLoop(
+  cntVar: string,
+  itemField: any,
+  itemType: string,
+  minElemBytes: number,
+  isDelta: boolean,
+  ctx: EmitCtx,
+  lhs: string,
+  structVar: string,
+  indent: string,
+): string[] {
+  const lines: string[] = [];
+  const i = uniqueVar("_i");
+  const runVar = isDelta ? uniqueVar("_delta_run") : "";
+  const dit = isDelta ? uniqueVar("_dit") : "";
+
+  if (minElemBytes >= 1) {
+    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minElemBytes}) return error.IncompleteData;`);
+    const buf = uniqueVar("_buf");
+    if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
+    lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
+    lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
+    lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
+    if (isDelta) {
+      lines.push(`${indent}    var ${dit}: ${itemType} = undefined;`);
+      lines.push(...emitDecodeValue(itemField, ctx, dit, structVar, indent + "    "));
+      lines.push(`${indent}    ${runVar} += ${dit};`);
+      lines.push(`${indent}    ${buf}[${i}] = ${runVar};`);
+    } else {
+      lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
+    }
+    lines.push(`${indent}}`);
+    lines.push(`${indent}${lhs} = ${buf};`);
+    return lines;
+  }
+
+  // Conservative fallback when an item may consume 0 bytes (e.g. sub-byte bits
+  // or an empty struct): grow lazily with a capped initial capacity so a crafted
+  // wire count cannot OOM-bomb the allocator before reading input.
+  const list = uniqueVar("_arr");
+  const item = uniqueVar("_it");
+  if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
+  lines.push(`${indent}var ${list} = try std.ArrayList(${itemType}).initCapacity(${ALLOC}, @min(${cntVar}, 1024));`);
+  lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
+  lines.push(`${indent}for (0..${cntVar}) |_| {`);
+  lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
+  lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
+  if (isDelta) {
+    lines.push(`${indent}    ${runVar} += ${item};`);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${runVar});`);
+  } else {
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
+  }
+  lines.push(`${indent}}`);
+  lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+  return lines;
+}
+
+function minLengthPrefixBytes(prefixType: string): number {
+  switch (prefixType) {
+    case "uint8": return 1;
+    case "uint16": return 2;
+    case "uint32": return 4;
+    case "uint64": return 8;
+    case "varlength": return 1;
+    default: return 1;
+  }
+}
+
+/**
+ * Conservative lower bound on the number of whole wire bytes consumed by one
+ * decoded element. Returning 0 is always safe (triggers capped lazy growth).
+ */
+function minElementBytes(field: any, schema: any, seen = new Set<string>()): number {
+  if (!field || !field.type) return 0;
+  switch (field.type) {
+    case "uint8": case "int8": case "bool": case "varlength": return 1;
+    case "uint16": case "int16": return 2;
+    case "uint32": case "int32": case "float32": return 4;
+    case "uint64": case "int64": case "float64": return 8;
+    case "string":
+      if (field.kind === "fixed" && typeof field.length === "number") return field.length;
+      if (field.kind === "length_prefixed") return minLengthPrefixBytes(field.length_type || "uint8");
+      if (field.kind === "null_terminated" || field.terminator !== undefined) {
+        return field.encoding === "utf16" ? 2 : 1;
+      }
+      return 0;
+    case "bytes":
+      if (field.kind === "fixed" && typeof field.length === "number") return field.length;
+      if (field.kind === "length_prefixed") return minLengthPrefixBytes(field.length_type || "uint8");
+      return 0;
+    case "array":
+      if (field.kind === "fixed" && typeof field.length === "number") {
+        const inner = typeof field.items === "string" ? { type: field.items } : field.items;
+        return field.length * minElementBytes(inner, schema, seen);
+      }
+      if (field.kind === "length_prefixed" || field.kind === "length_prefixed_items" || field.kind === "byte_length_prefixed") {
+        return minLengthPrefixBytes(field.length_type || "uint8");
+      }
+      if (field.kind === "packed_count") return 1;
+      return 0;
+    case "optional":
+      return (field.presence_type || "uint8") === "bit" ? 0 : minLengthPrefixBytes(field.presence_type || "uint8");
+    case "compressed":
+      return minLengthPrefixBytes(field.size_type || "uint32") + minLengthPrefixBytes(field.length_type || "uint32");
+    case "bit":
+    case "int":
+    case "bitfield":
+    case "padding":
+      return 0;
+  }
+  if (seen.has(field.type)) return 0;
+  const resolved = resolveAlias(schema, field.type);
+  if (!resolved) return 0;
+  const nextSeen = new Set(seen);
+  nextSeen.add(field.type);
+  const cls = classifyTypeDef(resolved);
+  if (cls === "enum") {
+    return minLengthPrefixBytes(resolved.repr || "uint8");
+  }
+  if (cls === "struct" && Array.isArray(resolved.sequence)) {
+    let total = 0;
+    for (const f of resolved.sequence) {
+      if (f.conditional || f.if) continue;
+      total += minElementBytes(f, schema, nextSeen);
+    }
+    return total;
+  }
+  if (cls !== "unknown") {
+    return minElementBytes(resolved, schema, nextSeen);
+  }
+  return 0;
+}
 
 function emitLengthPrefixDecode(
   prefixType: string,
@@ -671,7 +785,7 @@ function translateCountExpr(expr: string, structVar: string): string {
     /[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g,
     (path) => {
       const zigPath = path.split(".").map(zigFieldName).join(".");
-      return `@as(usize, @intCast(${structVar}.${zigPath}))`;
+      return `(try ${RT}.checkedUsize(${structVar}.${zigPath}))`;
     },
   );
   return `@as(usize, ${translated})`;
