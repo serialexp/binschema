@@ -1170,6 +1170,10 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 	// Primitive arrays - use element type from schema
 	if isPrimitiveType(itemType) {
 		goElemType := mapPrimitiveType(itemType)
+		if itemType == "bit" || itemType == "int" {
+			size, _ := items["size"].(float64)
+			goElemType = bitItemGoType(itemType, int(size))
+		}
 		if len(arr) == 0 {
 			return fmt.Sprintf("[]%s{}", goElemType)
 		}
@@ -1896,6 +1900,21 @@ func isPrimitiveType(t string) bool {
 		return true
 	}
 	return false
+}
+
+// bitItemGoType is the Go type the generator gives a `bit` or `int` item: the
+// narrowest integer that holds its size.
+func bitItemGoType(itemType string, size int) string {
+	prefix := "uint"
+	if itemType == "int" {
+		prefix = "int"
+	}
+	for _, width := range []int{8, 16, 32} {
+		if size <= width {
+			return fmt.Sprintf("%s%d", prefix, width)
+		}
+	}
+	return prefix + "64"
 }
 
 // mapPrimitiveType maps BinSchema primitive types to Go types
