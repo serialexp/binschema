@@ -40,7 +40,10 @@ pub const errorFor = errors.errorFor;
 
 // ---- codecs ----
 pub const Codec = codecs.Codec;
-pub const CodecKind = codecs.CodecKind;
+pub const CompressFn = codecs.CompressFn;
+pub const DecompressFn = codecs.DecompressFn;
+pub const registerCodec = codecs.registerCodec;
+pub const unregisterCodec = codecs.unregisterCodec;
 pub const resolveCodec = codecs.resolveCodec;
 
 // ---- string transcoding (latin1 / utf16) ----

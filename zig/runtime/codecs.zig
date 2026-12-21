@@ -8,17 +8,40 @@
 //!   - `deflate` - raw DEFLATE (RFC 1951).
 //!   - `gzip`    - gzip container (RFC 1952).
 //!
-//! `store` is the identity codec; `deflate`/`gzip` wrap `std.compress.flate`
-//! (raw DEFLATE bit-stream and gzip container respectively). Real deflate output
-//! is not byte-stable across implementations/levels, so the byte-pinned tests use
-//! `store`; deflate/gzip are exercised round-trip only.
+//! Additional codecs (e.g. `zstd`, `lz4`, `snappy`) or overrides for built-in
+//! names can be registered at runtime via `registerCodec(name, codec)`.
 
 const std = @import("std");
 const flate = std.compress.flate;
 const err = @import("errors.zig");
 const Error = err.Error;
 
-pub const CodecKind = enum { store, deflate, gzip };
+pub const CompressFn = *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8) Error![]u8;
+pub const DecompressFn = *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8, expected_size: usize) Error![]u8;
+
+/// A pluggable compression codec (function pointers + optional opaque state).
+pub const Codec = struct {
+    ctx: ?*anyopaque = null,
+    compress_fn: CompressFn,
+    decompress_fn: DecompressFn,
+
+    /// Transform inner-encoded bytes into the wire representation. Caller owns
+    /// the returned slice (allocated with `allocator`).
+    pub fn compress(self: Codec, allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
+        return self.compress_fn(self.ctx, allocator, data);
+    }
+
+    /// Reverse `compress`. `expected_size` is the decoded `uncompressed_size`
+    /// framing field; implementations may use it to pre-allocate or bound output.
+    pub fn decompress(
+        self: Codec,
+        allocator: std.mem.Allocator,
+        data: []const u8,
+        expected_size: usize,
+    ) Error![]u8 {
+        return self.decompress_fn(self.ctx, allocator, data, expected_size);
+    }
+};
 
 /// Compress `data` through `std.compress.flate` with the given container
 /// (`.raw` for deflate, `.gzip` for gzip). Caller owns the returned slice.
@@ -47,42 +70,129 @@ fn flateDecompress(allocator: std.mem.Allocator, data: []const u8, container: fl
     return aw.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-pub const Codec = struct {
-    kind: CodecKind,
+fn storeCompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
+    return allocator.dupe(u8, data);
+}
 
-    /// Transform inner-encoded bytes into the wire representation. Caller owns
-    /// the returned slice (allocated with `allocator`).
-    pub fn compress(self: Codec, allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
-        switch (self.kind) {
-            .store => return allocator.dupe(u8, data),
-            .deflate => return flateCompress(allocator, data, .raw),
-            .gzip => return flateCompress(allocator, data, .gzip),
-        }
-    }
+fn storeDecompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8, _: usize) Error![]u8 {
+    return allocator.dupe(u8, data);
+}
 
-    /// Reverse `compress`. `expected_size` is the decoded `uncompressed_size`
-    /// framing field; the codecs ignore it (the caller asserts the result size).
-    pub fn decompress(
-        self: Codec,
-        allocator: std.mem.Allocator,
-        data: []const u8,
-        expected_size: usize,
-    ) Error![]u8 {
-        _ = expected_size;
-        switch (self.kind) {
-            .store => return allocator.dupe(u8, data),
-            .deflate => return flateDecompress(allocator, data, .raw),
-            .gzip => return flateDecompress(allocator, data, .gzip),
-        }
+fn deflateCompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
+    return flateCompress(allocator, data, .raw);
+}
+
+fn deflateDecompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8, _: usize) Error![]u8 {
+    return flateDecompress(allocator, data, .raw);
+}
+
+fn gzipCompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
+    return flateCompress(allocator, data, .gzip);
+}
+
+fn gzipDecompress(_: ?*anyopaque, allocator: std.mem.Allocator, data: []const u8, _: usize) Error![]u8 {
+    return flateDecompress(allocator, data, .gzip);
+}
+
+pub const store_codec: Codec = .{
+    .compress_fn = storeCompress,
+    .decompress_fn = storeDecompress,
+};
+
+pub const deflate_codec: Codec = .{
+    .compress_fn = deflateCompress,
+    .decompress_fn = deflateDecompress,
+};
+
+pub const gzip_codec: Codec = .{
+    .compress_fn = gzipCompress,
+    .decompress_fn = gzipDecompress,
+};
+
+const MAX_CUSTOM_CODECS = 64;
+const MAX_CODEC_NAME_LEN = 64;
+
+const CustomEntry = struct {
+    used: bool = false,
+    name_len: usize = 0,
+    name_buf: [MAX_CODEC_NAME_LEN]u8 = undefined,
+    codec: Codec = store_codec,
+
+    fn name(self: *const CustomEntry) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 };
 
-/// Resolve a codec by name. Returns `InvalidEncoding` if the name is not a
-/// known built-in, so the failure is loud rather than silently wrong.
+var registry_lock: std.atomic.Value(bool) = .init(false);
+var custom_entries: [MAX_CUSTOM_CODECS]CustomEntry = @splat(.{});
+
+fn acquireLock() void {
+    while (registry_lock.swap(true, .acquire)) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn releaseLock() void {
+    registry_lock.store(false, .release);
+}
+
+/// Register (or replace) a named codec in the global registry.
+/// Custom entries take precedence over built-in codecs (`store`/`deflate`/`gzip`).
+/// Returns `error.InvalidValue` if `name` is empty or longer than 64 bytes,
+/// or `error.OutOfMemory` if all 64 custom codec slots are full.
+pub fn registerCodec(name: []const u8, codec: Codec) Error!void {
+    if (name.len == 0 or name.len > MAX_CODEC_NAME_LEN) return error.InvalidValue;
+    acquireLock();
+    defer releaseLock();
+
+    var free_slot: ?usize = null;
+    for (&custom_entries, 0..) |*entry, idx| {
+        if (entry.used) {
+            if (std.mem.eql(u8, entry.name(), name)) {
+                entry.codec = codec;
+                return;
+            }
+        } else if (free_slot == null) {
+            free_slot = idx;
+        }
+    }
+    const idx = free_slot orelse return error.OutOfMemory;
+    custom_entries[idx].used = true;
+    custom_entries[idx].name_len = name.len;
+    @memcpy(custom_entries[idx].name_buf[0..name.len], name);
+    custom_entries[idx].codec = codec;
+}
+
+/// Remove a previously registered custom codec by name. Built-in codecs are
+/// unaffected (unregistering an override restores the built-in).
+pub fn unregisterCodec(name: []const u8) void {
+    acquireLock();
+    defer releaseLock();
+    for (&custom_entries) |*entry| {
+        if (entry.used and std.mem.eql(u8, entry.name(), name)) {
+            entry.used = false;
+            entry.name_len = 0;
+            return;
+        }
+    }
+}
+
+/// Resolve a codec by name. Checks custom codecs registered via `registerCodec`
+/// first, then falls back to built-ins (`store`, `deflate`, `gzip`).
+/// Returns `error.InvalidEncoding` if the name is unknown.
 pub fn resolveCodec(name: []const u8) Error!Codec {
-    if (std.mem.eql(u8, name, "store")) return .{ .kind = .store };
-    if (std.mem.eql(u8, name, "deflate")) return .{ .kind = .deflate };
-    if (std.mem.eql(u8, name, "gzip")) return .{ .kind = .gzip };
+    {
+        acquireLock();
+        defer releaseLock();
+        for (&custom_entries) |*entry| {
+            if (entry.used and std.mem.eql(u8, entry.name(), name)) {
+                return entry.codec;
+            }
+        }
+    }
+    if (std.mem.eql(u8, name, "store")) return store_codec;
+    if (std.mem.eql(u8, name, "deflate")) return deflate_codec;
+    if (std.mem.eql(u8, name, "gzip")) return gzip_codec;
     return error.InvalidEncoding;
 }
 
@@ -122,4 +232,57 @@ test "gzip codec round-trips" {
     const d = try codec.decompress(a, c, data.len);
     defer a.free(d);
     try std.testing.expectEqualSlices(u8, data, d);
+}
+
+test "registerCodec supports custom stateless and stateful codecs and overrides" {
+    const a = std.testing.allocator;
+
+    const XorState = struct {
+        key: u8,
+        fn transform(ctx: ?*anyopaque, alloc: std.mem.Allocator, data: []const u8) Error![]u8 {
+            const state: *const @This() = @ptrCast(@alignCast(ctx.?));
+            const out = try alloc.alloc(u8, data.len);
+            for (data, 0..) |b, i| out[i] = b ^ state.key;
+            return out;
+        }
+        fn decompress(ctx: ?*anyopaque, alloc: std.mem.Allocator, data: []const u8, _: usize) Error![]u8 {
+            return transform(ctx, alloc, data);
+        }
+    };
+
+    var state = XorState{ .key = 0x5A };
+    const custom = Codec{
+        .ctx = @ptrCast(&state),
+        .compress_fn = XorState.transform,
+        .decompress_fn = XorState.decompress,
+    };
+
+    try registerCodec("xor-test", custom);
+    defer unregisterCodec("xor-test");
+
+    const resolved = try resolveCodec("xor-test");
+    const input = "pluggable codec!";
+    const encoded = try resolved.compress(a, input);
+    defer a.free(encoded);
+    try std.testing.expect(!std.mem.eql(u8, input, encoded));
+    const decoded = try resolved.decompress(a, encoded, input.len);
+    defer a.free(decoded);
+    try std.testing.expectEqualSlices(u8, input, decoded);
+
+    // Override built-in and then restore via unregisterCodec.
+    try registerCodec("store", custom);
+    {
+        defer unregisterCodec("store");
+        const overridden = try resolveCodec("store");
+        const enc2 = try overridden.compress(a, input);
+        defer a.free(enc2);
+        try std.testing.expectEqualSlices(u8, encoded, enc2);
+    }
+    const restored = try resolveCodec("store");
+    const enc3 = try restored.compress(a, input);
+    defer a.free(enc3);
+    try std.testing.expectEqualSlices(u8, input, enc3);
+
+    // Reject empty codec names.
+    try std.testing.expectError(error.InvalidValue, registerCodec("", custom));
 }

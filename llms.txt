@@ -312,7 +312,7 @@ Wrap a named type in a framed compressed payload (`[uncompressed_size][compresse
 { "name": "body", "type": "compressed", "codec": "deflate", "size_type": "uint32", "length_type": "uint32", "value_type": "Payload" }
 ```
 
-Built-in codecs: `"store"`, `"deflate"`, `"gzip"`. Custom codecs (e.g. `zstd`, `lz4`) can be registered via `registerCodec` in TypeScript, Python, Go, and Rust.
+Built-in codecs: `"store"`, `"deflate"`, `"gzip"`. Custom codecs (e.g. `zstd`, `lz4`) can be registered via `registerCodec` across all five runtimes (TypeScript, Python, Go, Rust, and Zig).
 
 ## Computed Fields
 

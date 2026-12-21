@@ -107,10 +107,6 @@ assume version = 1"). No `default_value` support in the schema.
 ### No ternary expressions
 Can't write `condition ? value_a : value_b` in conditional or computed expressions.
 
-### Zig pluggable compression codecs
-`zig/runtime/codecs.zig` supports built-in `store`, `deflate`, and `gzip`, but does
-not yet expose a `registerCodec` hook for custom codecs (tracked as `R10` in `TODO.md`).
-
 ## Implementation Status Across Generators
 
 | Feature | TypeScript | Go | Rust | Python | Zig |
@@ -123,7 +119,7 @@ not yet expose a `registerCodec` hook for custom codecs (tracked as `R10` in `TO
 | Parent field references (../) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Context threading | ✅ Full | ⚠️ Partial | ✅ Full | ✅ Full | ✅ Full |
 | String type aliases | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Pluggable compression codecs | ✅ | ✅ | ✅ | ✅ | ⚠️ Built-in only |
+| Pluggable compression codecs | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Shared corpus test pass rate | 100% | 100% | 100% | 100% | 100% |
 
 All five generators (TypeScript, Go, Rust, Python, and Zig) pass 100% of their

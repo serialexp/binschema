@@ -243,8 +243,8 @@ New findings beyond `T1`–`T19` above, ordered by impact.
   Mapped primitive keywords in `resolveTypeReference`, removed 15 emitted `process.env.DEBUG_TEST` logs, imported `BitStreamDecoder` when instances exist, emitted `<Name>Input`/`<Name>Output` aliases for standalone string/array/type aliases, enabled `_runtime/` diagnostics in `typecheck-output.ts` (baseline dropped 159 → 121 failing, +38 suites passing!), and wired `bun test`, `typecheck-output.ts`, runtime unit tests, and `test-zig` into `.github/workflows/ci.yml`.
 - [x] **R9 Go & Python conditional / `computed_count` expression bugs.**
   Upgraded `convertConditionalToGo` (and Zig `translateConditional`) to handle compound `&&`/`||`, negation `!`, parentheses, and field-to-field comparisons; fixed Python `count_expr` integer division (`//`) and dotted paths (plus dotted paths in Go/Rust/Zig `count_expr`); fixed Python single-segment `.get(..., 0)` fallback; added cross-language tests in `compound-conditionals.test.ts` and `computed-count.test.ts` (all 7 suites / 14 cases pass in TS, Go, Python, and Zig).
-- [ ] **R10 Zig lacks pluggable codecs (`registerCodec`).**
-  `zig/runtime/codecs.zig` hardcodes `enum { store, deflate, gzip }` with no custom codec registration.
+- [x] **R10 Zig lacks pluggable codecs (`registerCodec`).**
+  Replaced `CodecKind` enum in `zig/runtime/codecs.zig` with a vtable `Codec` (`ctx`, `compress_fn`, `decompress_fn`) plus thread-safe `registerCodec`/`unregisterCodec`/`resolveCodec` re-exported from `zig/runtime/binschema.zig`, with unit tests for stateless/stateful custom codecs and built-in overrides.
 - [ ] **R11 Hot-path allocation waste in generated Go and Python encoders.**
   Go `EncodeWithContext` allocates `parentFields := map[string]interface{}{...}` and clones context even on flat structs with no nested types/context refs; Python `encode` allocates `_ctx` and per-field offset dicts even with no computed/parent refs.
 - [x] **R12 Stale `binschema.schema.json`, outdated `GAPS.md`/`llms.txt`, and dead files.**
