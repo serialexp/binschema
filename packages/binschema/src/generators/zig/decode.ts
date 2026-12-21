@@ -662,14 +662,17 @@ function emitLengthPrefixDecode(
  * shares C's +/-/* precedence). The schema guarantees non-negative results.
  */
 function translateCountExpr(expr: string, structVar: string): string {
-  // Reject anything beyond arithmetic on identifiers/numbers so we never emit
+  // Reject anything beyond arithmetic on identifiers/dotted paths/numbers so we never emit
   // an unintended construct.
-  if (!/^[A-Za-z0-9_+\-*/%()\s]+$/.test(expr)) {
+  if (!/^[A-Za-z0-9_.+\-*/%()\s]+$/.test(expr)) {
     throw new ZigNotImplemented(`computed_count expression '${expr}' (unsupported syntax)`);
   }
   const translated = expr.replace(
-    /[A-Za-z_][A-Za-z0-9_]*/g,
-    (id) => `@as(usize, @intCast(${structVar}.${zigFieldName(id)}))`,
+    /[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g,
+    (path) => {
+      const zigPath = path.split(".").map(zigFieldName).join(".");
+      return `@as(usize, @intCast(${structVar}.${zigPath}))`;
+    },
   );
   return `@as(usize, ${translated})`;
 }

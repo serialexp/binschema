@@ -6891,7 +6891,10 @@ function generateEncodeCompressed(field: Field, fieldName: string, defaultEndian
  * arithmetic. Integer literals and operators are left as they are.
  */
 function widenCountExpr(countExpr: string): string {
-  return countExpr.replace(/[A-Za-z_][A-Za-z0-9_]*/g, (name) => `(${toRustFieldName(name)} as i64)`);
+  return countExpr.replace(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g, (path) => {
+    const rustPath = path.split(".").map(toRustFieldName).join(".");
+    return `(${rustPath} as i64)`;
+  });
 }
 
 /**

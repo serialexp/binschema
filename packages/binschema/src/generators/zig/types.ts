@@ -369,18 +369,32 @@ export function translateConditional(
   const withGuards = (guards: string[], core: string): string =>
     guards.length ? `${guards.map((g) => `(${g})`).join(" and ")} and ${core}` : core;
 
+  const resolveRhs = (raw: string): { expr: string; guards: string[] } => {
+    const trimmed = raw.trim();
+    if (/^(?:0[xX][0-9a-fA-F]+|0[bB][01]+|-?\d+|true|false|null)$/.test(trimmed)) {
+      return { expr: trimmed, guards: [] };
+    }
+    if (/^[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*$/.test(trimmed)) {
+      const r = resolveCondPath(trimmed, prefix, fields, schema);
+      return { expr: r.access, guards: r.guards };
+    }
+    return { expr: trimmed, guards: [] };
+  };
+
   // (field & mask) <op> value   — parenthesized bitwise AND with a comparison.
   let m = cond.match(/^\((\w+(?:\.\w+)*)\s*&\s*([^)]+)\)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
   if (m) {
     const r = resolveCondPath(m[1], prefix, fields, schema);
-    return withGuards(r.guards, `(${r.access} & ${m[2].trim()}) ${m[3]} ${m[4].trim()}`);
+    const rhs = resolveRhs(m[4]);
+    return withGuards([...r.guards, ...rhs.guards], `(${r.access} & ${m[2].trim()}) ${m[3]} ${rhs.expr}`);
   }
 
   // field <op> value            — simple comparison (already boolean).
   m = cond.match(/^(\w+(?:\.\w+)*)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
   if (m) {
     const r = resolveCondPath(m[1], prefix, fields, schema);
-    return withGuards(r.guards, `${r.access} ${m[2]} ${m[3].trim()}`);
+    const rhs = resolveRhs(m[3]);
+    return withGuards([...r.guards, ...rhs.guards], `${r.access} ${m[2]} ${rhs.expr}`);
   }
 
   // field & mask                — bitwise AND truthiness.

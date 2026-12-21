@@ -1367,9 +1367,9 @@ function convertCountExprToGo(countExpr: string): string {
       if (currentToken !== '') {
         // Check if this is a field reference (not a number or keyword)
         if (!/^\d+$/.test(currentToken) && !keywords.has(currentToken.toLowerCase())) {
-          // It's a field reference - convert to Go
-          const goFieldName = toGoFieldName(currentToken);
-          result += `int(result.${goFieldName})`;
+          // It's a field reference (may be dotted, e.g. header.rows) - convert to Go
+          const goFieldPath = currentToken.split(".").map(toGoFieldName).join(".");
+          result += `int(result.${goFieldPath})`;
         } else {
           result += currentToken;
         }
@@ -4528,40 +4528,117 @@ function generateDecodeCompressed(field: Field, fieldName: string, varName: stri
  * @param condition - The condition expression (e.g., "version >= 2")
  * @param prefix - The struct variable prefix (e.g., "m" for encoder, "result" for decoder)
  */
+function splitTopLevelLogicalGo(expr: string, op: "||" | "&&"): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      parts.push(expr.slice(start, i));
+      i += op.length - 1;
+      start = i + 1;
+    }
+  }
+  if (parts.length === 0) return null;
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+function isWrappedInOuterParensGo(expr: string): boolean {
+  if (!expr.startsWith("(") || !expr.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    if (expr[i] === "(") depth++;
+    else if (expr[i] === ")") {
+      depth--;
+      if (depth === 0 && i < expr.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function findTopLevelComparisonGo(expr: string): { lhs: string; op: string; rhs: string } | null {
+  const ops = ["==", "!=", ">=", "<=", ">", "<"];
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0) {
+      for (const op of ops) {
+        if (expr.startsWith(op, i)) {
+          // Avoid matching `=` inside `==`/`!=`/`>=`/`<=` (handled by op order)
+          return {
+            lhs: expr.slice(0, i).trim(),
+            op,
+            rhs: expr.slice(i + op.length).trim(),
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function convertConditionalToGo(condition: string, prefix: string = "m"): string {
+  const cond = condition.trim();
+
   // Helper to convert field path to Go field path
   const toGoPath = (fieldPath: string): string => {
     const parts = fieldPath.split(".");
     return prefix + "." + parts.map(toGoFieldName).join(".");
   };
 
-  // Pattern 1: Simple comparison: "field == value", "field >= value", etc.
-  // E.g., "version >= 2" -> "m.Version >= 2"
-  const simpleComparisonMatch = condition.match(/^(\w+(?:\.\w+)*)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
-  if (simpleComparisonMatch) {
-    const [, fieldPath, operator, value] = simpleComparisonMatch;
-    return `${toGoPath(fieldPath)} ${operator} ${value}`;
+  // Convert a non-boolean value operand (identifiers/dotted paths -> Go field paths, keeping numbers & literals intact)
+  const convertValueExpr = (expr: string): string => {
+    const reserved = new Set(["true", "false", "nil"]);
+    return expr.replace(/\b(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+|[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g, (tok) => {
+      if (/^(?:0[xX]|0[bB]|\d)/.test(tok)) return tok;
+      if (reserved.has(tok)) return tok;
+      return toGoPath(tok);
+    });
+  };
+
+  // Compound logical OR (lowest precedence)
+  const orParts = splitTopLevelLogicalGo(cond, "||");
+  if (orParts) {
+    return orParts.map((p) => `(${convertConditionalToGo(p, prefix)})`).join(" || ");
   }
 
-  // Pattern 2: Bitwise AND truthiness check: "flags & 0x01" (no comparison)
-  // E.g., "flags & 0x01" -> "(m.Flags & 0x01) != 0"
-  const bitwiseAndMatch = condition.match(/^(\w+(?:\.\w+)*)\s*&\s*(.+)$/);
+  // Compound logical AND
+  const andParts = splitTopLevelLogicalGo(cond, "&&");
+  if (andParts) {
+    return andParts.map((p) => `(${convertConditionalToGo(p, prefix)})`).join(" && ");
+  }
+
+  // Outer grouping parentheses
+  if (isWrappedInOuterParensGo(cond)) {
+    return `(${convertConditionalToGo(cond.slice(1, -1), prefix)})`;
+  }
+
+  // Logical NOT: "!has_data" or "!(a == b)"
+  if (cond.startsWith("!") && !cond.startsWith("!=")) {
+    return `!(${convertConditionalToGo(cond.slice(1), prefix)})`;
+  }
+
+  // Comparison: "<lhs> <op> <rhs>" (handles `version >= 2`, `a == b`, `(flags & 0x01) == 1`, etc.)
+  const cmp = findTopLevelComparisonGo(cond);
+  if (cmp) {
+    return `${convertValueExpr(cmp.lhs)} ${cmp.op} ${convertValueExpr(cmp.rhs)}`;
+  }
+
+  // Bitwise AND truthiness check: "flags & 0x01" -> "(m.Flags & 0x01) != 0"
+  const bitwiseAndMatch = cond.match(/^(\w+(?:\.\w+)*)\s*&\s*(.+)$/);
   if (bitwiseAndMatch) {
     const [, fieldPath, mask] = bitwiseAndMatch;
-    return `(${toGoPath(fieldPath)} & ${mask}) != 0`;
+    return `(${toGoPath(fieldPath)} & ${convertValueExpr(mask.trim())}) != 0`;
   }
 
-  // Pattern 3: Parenthesized bitwise AND with comparison: "(flags & 0x01) == value"
-  // E.g., "(flags & mask) == 1" -> "(m.Flags & mask) == 1"
-  const parenBitwiseMatch = condition.match(/^\((\w+(?:\.\w+)*)\s*&\s*([^)]+)\)\s*(==|!=|>=|<=|>|<)\s*(.+)$/);
-  if (parenBitwiseMatch) {
-    const [, fieldPath, mask, operator, value] = parenBitwiseMatch;
-    return `(${toGoPath(fieldPath)} & ${mask}) ${operator} ${value}`;
-  }
-
-  // Pattern 4: Just a field name (boolean check): "has_data"
-  // E.g., "has_data" -> "m.HasData" (for boolean fields)
-  const simpleFieldMatch = condition.match(/^(\w+(?:\.\w+)*)$/);
+  // Bare field name (boolean check): "has_data" -> "m.HasData"
+  const simpleFieldMatch = cond.match(/^(\w+(?:\.\w+)*)$/);
   if (simpleFieldMatch) {
     const [, fieldPath] = simpleFieldMatch;
     return toGoPath(fieldPath);

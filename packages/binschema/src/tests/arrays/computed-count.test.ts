@@ -209,3 +209,78 @@ export const computedCountFieldMultiplicationTestSuite = defineTestSuite({
     },
   ]
 });
+
+/**
+ * Test suite for integer division in count_expr (Python must use //, not float /)
+ */
+export const computedCountDivisionTestSuite = defineTestSuite({
+  name: "computed_count_division",
+  description: "Arrays with integer division in count_expr",
+  schema: {
+    config: { endianness: "little_endian" },
+    types: {
+      "HalfBuffer": {
+        sequence: [
+          { name: "byte_len", type: "uint8" },
+          {
+            name: "pairs",
+            type: "array",
+            kind: "computed_count",
+            count_expr: "byte_len / 2",
+            items: { type: "uint16", endianness: "little_endian" }
+          }
+        ]
+      }
+    }
+  },
+  test_type: "HalfBuffer",
+  test_cases: [
+    {
+      description: "6 bytes -> 3 uint16 pairs",
+      value: { byte_len: 6, pairs: [0x0102, 0x0304, 0x0506] },
+      bytes: [6, 0x02, 0x01, 0x04, 0x03, 0x06, 0x05]
+    }
+  ]
+});
+
+/**
+ * Test suite for dotted nested field paths in count_expr
+ */
+export const computedCountDottedPathTestSuite = defineTestSuite({
+  name: "computed_count_dotted_path",
+  description: "Arrays with dotted field paths in count_expr",
+  schema: {
+    config: { endianness: "little_endian" },
+    types: {
+      "MatrixHeader": {
+        sequence: [
+          { name: "rows", type: "uint8" },
+          { name: "cols", type: "uint8" }
+        ]
+      },
+      "Matrix": {
+        sequence: [
+          { name: "header", type: "MatrixHeader" },
+          {
+            name: "cells",
+            type: "array",
+            kind: "computed_count",
+            count_expr: "header.rows * header.cols",
+            items: { type: "uint8" }
+          }
+        ]
+      }
+    }
+  },
+  test_type: "Matrix",
+  test_cases: [
+    {
+      description: "2x3 matrix from nested header fields",
+      value: {
+        header: { rows: 2, cols: 3 },
+        cells: [1, 2, 3, 4, 5, 6]
+      },
+      bytes: [2, 3, 1, 2, 3, 4, 5, 6]
+    }
+  ]
+});

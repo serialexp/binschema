@@ -244,7 +244,7 @@ function convertConditionalToPython(condition: string, basePath: string = "value
     // when `header` itself is absent.
     const parts = match.split('.');
     if (parts.length === 1) {
-      return `${basePath}.get(${JSON.stringify(parts[0])})`;
+      return `${basePath}.get(${JSON.stringify(parts[0])}, 0)`;
     }
     let access = basePath;
     for (let i = 0; i < parts.length; i++) {
@@ -2315,10 +2315,12 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     const countExpr = field.count_expr;
     const countField = field.count_field || field.length_field;
     if (countExpr) {
-      const pyExpr = countExpr.replace(/\b([a-zA-Z_]\w*)\b/g, (match: string) => {
+      const intDivExpr = countExpr.replace(/(?<!\/)\/(?!\/)/g, '//');
+      const pyExpr = intDivExpr.replace(/\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g, (match: string) => {
         if (/^\d/.test(match)) return match;
         if (['and', 'or', 'not', 'True', 'False', 'None'].includes(match)) return match;
-        return `${resultPath}["${match}"]`;
+        const parts = match.split('.');
+        return `${resultPath}${parts.map((p: string) => `[${JSON.stringify(p)}]`).join('')}`;
       });
       code += `${indent}${countVar} = ${pyExpr}\n`;
     } else if (countField) {
