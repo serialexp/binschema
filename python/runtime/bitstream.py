@@ -526,6 +526,11 @@ class BitStreamDecoder:
 
     MAX_POSITION_STACK_DEPTH = 128
 
+    # How many array items that take no input one decoder accepts. Their count is
+    # not limited by the input's size, so without a limit a few bytes could ask
+    # for billions of them.
+    MAX_ZERO_WIDTH_ITEMS = 65536
+
     def __init__(self, data: bytes | bytearray | list[int], bit_order: BitOrder = "msb_first"):
         if isinstance(data, list):
             self._bytes = bytes(data)
@@ -539,6 +544,7 @@ class BitStreamDecoder:
         self._bit_offset: int = 0
         self._bit_order: BitOrder = bit_order
         self._saved_positions: list[int] = []
+        self._zero_width_items: int = 0
 
     def _end_of_input(self) -> BinSchemaError:
         """The error for a read past the last readable byte.
@@ -593,6 +599,30 @@ class BitStreamDecoder:
         if self._byte_offset != frame.end_byte or self._bit_offset != frame.end_bit:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, "Items do not fill the declared byte length", position=self._byte_offset)
         self.restore_view(frame.outer)
+
+    def check_item_count(self, count: int, min_item_bits: int) -> int:
+        """Validate an item count read from the input before decoding any items.
+
+        min_item_bits is the least input one item can take: more items than the
+        rest of the input can hold is an error. With 0 there is no such bound,
+        and the loop calls next_item per item instead."""
+        if count < 0:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid item count: {count}", position=self._byte_offset)
+        if count * min_item_bits > self.remaining_bytes * 8:
+            raise self._end_of_input()
+        return count
+
+    def next_item(self, cursor: int) -> int:
+        """Called before each item of an array whose items may take no input,
+        with the result of the previous call (-1 before the first item). Raises
+        once the decoder has seen more than MAX_ZERO_WIDTH_ITEMS items that took
+        none."""
+        position = self._byte_offset * 8 + self._bit_offset
+        if position == cursor:
+            self._zero_width_items += 1
+            if self._zero_width_items > self.MAX_ZERO_WIDTH_ITEMS:
+                raise BinSchemaError(ErrorCode.INVALID_VALUE, "Too many array items that take no input", position=self._byte_offset)
+        return position
 
     @property
     def remaining_bytes(self) -> int:

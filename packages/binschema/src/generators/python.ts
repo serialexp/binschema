@@ -5,6 +5,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { minArrayItemBits } from "./min-encoded-bits.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -2292,21 +2293,32 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}${deltaRunVar} = 0\n`;
   }
 
+  // Items that may take no input: no count or terminator bounds how many follow.
+  // (A byte_length_prefixed array checks this in its frame.)
+  const minItemBits = minArrayItemBits(field, schema);
+  const guardsProgress = minItemBits === 0 && kind !== "fixed" && kind !== "byte_length_prefixed";
+  const cursorVar = `_arr_cursor_${uid}`;
+  if (guardsProgress) {
+    code += `${indent}${cursorVar} = -1\n`;
+  }
+  const itemCode = (guardsProgress ? `${indent}    ${cursorVar} = decoder.next_item(${cursorVar})\n` : '')
+    + generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+
   if (kind === "fixed" && field.length !== undefined) {
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}for ${iVar} in range(${field.length}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   } else if (kind === "length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixDecode(lengthType, lenVar, indent, endianness);
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${lenVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${lenVar}, ${minItemBits})):\n`;
+    code += itemCode;
   } else if (kind === "field_referenced" && field.length_field) {
     code += `${indent}${countVar} = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${countVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${countVar}, ${minItemBits})):\n`;
+    code += itemCode;
   } else if (kind === "computed_count") {
     const countExpr = field.count_expr;
     const countField = field.count_field || field.length_field;
@@ -2325,8 +2337,8 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
       code += `${indent}${countVar} = 0  # computed_count without field reference\n`;
     }
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${countVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${countVar}, ${minItemBits})):\n`;
+    code += itemCode;
   } else if (kind === "packed_count") {
     // Thrift packed collection header: high nibble is the count (low nibble is
     // the element type tag, ignored on decode); 0xF high nibble escapes to a
@@ -2337,17 +2349,17 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}if ${countVar} == 0x0F:\n`;
     code += `${indent}    ${countVar} = decoder.read_varlength_leb128()\n`;
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${countVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${countVar}, ${minItemBits})):\n`;
+    code += itemCode;
   } else if (kind === "length_prefixed_items") {
     const lengthType = pyLengthPrefixType(field);
     const itemLengthType = field.item_length_type || "uint32";
     code += generateLengthPrefixDecode(lengthType, lenVar, indent, endianness);
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${lenVar}):\n`;
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${lenVar}, ${minItemBits})):\n`;
     const itemByteLenVar = `_item_byte_len_${uid}`;
     code += generateLengthPrefixDecode(itemLengthType, itemByteLenVar, indent + '    ', endianness);
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   } else if (kind === "byte_length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
     const byteLenVar = `_arr_byte_len_${uid}`;
@@ -2356,13 +2368,13 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}${frameVar} = decoder.enter_frame(${byteLenVar})\n`;
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}while decoder.next_in_frame(${frameVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
     code += `${indent}decoder.leave_frame(${frameVar})\n`;
   } else if (kind === "variant_terminated") {
     const terminalVariants = field.terminal_variants || [];
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}while True:\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
     if (terminalVariants.length > 0) {
       const checks = terminalVariants.map((v: string) => `${fieldAssign}[-1].get("type") == "${v}"`).join(' or ');
       code += `${indent}    if ${checks}:\n`;
@@ -2392,7 +2404,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}        break\n`;
     code += `${indent}    if decoder.peek_${terminatorType}(${peekArgs}) == ${terminatorValue}:\n`;
     code += `${indent}        break\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   } else if (kind === "null_terminated") {
     const terminator = field.terminator !== undefined ? field.terminator : 0;
     const terminalVariants: string[] = field.terminal_variants || [];
@@ -2403,7 +2415,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}    if decoder.peek_uint8() == ${terminator}:\n`;
     code += `${indent}        decoder.read_uint8()  # consume terminator\n`;
     code += `${indent}        break\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
     if (terminalVariants.length > 0) {
       const variantList = terminalVariants.map(v => `"${v}"`).join(", ") + (terminalVariants.length === 1 ? "," : "");
       code += `${indent}    # terminal_variants: stop after reading one of ${terminalVariants.join('/')}\n`;
@@ -2413,20 +2425,20 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
   } else if (kind === "eof_terminated") {
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}while decoder.has_more():\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   } else if (field.length !== undefined) {
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}for ${iVar} in range(${field.length}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   } else if (field.length_field) {
     code += `${indent}${countVar} = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}for ${iVar} in range(${countVar}):\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}for ${iVar} in range(decoder.check_item_count(${countVar}, ${minItemBits})):\n`;
+    code += itemCode;
   } else {
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}while decoder.has_more():\n`;
-    code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += itemCode;
   }
 
   return code;

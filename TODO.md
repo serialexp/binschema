@@ -19,14 +19,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   `typecheck-baseline.json` (2026-11-12 added the two
   `variant_inlined_builtin_optional_*choice` suites for the same reason).
 
-- **Rust and Zig harnesses skip decode-error cases.** A `should_error` test
-  case has no `value`; the Rust harness (`rust/tests/compile_batch.rs`) has no
-  decode-must-fail path, so it drops such suites, and the Zig harness skips
-  the cases. Only TS, Go and Python run them. `leb128_canonical_rejects`,
-  `leb128_canonical_prefix_rejects` and `leb128_plain_overflow` are covered
-  in Rust and Zig by runtime unit tests instead (`just test-runtimes`).
-  Found 2026-10-26.
-
 - **Other varint readers accept non-minimal forms.** Only `leb128_canonical`
   rejects over-long encodings. The `der` reader accepts a long form for values
   below 128 and leading zero length bytes, although DER requires the minimal
@@ -189,14 +181,21 @@ cases). Work through in order; each item is one commit.
     (from reading the generator, not tested).
   - [ ] Six of the new suites are baselined in `typecheck-baseline.json`, for the
     same strict-tsc errors as the existing selector and parent-reference suites.
-- [ ] **T12 Go allocates slices directly from untrusted counts.** Count-prefixed,
-  field-referenced, computed, packed, and nested arrays pass decoded counts
-  directly into `make([]T, count)` before decoding elements (`go.ts:5365`,
-  `:5429`, `:5444`, `:5593`). An oversized count OOMs and a negative/overflowing
-  count can panic. Use checked conversion, bound counts against remaining input
-  where min element width > 0, and enforce a count budget for zero-width items
-  (Rust already caps via `capacity_hint_sized`; Zig capped wire-length allocs in
-  `R4`, with zero-width count budget tracked in `C8`).
+- [x] **T12 Go allocates slices directly from untrusted counts.** Every count read
+  from the input now goes through a checked `CheckItemCount` before the slice is
+  allocated, against a lower bound on the item's wire size shared by all five
+  generators (`generators/min-encoded-bits.ts`). Items that may take no input
+  share a budget of 65536 per decoder, in all five runtimes; before, a forged
+  count of them looped for billions of iterations. Covered by the
+  `untrusted_count_*` and `zero_width_*` suites and runtime unit tests.
+  Follow-ups:
+  - [ ] TS `choice`/union arms and `compressed` payloads (all targets) decode with
+    a fresh sub-decoder, so each gets its own zero-width budget. Goes with C3
+    (TS arms also copy the rest of the input per item, which is quadratic).
+  - [ ] Go and Rust decode a nested array of a kind other than `length_prefixed`
+    or `fixed` as if it were fixed with length 0 (Rust) or not at all (from
+    reading the generators, not tested).
+  - [ ] A negative `computed_count` traps in Zig instead of failing (C12).
 - [ ] **T13 Decompression has no output cap (all 5 runtimes).** Go (`go/runtime/codecs.go:53`)
   and Rust (`rust/src/codecs.rs:53`) preallocate directly from the untrusted
   wire-declared size, and all five runtimes (TS `codecs.ts:40`, Python
@@ -345,13 +344,12 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - TypeScript `seek()` accepts `NaN` and fractional coordinates
     (`packages/binschema/src/runtime/bit-stream.ts:1076`, `:1096`). Validate
     integrality before mutating cursor state.
-- [ ] **C8 Zig partial-decode cleanup leaks nested child allocations & zero-width lazy count budget.**
+- [ ] **C8 Zig partial-decode cleanup leaks nested child allocations.**
   `packages/binschema/src/generators/zig/decode.ts:624`, `:640` and
   `zig/index.ts:320`: `errdefer` frees outer container storage without freeing
-  previously decoded heap-owning elements or earlier struct fields on failure;
-  lazy counted-array path caps only initial reservation, not total count for
-  zero-width items. Emit recursive cleanup (or arena-owned decode results) and
-  enforce a zero-width item budget.
+  previously decoded heap-owning elements or earlier struct fields on failure.
+  Emit recursive cleanup (or arena-owned decode results). (The zero-width item
+  budget that was part of this item is done, see T12.)
 - [ ] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
   - Both TS (`typescript/size-calculation.ts:269`) and Go (`go.ts:2563`) check
     `if` instead of `conditional`; TS also sizes fixed strings from content

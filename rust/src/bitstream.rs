@@ -514,7 +514,14 @@ pub struct BitStreamDecoder<'a> {
     byte_offset: usize,
     bit_offset: u8,
     bit_order: BitOrder,
+    /// Array items decoded so far that took no input.
+    zero_width_items: usize,
 }
+
+/// How many array items that take no input one decoder accepts. Their count is
+/// not limited by the input's size, so without a limit a few bytes could ask for
+/// billions of them.
+pub const MAX_ZERO_WIDTH_ITEMS: usize = 1 << 16;
 
 impl<'a> BitStreamDecoder<'a> {
     #[inline]
@@ -526,6 +533,7 @@ impl<'a> BitStreamDecoder<'a> {
             byte_offset: 0,
             bit_offset: 0,
             bit_order,
+            zero_width_items: 0,
         }
     }
 
@@ -590,6 +598,22 @@ impl<'a> BitStreamDecoder<'a> {
         }
         self.bytes = frame.outer_bytes;
         self.in_frame = frame.outer_in_frame;
+        Ok(())
+    }
+
+    /// Called before each item of an array whose items may take no input; `last`
+    /// starts as `None`. Fails once the decoder has seen more than
+    /// [`MAX_ZERO_WIDTH_ITEMS`] items that took none.
+    #[inline]
+    pub fn next_item(&mut self, last: &mut Option<(usize, u8)>) -> Result<()> {
+        let cursor = (self.byte_offset, self.bit_offset);
+        if *last == Some(cursor) {
+            self.zero_width_items += 1;
+            if self.zero_width_items > MAX_ZERO_WIDTH_ITEMS {
+                return Err(BinSchemaError::InvalidValue("too many array items that take no input".to_string()));
+            }
+        }
+        *last = Some(cursor);
         Ok(())
     }
 
@@ -1432,6 +1456,25 @@ mod tests {
         assert!(decoder.next_in_frame(&mut frame).unwrap());
         assert!(matches!(decoder.next_in_frame(&mut frame), Err(BinSchemaError::InvalidValue(_))));
         assert!(matches!(decoder.leave_frame(frame), Err(BinSchemaError::InvalidValue(_))));
+    }
+
+    #[test]
+    fn zero_width_items_share_one_budget_per_decoder() {
+        let bytes = [1u8, 2];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        // The first item of a run, and items that took input, cost nothing.
+        for _ in 0..2 {
+            let mut last = None;
+            decoder.next_item(&mut last).unwrap();
+            for _ in 0..MAX_ZERO_WIDTH_ITEMS / 2 {
+                decoder.next_item(&mut last).unwrap();
+            }
+        }
+        let mut last = None;
+        decoder.next_item(&mut last).unwrap();
+        decoder.read_bits(1).unwrap();
+        decoder.next_item(&mut last).unwrap();
+        assert!(matches!(decoder.next_item(&mut last), Err(BinSchemaError::InvalidValue(_))));
     }
 
     #[test]

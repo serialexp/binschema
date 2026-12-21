@@ -428,6 +428,11 @@ pub const DecodeFrame = struct {
 pub const BitStreamDecoder = struct {
     pub const max_position_stack_depth: usize = 128;
 
+    /// How many array items that take no input one decoder accepts. Their count
+    /// is not limited by the input's size, so without a limit a few bytes could
+    /// ask for billions of them.
+    pub const max_zero_width_items: usize = 1 << 16;
+
     /// The bytes reads may touch: the whole input, or, inside a frame, the input
     /// up to the frame's end. Offsets are the same either way.
     bytes: []const u8,
@@ -438,6 +443,8 @@ pub const BitStreamDecoder = struct {
     bit_order: BitOrder,
     saved_positions: [max_position_stack_depth]DecodeView = undefined,
     saved_len: usize = 0,
+    /// Array items decoded so far that took no input.
+    zero_width_items: usize = 0,
 
     pub fn init(data: []const u8, bit_order: BitOrder) BitStreamDecoder {
         return .{ .bytes = data, .input = data, .bit_order = bit_order };
@@ -486,6 +493,25 @@ pub const BitStreamDecoder = struct {
         if (self.byte_offset != frame.end_byte or self.bit_offset != frame.end_bit) return error.InvalidValue;
         self.bytes = frame.outer_bytes;
         self.in_frame = frame.outer_in_frame;
+    }
+
+    /// Validate an item count read from the input before allocating for it.
+    /// `min_item_bits`, at least 1, is the least input one item can take: more
+    /// items than the rest of the input can hold is an error.
+    pub fn checkItemCount(self: *const BitStreamDecoder, count: usize, min_item_bits: usize) Error!void {
+        if (count > self.remainingBytes() *| 8 / min_item_bits) return self.endOfInput();
+    }
+
+    /// Called before each item of an array whose items may take no input; `last`
+    /// starts as null. Fails once the decoder has seen more than
+    /// `max_zero_width_items` items that took none.
+    pub fn nextItem(self: *BitStreamDecoder, last: *?usize) Error!void {
+        const cursor = self.byte_offset *| 8 +| self.bit_offset;
+        if (last.* == cursor) {
+            self.zero_width_items += 1;
+            if (self.zero_width_items > max_zero_width_items) return error.InvalidValue;
+        }
+        last.* = cursor;
     }
 
     pub fn readBit(self: *BitStreamDecoder) Error!u1 {
@@ -1088,6 +1114,30 @@ test "frame rejects a zero-width item" {
     var frame = try dec.enterFrame(2);
     try testing.expect(try dec.nextInFrame(&frame));
     try testing.expectError(error.InvalidValue, dec.nextInFrame(&frame));
+}
+
+test "checkItemCount bounds a count by the input left" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2, 3 }, .msb_first);
+    _ = try dec.readUint8();
+    try dec.checkItemCount(2, 8);
+    try dec.checkItemCount(5, 3);
+    try testing.expectError(error.IncompleteData, dec.checkItemCount(6, 3));
+    try testing.expectError(error.IncompleteData, dec.checkItemCount(std.math.maxInt(usize), 64));
+}
+
+test "zero-width items share one budget per decoder" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2 }, .msb_first);
+    // The first item of a run, and items that took input, cost nothing.
+    for (0..2) |_| {
+        var last: ?usize = null;
+        try dec.nextItem(&last);
+        for (0..BitStreamDecoder.max_zero_width_items / 2) |_| try dec.nextItem(&last);
+    }
+    var last: ?usize = null;
+    try dec.nextItem(&last);
+    _ = try dec.readBit();
+    try dec.nextItem(&last);
+    try testing.expectError(error.InvalidValue, dec.nextItem(&last));
 }
 
 test "viewInput reads outside the frame and popPosition restores it" {

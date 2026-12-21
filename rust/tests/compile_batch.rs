@@ -1784,6 +1784,14 @@ fn format_array_with_field(
         }
     }
 
+    // Nested array - the rows are formatted by their own item definition
+    if item_type == "array" {
+        let rows: Vec<String> = arr.iter()
+            .map(|row| format_array_with_field(row.as_array().expect("nested array value"), items, schema, prefix, containing_type_name))
+            .collect();
+        return format!("vec![{}]", rows.join(", "));
+    }
+
     // Primitive array — pass the item type so JSON integers (which serde_json
     // parses as Int even when the source spelled them `1.0`) get an explicit
     // `_f32`/`_f64` suffix; otherwise `vec![1]` won't typecheck against `Vec<f32>`.
@@ -1849,6 +1857,14 @@ fn format_array_with_field_and_suffix(
             }
             _ => {}
         }
+    }
+
+    // Nested array - the rows are formatted by their own item definition
+    if item_type == "array" {
+        let rows: Vec<String> = arr.iter()
+            .map(|row| format_array_with_field_and_suffix(row.as_array().expect("nested array value"), items, schema, prefix, suffix, containing_type_name))
+            .collect();
+        return format!("vec![{}]", rows.join(", "));
     }
 
     // Primitive array — pass the item type so JSON integers (which serde_json

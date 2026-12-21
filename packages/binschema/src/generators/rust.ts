@@ -20,6 +20,7 @@ function emitRustVarlengthRead(indent: string, varName: string, encoding: string
   return `${indent}let ${varName} = decoder.${method}("${encoding}")?;`;
 }
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 
 /**
  * Options for Rust code generation
@@ -560,60 +561,6 @@ function getStaticFieldSize(field: Field, schema: BinarySchema): number {
     case "padding": return fieldAny.align_to || 0;
     default: return 0; // Variable size (string, array, composite)
   }
-}
-
-const LENGTH_TYPE_BITS: Record<string, number> = {
-  uint8: 8, uint16: 16, uint32: 32, uint64: 64, varlength: 8,
-};
-const PRIMITIVE_BITS: Record<string, number> = {
-  uint8: 8, int8: 8, bool: 8,
-  uint16: 16, int16: 16,
-  uint32: 32, int32: 32, float32: 32,
-  uint64: 64, int64: 64, float64: 64,
-  varlength: 8,
-};
-
-/**
- * A lower bound on how many bits one value of `field` takes on the wire. It
- * only ever sizes a decode reservation, so anything it cannot work out is 0:
- * an underestimate merely reserves more, an overestimate would make the Vec
- * grow. `seen` breaks cycles through recursive types.
- */
-function minEncodedBits(field: any, schema: BinarySchema, seen: Set<string> = new Set()): number {
-  if (!field || field.conditional !== undefined) return 0;
-  const type: string = field.type;
-  if (PRIMITIVE_BITS[type] !== undefined) return PRIMITIVE_BITS[type];
-  switch (type) {
-    case "bit":
-    case "int":
-    case "bitfield":
-      return typeof field.size === "number" ? field.size : 0;
-    case "bytes":
-    case "string":
-      if (field.kind === "fixed") return (field.length || 0) * 8;
-      if (field.kind === "length_prefixed") return LENGTH_TYPE_BITS[field.length_type || "uint8"] || 0;
-      if (field.kind === "null_terminated") return 8;
-      return 0;
-    case "array":
-      if (field.kind === "fixed") return (field.length || 0) * minEncodedBits(field.items, schema, seen);
-      if (field.kind === "length_prefixed") return LENGTH_TYPE_BITS[field.length_type || "uint8"] || 0;
-      return 0;
-    case "optional":
-      return (field.presence_type || "uint8") === "bit" ? 1 : 8;
-  }
-  const typeDef = (schema.types as any)?.[type];
-  if (!typeDef || seen.has(type)) return 0;
-  const inner = new Set(seen).add(type);
-  if (Array.isArray(typeDef.sequence)) {
-    return typeDef.sequence.reduce((sum: number, member: any) => sum + minEncodedBits(member, schema, inner), 0);
-  }
-  if (typeDef.type === "discriminated_union" && Array.isArray(typeDef.variants) && typeDef.variants.length > 0) {
-    return Math.min(...typeDef.variants.map((variant: any) => minEncodedBits({ type: variant.type }, schema, inner)));
-  }
-  if (typeof typeDef.type === "string" && typeDef.type !== "discriminated_union") {
-    return minEncodedBits(typeDef, schema, inner);
-  }
-  return 0;
 }
 
 /**
@@ -7978,6 +7925,14 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     `${indent}let ${varName} = decoder.read_bytes_vec(${count})?;`,
   ];
 
+  // Items that may take no input: no count or terminator bounds how many follow.
+  // (A byte_length_prefixed array checks this in its frame.)
+  const guardsProgress = kind !== "fixed" && kind !== "byte_length_prefixed" && minArrayItemBits(field, schema) === 0;
+  const cursorVar = `${varName}_cursor`;
+  if (guardsProgress) {
+    lines.push(`${indent}let mut ${cursorVar} = None;`);
+  }
+
   // Counts read from the input are untrusted, so reservations go through
   // capacityHint, which caps them at the bytes left in the input and, for
   // items of two bytes or more, at how many items those bytes could hold.
@@ -8009,7 +7964,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
         return [...lines, ...readBulkBytes(`${lengthFieldRust} as usize`)];
       }
       lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${lengthFieldRust} as usize`, items, schema)});`);
-      lines.push(`${indent}for _ in 0..${lengthFieldRust} {`);
+      lines.push(`${indent}for _ in 0..${lengthFieldRust} as usize {`);
     } else {
       // Field is in parent context - look it up from ctx. Strip the `_root.`
       // prefix when present so the lookup key is just the leaf field name; the
@@ -8141,6 +8096,10 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   if (kind === "length_prefixed_items" && field.item_length_type) {
     const itemLengthType = field.item_length_type;
     lines.push(`${indent}    let _item_length = ${emitDecoderRead(itemLengthType, rustEndianness, aligned)} as usize;`);
+  }
+
+  if (guardsProgress) {
+    lines.push(`${indent}    decoder.next_item(&mut ${cursorVar})?;`);
   }
 
   // Decode item
@@ -8301,8 +8260,11 @@ function generateDecodeArrayItem(items: any, endianness: string, rustEndianness:
       }
 
       // Decode inner items
+      const guardsInner = innerKind === "length_prefixed" && minArrayItemBits(items, schema) === 0;
+      if (guardsInner) lines.push(`${indent}let mut item_cursor = None;`);
       lines.push(`${indent}let mut item = Vec::with_capacity(decoder.capacity_hint(inner_len));`);
       lines.push(`${indent}for _ in 0..inner_len {`);
+      if (guardsInner) lines.push(`${indent}    decoder.next_item(&mut item_cursor)?;`);
       const innerLines = generateDecodeArrayItem(innerItems, endianness, rustEndianness, `${indent}    `, schema, containingTypeName, arrayFieldName, byteAligned);
       // Rename 'item' to 'inner_item' in the inner lines to avoid shadowing
       for (const line of innerLines) {

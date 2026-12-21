@@ -513,6 +513,18 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    an error too. A sentinel such as "no match" must be chosen for the field's own
    width, or the check rejects it. See the `length_overflow_*` suites.
 
+10. **An item count from the input is a claim, not a size.** Go passed it straight
+    to `make([]T, count)`, so six bytes could reserve gigabytes. Check it with the
+    runtime (`checkItemCount`) before allocating: `generators/min-encoded-bits.ts`
+    gives the least input one item can take, and more items than the remaining
+    input can hold is an error. Items that may take *no* input (an empty struct, a
+    conditional-only struct) have no such bound and looped for billions of
+    iterations in every target, also behind a terminator that is never reached.
+    For those, call `nextItem` per item: the decoder counts items that consumed
+    nothing, over the whole decode rather than per array, and gives up at 65536.
+    A signed count needs care too: `0..-1` is an empty loop, not an error. See the
+    `untrusted_count_*` and `zero_width_*` suites.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

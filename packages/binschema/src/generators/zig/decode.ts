@@ -22,6 +22,7 @@ import { emitChoiceDecode, emitDuDecode } from "./union.js";
 import { emitCompressedDecode } from "./compression.js";
 import { FIELD_ID_ACC } from "./computed.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
+import { minArrayItemBits } from "../min-encoded-bits.js";
 
 /**
  * Emit statements to decode a single named field of `target` (e.g. "result")
@@ -421,15 +422,21 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   // its per-item byte-length prefix and decode the (self-describing) item. The
   // per-item length is informational here — the item's own decode consumes the
   // exact bytes — so we read and discard it, matching the TS/Python reference.
-  const minElemBytes = minElementBytes(itemField, ctx.schema);
+  const minItemBits = minArrayItemBits(field, ctx.schema);
+
+  // Items that may take no input: no count or terminator bounds how many follow.
+  // (A byte_length_prefixed array checks this in its frame.)
+  const guardsProgress = minItemBits === 0 && kind !== "fixed" && kind !== "byte_length_prefixed";
+  const cursor = uniqueVar("_cursor");
+  if (guardsProgress) lines.push(`${indent}var ${cursor}: ?usize = null;`);
+  const nextItem = guardsProgress ? [`${indent}    try ${DEC}.nextItem(&${cursor});`] : [];
 
   if (kind === "length_prefixed_items") {
     const lenVar = uniqueVar("_len");
     const cntVar = uniqueVar("_cnt");
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}const ${cntVar}: usize = try ${RT}.checkedUsize(${lenVar});`);
-    const minItemBytes = minLengthPrefixBytes(field.item_length_type || "uint32") + minElemBytes;
-    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minItemBytes}) return ${DEC}.endOfInput();`);
+    lines.push(`${indent}try ${DEC}.checkItemCount(${cntVar}, ${minItemBits});`);
     const buf = uniqueVar("_buf");
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
     // Free the slice if any element decode below fails (e.g. a truncated buffer).
@@ -449,6 +456,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
     lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (${DEC}.hasMore()) {`);
+    lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
@@ -471,6 +479,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
+    lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
@@ -499,6 +508,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}        _ = try ${DEC}.readUint8();`);
     lines.push(`${indent}        break;`);
     lines.push(`${indent}    }`);
+    lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
@@ -534,6 +544,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${peek}) == ${tv}) break;`);
+    lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
@@ -575,7 +586,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}const ${hdr} = try ${DEC}.readUint8();`);
     lines.push(`${indent}var ${cnt}: usize = (@as(usize, ${hdr}) >> 4) & 0x0F;`);
     lines.push(`${indent}if (${cnt} == 0x0F) ${cnt} = try ${RT}.checkedUsize(try ${DEC}.readVarlengthLeb128());`);
-    lines.push(...emitCountedArrayLoop(cnt, itemField, itemType, minElemBytes, false, ctx, lhs, structVar, indent));
+    lines.push(...emitCountedArrayLoop(cnt, itemField, itemType, minItemBits, nextItem, false, ctx, lhs, structVar, indent));
     return lines;
   }
 
@@ -597,7 +608,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
 
   const cntVar = uniqueVar("_cnt");
   lines.push(`${indent}const ${cntVar}: usize = ${countExpr};`);
-  lines.push(...emitCountedArrayLoop(cntVar, itemField, itemType, minElemBytes, field.transform === "delta", ctx, lhs, structVar, indent));
+  lines.push(...emitCountedArrayLoop(cntVar, itemField, itemType, minItemBits, nextItem, field.transform === "delta", ctx, lhs, structVar, indent));
   return lines;
 }
 
@@ -609,7 +620,8 @@ function emitCountedArrayLoop(
   cntVar: string,
   itemField: any,
   itemType: string,
-  minElemBytes: number,
+  minItemBits: number,
+  nextItem: string[],
   isDelta: boolean,
   ctx: EmitCtx,
   lhs: string,
@@ -621,8 +633,8 @@ function emitCountedArrayLoop(
   const runVar = isDelta ? uniqueVar("_delta_run") : "";
   const dit = isDelta ? uniqueVar("_dit") : "";
 
-  if (minElemBytes >= 1) {
-    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minElemBytes}) return ${DEC}.endOfInput();`);
+  if (minItemBits >= 1) {
+    lines.push(`${indent}try ${DEC}.checkItemCount(${cntVar}, ${minItemBits});`);
     const buf = uniqueVar("_buf");
     if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
@@ -641,15 +653,16 @@ function emitCountedArrayLoop(
     return lines;
   }
 
-  // Conservative fallback when an item may consume 0 bytes (e.g. sub-byte bits
-  // or an empty struct): grow lazily with a capped initial capacity so a crafted
-  // wire count cannot OOM-bomb the allocator before reading input.
+  // An item may take no input (e.g. an empty struct): grow lazily with a capped
+  // initial capacity so a crafted count cannot OOM-bomb the allocator before
+  // reading input. `nextItem` limits how many items take none.
   const list = uniqueVar("_arr");
   const item = uniqueVar("_it");
   if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
   lines.push(`${indent}var ${list} = try std.ArrayList(${itemType}).initCapacity(${ALLOC}, @min(${cntVar}, 1024));`);
   lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
   lines.push(`${indent}for (0..${cntVar}) |_| {`);
+  lines.push(...nextItem);
   lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
   lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
   if (isDelta) {
@@ -661,82 +674,6 @@ function emitCountedArrayLoop(
   lines.push(`${indent}}`);
   lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
   return lines;
-}
-
-function minLengthPrefixBytes(prefixType: string): number {
-  switch (prefixType) {
-    case "uint8": return 1;
-    case "uint16": return 2;
-    case "uint32": return 4;
-    case "uint64": return 8;
-    case "varlength": return 1;
-    default: return 1;
-  }
-}
-
-/**
- * Conservative lower bound on the number of whole wire bytes consumed by one
- * decoded element. Returning 0 is always safe (triggers capped lazy growth).
- */
-function minElementBytes(field: any, schema: any, seen = new Set<string>()): number {
-  if (!field || !field.type) return 0;
-  switch (field.type) {
-    case "uint8": case "int8": case "bool": case "varlength": return 1;
-    case "uint16": case "int16": return 2;
-    case "uint32": case "int32": case "float32": return 4;
-    case "uint64": case "int64": case "float64": return 8;
-    case "string":
-      if (field.kind === "fixed" && typeof field.length === "number") return field.length;
-      if (field.kind === "length_prefixed") return minLengthPrefixBytes(field.length_type || "uint8");
-      if (field.kind === "null_terminated" || field.terminator !== undefined) {
-        return field.encoding === "utf16" ? 2 : 1;
-      }
-      return 0;
-    case "bytes":
-      if (field.kind === "fixed" && typeof field.length === "number") return field.length;
-      if (field.kind === "length_prefixed") return minLengthPrefixBytes(field.length_type || "uint8");
-      return 0;
-    case "array":
-      if (field.kind === "fixed" && typeof field.length === "number") {
-        const inner = typeof field.items === "string" ? { type: field.items } : field.items;
-        return field.length * minElementBytes(inner, schema, seen);
-      }
-      if (field.kind === "length_prefixed" || field.kind === "length_prefixed_items" || field.kind === "byte_length_prefixed") {
-        return minLengthPrefixBytes(field.length_type || "uint8");
-      }
-      if (field.kind === "packed_count") return 1;
-      return 0;
-    case "optional":
-      return (field.presence_type || "uint8") === "bit" ? 0 : minLengthPrefixBytes(field.presence_type || "uint8");
-    case "compressed":
-      return minLengthPrefixBytes(field.size_type || "uint32") + minLengthPrefixBytes(field.length_type || "uint32");
-    case "bit":
-    case "int":
-    case "bitfield":
-    case "padding":
-      return 0;
-  }
-  if (seen.has(field.type)) return 0;
-  const resolved = resolveAlias(schema, field.type);
-  if (!resolved) return 0;
-  const nextSeen = new Set(seen);
-  nextSeen.add(field.type);
-  const cls = classifyTypeDef(resolved);
-  if (cls === "enum") {
-    return minLengthPrefixBytes(resolved.repr || "uint8");
-  }
-  if (cls === "struct" && Array.isArray(resolved.sequence)) {
-    let total = 0;
-    for (const f of resolved.sequence) {
-      if (f.conditional || f.if) continue;
-      total += minElementBytes(f, schema, nextSeen);
-    }
-    return total;
-  }
-  if (cls !== "unknown") {
-    return minElementBytes(resolved, schema, nextSeen);
-  }
-  return 0;
 }
 
 function emitLengthPrefixDecode(

@@ -583,6 +583,14 @@ export class BitStreamDecoder {
   // Position stack depth limit (prevents DoS via deeply nested pointers)
   private static readonly MAX_POSITION_STACK_DEPTH = 128;
 
+  /**
+   * How many array items that take no input one decoder accepts. Their count is
+   * not limited by the input's size, so without a limit a few bytes could ask
+   * for billions of them.
+   */
+  static readonly MAX_ZERO_WIDTH_ITEMS = 65536;
+  private zeroWidthItems = 0;
+
   constructor(bytes: Uint8Array | number[], bitOrder: BitOrder = "msb_first") {
     this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     this._input = this._bytes;
@@ -672,6 +680,45 @@ export class BitStreamDecoder {
       );
     }
     return error;
+  }
+
+  /**
+   * Validate an item count read from the input before decoding any items.
+   * `minItemBits` is the least input one item can take: more items than the rest
+   * of the input can hold is an error. With 0 there is no such bound, and the
+   * loop calls `nextItem` per item instead.
+   */
+  checkItemCount(count: number | bigint, minItemBits: number): number {
+    const items = Number(count);
+    if (!(items >= 0)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid item count: ${count}`, { position: this.byteOffset });
+    }
+    const available = this._bytes.length - this.byteOffset;
+    if (items * minItemBits > available * 8) {
+      throw new BinSchemaError(
+        ErrorCode.INCOMPLETE_DATA,
+        `Unexpected end of stream: ${count} items declared, ${available} bytes left`,
+        { position: this.byteOffset }
+      );
+    }
+    return items;
+  }
+
+  /**
+   * Called before each item of an array whose items may take no input, with the
+   * result of the previous call (-1 before the first item). Throws once the
+   * decoder has seen more than `MAX_ZERO_WIDTH_ITEMS` items that took none.
+   */
+  nextItem(cursor: number): number {
+    const position = this.byteOffset * 8 + this.bitOffset;
+    if (position === cursor && ++this.zeroWidthItems > BitStreamDecoder.MAX_ZERO_WIDTH_ITEMS) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        "Too many array items that take no input",
+        { position: this.byteOffset }
+      );
+    }
+    return position;
   }
 
   /** Make the whole input readable, for a read at an absolute position. Returns what `restoreView` needs. */

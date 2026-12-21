@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { minArrayItemBits } from "./min-encoded-bits.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -4943,8 +4944,10 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
       const readLen = goLengthPrefixReadCall(valueField, valueRuntimeEndianness);
       lines.push(`${inner}${valueVar}Len, err := ${readLen}`);
       lines.push(`${inner}if err != nil { return nil, fmt.Errorf("failed to decode ${field.name} length: %w", err) }`);
-      lines.push(`${inner}${valueVar} := make([]byte, ${valueVar}Len)`);
-      lines.push(`${inner}for i := 0; i < int(${valueVar}Len); i++ {`);
+      lines.push(`${inner}${valueVar}N, err := decoder.CheckItemCount(uint64(${valueVar}Len), 8)`);
+      lines.push(`${inner}if err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
+      lines.push(`${inner}${valueVar} := make([]byte, ${valueVar}N)`);
+      lines.push(`${inner}for i := 0; i < ${valueVar}N; i++ {`);
       lines.push(`${inner}\tb, err := decoder.ReadUint8()`);
       lines.push(`${inner}\tif err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
       lines.push(`${inner}\t${valueVar}[i] = b`);
@@ -5010,7 +5013,10 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
         lines.push(`${indent}}`);
         // Read code units (byte count / 2)
         const numUnitsVar = `${varName}NumUnits`;
-        lines.push(`${indent}${numUnitsVar} := int(${lengthVarName}) / 2`);
+        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(${lengthVarName})/2, 16)`);
+        lines.push(`${indent}if err != nil {`);
+        lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
+        lines.push(`${indent}}`);
         lines.push(`${indent}${unitsVar} := make([]uint16, ${numUnitsVar})`);
         lines.push(`${indent}for i := 0; i < ${numUnitsVar}; i++ {`);
         lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
@@ -5063,7 +5069,10 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
         const lengthField = field.length_field;
         const lengthFieldGoName = toGoFieldPath(lengthField);
         const numUnitsVar = `${varName}NumUnits`;
-        lines.push(`${indent}${numUnitsVar} := int(result.${lengthFieldGoName}) / 2`);
+        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(result.${lengthFieldGoName})/2, 16)`);
+        lines.push(`${indent}if err != nil {`);
+        lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
+        lines.push(`${indent}}`);
         lines.push(`${indent}${unitsVar} := make([]uint16, ${numUnitsVar})`);
         lines.push(`${indent}for i := 0; i < ${numUnitsVar}; i++ {`);
         lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
@@ -5182,6 +5191,48 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
 }
 
 /**
+ * Opens the decode loop of an array whose item count comes from the input. The
+ * count is checked against the input left before the slice is allocated. Items
+ * that may take no input have no such bound, so the slice then grows with the
+ * items and the caller appends to it instead of assigning by index.
+ *
+ * @param slice - assignment target including its operator, e.g. `result.X =`
+ */
+function goCountedLoop(options: {
+  slice: string; itemType: string; count: string; minItemBits: number;
+  varPrefix: string; indexVar: string; what: string; indent: string;
+}): string[] {
+  const { slice, itemType, count, minItemBits, varPrefix, indexVar, what, indent } = options;
+  const countVar = `${varPrefix}_n`;
+  const cursorVar = `${varPrefix}_cursor`;
+  const lines = [
+    `${indent}${countVar}, err := decoder.CheckItemCount(uint64(${count}), ${minItemBits})`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, fmt.Errorf("failed to decode ${what} count: %w", err)`,
+    `${indent}}`,
+  ];
+  if (minItemBits > 0) {
+    lines.push(`${indent}${slice} make([]${itemType}, ${countVar})`);
+    lines.push(`${indent}for ${indexVar} := 0; ${indexVar} < ${countVar}; ${indexVar}++ {`);
+  } else {
+    lines.push(`${indent}${slice} make([]${itemType}, 0, decoder.ItemCapacity(${countVar}))`);
+    lines.push(`${indent}${cursorVar} := -1`);
+    lines.push(`${indent}for ${indexVar} := 0; ${indexVar} < ${countVar}; ${indexVar}++ {`);
+    lines.push(...goNextItem(cursorVar, what, indent + "\t"));
+  }
+  return lines;
+}
+
+/** The per-item check of a loop whose items may take no input (see NextItem in the runtime). */
+function goNextItem(cursorVar: string, what: string, indent: string): string[] {
+  return [
+    `${indent}if err := decoder.NextItem(&${cursorVar}); err != nil {`,
+    `${indent}\treturn nil, fmt.Errorf("failed to decode ${what}: %w", err)`,
+    `${indent}}`,
+  ];
+}
+
+/**
  * Generates decoding code for array field
  */
 function generateDecodeArray(field: any, fieldName: string, varName: string, endianness: string, runtimeEndianness: string, indent: string, schema?: BinarySchema, parentTypeName?: string): string[] {
@@ -5211,6 +5262,21 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}var ${deltaRunVar} int64 = 0`);
   }
 
+  const minItemBits = schema ? minArrayItemBits(field, schema) : 0;
+  const countedLoop = (count: string): string[] => goCountedLoop({
+    slice: `result.${fieldName} =`, itemType, count, minItemBits,
+    varPrefix: varName, indexVar: "i", what: field.name, indent,
+  });
+  // Whether the loop assigns by index into a slice of the final size, or appends.
+  const assignsByIndex = kind === "fixed" || (minItemBits > 0 &&
+    ["length_prefixed", "length_prefixed_items", "field_referenced", "computed_count", "packed_count"].includes(kind));
+  // Loops that run until a terminator would never end on items that take no input.
+  const guardsProgress = minItemBits === 0 &&
+    ["null_terminated", "variant_terminated", "signature_terminated", "eof_terminated"].includes(kind);
+  const cursorVar = `${varName}_cursor`;
+  const declareCursor = guardsProgress ? [`${indent}${cursorVar} := -1`] : [];
+  const checkProgress = guardsProgress ? goNextItem(cursorVar, field.name, indent + "\t") : [];
+
   const frameVar = `${varName}Frame`;
   const leaveFrame = kind === "byte_length_prefixed" ? [
     `${indent}if err := decoder.LeaveFrame(&${frameVar}); err != nil {`,
@@ -5228,14 +5294,12 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${lengthVar})`);
+    lines.push(...countedLoop(lengthVar));
 
     // For length_prefixed_items, handle per-item lengths
     if (kind === "length_prefixed_items") {
-      return [...lines, ...generateDecodeLengthPrefixedItems(field, fieldName, endianness, runtimeEndianness, indent)];
+      return [...lines, ...generateDecodeLengthPrefixedItems(field, fieldName, runtimeEndianness, indent)];
     }
-
-    lines.push(`${indent}for i := range result.${fieldName} {`);
   } else if (kind === "field_referenced") {
     // Length is stored in another field - may be local or in context
     const lengthField = (field as any).length_field;
@@ -5252,7 +5316,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     if (fieldIsLocal) {
       // Field is local - access directly from result
-      lines.push(`${indent}result.${fieldName} = make([]${itemType}, result.${lengthFieldGo})`);
+      lines.push(...countedLoop(`result.${lengthFieldGo}`));
     } else {
       // Field is in parent context - look it up from ctx
       lines.push(`${indent}// Length field "${lengthField}" is from parent context`);
@@ -5279,9 +5343,8 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       lines.push(`${indent}} else {`);
       lines.push(`${indent}\treturn nil, fmt.Errorf("context required but not provided for field_referenced array '${field.name}'")`);
       lines.push(`${indent}}`);
-      lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${varName}Length)`);
+      lines.push(...countedLoop(`${varName}Length`));
     }
-    lines.push(`${indent}for i := range result.${fieldName} {`);
   } else if (kind === "computed_count") {
     // Length is computed from an expression using other fields
     const countExpr = (field as any).count_expr || "0";
@@ -5290,8 +5353,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     lines.push(`${indent}// Computed count expression: ${countExpr}`);
     lines.push(`${indent}${countVarName} := ${goCountExpr}`);
-    lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${countVarName})`);
-    lines.push(`${indent}for i := 0; i < ${countVarName}; i++ {`);
+    lines.push(...countedLoop(countVarName));
   } else if (kind === "packed_count") {
     // Thrift packed collection header: high nibble is the count (low nibble is
     // the element type tag, ignored on decode); 0xF high nibble escapes to a
@@ -5303,16 +5365,15 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} packed header: %w", err)`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}${countVar} := int((${headerVar} >> 4) & 0x0F)`);
+    lines.push(`${indent}${countVar} := uint64((${headerVar} >> 4) & 0x0F)`);
     lines.push(`${indent}if ${countVar} == 0x0F {`);
     lines.push(`${indent}\t${countVar}Escaped, err := decoder.ReadVarlengthLEB128()`);
     lines.push(`${indent}\tif err != nil {`);
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name} packed count: %w", err)`);
     lines.push(`${indent}\t}`);
-    lines.push(`${indent}\t${countVar} = int(${countVar}Escaped)`);
+    lines.push(`${indent}\t${countVar} = ${countVar}Escaped`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${countVar})`);
-    lines.push(`${indent}for i := range result.${fieldName} {`);
+    lines.push(...countedLoop(countVar));
   } else if (kind === "byte_length_prefixed") {
     // The byte length bounds the items: decode them in a frame of that size.
     const byteLengthVar = `${varName}ByteLength`;
@@ -5341,8 +5402,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     // Use a labeled loop so we can break out of switch statements inside
     const loopLabel = `${varName}Loop`;
     lines.push(`${indent}result.${fieldName} = []${itemType}{}`);
+    lines.push(...declareCursor);
     lines.push(`${indent}${loopLabel}:`);
     lines.push(`${indent}for {`);
+    lines.push(...checkProgress);
     // Check for null terminator (0x00) before decoding each item
     // This applies when items are length-prefixed types (like DNS labels)
     lines.push(`${indent}\t// Peek for null terminator`);
@@ -5360,8 +5423,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     // Unlike null_terminated, we don't peek - we just decode and check after
     const loopLabel = `${varName}Loop`;
     lines.push(`${indent}result.${fieldName} = []${itemType}{}`);
+    lines.push(...declareCursor);
     lines.push(`${indent}${loopLabel}:`);
     lines.push(`${indent}for {`);
+    lines.push(...checkProgress);
     // Fall through to decode item - terminal variant check happens after decode
   } else if (kind === "signature_terminated") {
     // For signature-terminated arrays, peek ahead to check for terminator value
@@ -5375,8 +5440,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     const loopLabel = `${varName}Loop`;
     lines.push(`${indent}result.${fieldName} = []${itemType}{}`);
+    lines.push(...declareCursor);
     lines.push(`${indent}${loopLabel}:`);
     lines.push(`${indent}for {`);
+    lines.push(...checkProgress);
     lines.push(`${indent}\t// Peek ahead to check for terminator signature`);
 
     const runtimeTerminatorEndianness = mapEndianness(terminatorEndianness);
@@ -5406,7 +5473,9 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   } else if (kind === "eof_terminated") {
     // Read items until end of stream
     lines.push(`${indent}result.${fieldName} = []${itemType}{}`);
+    lines.push(...declareCursor);
     lines.push(`${indent}for decoder.Position() < decoder.Len() {`);
+    lines.push(...checkProgress);
     // Fall through to decode item
   } else {
     throw new Error(`Unknown array kind: ${kind}`);
@@ -5422,6 +5491,8 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     const innerItemType = mapFieldToGoType(innerItems);
     const innerKind = items.kind || "length_prefixed";
     const rowVar = `${varName}Row`;
+    const minInnerBits = schema ? minArrayItemBits(items, schema) : 0;
+    const assignsInnerByIndex = innerKind === "fixed" || minInnerBits > 0;
 
     // Read inner array length
     if (innerKind === "length_prefixed") {
@@ -5429,8 +5500,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode nested array length: %w", err)`);
       lines.push(`${indent}\t}`);
-      lines.push(`${indent}\t${rowVar} := make([]${innerItemType}, innerLength)`);
-      lines.push(`${indent}\tfor j := range ${rowVar} {`);
+      lines.push(...goCountedLoop({
+        slice: `${rowVar} :=`, itemType: innerItemType, count: "innerLength", minItemBits: minInnerBits,
+        varPrefix: rowVar, indexVar: "j", what: `${field.name} row`, indent: indent + "\t",
+      }));
     } else if (innerKind === "fixed") {
       const innerLength = items.length || 0;
       lines.push(`${indent}\t${rowVar} := make([]${innerItemType}, ${innerLength})`);
@@ -5457,10 +5530,12 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       !["string", "array", "bit", "int", "bitfield", "discriminated_union"].includes(innerItems.type) &&
       !isInnerDiscriminatedUnionTypeRef;
     const innerItemValue = isInnerStructItem ? `*${innerItemVar}` : innerItemVar;
-    lines.push(`${indent}\t\t${rowVar}[j] = ${innerItemValue}`);
+    lines.push(assignsInnerByIndex
+      ? `${indent}\t\t${rowVar}[j] = ${innerItemValue}`
+      : `${indent}\t\t${rowVar} = append(${rowVar}, ${innerItemValue})`);
     lines.push(`${indent}\t}`);
 
-    if (kind === "fixed" || kind === "length_prefixed" || kind === "field_referenced" || kind === "computed_count" || kind === "packed_count") {
+    if (assignsByIndex) {
       lines.push(`${indent}\tresult.${fieldName}[i] = ${rowVar}`);
     } else {
       lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${rowVar})`);
@@ -5544,11 +5619,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}\t}`);
 
     // Assign to array (interface returned directly, no dereference needed)
-    if (kind === "fixed" || kind === "length_prefixed" || kind === "field_referenced" || kind === "computed_count" || kind === "packed_count") {
+    if (assignsByIndex) {
       lines.push(`${indent}\tresult.${fieldName}[i] = ${itemVar}`);
       lines.push(`${indent}}`);
-    } else if (kind === "null_terminated" || kind === "byte_length_prefixed" || kind === "signature_terminated" || kind === "eof_terminated") {
-      // For these kinds, we use append since we don't know the count in advance
+    } else {
       lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemVar})`);
       lines.push(`${indent}}`);
       lines.push(...leaveFrame);
@@ -5587,7 +5661,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   }
 
   // Assign to array
-  if (kind === "fixed" || kind === "length_prefixed" || kind === "field_referenced" || kind === "computed_count" || kind === "packed_count") {
+  if (assignsByIndex) {
     lines.push(`${indent}\tresult.${fieldName}[i] = ${itemValue}`);
     lines.push(`${indent}}`);
   } else if (kind === "null_terminated" || kind === "variant_terminated") {
@@ -5607,8 +5681,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       lines.push(`${indent}\t}`);
     }
     lines.push(`${indent}}`);
-  } else if (kind === "signature_terminated" || kind === "byte_length_prefixed" || kind === "eof_terminated") {
-    // For these kinds, we use append and check loop condition at the start
+  } else {
     lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemValue})`);
     lines.push(`${indent}}`);
     lines.push(...leaveFrame);
@@ -5620,15 +5693,14 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 }
 
 /**
- * Generates decoding code for length-prefixed items array
+ * Generates the loop body of a length_prefixed_items array; the caller opened the
+ * loop. Every item has a length prefix, so the slice always has its final size.
  */
-function generateDecodeLengthPrefixedItems(field: any, fieldName: string, endianness: string, runtimeEndianness: string, indent: string): string[] {
+function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtimeEndianness: string, indent: string): string[] {
   const lines: string[] = [];
   const itemLengthType = field.item_length_type || "uint32";
   const items = field.items;
   const itemType = items.type;
-
-  lines.push(`${indent}for i := range result.${fieldName} {`);
 
   // Read item length
   switch (itemLengthType) {

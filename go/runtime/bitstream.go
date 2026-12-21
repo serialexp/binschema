@@ -104,6 +104,8 @@ type BitStreamDecoder struct {
 	byteOffset int
 	bitOffset  int // Bits read from current byte (0-7)
 	bitOrder   BitOrder
+
+	zeroWidthItems int // Array items decoded so far that took no input
 }
 
 // NewBitStreamDecoder creates a new decoder with the specified bit order
@@ -123,6 +125,7 @@ func (d *BitStreamDecoder) Reset(bytes []byte, bitOrder BitOrder) {
 	d.byteOffset = 0
 	d.bitOffset = 0
 	d.bitOrder = bitOrder
+	d.zeroWidthItems = 0
 }
 
 // Decoder pools for different bit orders
@@ -278,6 +281,49 @@ func (d *BitStreamDecoder) LeaveFrame(frame *DecodeFrame) error {
 		return NewErrorAt(ErrorInvalidValue, "items do not fill the declared byte length", d.byteOffset)
 	}
 	d.RestoreView(frame.outer)
+	return nil
+}
+
+// MaxZeroWidthItems is how many array items that take no input one decoder
+// accepts. Their count is not limited by the input's size, so without a limit a
+// few bytes could ask for billions of them.
+const MaxZeroWidthItems = 1 << 16
+
+// maxLazyCapacity caps the reservation for items that may take no input.
+const maxLazyCapacity = 1024
+
+// CheckItemCount validates an item count read from the input before anything is
+// allocated for it. minItemBits is the least input one item can take: more items
+// than the rest of the input can hold is an error. With minItemBits 0 there is
+// no such bound; size the slice with ItemCapacity and call NextItem per item.
+func (d *BitStreamDecoder) CheckItemCount(count uint64, minItemBits int) (int, error) {
+	if count > math.MaxInt {
+		return 0, NewErrorAt(ErrorInvalidValue, "item count is negative or too large", d.byteOffset)
+	}
+	if minItemBits > 0 && count > uint64(len(d.bytes)-d.byteOffset)*8/uint64(minItemBits) {
+		return 0, d.endOfInput()
+	}
+	return int(count), nil
+}
+
+// ItemCapacity is how much room to reserve for count items that may take no
+// input. The slice grows past it if the items really are there.
+func (d *BitStreamDecoder) ItemCapacity(count int) int {
+	return min(count, len(d.bytes)-d.byteOffset, maxLazyCapacity)
+}
+
+// NextItem is called before each item of an array whose items may take no
+// input. cursor starts at -1. It fails once the decoder has seen more than
+// MaxZeroWidthItems items that took none.
+func (d *BitStreamDecoder) NextItem(cursor *int) error {
+	position := d.byteOffset*8 + d.bitOffset
+	if position == *cursor {
+		d.zeroWidthItems++
+		if d.zeroWidthItems > MaxZeroWidthItems {
+			return NewErrorAt(ErrorInvalidValue, "too many array items that take no input", d.byteOffset)
+		}
+	}
+	*cursor = position
 	return nil
 }
 

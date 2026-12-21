@@ -8,6 +8,7 @@ import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
 import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
+import { minArrayItemBits } from "../min-encoded-bits.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
 import { schemaRequiresContext } from "./context-analysis.js";
 
@@ -508,6 +509,19 @@ export function generateDecodeArray(
     code += `${indent}let ${deltaRunVar} = 0;\n`;
   }
 
+  const minItemBits = minArrayItemBits(field, schema);
+  const countedLoop = (lengthVar: string): string =>
+    `${indent}const ${lengthVar}_checked = this.checkItemCount(${lengthVar}, ${minItemBits});\n` +
+    `${indent}for (let i = 0; i < ${lengthVar}_checked; i++) {\n`;
+
+  // Items that may take no input: no count or terminator bounds how many follow.
+  // (A byte_length_prefixed array checks this in its frame.)
+  const guardsProgress = minItemBits === 0 && field.kind !== "fixed" && field.kind !== "byte_length_prefixed";
+  const cursorVar = fieldName.replace(/[.\[\]]/g, "_") + "_cursor";
+  if (guardsProgress) {
+    code += `${indent}let ${cursorVar} = -1;\n`;
+  }
+
   // Read length if length_prefixed or length_prefixed_items
   if (field.kind === "length_prefixed" || field.kind === "length_prefixed_items") {
     const lengthType = field.length_type;
@@ -532,7 +546,7 @@ export function generateDecodeArray(
     // Sanitize fieldName for use in variable name (replace dots with underscores)
     const lengthVarName = fieldName.replace(/\./g, "_") + "_length";
     code += `${indent}const ${lengthVarName} = ${lengthRead};\n`;
-    code += `${indent}for (let i = 0; i < ${lengthVarName}; i++) {\n`;
+    code += countedLoop(lengthVarName);
 
     // Read item length prefix if length_prefixed_items
     if (field.kind === "length_prefixed_items" && field.item_length_type) {
@@ -591,7 +605,7 @@ export function generateDecodeArray(
       code += `${indent}  throw new Error('Field-referenced array length field "${lengthField}" not found in value or context');\n`;
       code += `${indent}}\n`;
     }
-    code += `${indent}for (let i = 0; i < ${lengthVarName}; i++) {\n`;
+    code += countedLoop(lengthVarName);
   } else if (field.kind === "computed_count") {
     // Length is computed from an expression referencing earlier fields
     const countExpr = field.count_expr;
@@ -624,7 +638,7 @@ export function generateDecodeArray(
     code += `${indent}  throw new Error(\`Failed to evaluate count expression '${countExpr}': \${${lengthVarName}_result.error}\${${lengthVarName}_result.details ? ' (' + ${lengthVarName}_result.details + ')' : ''}\`);\n`;
     code += `${indent}}\n`;
     code += `${indent}const ${lengthVarName} = ${lengthVarName}_result.value;\n`;
-    code += `${indent}for (let i = 0; i < ${lengthVarName}; i++) {\n`;
+    code += countedLoop(lengthVarName);
   } else if (field.kind === "packed_count") {
     // Thrift packed collection header: read one byte, take the high nibble as
     // the count (low nibble is the element type tag, ignored on decode). If the
@@ -636,7 +650,7 @@ export function generateDecodeArray(
     code += `${indent}if (${lengthVarName} === 0x0F) {\n`;
     code += `${indent}  ${lengthVarName} = this.readVarlengthLEB128();\n`;
     code += `${indent}}\n`;
-    code += `${indent}for (let i = 0; i < ${lengthVarName}; i++) {\n`;
+    code += countedLoop(lengthVarName);
   } else if (field.kind === "byte_length_prefixed") {
     // Read byte length prefix, then read items until we've consumed N bytes (ASN.1 SEQUENCE pattern)
     const lengthVarName = fieldName.replace(/\./g, "_") + "_length";
@@ -725,6 +739,10 @@ export function generateDecodeArray(
       code += `${indent}}\n`;
     }
     return code;
+  }
+
+  if (guardsProgress) {
+    code += `${indent}  ${cursorVar} = this.nextItem(${cursorVar});\n`;
   }
 
   // Read array item
