@@ -17,8 +17,11 @@ import { emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.
 
 /** The variant type names for a choice (`choices`) or DU (`variants`). */
 function variantTypeNames(field: any): string[] {
-  if (field.type === "choice") return (field.choices || []).map((c: any) => c.type);
-  return (field.variants || []).map((v: any) => v.type);
+  const raw: string[] =
+    field.type === "choice"
+      ? (field.choices || []).map((c: any) => c.type)
+      : (field.variants || []).map((v: any) => v.type);
+  return Array.from(new Set(raw));
 }
 
 type VariantKind = "struct" | "string" | "back_reference";

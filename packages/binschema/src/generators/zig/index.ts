@@ -8,6 +8,7 @@
 // clean per-suite gap instead of emitting broken Zig. Later phases fill these in.
 
 import { type BinarySchema, isEnumType } from "../../schema/binary-schema.js";
+import { monomorphizeTemplates } from "../../schema/monomorphize.js";
 import {
   RT,
   ENC,
@@ -70,10 +71,11 @@ export interface ZigGeneratorOptions {
 }
 
 export function generateZig(
-  schema: BinarySchema,
+  schemaInput: BinarySchema,
   typeName: string,
   options?: ZigGeneratorOptions,
 ): GeneratedZigCode {
+  const schema = monomorphizeTemplates(schemaInput);
   const runtimeModule = options?.runtimeModule || RT;
 
   if (!schema.types[typeName]) {
@@ -137,7 +139,8 @@ export function generateZig(
     } else if (
       (typeDef as any).type === "string" ||
       (typeDef as any).type === "bytes" ||
-      (typeDef as any).type === "array"
+      (typeDef as any).type === "array" ||
+      (typeDef as any).type === "varlength"
     ) {
       // String/bytes/array named types have no Zig type of their own —
       // referencing fields resolve them inline to []const u8 / []const Item.
@@ -497,9 +500,11 @@ function fieldDefault(field: any, schema: BinarySchema): string {
   if (!field.computed && field.const === undefined) return "";
   if (field.type === "bool") return " = false";
   if (field.type === "varlength") return " = 0";
-  // A const/computed string or bytes field is stored as `[]const u8`; an empty
-  // string literal is a valid placeholder (always overwritten on decode).
-  if (zigDeclaredType(field, schema) === "[]const u8") return ` = ""`;
+  // A const/computed string, bytes, or array field is stored as a slice; an empty
+  // slice literal is a valid placeholder (always overwritten on decode).
+  const declared = zigDeclaredType(field, schema);
+  if (declared === "[]const u8") return ` = ""`;
+  if (declared.startsWith("[]const ")) return ` = &.{}`;
   const prim = zigPrimitiveType(field);
   if (prim === null) {
     throw new ZigNotImplemented(`default for computed/const non-primitive field '${field.name}'`);

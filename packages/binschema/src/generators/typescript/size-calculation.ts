@@ -162,6 +162,10 @@ export function generateFieldSizeCalculation(
         } else if (computedType === "length_of") {
           const target = fieldAny.computed.target;
           const offset = fieldAny.computed.offset || 0;
+          if (typeof target === "string" && target.startsWith("../")) {
+            code += `${indent}throw new Error("calculateSize cannot measure parent-relative length_of target '${target}' without parent context");\n`;
+            return code;
+          }
           code += `${indent}// ${fieldName} (computed length_of ${target}${offset !== 0 ? `, offset ${offset}` : ''})\n`;
           code += `${indent}{\n`;
           code += `${indent}  let ${fieldName}_targetSize: number;\n`;
@@ -241,10 +245,24 @@ export function generateFieldSizeCalculation(
           code += `${indent}size += ${fieldAny.length}; // ${fieldName} (string const)\n`;
         }
         return code;
+      case "array": {
+        const itemType = fieldAny.items?.type;
+        const itemSizes: Record<string, number> = {
+          uint8: 1, int8: 1, bool: 1,
+          uint16: 2, int16: 2,
+          uint32: 4, int32: 4, float32: 4,
+          uint64: 8, int64: 8, float64: 8,
+        };
+        const len = fieldAny.length ?? (Array.isArray(fieldAny.const) ? fieldAny.const.length : 0);
+        const elemSize = itemSizes[itemType];
+        if (elemSize !== undefined) {
+          code += `${indent}size += ${len * elemSize}; // ${fieldName} (array const)\n`;
+          return code;
+        }
+        throw new Error(`Unsupported const array item type '${itemType}' for field '${fieldName}'`);
+      }
       default:
-        // Unknown const type, shouldn't happen
-        code += `${indent}size += 1; // ${fieldName} (const, assuming 1 byte)\n`;
-        return code;
+        throw new Error(`Unsupported const field type '${fieldType}' for field '${fieldName}'`);
     }
   }
 

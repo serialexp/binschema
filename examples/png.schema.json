@@ -57,7 +57,7 @@
         { "name": "b", "type": "uint8" }
       ]
     },
-    "pHYsData": {
+    "PhysData": {
       "description": "Physical pixel dimensions chunk",
       "sequence": [
         { "name": "pixels_per_unit_x", "type": "uint32", "description": "Pixels per unit, X axis" },
@@ -65,7 +65,7 @@
         { "name": "unit", "type": "uint8", "description": "Unit specifier (0=unknown, 1=meter)" }
       ]
     },
-    "tIMEData": {
+    "TimeData": {
       "description": "Image last-modification time chunk",
       "sequence": [
         { "name": "year", "type": "uint16", "description": "Year (e.g., 2024)" },
@@ -76,7 +76,7 @@
         { "name": "second", "type": "uint8", "description": "Second (0-60, 60 for leap second)" }
       ]
     },
-    "gAMAData": {
+    "GamaData": {
       "description": "Image gamma chunk",
       "notes": ["Gamma value is stored as gamma * 100000"],
       "sequence": [
@@ -87,7 +87,7 @@
         }
       ]
     },
-    "sRGBData": {
+    "SrgbData": {
       "description": "Standard RGB color space chunk",
       "sequence": [
         {

@@ -151,7 +151,6 @@
     "variant_inlined_builtin_optional_struct_choice",
     "variant_inlined_bytes_choice",
     "variant_inlined_optional_generic_choice",
-    "variant_inlined_optional_generic_discriminated",
     "variant_terminated_basic",
     "variant_terminated_multiple_end",
     "variant_terminated_png_chunks",

@@ -1577,6 +1577,9 @@ const ArrayFieldSchema = z.object({
     return ElementTypeSchema; // Recursive: array of element types (no name required)
   },
   length: z.number().int().min(0).optional(), // For fixed arrays
+  const: z.array(z.number()).optional().meta({
+    description: "Constant array value for fixed arrays (e.g., magic byte signatures). Automatically written on encode and decoded into output."
+  }),
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed and byte_length_prefixed
   length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
   item_length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For length_prefixed_items: per-item length prefix type

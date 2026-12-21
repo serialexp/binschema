@@ -60,6 +60,7 @@ export type TypeClass =
   | "string"
   | "bytes"
   | "array"
+  | "varlength"
   | "enum"
   | "discriminated_union"
   | "choice"
@@ -135,6 +136,7 @@ export function classifyTypeDef(typeDef: any): TypeClass {
     case "string": return "string";
     case "bytes": return "bytes";
     case "array": return "array";
+    case "varlength": return "varlength";
     case "discriminated_union": return "discriminated_union";
     case "choice": return "choice";
     case "back_reference": return "back_reference";
@@ -209,6 +211,9 @@ export function zigDeclaredType(field: any, schema: BinarySchema): string {
 
   // Type reference: resolve through alias chains.
   const resolved = resolveAlias(schema, field.type);
+  if (!resolved) {
+    throw new ZigNotImplemented(`unresolved field type '${field.type}'`);
+  }
   // Bare alias to a primitive (e.g. `Uint8 -> uint8`): its declared type is the
   // primitive's Zig type.
   const primAlias = zigPrimitiveType(resolved);
@@ -222,6 +227,8 @@ export function zigDeclaredType(field: any, schema: BinarySchema): string {
       return "[]const u8";
     case "array":
       return `[]const ${zigItemType(resolved.items, schema)}`;
+    case "varlength":
+      return varlengthIsSigned(resolved) ? "i64" : "u64";
     case "enum":
       // Enums are represented as their repr integer at the API boundary.
       return enumReprZigTypeFor(resolved);
@@ -291,6 +298,40 @@ function resolveCondPath(
  * a bitwise AND (`flags & 0x01`) becomes an explicit `(...) != 0` since Zig `if`
  * requires a bool.
  */
+/** Split `expr` on a top-level binary operator (respecting balanced parens). */
+function splitTopLevelOp(expr: string, op: "||" | "&&"): string[] | null {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth--;
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      parts.push(expr.slice(start, i));
+      i += op.length - 1;
+      start = i + 1;
+    }
+  }
+  if (parts.length === 0) return null;
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+/** True if `expr` is wrapped in a single matching outer pair of parentheses. */
+function isWrappedInParens(expr: string): boolean {
+  if (!expr.startsWith("(") || !expr.endsWith(")")) return false;
+  let depth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    if (expr[i] === "(") depth++;
+    else if (expr[i] === ")") {
+      depth--;
+      if (depth === 0 && i < expr.length - 1) return false;
+    }
+  }
+  return depth === 0;
+}
+
 export function translateConditional(
   condition: string,
   prefix: string,
@@ -298,6 +339,33 @@ export function translateConditional(
   schema: BinarySchema,
 ): string {
   const cond = condition.trim();
+
+  // Compound logical OR (lowest precedence)
+  const orParts = splitTopLevelOp(cond, "||");
+  if (orParts) {
+    return orParts
+      .map((p) => `(${translateConditional(p, prefix, fields, schema)})`)
+      .join(" or ");
+  }
+
+  // Compound logical AND
+  const andParts = splitTopLevelOp(cond, "&&");
+  if (andParts) {
+    return andParts
+      .map((p) => `(${translateConditional(p, prefix, fields, schema)})`)
+      .join(" and ");
+  }
+
+  // Outer grouping parens
+  if (isWrappedInParens(cond)) {
+    return `(${translateConditional(cond.slice(1, -1), prefix, fields, schema)})`;
+  }
+
+  // Logical NOT
+  if (cond.startsWith("!") && !cond.startsWith("!=")) {
+    return `!(${translateConditional(cond.slice(1), prefix, fields, schema)})`;
+  }
+
   const withGuards = (guards: string[], core: string): string =>
     guards.length ? `${guards.map((g) => `(${g})`).join(" and ")} and ${core}` : core;
 

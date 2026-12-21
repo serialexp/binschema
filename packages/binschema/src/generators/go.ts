@@ -3,6 +3,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { monomorphizeTemplates } from "../schema/monomorphize.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -1546,10 +1547,11 @@ function generateChoiceDecodeFunction(
  * @returns Generated Go code
  */
 export function generateGo(
-  schema: BinarySchema,
+  schemaInput: BinarySchema,
   typeName: string,
   options?: GoGeneratorOptions
 ): GeneratedGoCode {
+  const schema = monomorphizeTemplates(schemaInput);
   const pkg = options?.packageName || "main";
   const runtimePkg = options?.runtimeImport || "github.com/serialexp/binschema/runtime";
 
@@ -1790,9 +1792,12 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
   lines.push(`}`);
   lines.push(``);
 
-  // Generate marker method implementations for each variant type
+  // Generate marker method implementations for each unique variant type
+  const seenMarkerVariants = new Set<string>();
   for (const variant of variants) {
     const variantTypeName = toGoTypeName(variant.type);
+    if (seenMarkerVariants.has(variantTypeName)) continue;
+    seenMarkerVariants.add(variantTypeName);
     lines.push(`func (*${variantTypeName}) Is${name}() {}`);
   }
   lines.push(``);
@@ -2547,6 +2552,22 @@ function generateFieldSizeCalculationImpl(field: Field, schema: BinarySchema, in
     if (fieldType === "string" && fieldAny.kind === "fixed") {
       lines.push(`${indent}size += ${fieldAny.length} // ${fieldName} (string const)`);
       return lines;
+    }
+    if (fieldType === "array" && Array.isArray(fieldAny.const)) {
+      const itemType = fieldAny.items?.type;
+      const itemSizes: Record<string, number> = {
+        uint8: 1, int8: 1, bool: 1,
+        uint16: 2, int16: 2,
+        uint32: 4, int32: 4, float32: 4,
+        uint64: 8, int64: 8, float64: 8,
+      };
+      const elemSize = itemSizes[itemType];
+      const len = fieldAny.length ?? fieldAny.const.length;
+      if (elemSize !== undefined) {
+        lines.push(`${indent}size += ${len * elemSize} // ${fieldName} (array const)`);
+        return lines;
+      }
+      throw new Error(`Go generator: unsupported const array item type '${itemType}' for field '${fieldName}'`);
     }
     return generatePrimitiveFieldSize(fieldType, fieldName, indent, "(const)");
   }
@@ -3331,6 +3352,24 @@ function generateEncodeField(
         lines.push(`${indent}\t}`);
         lines.push(`${indent}}`);
       }
+      return lines;
+    }
+    if (fieldAny.type === "array" && Array.isArray(constValue)) {
+      const itemType = fieldAny.items?.type;
+      const goElemTypes: Record<string, string> = {
+        uint8: "uint8", int8: "int8", uint16: "uint16", int16: "int16",
+        uint32: "uint32", int32: "int32", uint64: "uint64", int64: "int64",
+      };
+      const goElem = goElemTypes[itemType];
+      if (!goElem) {
+        throw new Error(`Go generator: unsupported const array item type '${itemType}' for field '${field.name}'`);
+      }
+      const elemEndian = fieldAny.items?.endianness || endianness;
+      const elemRuntimeEndian = elemEndian === "little_endian" ? "LittleEndian" : "BigEndian";
+      const lines: string[] = [];
+      lines.push(`${indent}for _, _item := range []${goElem}{${constValue.join(", ")}} {`);
+      lines.push(...generateEncodeFieldImpl(fieldAny.items, "_item", elemEndian, elemRuntimeEndian, indent + "\t", schema));
+      lines.push(`${indent}}`);
       return lines;
     }
     return generateEncodeFieldImpl(field, constValue.toString(), endianness, runtimeEndianness, indent, schema);

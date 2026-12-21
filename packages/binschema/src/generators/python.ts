@@ -4,6 +4,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { monomorphizeTemplates } from "../schema/monomorphize.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -444,6 +445,30 @@ function generateConstEncode(field: any, indent: string, endianness: string): st
     case "bit":
       code += `${indent}encoder.write_bits(${value}, ${field.size || 1})\n`;
       break;
+    case "array": {
+      if (!Array.isArray(value)) {
+        throw new Error(`Python generator: const array field '${field.name}' must have an array value`);
+      }
+      const itemType = field.items?.type;
+      const itemEndian = pyEndianness(field.items?.endianness || endianness);
+      const writeMap: Record<string, string> = {
+        uint8: "encoder.write_uint8(_v)",
+        int8: "encoder.write_int8(_v)",
+        uint16: `encoder.write_uint16(_v, ${itemEndian})`,
+        int16: `encoder.write_int16(_v, ${itemEndian})`,
+        uint32: `encoder.write_uint32(_v, ${itemEndian})`,
+        int32: `encoder.write_int32(_v, ${itemEndian})`,
+        uint64: `encoder.write_uint64(_v, ${itemEndian})`,
+        int64: `encoder.write_int64(_v, ${itemEndian})`,
+      };
+      const writeStmt = writeMap[itemType];
+      if (!writeStmt) {
+        throw new Error(`Python generator: unsupported const array item type '${itemType}' for field '${field.name}'`);
+      }
+      code += `${indent}for _v in [${value.join(", ")}]:\n`;
+      code += `${indent}    ${writeStmt}\n`;
+      break;
+    }
     default:
       // A `const` field the const-encoder has no case for used to emit a bare
       // comment, so the value was silently never written and the encoded bytes
@@ -996,6 +1021,9 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
   } else if ((typeDef as any).type === 'string') {
     // String type alias
     code += generateStringEncode(typeDef as any, fieldAccess, indent, endianness);
+  } else if ((typeDef as any).type === 'varlength') {
+    // Varlength type alias (e.g., VLQ, DERLength)
+    code += generateVarlengthEncode(typeDef as any, fieldAccess, indent);
   } else if ((typeDef as any).type === 'array') {
     // Array type alias
     code += generateArrayEncode(typeDef as any, fieldAccess, indent, endianness, schema, bitOrder);
@@ -2062,6 +2090,27 @@ function generateConstDecode(field: any, fieldAssign: string, indent: string, en
     case "bit":
       code += `${indent}${fieldAssign} = decoder.read_bits(${field.size || 1})\n`;
       break;
+    case "array": {
+      const length = field.length ?? (Array.isArray(field.const) ? field.const.length : 0);
+      const itemType = field.items?.type;
+      const itemEndian = pyEndianness(field.items?.endianness || endianness);
+      const readMap: Record<string, string> = {
+        uint8: "decoder.read_uint8()",
+        int8: "decoder.read_int8()",
+        uint16: `decoder.read_uint16(${itemEndian})`,
+        int16: `decoder.read_int16(${itemEndian})`,
+        uint32: `decoder.read_uint32(${itemEndian})`,
+        int32: `decoder.read_int32(${itemEndian})`,
+        uint64: `decoder.read_uint64(${itemEndian})`,
+        int64: `decoder.read_int64(${itemEndian})`,
+      };
+      const readExpr = readMap[itemType];
+      if (!readExpr) {
+        throw new Error(`Python generator: unsupported const array item type '${itemType}' for field '${field.name}'`);
+      }
+      code += `${indent}${fieldAssign} = [${readExpr} for _ in range(${length})]\n`;
+      break;
+    }
     default:
       // See generateConstEncode: silently skipping a const field desynchronises
       // the decoder from the byte stream, which is worse than refusing.
@@ -2622,6 +2671,8 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
     code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.type)}(decoder, _root)\n`;
   } else if ((typeDef as any).type === 'string') {
     code += generateStringDecode(typeDef as any, fieldAssign, '', indent, endianness);
+  } else if ((typeDef as any).type === 'varlength') {
+    code += generateVarlengthDecode(typeDef as any, fieldAssign, indent);
   } else if ((typeDef as any).type === 'array') {
     code += generateArrayDecode(typeDef as any, fieldAssign, '', indent, endianness, schema, bitOrder);
   } else if ((typeDef as any).type === 'discriminated_union') {
@@ -2643,10 +2694,11 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
  * Generate the complete Python module for a schema
  */
 export function generatePython(
-  schema: BinarySchema,
+  schemaInput: BinarySchema,
   typeName: string,
   options?: PythonGeneratorOptions
 ): GeneratedPythonCode {
+  const schema = monomorphizeTemplates(schemaInput);
   const runtimeModule = options?.runtimeModule || "binschema_runtime";
 
   if (!schema.types[typeName]) {

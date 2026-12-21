@@ -1,4 +1,5 @@
 import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/binary-schema.js";
+import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
 import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName } from "./typescript/type-utils.js";
@@ -70,7 +71,8 @@ export interface GenerateTypeScriptOptions {
   generate_streaming?: boolean;
 }
 
-export function generateTypeScript(schema: BinarySchema, options?: GenerateTypeScriptOptions): string {
+export function generateTypeScript(schemaInput: BinarySchema, options?: GenerateTypeScriptOptions): string {
+  const schema = monomorphizeTemplates(schemaInput);
   const globalEndianness = schema.config?.endianness || "big_endian";
   const globalBitOrder = schema.config?.bit_order || "msb_first";
   const addTraceLogs = options?.debug || options?.addTraceLogs || false;
@@ -602,7 +604,10 @@ function generateChoiceType(choiceDef: any, schema: BinarySchema): string {
  */
 function generateDiscriminatedUnionType(unionDef: any, schema: BinarySchema): string {
   const variants: string[] = [];
+  const seen = new Set<string>();
   for (const variant of unionDef.variants) {
+    if (seen.has(variant.type)) continue;
+    seen.add(variant.type);
     const variantType = resolveTypeReference(variant.type, schema);
     variants.push(`{ type: '${variant.type}'; value: ${variantType} }`);
   }
@@ -622,7 +627,13 @@ function generateDiscriminatedUnionEnum(
 
   const docLabel = targetLabel ?? enumName;
   const doc = generateJSDoc(`Variant tags for ${docLabel}`, indent);
+  const seen = new Set<string>();
   const entries = variants
+    .filter((variant: any) => {
+      if (seen.has(variant.type)) return false;
+      seen.add(variant.type);
+      return true;
+    })
     .map((variant: any) => {
       const memberName = sanitizeEnumMemberName(variant.type);
       return `${indent}  ${memberName} = '${variant.type}',`;
@@ -1303,6 +1314,10 @@ function generateEncodeField(
     if (fieldAny.type === "string") {
       return generateEncodeString(field, globalEndianness, JSON.stringify(constValue), indent);
     }
+    if (fieldAny.type === "array" && Array.isArray(constValue)) {
+      const constVar = `_const_${sanitizeVarName(fieldName)}`;
+      return `${indent}{\n${indent}  const ${constVar} = ${JSON.stringify(constValue)};\n${generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar)}${indent}}\n`;
+    }
     return generateEncodeFieldCoreImpl(field, schema, globalEndianness, constValue.toString(), indent, undefined, baseContextVar);
   }
 
@@ -1358,6 +1373,11 @@ function generateEncodeFieldCore(
     const constValue = fieldAny.const;
     if (fieldAny.type === "string") {
       code += generateEncodeString(field, globalEndianness, JSON.stringify(constValue), indent);
+    } else if (fieldAny.type === "array" && Array.isArray(constValue)) {
+      const constVar = `_const_${sanitizeVarName(fieldName)}`;
+      code += `${indent}{\n${indent}  const ${constVar} = ${JSON.stringify(constValue)};\n`;
+      code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar);
+      code += `${indent}}\n`;
     } else {
       code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, constValue.toString(), indent, undefined, baseContextVar);
     }

@@ -135,6 +135,17 @@ function emitConstEncode(field: any, ctx: EmitCtx, indent: string): string[] {
   if (typeof field.const === "string" && classifyTypeDef(resolved) === "string") {
     return emitStringEncode(resolved, zigStringLiteral(field.const), ctx, indent);
   }
+  if (field.type === "array" && Array.isArray(field.const)) {
+    const itemPrim = zigPrimitiveType(field.items);
+    if (itemPrim !== null) {
+      const e = zigEndianness(field.items?.endianness, ctx.endianness);
+      return [
+        `${indent}for ([_]${itemPrim}{ ${field.const.join(", ")} }) |_item| {`,
+        ...emitPrimitiveEncode(field.items, "_item", e, indent + "    "),
+        `${indent}}`,
+      ];
+    }
+  }
   throw new ZigNotImplemented(`const non-primitive field '${field.name}'`);
 }
 
@@ -189,6 +200,9 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
 
   // Type reference: resolve alias chains and dispatch on the concrete shape.
   const resolved = resolveAlias(ctx.schema, field.type);
+  if (!resolved) {
+    throw new ZigNotImplemented(`field type '${field.type}' (unresolved type reference)`);
+  }
   // Bare alias to a primitive (e.g. `Uint8 -> uint8`): encode as that primitive,
   // carrying the referencing field's endianness.
   const primAlias = zigPrimitiveType(resolved);
@@ -203,6 +217,8 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
       return emitBytesEncode(resolved, value, ctx, indent);
     case "array":
       return emitArrayEncode(resolved, value, ctx, indent);
+    case "varlength":
+      return [`${indent}try ${ENC}.${varlengthWriteMethod(resolved)}(@intCast(${value}));`];
     case "enum":
       return emitEnumEncode(resolved, value, field.endianness, ctx.endianness, indent);
     case "discriminated_union":

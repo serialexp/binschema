@@ -512,6 +512,17 @@ function getStaticFieldSize(field: Field, schema: BinarySchema): number {
       case "uint16": case "int16": return 2;
       case "uint32": case "int32": case "float32": return 4;
       case "uint64": case "int64": case "float64": return 8;
+      case "string": return fieldAny.kind === "fixed" ? (fieldAny.length || 0) : 0;
+      case "array": {
+        const len = fieldAny.length ?? (Array.isArray(fieldAny.const) ? fieldAny.const.length : 0);
+        const itemSizes: Record<string, number> = {
+          uint8: 1, int8: 1, bool: 1,
+          uint16: 2, int16: 2,
+          uint32: 4, int32: 4, float32: 4,
+          uint64: 8, int64: 8, float64: 8,
+        };
+        return len * (itemSizes[fieldAny.items?.type] || 0);
+      }
       default: return 0;
     }
   }
@@ -1748,10 +1759,19 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
   const variants = unionDef.variants || [];
   const bitOrder = mapBitOrder(defaultBitOrder);
 
+  // Deduplicate variants by target type (multiple discriminator values may map to the same variant type)
+  const uniqueVariants: any[] = [];
+  const seenVariantTypes = new Set<string>();
+  for (const variant of variants) {
+    if (seenVariantTypes.has(variant.type)) continue;
+    seenVariantTypes.add(variant.type);
+    uniqueVariants.push(variant);
+  }
+
   // Generate enum definition - variants wrap Output types for composite types, plain types otherwise
   lines.push(`#[derive(Debug, Clone, PartialEq)]`);
   lines.push(`pub enum ${name} {`);
-  for (const variant of variants) {
+  for (const variant of uniqueVariants) {
     const variantTypeName = toRustTypeName(variant.type);
     const needsSuffix = typeNeedsInputOutputSuffix(variant.type, schema);
     const wrappedType = needsSuffix ? `${variantTypeName}Output` : variantTypeName;
@@ -1817,7 +1837,7 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
     lines.push(`    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {`);
   }
   lines.push(`        match self {`);
-  for (const variant of variants) {
+  for (const variant of uniqueVariants) {
     const variantTypeName = toRustTypeName(variant.type);
     const needsSuffix = typeNeedsInputOutputSuffix(variant.type, schema);
     const typeDef = schema.types[variant.type];
@@ -5735,6 +5755,27 @@ function generateEncodeConstField(field: Field, constValue: any, defaultEndianne
       } else {
         throw new Error(`Unsupported string const kind: ${kind} (field: ${field.name})`);
       }
+      break;
+    }
+    case "array": {
+      if (!Array.isArray(value)) {
+        throw new Error(`Const array field '${field.name}' must have an array value`);
+      }
+      const fieldAny = field as any;
+      const itemType = fieldAny.items?.type;
+      const itemEndian = mapEndianness(fieldAny.items?.endianness || defaultEndianness);
+      const rustTypes: Record<string, string> = {
+        uint8: "u8", int8: "i8", uint16: "u16", int16: "i16",
+        uint32: "u32", int32: "i32", uint64: "u64", int64: "i64",
+      };
+      const rType = rustTypes[itemType];
+      if (!rType) {
+        throw new Error(`Unsupported const array item type '${itemType}' (field: ${field.name})`);
+      }
+      const literals = value.map((v: number) => `${v}${rType}`).join(", ");
+      lines.push(`${indent}for &v in &[${literals}] {`);
+      lines.push(`${indent}    ${emitEncoderWrite(itemType, "v", itemEndian, aligned)}`);
+      lines.push(`${indent}}`);
       break;
     }
     default:

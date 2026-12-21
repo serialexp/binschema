@@ -160,6 +160,9 @@ export function emitDecodeValue(
   }
 
   const resolved = resolveAlias(ctx.schema, field.type);
+  if (!resolved) {
+    throw new ZigNotImplemented(`field type '${field.type}' (unresolved type reference)`);
+  }
   // Bare alias to a primitive (e.g. `Uint8 -> uint8`): decode as that primitive,
   // carrying the referencing field's endianness.
   const primAlias = zigPrimitiveType(resolved);
@@ -174,6 +177,8 @@ export function emitDecodeValue(
       return emitBytesDecode(resolved, ctx, lhs, structVar, indent);
     case "array":
       return emitArrayDecode(resolved, ctx, lhs, structVar, indent);
+    case "varlength":
+      return [`${indent}${lhs} = try ${DEC}.${varlengthReadMethod(resolved)}();`];
     case "enum":
       return emitEnumDecode(resolved, lhs, field.endianness, ctx.endianness, indent);
     case "discriminated_union":
