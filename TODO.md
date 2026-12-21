@@ -221,6 +221,35 @@ cases). Work through in order; each item is one commit.
   `zip_like_format`.** Decode fails with `SCHEMA_MISMATCH` "Context missing
   required field: end_of_central_d…" / "end_record.num_f…".
 
+## Codebase review audit (2026-12-21)
+
+New findings beyond `T1`–`T19` above, ordered by impact.
+
+- [ ] **R1 TS & Python `readVarlengthSLEB128` corrupt 10-byte negative `i64` values.**
+  `shift < 64` skips sign-extension when `shift == 70` (`i64::MIN` decodes as `+1.17e+21` in TS and `+1171354717830656527616` in Python).
+- [ ] **R2 TS `DER` and `EBML` varlength codecs suffer 32-bit JS bitwise truncation.**
+  `writeVarlengthDER` (`>>`), `readVarlengthDER` (4-byte cap + signed `<< 8`), `writeVarlengthEBML` (`1 << (width * 7)` wraps at width 5), and `readVarlengthEBML` (`<< 8`) corrupt or reject values past 28–31 bits. Also `readLEB128` returns a `bigint` cast `as unknown as number` above `MAX_SAFE_INTEGER`.
+- [ ] **R3 Rust varlength decoder bugs (`sleb128`, `der`, `ebml`).**
+  `read_varlength_sleb128` shifts by `70` on an 11-byte input before checking `shift > 70` (panics in debug builds); `read_varlength_der` accepts `0x80` indefinite length as `0`; `read_varlength_ebml` has `while width < 8` making `if width > 8` dead code so `0x00` decodes as an 8-byte VINT instead of `InvalidEncoding`.
+- [ ] **R4 Go `WriteVarlengthEBML`/`WriteVarlengthVLQ` silently corrupt out-of-range values, and runtime bounds safety (`ReadBytesSlice`/`Seek`/`SkipBytes`/Zig `@intCast`/Zig `peekUint*`).**
+  Go `Seek`/`SkipBytes` have no bounds checks and `ReadBytesSlice` panics on negative/overflowing `n`; TS `readBytesSlice(n < 0)` rewinds `byteOffset`; Zig `readBytesSlice` overflows `byte_offset + n`, Zig `peekUint*` returns `OutOfBounds` instead of `IncompleteData`, and Zig `decode.ts` uses unchecked `@intCast` + untrusted `allocator.alloc(T, count)` + missing `errdefer` for struct fields/element internals.
+- [ ] **R5 Eliminate silent `TODO: unsupported` codegen and add a regression test.**
+  `python.ts` (5 sites) emits `# TODO: unsupported ...` comments and skips fields silently; `rust.ts:4861` emits `let target_len = 0usize; // TODO: unsupported ...`; dead `generateSizeComputation` in `typescript/computed-fields.ts` has `// TODO` stubs and broken width guessing. Replace with explicit errors and add a test failing on any `TODO: unsupported` in generators.
+- [ ] **R6 Fix all shipped `examples/*.schema.json` across every generator and add an examples × generators matrix test.**
+  `examples/png.schema.json` fails `BinarySchemaSchema.parse` (lowercase type names); `png` and `midi` crash Rust/Python/Zig on `const` array fields; `sensornet` and `superchat` crash Zig with `null is not an object (evaluating 'field.type')` after protocol transformation.
+- [ ] **R7 CLI & packaging bugs.**
+  `binschema generate` skips schema validation (`BinarySchemaSchema.parse` / `validateSchema`); `prepublishOnly` and `runGoGenerator` copy `go/runtime/leb128_test.go` into consumers' trees; `packages/binschema/src/index.ts` doesn't export `registerCodec`/`resolveCodec`/`Codec`; `binschema llm` fails from source in monorepo; `docs serve`, `generate --watch` are unimplemented stubs and `--streaming` is not exposed in CLI.
+- [ ] **R8 High-leverage TS strict-`tsc` quick wins + `typecheck-output.ts` runtime check + CI.**
+  `interface-generation.ts` emits bare `uint16`/`uint64` for `optional` with primitive string `value_type` (435 TS2304 errors); `computed-fields.ts` emits 15 `if (process.env.DEBUG_TEST) console.log(...)` lines into generated code (121 TS2591 errors); instance classes omit `BitStreamDecoder` import (`TS2552`); top-level string/union type aliases omit `<Name>Input`/`<Name>Output`. Also stop skipping `_runtime/` in `typecheck-output.ts` and wire `test-ts-tsc`, `test-zig`, `test-runtimes`, and `bun test` into CI.
+- [ ] **R9 Go & Python conditional / `computed_count` expression bugs.**
+  Go `convertConditionalToGo` breaks on compound expressions (`&&`/`||`), negation (`!`), and field-to-field comparisons; Python `count_expr` uses float division `/` (crashing `range()`) and mangles dotted paths; Python single-segment `value.get("x")` returns `None` in bitwise ops instead of `0`.
+- [ ] **R10 Zig lacks pluggable codecs (`registerCodec`).**
+  `zig/runtime/codecs.zig` hardcodes `enum { store, deflate, gzip }` with no custom codec registration.
+- [ ] **R11 Hot-path allocation waste in generated Go and Python encoders.**
+  Go `EncodeWithContext` allocates `parentFields := map[string]interface{}{...}` and clones context even on flat structs with no nested types/context refs; Python `encode` allocates `_ctx` and per-field offset dicts even with no computed/parent refs.
+- [ ] **R12 Stale `binschema.schema.json`, `validator.ts` gaps, outdated `GAPS.md`/`llms.txt`, and dead files.**
+  `binschema.schema.json` is missing `bytes`, `compressed`, `delta`, `packed_count`, `field_id_delta`, `length_encoding`, `leb128_canonical`, `zigzag`, `leb128_signed`, `utf16`, `latin1`, `eof_terminated`; `validator.ts` skips several of these; `GAPS.md` lists shipped features as missing; `llms.txt` omits Zig and newer features; fixed bug docs (`BUG-nested-union-named-field-ts.md`, `bugs/2026-05-26-rust-codegen-three-bugs.md`) and dead files (`src/runtime/readers/`, `*.bak`, `*.disabled`, `go/debug_*.go`, empty `rust/rust/`, duplicate `benchmarks/benchmarks/`) linger in the repo.
+
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 
 **Status: complete for the cases the test corpus currently exercises.**
