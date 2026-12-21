@@ -389,6 +389,12 @@ struct TestResult {
     error: Option<String>,
 }
 
+/// Compares what `Debug` prints rather than using `==`, for which NaN differs from
+/// itself and the two zeros are equal.
+fn same_value<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
+    format!("{:?}", a) == format!("{:?}", b)
+}
+
 fn main() {
     let mut all_results: Vec<Vec<TestResult>> = Vec::new();
 
@@ -507,7 +513,6 @@ fn main() {
                     &suite.schema,
                     prefix,
                     &suite.test_type,
-                    &tc.description,
                 );
                 if expected_code.is_none() {
                     decode_only_cases += 1;
@@ -531,7 +536,7 @@ fn main() {
                     harness.push_str("                Ok(decoded) => {\n");
                     if let Some(code) = &expected_code {
                         harness.push_str(code);
-                        harness.push_str("                    if decoded != expected_decoded {\n");
+                        harness.push_str("                    if !same_value(&decoded, &expected_decoded) {\n");
                         harness.push_str("                        result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
                         harness.push_str("                        results.push(result);\n");
                         harness.push_str("                    } else {\n");
@@ -564,15 +569,13 @@ fn main() {
                     &suite.schema,
                     prefix,
                     &suite.test_type,
-                    &tc.description,
                 );
                 if expected_code.is_none() {
                     decode_unchecked_cases += 1;
                 }
 
                 // Generate value construction using Input type for composite types
-                // Pass test description to help determine negative infinity
-                harness.push_str(&generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type, &tc.description));
+                harness.push_str(&generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type));
 
                 // Encode (handle Result)
                 harness.push_str("            match test_value.encode() {\n");
@@ -614,7 +617,7 @@ fn main() {
                         harness.push_str("                            Ok(decoded) => {\n");
                         if let Some(code) = &expected_code {
                             harness.push_str(code);
-                            harness.push_str("                                if decoded != expected_decoded {\n");
+                            harness.push_str("                                if !same_value(&decoded, &expected_decoded) {\n");
                             harness.push_str("                                    result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
                             harness.push_str("                                    results.push(result);\n");
                             harness.push_str("                                } else {\n");
@@ -629,7 +632,7 @@ fn main() {
                                 "                                let via_into: {} = test_value.clone().into();\n",
                                 output_type
                             ));
-                            harness.push_str("                                if via_into != decoded {\n");
+                            harness.push_str("                                if !same_value(&via_into, &decoded) {\n");
                             harness.push_str("                                    result.error = Some(format!(\"input.into() != decoded: via .into() = {:?}, decoded = {:?}\", via_into, decoded));\n");
                             harness.push_str("                                    results.push(result);\n");
                             harness.push_str("                                } else {\n");
@@ -661,7 +664,7 @@ fn main() {
                         harness.push_str("                        Ok(decoded) => {\n");
                         if let Some(code) = &expected_code {
                             harness.push_str(code);
-                            harness.push_str("                            if decoded != expected_decoded {\n");
+                            harness.push_str("                            if !same_value(&decoded, &expected_decoded) {\n");
                             harness.push_str("                                result.error = Some(format!(\"decoded value != expected: expected {:?}, got {:?}\", expected_decoded, decoded));\n");
                             harness.push_str("                                results.push(result);\n");
                             harness.push_str("                            } else {\n");
@@ -670,7 +673,7 @@ fn main() {
                             "                            let via_into: {} = test_value.clone().into();\n",
                             output_type
                         ));
-                        harness.push_str("                            if via_into != decoded {\n");
+                        harness.push_str("                            if !same_value(&via_into, &decoded) {\n");
                         harness.push_str("                                result.error = Some(format!(\"round-trip mismatch: value = {:?}, decoded = {:?}\", via_into, decoded));\n");
                         harness.push_str("                                results.push(result);\n");
                         harness.push_str("                            } else {\n");
@@ -742,7 +745,6 @@ fn generate_value_construction(
     schema: &Schema,
     prefix: &str,
     current_type_name: &str,
-    test_description: &str,
 ) -> String {
     // Check if the type is an enum — construct via from_value
     if let Some(TypeDef::Enum { repr, .. }) = schema.types.get(current_type_name) {
@@ -877,7 +879,7 @@ fn generate_value_construction(
         } else {
             "Output"
         };
-        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, current_type_name, child_suffix, test_description);
+        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, current_type_name, child_suffix);
         result.push_str(&format!("                {}: {},\n", rust_field_name, formatted_value));
     }
 
@@ -1032,7 +1034,6 @@ fn generate_expected_output(
     schema: &Schema,
     prefix: &str,
     current_type_name: &str,
-    test_description: &str,
 ) -> Option<String> {
     EXPECTED_GAP.with(|g| g.set(false));
     let (sequence, instances) = match schema.types.get(current_type_name)? {
@@ -1041,7 +1042,7 @@ fn generate_expected_output(
         // Output forms are the same type.
         _ => {
             return Some(generate_value_construction(
-                output_type, expected, var_name, schema, prefix, current_type_name, test_description,
+                output_type, expected, var_name, schema, prefix, current_type_name,
             ))
         }
     };
@@ -1061,7 +1062,7 @@ fn generate_expected_output(
         // Const fields are fixed by the schema; the decoded value carries them.
         if let Some(const_value) = &field.r#const {
             let formatted = format_value_with_field_and_suffix(
-                const_value, field, schema, prefix, current_type_name, "Output", test_description,
+                const_value, field, schema, prefix, current_type_name, "Output",
             );
             result.push_str(&format!("                {}: {},\n", rust_field_name, formatted));
             continue;
@@ -1070,7 +1071,7 @@ fn generate_expected_output(
         match value_map.get(field_name) {
             Some(field_value) => {
                 let formatted = format_value_with_field_and_suffix(
-                    field_value, field, schema, prefix, current_type_name, "Output", test_description,
+                    field_value, field, schema, prefix, current_type_name, "Output",
                 );
                 result.push_str(&format!("                {}: {},\n", rust_field_name, formatted));
             }
@@ -1118,10 +1119,9 @@ fn format_value_with_field(
     field: &Field,
     schema: &Schema,
     prefix: &str,
-    test_description: &str,
 ) -> String {
     // Call with default empty containing type name
-    format_value_with_field_and_context(value, field, schema, prefix, "", test_description)
+    format_value_with_field_and_context(value, field, schema, prefix, "")
 }
 
 /// Format a value with full context including containing type name
@@ -1131,10 +1131,9 @@ fn format_value_with_field_and_context(
     schema: &Schema,
     prefix: &str,
     containing_type_name: &str,
-    test_description: &str,
 ) -> String {
     // Default to Input suffix for regular struct fields
-    format_value_with_field_and_suffix(value, field, schema, prefix, containing_type_name, "Input", test_description)
+    format_value_with_field_and_suffix(value, field, schema, prefix, containing_type_name, "Input")
 }
 
 /// Format a field value with explicit suffix propagation
@@ -1145,7 +1144,6 @@ fn format_value_with_field_and_suffix(
     prefix: &str,
     containing_type_name: &str,
     suffix: &str,
-    test_description: &str,
 ) -> String {
     let field_type = &field.field_type;
 
@@ -1169,7 +1167,10 @@ fn format_value_with_field_and_suffix(
             }
         }
         // Primitive optional - wrap in Some(...)
-        let inner = format_value_simple(value);
+        let inner = match field.value_type_name() {
+            Some(value_type) => format_value_typed(value, value_type),
+            None => format_value_simple(value),
+        };
         return format!("Some({})", inner);
     }
 
@@ -1288,7 +1289,7 @@ fn format_value_with_field_and_suffix(
                     }
                     // Fallback: primitive array
                     let items: Vec<String> = arr.iter()
-                        .map(|v| format_value_simple(v))
+                        .map(|v| format_value_typed(v, item_type))
                         .collect();
                     return format!("{} {{ value: vec![{}] }}", rust_type_name, items.join(", "));
                 }
@@ -1316,56 +1317,8 @@ fn format_value_with_field_and_suffix(
         }
     }
 
-    // Handle null values for float fields (JSON null = Infinity)
-    // JSON5 parses both Infinity and -Infinity as null in serde_json,
-    // so we use the test description to determine the sign
-    if value.is_null() {
-        let is_negative = test_description.to_lowercase().contains("negative");
-        if field_type == "float32" {
-            return if is_negative { "f32::NEG_INFINITY".to_string() } else { "f32::INFINITY".to_string() };
-        } else if field_type == "float64" {
-            return if is_negative { "f64::NEG_INFINITY".to_string() } else { "f64::INFINITY".to_string() };
-        }
-    }
-
-    // Handle numeric types with proper casting
-    if let serde_json::Value::Number(n) = value {
-        // Check if the field type is float32
-        if field_type == "float32" {
-            if let Some(f) = n.as_f64() {
-                if f.is_infinite() && f.is_sign_positive() {
-                    return "f32::INFINITY".to_string();
-                } else if f.is_infinite() && f.is_sign_negative() {
-                    return "f32::NEG_INFINITY".to_string();
-                } else if f.is_nan() {
-                    return "f32::NAN".to_string();
-                } else {
-                    return format!("{}_f32", f);
-                }
-            } else if let Some(i) = n.as_i64() {
-                return format!("{}.0_f32", i);
-            }
-        }
-        // For float64, use default formatting
-        if field_type == "float64" {
-            if let Some(f) = n.as_f64() {
-                if f.is_infinite() && f.is_sign_positive() {
-                    return "f64::INFINITY".to_string();
-                } else if f.is_infinite() && f.is_sign_negative() {
-                    return "f64::NEG_INFINITY".to_string();
-                } else if f.is_nan() {
-                    return "f64::NAN".to_string();
-                } else if f == f.trunc() {
-                    return format!("{}.0_f64", f as i64);
-                } else {
-                    return format!("{}_f64", f);
-                }
-            }
-        }
-    }
-
-    // Primitive or string - use simple formatting
-    format_value_simple(value)
+    // Primitive or string
+    format_value_typed(value, field_type)
 }
 
 /// Format the inner value for a conditional field
@@ -1426,30 +1379,8 @@ fn format_conditional_inner_value(
         return "vec![]".to_string();
     }
 
-    // Handle numeric types with proper casting
-    if let serde_json::Value::Number(n) = value {
-        if field_type == "float32" {
-            if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 {
-                    return format!("{}.0_f32", f as i64);
-                } else {
-                    return format!("{}_f32", f);
-                }
-            }
-        }
-        if field_type == "float64" {
-            if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 {
-                    return format!("{}.0_f64", f as i64);
-                } else {
-                    return format!("{}_f64", f);
-                }
-            }
-        }
-    }
-
-    // Primitive or string - use simple formatting
-    format_value_simple(value)
+    // Primitive or string
+    format_value_typed(value, field_type)
 }
 
 /// Format a value as a newtype wrapper
@@ -1642,7 +1573,7 @@ fn format_nested_struct_with_suffix(
             if suffix == "Output" {
                 match value_map.get(field_name_lower) {
                     Some(val) => {
-                        let formatted_value = format_value_with_field_and_suffix(val, field, schema, prefix, type_name, "Output", "");
+                        let formatted_value = format_value_with_field_and_suffix(val, field, schema, prefix, type_name, "Output");
                         result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
                     }
                     None if field.conditional.is_some() => {
@@ -1689,7 +1620,7 @@ fn format_nested_struct_with_suffix(
         // its fields reference split children as ChildOutput, so children need "Output".
         // If the current type is split, propagate the existing suffix.
         let child_suffix = if needs_split { suffix } else { "Output" };
-        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, type_name, child_suffix, "");
+        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, type_name, child_suffix);
         result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
     }
 
@@ -1912,13 +1843,7 @@ fn format_value_simple(value: &serde_json::Value) -> String {
             } else if let Some(u) = n.as_u64() {
                 u.to_string()
             } else if let Some(f) = n.as_f64() {
-                if f.is_infinite() && f.is_sign_positive() {
-                    "f64::INFINITY".to_string()
-                } else if f.is_infinite() && f.is_sign_negative() {
-                    "f64::NEG_INFINITY".to_string()
-                } else if f.is_nan() {
-                    "f64::NAN".to_string()
-                } else if f == f.trunc() {
+                if f == f.trunc() {
                     format!("{}", f as i64)
                 } else {
                     format!("{:?}_f64", f)
@@ -1950,37 +1875,33 @@ fn format_value_simple(value: &serde_json::Value) -> String {
     }
 }
 
+/// The literal for a value of a `float32` or `float64` field; None for a field
+/// of any other type. NaN and the infinities arrive as strings, see
+/// `test_schema::float_or_value`.
+fn float_literal(value: &serde_json::Value, type_name: &str) -> Option<String> {
+    let rust_type = match type_name {
+        "float32" => "f32",
+        "float64" => "f64",
+        _ => return None,
+    };
+    match value {
+        serde_json::Value::String(s) => match s.as_str() {
+            "NaN" => Some(format!("{}::NAN", rust_type)),
+            "Infinity" => Some(format!("{}::INFINITY", rust_type)),
+            "-Infinity" => Some(format!("{}::NEG_INFINITY", rust_type)),
+            _ => None,
+        },
+        serde_json::Value::Number(n) => n.as_f64().map(|f| format!("{:?}_{}", f, rust_type)),
+        _ => None,
+    }
+}
+
 /// Like `format_value_simple`, but knows the target Rust type so it can
 /// emit the right literal suffix. Used for primitive array items where the
 /// schema gives us the item type unambiguously — without this, a JSON-int
 /// in a float array would be emitted as a bare `1` and fail typechecking.
 fn format_value_typed(value: &serde_json::Value, type_name: &str) -> String {
-    match (value, type_name) {
-        (serde_json::Value::Number(n), "float32") => {
-            if let Some(f) = n.as_f64() {
-                if f.is_nan() { return "f32::NAN".to_string(); }
-                if f.is_infinite() {
-                    return if f > 0.0 { "f32::INFINITY".to_string() } else { "f32::NEG_INFINITY".to_string() };
-                }
-                return format!("{:?}_f32", f);
-            }
-            if let Some(i) = n.as_i64() { return format!("{}_f32", i); }
-            n.to_string()
-        }
-        (serde_json::Value::Number(n), "float64") => {
-            if let Some(f) = n.as_f64() {
-                if f.is_nan() { return "f64::NAN".to_string(); }
-                if f.is_infinite() {
-                    return if f > 0.0 { "f64::INFINITY".to_string() } else { "f64::NEG_INFINITY".to_string() };
-                }
-                return format!("{:?}_f64", f);
-            }
-            if let Some(i) = n.as_i64() { return format!("{}_f64", i); }
-            n.to_string()
-        }
-        // For everything else, the un-typed formatter already does the right thing.
-        _ => format_value_simple(value),
-    }
+    float_literal(value, type_name).unwrap_or_else(|| format_value_simple(value))
 }
 
 /// Get the type of a field from the schema

@@ -574,44 +574,23 @@ function arraysEqual<T>(a: T[], b: T[]): boolean {
 }
 
 /**
- * Check if two numbers are approximately equal (for float comparisons)
- * Uses relative tolerance for large numbers, absolute for small
+ * Whether a decoded number is the expected one. NaN equals NaN and the two zeros
+ * differ. The expected value of a float32 field may be stated with more digits
+ * than the field can hold, so rounding it to a float32 is allowed too.
  */
-function approximatelyEqual(a: number, b: number): boolean {
-  // Exact match (including special values like Infinity, NaN)
-  if (a === b) return true;
-
-  // NaN handling
-  if (Number.isNaN(a) && Number.isNaN(b)) return true;
-  if (Number.isNaN(a) || Number.isNaN(b)) return false;
-
-  // Float32 has ~7 decimal digits of precision
-  // Use relative error tolerance
-  const diff = Math.abs(a - b);
-  const absA = Math.abs(a);
-  const absB = Math.abs(b);
-  const largest = Math.max(absA, absB);
-
-  // For very small numbers near zero, use absolute tolerance
-  if (largest < 1e-9) {
-    return diff < 1e-12;
-  }
-
-  // For normal numbers, use relative tolerance
-  // Float32 precision is ~6-7 significant digits, so allow 1.5% error
-  return diff / largest < 0.015;
+function sameNumber(decoded: number, expected: number): boolean {
+  return Object.is(decoded, expected)
+    || (!Number.isInteger(expected) && Object.is(decoded, Math.fround(expected)));
 }
 
 /**
- * Deep equality comparison for objects
+ * Deep equality comparison of a decoded value `a` with the expected value `b`
  */
 function deepEqual(a: any, b: any): boolean {
-  if (a === b) return true;
-
-  // Special handling for numbers (float comparisons with tolerance)
   if (typeof a === "number" && typeof b === "number") {
-    return approximatelyEqual(a, b);
+    return sameNumber(a, b);
   }
+  if (a === b) return true;
 
   // Special handling for bigint - allow comparison between bigint and number
   if (typeof a === "bigint" || typeof b === "bigint") {

@@ -16,6 +16,9 @@ import { setLogLevel, logger } from "./logger.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
+/** Stands in for -0 until the corpus is text; see where it is replaced. */
+const NEGATIVE_ZERO = "__NEGATIVE_ZERO__";
+
 interface FunctionTestCheck {
   description: string;
   passed: boolean;
@@ -80,13 +83,15 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
         schema: exportedSchema,
       };
 
-      // Use JSON5 to support Infinity, -Infinity, NaN
+      // Use JSON5 to support Infinity, -Infinity, NaN. Negative zero would lose
+      // its sign, so it is written by hand. "-0.0" rather than "-0": some
+      // harnesses read the latter as an integer.
       const json = JSON5.stringify(exportedSuite, (key, value) => {
         if (typeof value === 'bigint') {
           return value.toString() + 'n';
         }
-        return value;
-      }, 2);
+        return Object.is(value, -0) ? NEGATIVE_ZERO : value;
+      }, 2).replaceAll(`'${NEGATIVE_ZERO}'`, '-0.0');
 
       writeFileSync(outputPath, json, 'utf-8');
       totalSuites++;

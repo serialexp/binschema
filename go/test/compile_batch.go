@@ -375,6 +375,56 @@ func ptrFloat64(v float64) *float64 { return &v }
 func ptrString(v string) *string { return &v }
 func ptrBool(v bool) *bool { return &v }
 
+// sameValue is reflect.DeepEqual, except that NaN equals NaN and the two zeros
+// differ.
+func sameValue(a, b reflect.Value) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Float32, reflect.Float64:
+		x, y := a.Float(), b.Float()
+		return math.Float64bits(x) == math.Float64bits(y) || math.IsNaN(x) && math.IsNaN(y)
+	case reflect.Pointer, reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		return sameValue(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if !sameValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Slice, reflect.Array:
+		if a.Kind() == reflect.Slice && a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		for i := 0; i < a.Len(); i++ {
+			if !sameValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+		return true
+	case reflect.Map:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		for _, key := range a.MapKeys() {
+			if !sameValue(a.MapIndex(key), b.MapIndex(key)) {
+				return false
+			}
+		}
+		return true
+	default:
+		return a.Equal(b) // panics on the kinds left, which no generated type has
+	}
+}
+
 func main() {
 	_ = math.Pi
 	_ = bytes.Equal // Ensure bytes import is used even for instance-field-only tests
@@ -510,10 +560,10 @@ func main() {
 
 			// Compare values - use expectedDecoded if available, otherwise testValue
 			if hasDecodedValue {
-				harness += "\t\t\tif !reflect.DeepEqual(decoded, &expectedDecoded) {\n"
+				harness += "\t\t\tif !sameValue(reflect.ValueOf(decoded), reflect.ValueOf(&expectedDecoded)) {\n"
 				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"decoded value mismatch: got %+v, want %+v\", decoded, expectedDecoded)\n"
 			} else {
-				harness += "\t\t\tif !reflect.DeepEqual(decoded, &testValue) {\n"
+				harness += "\t\t\tif !sameValue(reflect.ValueOf(decoded), reflect.ValueOf(&testValue)) {\n"
 				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"decoded value mismatch: got %+v, want %+v\", decoded, testValue)\n"
 			}
 			harness += "\t\t\t\tresult.Pass = false\n"
@@ -1717,15 +1767,8 @@ func generateGoSource(schema map[string]interface{}, typeName string) (string, e
 
 // formatValueWithType formats a value for Go code generation with explicit type information
 func formatValueWithType(val interface{}, fieldType string) string {
-	// Handle nil - only convert to Infinity for float types
+	// nil means optional field not present
 	if val == nil {
-		if fieldType == "float32" || fieldType == "float64" {
-			if fieldType == "float32" {
-				return "float32(math.Inf(1))"
-			}
-			return "math.Inf(1)"
-		}
-		// For non-float types, nil means optional field not present
 		return "nil"
 	}
 
@@ -1756,7 +1799,14 @@ func formatValueWithType(val interface{}, fieldType string) string {
 			if fieldType == "float32" {
 				return "float32(math.NaN())"
 			}
-			return "math.NaN()"
+			// math.NaN() has a payload of 1; use the plain quiet NaN.
+			return "math.Float64frombits(0x7FF8000000000000)"
+		}
+		if v == 0 && math.Signbit(v) {
+			if fieldType == "float32" {
+				return "float32(math.Copysign(0, -1))"
+			}
+			return "math.Copysign(0, -1)"
 		}
 		// Check if it's actually an integer
 		if v == float64(int64(v)) {

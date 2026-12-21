@@ -149,8 +149,10 @@ function intLiteral(v: any): string {
 
 function floatLiteral(v: any, zigType: string): string {
   if (typeof v === "number" && Number.isFinite(v)) {
-    // Ensure a decimal point so Zig parses it as a float literal.
-    return Number.isInteger(v) ? `${v}.0` : String(v);
+    if (Object.is(v, -0)) return "-0.0";
+    // Ensure a decimal point or exponent so Zig parses it as a float literal.
+    const s = String(v);
+    return /[.e]/.test(s) ? s : `${s}.0`;
   }
   // Non-finite IEEE-754 values come through JSON5 as JS Infinity / -Infinity / NaN.
   if (v === Infinity) return `std.math.inf(${zigType})`;
@@ -158,6 +160,51 @@ function floatLiteral(v: any, zigType: string): string {
   if (typeof v === "number" && Number.isNaN(v)) return `std.math.nan(${zigType})`;
   throw new UnsupportedValue(`float literal from ${JSON.stringify(v)}`);
 }
+
+/**
+ * `std.testing.expectEqualDeep`, except that NaN equals NaN and the two zeros
+ * differ.
+ */
+const EXPECT_SAME = `
+fn expectSame(comptime T: type, expected: T, actual: T) error{TestExpectedEqual}!void {
+    switch (@typeInfo(T)) {
+        .float => |info| {
+            if (std.math.isNan(expected) and std.math.isNan(actual)) return;
+            const Bits = @Int(.unsigned, info.bits);
+            if (@as(Bits, @bitCast(expected)) != @as(Bits, @bitCast(actual))) {
+                std.debug.print("expected {d}, found {d}\\n", .{ expected, actual });
+                return error.TestExpectedEqual;
+            }
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                try std.testing.expectEqual(expected.len, actual.len);
+                for (expected, actual) |e, a| try expectSame(info.child, e, a);
+            },
+            .one => try expectSame(info.child, expected.*, actual.*),
+            else => @compileError("cannot compare " ++ @typeName(T)),
+        },
+        .array => |info| for (expected, actual) |e, a| try expectSame(info.child, e, a),
+        .optional => |info| {
+            try std.testing.expectEqual(expected == null, actual == null);
+            if (expected) |e| try expectSame(info.child, e, actual.?);
+        },
+        .@"struct" => |info| inline for (info.field_names) |name| {
+            expectSame(@FieldType(T, name), @field(expected, name), @field(actual, name)) catch |e| {
+                std.debug.print("in field {s}\\n", .{name});
+                return e;
+            };
+        },
+        .@"union" => {
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+            switch (expected) {
+                inline else => |e, tag| try expectSame(@TypeOf(e), e, @field(actual, @tagName(tag))),
+            }
+        },
+        else => try std.testing.expectEqual(expected, actual),
+    }
+}
+`;
 
 /** Escape a JS string as a Zig string literal body. */
 function zigStrLit(s: string): string {
@@ -599,7 +646,7 @@ function main() {
         block.push(`    defer arena.deinit();`);
         block.push(`    const decoded = try ${alias}.${tn}.decode(arena.allocator(), &bytes);`);
         block.push(`    const expected = ${expectedExpr};`);
-        block.push(`    try std.testing.expectEqualDeep(expected, decoded);`);
+        block.push(`    try expectSame(@TypeOf(decoded), expected, decoded);`);
         block.push(`}`);
         testBlocks.push(block.join("\n"));
         emitted++;
@@ -650,7 +697,7 @@ function main() {
       // Expected-value check, emitted right after each decode (below).
       const checkDecoded = expectedDecodedExpr === undefined
         ? []
-        : [`    const expectedDecoded = ${expectedDecodedExpr};`, `    try std.testing.expectEqualDeep(expectedDecoded, decoded);`];
+        : [`    const expectedDecoded = ${expectedDecodedExpr};`, `    try expectSame(@TypeOf(decoded), expectedDecoded, decoded);`];
       if (tc.round_trip_only) {
         // No byte pinning (output not stable across impls, e.g. real deflate):
         // assert encode -> decode -> re-encode reproduces the first encoding.
@@ -683,7 +730,7 @@ function main() {
     suiteIdx++;
   }
 
-  rootLines.push(...imports, "", ...testBlocks, "");
+  rootLines.push(...imports, EXPECT_SAME, ...testBlocks, "");
   writeFileSync(join(BUILD_DIR, "root.zig"), rootLines.join("\n"));
 
   // Compile + run the batch.

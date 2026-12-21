@@ -195,10 +195,15 @@ cases). Work through in order; each item is one commit.
     primitive item type (`go.ts`, "Unsupported primitive type").
   - [ ] Python raises a plain `ValueError`, not `BinSchemaError`, for an unknown
     enum value.
-- [ ] **T14 Float edge cases untested.** NaN is skipped in
-  `primitives/floats.test.ts`. The Rust harness maps JSON `null` to ±infinity and
-  takes the sign from whether the description contains "negative"; Python's
-  `values_equal` uses a relative tolerance and treats any truthy value as `true`.
+- [x] **T14 Float edge cases untested.** The corpus covers NaN, negative zero,
+  subnormals and the largest finite values, also in arrays, optionals, conditionals
+  and at unaligned positions. Every harness now compares decoded floats exactly:
+  NaN equals NaN and the two zeros differ. The TS runner had accepted *any* number,
+  integers included, within 1.5%. The exporter dropped the sign of negative zero,
+  and Rust read NaN and both infinities as null.
+  Follow-up:
+  - [ ] A finite value too large for a `float32` field encodes as infinity in TS and
+    raises a plain `OverflowError` in Python.
 - [ ] **T15 No cross-language interop test** (decision pending): every harness
   checks its own encoder/decoder against pinned bytes; nothing encodes in one
   language and decodes in another.

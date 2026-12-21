@@ -1,8 +1,11 @@
 // ABOUTME: Test schema types for loading JSON5 test suites
 // ABOUTME: Mirrors TypeScript test schema structure for cross-language compatibility
 
+use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct TestSuite {
@@ -197,11 +200,11 @@ pub struct UnionVariant {
 pub struct TestCase {
     pub description: String,
     // Absent on decode-error cases (should_error), which carry only bytes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "float_or_value")]
     pub value: serde_json::Value,
     #[serde(default)]
     pub should_error: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_float_or_value")]
     pub decoded_value: Option<serde_json::Value>,  // For decode comparison (includes computed fields)
     #[serde(default)]
     pub bytes: Option<Vec<u8>>,  // Optional - some tests only validate bits
@@ -211,4 +214,79 @@ pub struct TestCase {
     pub should_error_on_encode: Option<bool>,
     #[serde(default)]
     pub round_trip_only: Option<bool>,  // Skip byte assertion; only assert encode->decode == value
+}
+
+/// Deserializes a test value. `serde_json::Value` has no number for NaN and the
+/// infinities and would turn all three into null, so they become the strings
+/// "NaN", "Infinity" and "-Infinity".
+pub fn float_or_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    deserializer.deserialize_any(ValueVisitor)
+}
+
+fn optional_float_or_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    float_or_value(deserializer).map(|value| if value.is_null() { None } else { Some(value) })
+}
+
+struct FloatOrValue(Value);
+
+impl<'de> Deserialize<'de> for FloatOrValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        float_or_value(deserializer).map(FloatOrValue)
+    }
+}
+
+struct ValueVisitor;
+
+impl<'de> Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON5 value")
+    }
+
+    fn visit_f64<E>(self, f: f64) -> Result<Value, E> {
+        Ok(if f.is_nan() {
+            "NaN".into()
+        } else if f.is_infinite() {
+            if f > 0.0 { "Infinity" } else { "-Infinity" }.into()
+        } else {
+            f.into()
+        })
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(FloatOrValue(item)) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(items.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some((key, FloatOrValue(value))) = entries.next_entry::<String, _>()? {
+            map.insert(key, value);
+        }
+        Ok(map.into())
+    }
 }

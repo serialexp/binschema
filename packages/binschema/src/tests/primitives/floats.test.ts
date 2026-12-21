@@ -68,8 +68,31 @@ export const float32BigEndianTestSuite = defineTestSuite({
       decoded_value: { value: -Infinity },
       bytes: [0xFF, 0x80, 0x00, 0x00],
     },
-    // Note: NaN is tricky because there are multiple NaN representations
-    // Skipping NaN test for now
+    {
+      description: "NaN (the quiet NaN every language writes)",
+      value: { value: NaN },
+      bytes: [0x7F, 0xC0, 0x00, 0x00],
+    },
+    {
+      description: "Negative zero keeps its sign",
+      value: { value: -0.0 },
+      bytes: [0x80, 0x00, 0x00, 0x00],
+    },
+    {
+      description: "Smallest subnormal (2^-149)",
+      value: { value: 2 ** -149 },
+      bytes: [0x00, 0x00, 0x00, 0x01],
+    },
+    {
+      description: "Smallest normal (2^-126)",
+      value: { value: 2 ** -126 },
+      bytes: [0x00, 0x80, 0x00, 0x00],
+    },
+    {
+      description: "Largest finite value",
+      value: { value: (2 - 2 ** -23) * 2 ** 127 },
+      bytes: [0x7F, 0x7F, 0xFF, 0xFF],
+    },
   ]
 });
 
@@ -139,6 +162,26 @@ export const float64BigEndianTestSuite = defineTestSuite({
       value: { value: -Infinity },
       bytes: [0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     },
+    {
+      description: "NaN (the quiet NaN every language writes)",
+      value: { value: NaN },
+      bytes: [0x7F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    },
+    {
+      description: "Negative zero keeps its sign",
+      value: { value: -0.0 },
+      bytes: [0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    },
+    {
+      description: "Smallest subnormal (2^-1074)",
+      value: { value: Number.MIN_VALUE },
+      bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+    },
+    {
+      description: "Largest finite value",
+      value: { value: Number.MAX_VALUE },
+      bytes: [0x7F, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+    },
   ]
 });
 
@@ -181,6 +224,16 @@ export const float32LittleEndianTestSuite = defineTestSuite({
       description: "Pi (3.14159265359)",
       value: { value: 3.14159265359 },
       bytes: [0xDB, 0x0F, 0x49, 0x40], // Little endian
+    },
+    {
+      description: "NaN",
+      value: { value: NaN },
+      bytes: [0x00, 0x00, 0xC0, 0x7F], // Little endian
+    },
+    {
+      description: "Negative zero keeps its sign",
+      value: { value: -0.0 },
+      bytes: [0x00, 0x00, 0x00, 0x80], // Little endian
     },
   ]
 });
@@ -241,9 +294,14 @@ export const float64LittleEndianTestSuite = defineTestSuite({
       bytes: [0xBB, 0xBD, 0xD7, 0xD9, 0xDF, 0x7C, 0xDB, 0x3D], // Little endian
     },
     {
-      description: "Negative zero (-0.0) normalizes to positive zero",
+      description: "Negative zero keeps its sign",
       value: { value: -0.0 },
-      bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // Normalized to +0.0
+      bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80], // Little endian
+    },
+    {
+      description: "NaN",
+      value: { value: NaN },
+      bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F], // Little endian
     },
     {
       description: "Infinity",
@@ -254,6 +312,106 @@ export const float64LittleEndianTestSuite = defineTestSuite({
       description: "Negative infinity",
       value: { value: -Infinity },
       bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xFF], // Little endian
+    },
+  ]
+});
+
+/**
+ * The special values inside an array, an optional and a conditional field.
+ */
+export const floatContainersTestSuite = defineTestSuite({
+  name: "float_containers",
+  description: "NaN, infinities and negative zero in arrays, optionals and conditionals",
+
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Readings": {
+        sequence: [
+          { name: "samples", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "float64" } },
+          { name: "offset", type: "optional", value_type: "float32" },
+          { name: "has_limit", type: "uint8" },
+          { name: "limit", type: "float32", conditional: "has_limit == 1" },
+        ]
+      }
+    }
+  },
+
+  test_type: "Readings",
+
+  test_cases: [
+    {
+      description: "Special values everywhere",
+      value: { samples: [NaN, -0.0, Infinity], offset: -0.0, has_limit: 1, limit: -Infinity },
+      bytes: [
+        0x03,
+        0x7F, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x7F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x80, 0x00, 0x00, 0x00,
+        0x01, 0xFF, 0x80, 0x00, 0x00,
+      ],
+    },
+    {
+      description: "Ordinary values",
+      value: { samples: [1, -2.5], offset: 0.5, has_limit: 1, limit: 2 },
+      bytes: [
+        0x02,
+        0x3F, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x3F, 0x00, 0x00, 0x00,
+        0x01, 0x40, 0x00, 0x00, 0x00,
+      ],
+    },
+  ]
+});
+
+/**
+ * Floats that start in the middle of a byte. Each byte of the float is then
+ * written least significant bit first, as any other byte value is.
+ */
+export const floatUnalignedTestSuite = defineTestSuite({
+  name: "float_unaligned",
+  description: "float32 and float64 after a 4-bit field",
+
+  schema: {
+    config: { endianness: "big_endian", bit_order: "msb_first" },
+    types: {
+      "Unaligned": {
+        sequence: [
+          { name: "a", type: "bit", size: 4 },
+          { name: "single", type: "float32" },
+          { name: "b", type: "bit", size: 4 },
+          { name: "c", type: "bit", size: 4 },
+          { name: "double", type: "float64" },
+          { name: "d", type: "bit", size: 4 },
+        ]
+      }
+    }
+  },
+
+  test_type: "Unaligned",
+
+  test_cases: [
+    {
+      description: "One",
+      value: { a: 10, single: 1, b: 5, c: 10, double: 1, d: 5 },
+      bytes: [
+        // 1010 | 3F: 11111100 | 80: 00000001 | 00 | 00 | 0101
+        0xAF, 0xC0, 0x10, 0x00, 0x05,
+        // 1010 | 3F: 11111100 | F0: 00001111 | 00 x6 | 0101
+        0xAF, 0xC0, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+      ],
+    },
+    {
+      description: "NaN and negative zero",
+      value: { a: 10, single: NaN, b: 5, c: 10, double: -0.0, d: 5 },
+      bytes: [
+        // 1010 | 7F: 11111110 | C0: 00000011 | 00 | 00 | 0101
+        0xAF, 0xE0, 0x30, 0x00, 0x05,
+        // 1010 | 80: 00000001 | 00 x7 | 0101
+        0xA0, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
+      ],
     },
   ]
 });

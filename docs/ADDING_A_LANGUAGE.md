@@ -613,3 +613,11 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     child process, so after a generator change it replayed the previous pass and
     hid a batch that no longer compiled. The `just` recipes pass `-count=1`; do the
     same for any harness that shells out to a generator.
+
+15. **Compare decoded values exactly, and check that the corpus arrives intact.**
+    A tolerance meant for `float32` applied to every number in the TS runner, so a
+    decoder returning 1010 for 1000 passed. Round the *expected* value to a
+    `float32` instead, treat NaN as equal to NaN, and tell the zeros apart. Then
+    look at what the harness's JSON5 parser does to the special values: Rust's
+    `serde_json::Value` turns NaN and both infinities into null, and several
+    parsers read `-0` as the integer 0, which is why the corpus writes `-0.0`.

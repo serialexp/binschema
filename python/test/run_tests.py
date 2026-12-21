@@ -12,6 +12,7 @@ import json
 import json5
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -387,23 +388,29 @@ def values_equal(actual, expected) -> bool:
             return False
         return all(values_equal(a, e) for a, e in zip(actual, expected))
 
-    if isinstance(expected, float) and isinstance(actual, float):
-        if math.isnan(expected) and math.isnan(actual):
-            return True
-        if math.isinf(expected) and math.isinf(actual):
-            return (expected > 0) == (actual > 0)
-        # Allow float32 precision loss (relative tolerance)
-        if expected == 0:
-            return abs(actual) < 1e-7
-        return abs((actual - expected) / expected) < 1e-6
-
+    # Python counts True as 1, so compare whether both are booleans as well.
     if isinstance(expected, bool) or isinstance(actual, bool):
-        return bool(expected) == bool(actual)
+        return isinstance(expected, bool) and isinstance(actual, bool) and expected == actual
 
-    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
-        return expected == actual
+    if isinstance(actual, float) and isinstance(expected, (int, float)):
+        return same_float(actual, float(expected)) or same_float(actual, to_float32(expected))
 
     return expected == actual
+
+
+def same_float(actual: float, expected: float) -> bool:
+    """NaN equals NaN, and the two zeros differ."""
+    if math.isnan(expected):
+        return math.isnan(actual)
+    return actual == expected and math.copysign(1, actual) == math.copysign(1, expected)
+
+
+def to_float32(value: float) -> float:
+    """What a float32 field holds for `value`, which may be stated with more digits."""
+    try:
+        return struct.unpack(">f", struct.pack(">f", value))[0]
+    except OverflowError:
+        return value
 
 
 def to_pascal_case(name: str) -> str:

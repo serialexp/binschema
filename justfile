@@ -57,6 +57,7 @@ test-rust filter="" report="":
     cd rust && rm -rf tmp-rust
     RUST_TESTS=1 RUST_TEST_FILTER="{{filter}}" RUST_TEST_REPORT="{{report}}" \
         cargo test test_compile_and_run_all -- --nocapture 2>&1 | tee test-output.txt
+    cargo test --test test_loader
     echo ""
     echo "Full test output saved to rust/test-output.txt"
     echo "Run 'just test-rust-categorize' to analyze failures (no recompilation needed)"

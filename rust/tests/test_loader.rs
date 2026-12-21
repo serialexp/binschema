@@ -103,42 +103,17 @@ fn test_primitive_suite_structure() {
 }
 
 #[test]
-fn test_float_infinity_parsing() {
-    let tests_dir = "../packages/binschema/.generated/tests-json";
-    let test_files = find_test_files(tests_dir);
+fn special_floats_survive_loading() {
+    let suite = find_test_files("../packages/binschema/.generated/tests-json")
+        .iter()
+        .find(|path| path.ends_with("float_containers.test.json"))
+        .map(|path| load_test_suite(path).expect("Should load float suite"))
+        .expect("Should find the float_containers suite");
 
-    // Find a float32 or float64 test with Infinity
-    let float_file = test_files.iter()
-        .find(|p| {
-            let name = p.file_name().unwrap().to_str().unwrap();
-            name.contains("float32") || name.contains("float64")
-        })
-        .expect("Should find float test file");
-
-    let suite = load_test_suite(float_file).expect("Should load float suite");
-
-    println!("Suite: {}", suite.name);
-
-    // Find test case with Infinity in description
-    let infinity_case = suite.test_cases.iter()
-        .find(|tc| tc.description.to_lowercase().contains("infinity"));
-
-    if let Some(case) = infinity_case {
-        println!("Found Infinity test case: {}", case.description);
-        println!("  Value: {:?}", case.value);
-        println!("  Bytes: {:?}", case.bytes);
-
-        // Try to extract the float value
-        if let Some(obj) = case.value.as_object() {
-            if let Some(value_field) = obj.get("value") {
-                if let Some(f) = value_field.as_f64() {
-                    println!("  Parsed as f64: {}", f);
-                    println!("  Is infinite: {}", f.is_infinite());
-                    assert!(f.is_infinite(), "Should parse Infinity correctly");
-                }
-            }
-        }
-    } else {
-        println!("Note: No Infinity test case found in {}", suite.name);
-    }
+    let value = &suite.test_cases[0].value;
+    assert_eq!(value["samples"][0], "NaN");
+    assert_eq!(value["samples"][2], "Infinity");
+    assert_eq!(value["limit"], "-Infinity");
+    let zero = value["offset"].as_f64().expect("Should be a number");
+    assert!(zero == 0.0 && zero.is_sign_negative());
 }
