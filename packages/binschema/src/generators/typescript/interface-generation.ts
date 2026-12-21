@@ -215,6 +215,31 @@ function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema,
     }
   }
 
+  // Built-in primitive type keywords (e.g., optional/compressed/back_reference with value_type: "uint16")
+  switch (typeRef) {
+    case "bit":
+    case "int":
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "int8":
+    case "int16":
+    case "int32":
+    case "varlength":
+    case "float32":
+    case "float64":
+      return "number";
+    case "uint64":
+    case "int64":
+      return "bigint";
+    case "bool":
+      return "boolean";
+    case "string":
+      return "string";
+    case "bytes":
+      return "number[]";
+  }
+
   // Regular type reference - append Input/Output suffix if it's a custom type
   if (schema.types[typeRef]) {
     // Enum types don't have Input/Output variants

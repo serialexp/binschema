@@ -79,7 +79,13 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
   const addEncoderLogs = options?.debug || options?.addEncoderLogs || false;
 
   // Import runtime library (from same directory)
-  let code = `import { BitStreamEncoder, Endianness } from "./bit-stream.js";\n`;
+  const hasInstances = Object.values(schema.types).some(
+    (td: any) => td && Array.isArray(td.instances) && td.instances.length > 0
+  );
+  const bitStreamImports = hasInstances
+    ? "BitStreamEncoder, BitStreamDecoder, Endianness"
+    : "BitStreamEncoder, Endianness";
+  let code = `import { ${bitStreamImports} } from "./bit-stream.js";\n`;
   code += `import { SeekableBitStreamDecoder } from "./seekable-bit-stream.js";\n`;
   code += `import { createReader } from "./binary-reader.js";\n`;
   code += `import { crc32 } from "./crc32.js";\n`;
@@ -161,7 +167,9 @@ function generateTypeCode(
   if (typeDefAny.type === 'string') {
     const docLines = getFieldDocumentation({ ...typeDefAny, name: typeName } as Field, schema);
     let code = generateJSDoc(docLines);
-    code += `export type ${typeName} = string;\n\n`;
+    code += `export type ${typeName} = string;\n`;
+    code += `export type ${typeName}Input = ${typeName};\n`;
+    code += `export type ${typeName}Output = ${typeName};\n\n`;
     code += generateTypeAliasEncoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
     code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
@@ -173,7 +181,9 @@ function generateTypeCode(
     const itemType = getElementTypeScriptType(typeDefAny.items, schema);
     const docLines = getFieldDocumentation({ ...typeDefAny, name: typeName } as Field, schema);
     let code = generateJSDoc(docLines);
-    code += `export type ${typeName} = ${itemType}[];\n\n`;
+    code += `export type ${typeName} = ${itemType}[];\n`;
+    code += `export type ${typeName}Input = ${typeName};\n`;
+    code += `export type ${typeName}Output = ${typeName};\n\n`;
     code += generateTypeAliasEncoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
     code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
@@ -519,7 +529,11 @@ function generateTypeAliasCode(
     sections.push(aliasDocString.trimEnd());
   }
 
-  sections.push(`export type ${typeName} = ${tsType};`);
+  sections.push(
+    `export type ${typeName} = ${tsType};\n` +
+    `export type ${typeName}Input = ${typeName};\n` +
+    `export type ${typeName}Output = ${typeName};`
+  );
 
   if (aliasedType.type === "discriminated_union") {
     const enumName = `${typeName}Variant`;

@@ -35,6 +35,12 @@ jobs:
       - name: Run TypeScript tests
         run: pnpm test
 
+      - name: Run Bun unit tests
+        run: cd packages/binschema && bun test
+
+      - name: Check generated TypeScript against strict browser tsc
+        run: bun packages/binschema/src/test-runner/typecheck-output.ts
+
   test-go:
     runs-on: depot-ubuntu-24.04
     steps:
@@ -65,6 +71,9 @@ jobs:
 
       - name: Generate test fixtures
         run: pnpm test
+
+      - name: Run Go runtime unit tests
+        run: cd go && go test ./runtime
 
       - name: Run Go tests
         run: just test-go
@@ -97,6 +106,9 @@ jobs:
       - name: Generate test fixtures
         run: pnpm test
 
+      - name: Run Rust runtime unit tests
+        run: cd rust && cargo test --lib
+
       - name: Run Rust tests
         run: just test-rust
 
@@ -128,12 +140,51 @@ jobs:
       - name: Generate test fixtures
         run: pnpm test
 
+      - name: Run Python runtime unit tests
+        run: cd python && uv run python -m unittest discover -s test -p 'test_*.py' -t .
+
       - name: Run Python tests
         run: just test-python
 
+  test-zig:
+    runs-on: depot-ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+
+      - uses: extractions/setup-just@v3
+
+      - run: pnpm install
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Generate test fixtures
+        run: pnpm test
+
+      - name: Run Zig runtime unit tests
+        run: cd zig && zig test runtime/binschema.zig
+
+      - name: Run Zig tests
+        run: just test-zig
+
   deploy-website:
     runs-on: depot-ubuntu-24.04
-    needs: [test-typescript, test-go, test-rust, test-python]
+    needs: [test-typescript, test-go, test-rust, test-python, test-zig]
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
@@ -174,7 +225,7 @@ jobs:
 
   release:
     runs-on: depot-ubuntu-24.04
-    needs: [test-typescript, test-go, test-rust, test-python]
+    needs: [test-typescript, test-go, test-rust, test-python, test-zig]
     # Only run on main branch, skip if this is already a release commit
     if: github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'release:')
     steps:

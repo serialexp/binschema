@@ -886,10 +886,8 @@ export function generateEncodeComputedField(
       // Otherwise → cross-array index-based correlation
       code += `${indent}// Check if this is same-array type correlation or cross-array index correlation\n`;
       code += `${indent}const ${fieldName}_currentItemType = ${baseObjectPath}.type;\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} currentItemType:', ${fieldName}_currentItemType, 'has in typeIndices:', context.arrayIterations.${arrayPath}.typeIndices.has(${fieldName}_currentItemType));\n`;
       code += `${indent}const ${fieldName}_isSameArrayCorrelation = ${fieldName}_currentItemType !== undefined && ` +
               `context.arrayIterations.${arrayPath}.typeIndices.has(${fieldName}_currentItemType);\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} isSameArrayCorrelation:', ${fieldName}_isSameArrayCorrelation);\n`;
       code += `${indent}let ${fieldName}_correlationIndex: number;\n`;
       code += `${indent}if (${fieldName}_isSameArrayCorrelation) {\n`;
       code += `${indent}  // Same-array correlation: use type-occurrence index\n`;
@@ -899,7 +897,6 @@ export function generateEncodeComputedField(
       code += `${indent}  }\n`;
       code += `${indent}  // Subtract 1 because counter was incremented after we started encoding this item\n`;
       code += `${indent}  ${fieldName}_correlationIndex = ${fieldName}_typeOccurrenceIndex - 1;\n`;
-      code += `${indent}  if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} same-array correlationIndex:', ${fieldName}_correlationIndex);\n`;
       code += `${indent}} else {\n`;
       code += `${indent}  // Cross-array correlation: use current array index\n`;
       code += `${indent}  // Find which array we're currently in\n`;
@@ -910,7 +907,6 @@ export function generateEncodeComputedField(
       code += `${indent}      break;\n`;
       code += `${indent}    }\n`;
       code += `${indent}  }\n`;
-      code += `${indent}  if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} cross-array currentArrayIndex:', ${fieldName}_currentArrayIndex);\n`;
       code += `${indent}  if (${fieldName}_currentArrayIndex === -1) {\n`;
       code += `${indent}    throw new Error(\`Could not determine current array index for corresponding correlation\`);\n`;
       code += `${indent}  }\n`;
@@ -929,18 +925,15 @@ export function generateEncodeComputedField(
       code += `${indent}}\n`;
       code += `${indent}let ${fieldName}_occurrenceCount = 0;\n`;
       code += `${indent}let ${fieldName}_targetItem: any;\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} searching for ${filterType} at correlationIndex:', ${fieldName}_correlationIndex, 'in array of length:', ${fieldName}_array.length);\n`;
       code += `${indent}for (const item of ${fieldName}_array) {\n`;
       code += `${indent}  if (item.type === '${filterType}') {\n`;
       code += `${indent}    if (${fieldName}_occurrenceCount === ${fieldName}_correlationIndex) {\n`;
       code += `${indent}      ${fieldName}_targetItem = item;\n`;
-      code += `${indent}      if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} found target item at occurrence:', ${fieldName}_occurrenceCount);\n`;
       code += `${indent}      break;\n`;
       code += `${indent}    }\n`;
       code += `${indent}    ${fieldName}_occurrenceCount++;\n`;
       code += `${indent}  }\n`;
       code += `${indent}}\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} targetItem:', ${fieldName}_targetItem, 'finalOccurrenceCount:', ${fieldName}_occurrenceCount);\n`;
       code += `${indent}if (!${fieldName}_targetItem) {\n`;
       code += `${indent}  if (${fieldName}_isSameArrayCorrelation) {\n`;
       code += `${indent}    // Same-array type-occurrence correlation: looking for Nth occurrence of type\n`;
@@ -1190,10 +1183,8 @@ export function generateEncodeComputedField(
       // Otherwise → cross-array index-based correlation
       code += `${indent}// Check if this is same-array type correlation or cross-array index correlation\n`;
       code += `${indent}const ${fieldName}_currentItemType = ${baseObjectPath}.type;\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} currentItemType:', ${fieldName}_currentItemType, 'has in typeIndices:', context.arrayIterations.${arrayPath}.typeIndices.has(${fieldName}_currentItemType));\n`;
       code += `${indent}const ${fieldName}_isSameArrayCorrelation = ${fieldName}_currentItemType !== undefined && ` +
               `context.arrayIterations.${arrayPath}.typeIndices.has(${fieldName}_currentItemType);\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} isSameArrayCorrelation:', ${fieldName}_isSameArrayCorrelation);\n`;
       code += `${indent}let ${fieldName}_correlationIndex: number;\n`;
       code += `${indent}if (${fieldName}_isSameArrayCorrelation) {\n`;
       code += `${indent}  // Same-array correlation: use type-occurrence index\n`;
@@ -1203,7 +1194,6 @@ export function generateEncodeComputedField(
       code += `${indent}  }\n`;
       code += `${indent}  // Subtract 1 because counter was incremented after we started encoding this item\n`;
       code += `${indent}  ${fieldName}_correlationIndex = ${fieldName}_typeOccurrenceIndex - 1;\n`;
-      code += `${indent}  if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} same-array correlationIndex:', ${fieldName}_correlationIndex);\n`;
       code += `${indent}} else {\n`;
       code += `${indent}  // Cross-array correlation: use current array index\n`;
       code += `${indent}  // Find which array we're currently in\n`;
@@ -1214,7 +1204,6 @@ export function generateEncodeComputedField(
       code += `${indent}      break;\n`;
       code += `${indent}    }\n`;
       code += `${indent}  }\n`;
-      code += `${indent}  if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} cross-array currentArrayIndex:', ${fieldName}_currentArrayIndex);\n`;
       code += `${indent}  if (${fieldName}_currentArrayIndex === -1) {\n`;
       code += `${indent}    throw new Error(\`Could not determine current array index for corresponding correlation\`);\n`;
       code += `${indent}  }\n`;
@@ -1233,18 +1222,15 @@ export function generateEncodeComputedField(
       code += `${indent}}\n`;
       code += `${indent}let ${fieldName}_occurrenceCount = 0;\n`;
       code += `${indent}let ${fieldName}_targetItem: any;\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} searching for ${filterType} at correlationIndex:', ${fieldName}_correlationIndex, 'in array of length:', ${fieldName}_array.length);\n`;
       code += `${indent}for (const item of ${fieldName}_array) {\n`;
       code += `${indent}  if (item.type === '${filterType}') {\n`;
       code += `${indent}    if (${fieldName}_occurrenceCount === ${fieldName}_correlationIndex) {\n`;
       code += `${indent}      ${fieldName}_targetItem = item;\n`;
-      code += `${indent}      if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} found target item at occurrence:', ${fieldName}_occurrenceCount);\n`;
       code += `${indent}      break;\n`;
       code += `${indent}    }\n`;
       code += `${indent}    ${fieldName}_occurrenceCount++;\n`;
       code += `${indent}  }\n`;
       code += `${indent}}\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] ${fieldName} targetItem:', ${fieldName}_targetItem, 'finalOccurrenceCount:', ${fieldName}_occurrenceCount);\n`;
       code += `${indent}if (!${fieldName}_targetItem) {\n`;
       code += `${indent}  if (${fieldName}_isSameArrayCorrelation) {\n`;
       code += `${indent}    // Same-array type-occurrence correlation: looking for Nth occurrence of type\n`;
@@ -1377,7 +1363,6 @@ export function generateEncodeComputedField(
       code += `${indent}}\n`;
       code += `${indent}// Look up the position of the Nth ${filterType}\n`;
       code += `${indent}const ${fieldName}_positions_array = context.positions.get('${arrayPath}_${filterType}') || [];\n`;
-      code += `${indent}if (process.env.DEBUG_TEST) console.log('[DEBUG] position_of ${fieldName}: positions array for ${arrayPath}_${filterType}:', ${fieldName}_positions_array, 'correlationIndex:', correlationIndex);\n`;
       code += `${indent}const ${computedVar} = ${fieldName}_positions_array[correlationIndex];\n`;
       code += `${indent}if (${computedVar} === undefined) {\n`;
       code += `${indent}  throw new Error(\`corresponding correlation failed: no ${filterType} at occurrence index \${correlationIndex}\`);\n`;

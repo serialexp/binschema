@@ -171,8 +171,7 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
     if (!d.file) continue;
     const fileName = d.file.fileName;
     if (!fileName.startsWith(workDir)) continue;
-    if (fileName.includes("/_runtime/")) continue; // runtime bugs are not codegen bugs
-    const suite = fileToSuite.get(fileName);
+    const suite = fileName.includes("/_runtime/") ? "_runtime" : fileToSuite.get(fileName);
     if (!suite) continue;
 
     const message = ts.flattenDiagnosticMessageText(d.messageText, "\n");
