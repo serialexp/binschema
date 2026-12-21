@@ -81,8 +81,8 @@ function generateProject(): { dir: string; generatedPath: string; code: string }
   const here = dirname(fileURLToPath(import.meta.url));
   // here = src/tests/generators -> runtime at ../../runtime
   const runtimeDir = join(here, "..", "..", "runtime");
-  // tmp/ lives at the package root (process.cwd() when tests run).
-  const dir = join(process.cwd(), "tmp", `browser-strict-codegen-${Date.now()}`);
+  // tmp/ lives at the package root.
+  const dir = join(here, "../../../tmp", `browser-strict-codegen-${Date.now()}`);
   mkdirSync(dir, { recursive: true });
 
   const code = generateTypeScript(SCHEMA);

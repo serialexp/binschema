@@ -63,18 +63,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   reading past `expected_size`. Found 2026-09-26 while capping array
   reservations; the Go/Python/Zig/TS decoders were not checked.
 
-- **TypeScript test runner `.generated/` path mismatch.** `setupRuntimeLibrary`
-  in `packages/binschema/src/run-tests.ts` copies runtime files into
-  `<package>/.generated/`, but `runTestSuite` in
-  `packages/binschema/src/test-runner/runner.ts:128` writes generated test
-  code into `process.cwd()/.generated/`. When the runner is launched from the
-  repo root (the normal `npm test` / `bun run` invocation) the two
-  `.generated/` directories are different and the generated test code ends up
-  next to a stale copy of `bit-stream.ts` that lacks methods like
-  `readBytesSlice`. Workaround: `cp packages/binschema/src/runtime/bit-stream.ts .generated/bit-stream.ts`.
-  Proper fix: align both code paths to use `__dirname/../.generated` (or
-  otherwise resolve from the package directory), not `process.cwd()`.
-
 - **Go test harness can't drive bare string-type-alias roots.** `dns_label_*`
   tests fail because `Label` is `type X = string` and has no Encode/Decode
   methods. Either generate wrapper structs for string types used as
@@ -170,11 +158,14 @@ cases). Work through in order; each item is one commit.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
-- [ ] **T9 Gates omit languages.** Zig is now wired into `.github/workflows/ci.yml`
-  (via `R8`), but default `just test` (`justfile:9`) still runs only `test-ts`,
-  `test-ts-tsc`, and `test-go`, omitting Rust, Python, and Zig.
-- [x] **T10 Root `bun test` is red and scans `dist/`.** Fixed in `R7` (`a0267ce`):
-  updated `go.test.ts` and added `packages/binschema/bunfig.toml`.
+- [x] **T9 Gates omit languages.** `just test` now runs every language harness
+  and every runtime's unit tests; Zig is in CI (via `R8`).
+- [x] **T10 Root `bun test` is red and scans `dist/`.** `just test-ts` now runs
+  from `packages/binschema` (where `bunfig.toml` applies) and also runs the
+  corpus runner, which plain `bun test` never did. The corpus runner itself no
+  longer hides failures: function tests, unloadable test files, a missing
+  streaming decoder and a crash all exit non-zero, it works from any cwd, and
+  stale exported suites are cleared.
 - [ ] **T11 Length prefixes silently wrap or trap on encode (all 5 targets).**
   A 300-element `uint8`-prefixed array encodes with prefix 44 and decodes 44
   items, no error, in TS (`writeUint8` masks `& 0xFF`), Python (same), Go
@@ -257,11 +248,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
 
 - [x] **C0 Defunct Portainer deployment webhook embedded in CI.**
   Removed the dead webhook step from `.github/workflows/ci.yml` (`0a90966`).
-- [ ] **C1 Zig CI can pass after code generation crashes.**
-  `zig/test/run_tests.ts:468`, `:623` record unexpected generator exceptions and
-  then exit based solely on `zig test`, allowing broken suites to silently
-  disappear while CI stays green. Fail on unexpected codegen errors and on zero
-  emitted cases in an unfiltered run.
+- [x] **C1 Zig CI can pass after code generation crashes.**
+  `zig/test/run_tests.ts` exits non-zero on a codegen crash, on a codegen skip,
+  and when an unfiltered run emits no cases.
 - [ ] **C2 Byte-length-prefixed arrays can overrun their frame or infinite-loop (all 5 generators).**
   `typescript/array-support.ts:714`, `go.ts:5495`, `python.ts:2377`,
   `rust.ts:8217`, and `zig/decode.ts:547` check cursor position before each item

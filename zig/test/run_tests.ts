@@ -630,7 +630,26 @@ function main() {
     if ((run.status ?? -1) === 0) rmSync(BUILD_DIR, { recursive: true, force: true });
   }
 
-  process.exit((run.status ?? -1) === 0 ? 0 : 1);
+  process.exit(harnessFailures(results, run.status ?? -1).length === 0 ? 0 : 1);
+}
+
+/**
+ * Every reason this run must not be reported as green. `zig test` only sees the
+ * suites that generated, so a generator crash (or a corpus that is missing or
+ * entirely skipped) would otherwise vanish from the result.
+ */
+function harnessFailures(results: SuiteResult[], zigExit: number): string[] {
+  const reasons: string[] = [];
+  if (zigExit !== 0) reasons.push(`zig test exited ${zigExit}`);
+  for (const r of results) {
+    if (r.status === "error") reasons.push(`codegen crashed for ${r.name}: ${r.reason}`);
+    if (r.status === "codegen_skip") reasons.push(`codegen not implemented for ${r.name}: ${r.reason}`);
+  }
+  const emitted = results.reduce((n, r) => n + r.emittedCases, 0);
+  if (!FILTER_RE && emitted === 0) {
+    reasons.push(`no test cases were emitted (is the corpus exported to ${TESTS_DIR}?)`);
+  }
+  return reasons;
 }
 
 // ---------------------------------------------------------------------------
@@ -695,6 +714,12 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   console.log(`Not run: ${errorCaseTotal} error-expecting, ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
   console.log(`Decoded value not compared (re-encoded bytes only): ${reencodeOnlyTotal}`);
 
+  const failures = harnessFailures(results, exitCode);
+  if (failures.length > 0) {
+    console.log(`\n--- Harness FAILED ---`);
+    for (const f of failures) console.log(`  ${f}`);
+  }
+
   if (REPORT === "coverage") {
     // Suites that generated but emitted fewer cases than they have (excluding
     // error-expecting cases) — a value-construction gap worth surfacing.
@@ -740,10 +765,6 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
 
   if (REPORT === "failing-tests") return;
 
-  if (errored.length > 0) {
-    console.log(`\n--- Codegen errors (non-NotImplemented) ---`);
-    for (const e of errored) console.log(`  ${e.name}: ${e.reason}`);
-  }
 }
 
 main();

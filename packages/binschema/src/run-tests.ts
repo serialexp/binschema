@@ -5,7 +5,7 @@
  */
 
 import { runTestSuite, printTestResults, TestResult } from "./test-runner/runner.js";
-import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFileSync } from "fs";
+import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "fs";
 import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
 import { TestSuite } from "./schema/test-schema.js";
@@ -38,7 +38,10 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
   const testsDir = join(__dirname, 'tests');
   const outputDir = join(__dirname, '../.generated/tests-json');
 
-  // Create output directory
+  // Start from an empty corpus: every suite is exported on every run (the filter
+  // only affects what runs here), so anything left over belongs to a suite that
+  // was renamed or deleted and must not reach the other language harnesses.
+  rmSync(outputDir, { recursive: true, force: true });
   mkdirSync(outputDir, { recursive: true });
 
   // Find all .test.ts files
@@ -190,8 +193,21 @@ async function loadTestSuitesFromTypeScript(filePath: string, filter?: string): 
 
     return { suites: testSuites, functionResults, totalFunctionTests };
   } catch (err) {
-    logger.error(`Failed to load test file ${filePath}:`, err);
-    return { suites: [], functionResults: [], totalFunctionTests: 0 };
+    // A test file that does not load is a failure, not an absence of tests.
+    return {
+      suites: [],
+      functionResults: [{
+        name: relativePath,
+        passed: 0,
+        failed: 1,
+        checks: [{
+          description: 'Test file loads',
+          passed: false,
+          message: `Failed to load test file ${filePath}: ${err}`
+        }]
+      }],
+      totalFunctionTests: 1
+    };
   }
 }
 
@@ -436,11 +452,16 @@ async function main() {
   // Function tests are already filtered during execution
   printTestResults(results, functionTestResults, summaryMode, failuresOnly);
 
-  // Exit with error code if any tests failed
-  const totalFailed = results.reduce((sum, r) => sum + r.failed, 0);
+  // Exit with error code if any tests failed (suites and function tests alike)
+  const totalFailed =
+    results.reduce((sum, r) => sum + r.failed, 0) +
+    functionTestResults.reduce((sum, r) => sum + r.failed, 0);
   if (totalFailed > 0) {
     process.exit(1);
   }
 }
 
-main().catch(console.error);
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

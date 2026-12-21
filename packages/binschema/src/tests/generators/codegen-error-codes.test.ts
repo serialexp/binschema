@@ -11,8 +11,8 @@
  */
 
 import { mkdirSync, writeFileSync } from "fs";
-import { join } from "path";
-import { pathToFileURL } from "url";
+import { dirname, join } from "path";
+import { fileURLToPath, pathToFileURL } from "url";
 import { generateTypeScript } from "../../generators/typescript.js";
 import type { BinarySchema } from "../../schema/binary-schema.js";
 import { BinSchemaError, ErrorCode } from "../../runtime/errors.js";
@@ -46,7 +46,7 @@ function rewriteRuntimeImports(code: string): string {
 }
 
 async function generateAndImport(schema: BinarySchema, name: string): Promise<any> {
-  const dir = join(process.cwd(), "tmp");
+  const dir = join(dirname(fileURLToPath(import.meta.url)), "../../../tmp");
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `codegen-error-${name}.ts`);
   const code = rewriteRuntimeImports(generateTypeScript(schema));

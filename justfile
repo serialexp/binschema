@@ -6,12 +6,14 @@ default: test
 
 # ========== Testing ==========
 
-# Run all tests (TypeScript, generated-output tsc gate, and Go)
-test: test-ts test-ts-tsc test-go
+# Run all tests: the TypeScript reference first (it exports the corpus the other
+# harnesses read), then every language and every runtime's own unit tests.
+test: test-ts test-ts-tsc test-go test-rust test-python test-zig test-runtimes
 
-# Run TypeScript/Bun tests
+# Run the TypeScript suites (exports the cross-language corpus) and Bun unit tests
 test-ts:
-    bun test
+    cd packages/binschema && bun run src/run-tests.ts --failures
+    cd packages/binschema && bun test
 
 # Strict-tsc gate over generated TypeScript output (ratchet against
 # typecheck-baseline.json — fails on new failures or unexpected passes).

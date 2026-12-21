@@ -2,9 +2,13 @@ import { TestSuite, TestCase } from "../schema/test-schema.js";
 import { generateTypeScript } from "../generators/typescript.js";
 import { validateSchema, formatValidationErrors } from "../schema/validator.js";
 import { writeFileSync, mkdirSync } from "fs";
-import { join } from "path";
-import { pathToFileURL } from "url";
+import { dirname, join } from "path";
+import { fileURLToPath, pathToFileURL } from "url";
 import kleur from "kleur";
+
+// Generated code imports the runtime by relative path, so it has to land in the
+// directory run-tests.ts copies the runtime into, whatever the caller's cwd is.
+const GENERATED_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../.generated");
 
 /**
  * Test Runner
@@ -131,14 +135,28 @@ export async function runTestSuite(suite: TestSuite, summaryMode = false): Promi
   }
 
   // Write to .generated directory (use suite.name to avoid collisions between variants)
-  const genDir = join(process.cwd(), ".generated");
-  mkdirSync(genDir, { recursive: true });
-  const genFile = join(genDir, `${suite.name}.ts`);
+  mkdirSync(GENERATED_DIR, { recursive: true });
+  const genFile = join(GENERATED_DIR, `${suite.name}.ts`);
   writeFileSync(genFile, generatedCode);
 
   // Dynamically import generated TypeScript code (bun supports .ts natively)
   // Force fresh import by adding timestamp to bypass cache
-  const generatedModule = await import(pathToFileURL(genFile).href + `?t=${Date.now()}`);
+  let generatedModule: any;
+  try {
+    generatedModule = await import(pathToFileURL(genFile).href + `?t=${Date.now()}`);
+  } catch (error) {
+    // Report against this suite instead of aborting the whole run.
+    result.phase = "generation";
+    result.failed = Math.max(1, suite.test_cases?.length ?? 0);
+    result.failures.push({
+      description: "Generated code loads",
+      type: "generation",
+      expected: [],
+      actual: [],
+      message: `Generated code failed to load: ${error}`,
+    });
+    return result;
+  }
 
   // Get encoder/decoder class names (use test_type, not first type in schema)
   const typeName = suite.test_type;
@@ -249,8 +267,17 @@ async function runStreamingTestCase(
     const streamDecoderFn = generatedModule[`decode${typeName}Stream`];
 
     if (!streamDecoderFn) {
-      // No streaming decoder generated yet - skip test (suppress in summary mode)
-      return { passed: true, failures: [] };
+      // `chunkSizes` asks for a streaming decode, so a missing decoder is a failure.
+      return {
+        passed: false,
+        failures: [{
+          description: `${testCase.description} (streaming)`,
+          type: "generation",
+          expected: `decode${typeName}Stream`,
+          actual: "",
+          message: `No streaming decoder was generated for ${typeName}`,
+        }],
+      };
     }
 
     // Decode using streaming API
