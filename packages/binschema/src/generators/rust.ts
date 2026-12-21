@@ -3664,6 +3664,22 @@ function generateConstFieldExpression(field: Field, defaultEndianness: string): 
     case "string":
       // Const string materializes as an owned String for the Output struct.
       return `std::string::String::from(${JSON.stringify(value)})`;
+    case "array": {
+      if (Array.isArray(value)) {
+        const itemType = fieldAny.items?.type as string | undefined;
+        const suffixMap: Record<string, string> = {
+          uint8: "u8", uint16: "u16", uint32: "u32", uint64: "u64",
+          int8: "i8", int16: "i16", int32: "i32", int64: "i64",
+          float32: "f32", float64: "f64",
+        };
+        const suffix = (itemType && suffixMap[itemType]) || "";
+        const elems = value.map((v: any) =>
+          itemType === "bool" ? (v ? "true" : "false") : `${v}${suffix}`
+        ).join(", ");
+        return `vec![${elems}]`;
+      }
+      return "Vec::new()";
+    }
     default:
       // Fall back to Default::default() — encoder will write the schema-defined
       // bytes anyway; this value is only used to populate the Output struct.
@@ -7482,6 +7498,20 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       const rustStrLiteral = JSON.stringify(constVal);
       lines.push(`${indent}if ${varName} != ${rustStrLiteral} {`);
       lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("const string mismatch: expected ${constVal}, got {}", ${varName})));`);
+      lines.push(`${indent}}`);
+    } else if (expectedType === "array" && Array.isArray(constVal)) {
+      const itemType = fieldAny2.items?.type as string | undefined;
+      const suffixMap: Record<string, string> = {
+        uint8: "u8", uint16: "u16", uint32: "u32", uint64: "u64",
+        int8: "i8", int16: "i16", int32: "i32", int64: "i64",
+        float32: "f32", float64: "f64",
+      };
+      const suffix = (itemType && suffixMap[itemType]) || "";
+      const elems = constVal.map((v: any) =>
+        itemType === "bool" ? (v ? "true" : "false") : `${v}${suffix}`
+      ).join(", ");
+      lines.push(`${indent}if ${varName}.as_slice() != &[${elems}] {`);
+      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("const array mismatch: expected {:?}, got {:?}", &[${elems}], &${varName})));`);
       lines.push(`${indent}}`);
     } else {
       // Generate appropriate literal suffix for the comparison
