@@ -389,8 +389,8 @@ export function generateRust(
 
   // Collect inline union types (choice and discriminated_union) and generate enums for them
   const unionEnums = collectInlineUnionTypes(schema);
-  for (const [enumName, variantTypes] of Object.entries(unionEnums)) {
-    lines.push(...generateUnionEnum(enumName, variantTypes, defaultEndianness, defaultBitOrder, schema));
+  for (const [enumName, union] of Object.entries(unionEnums)) {
+    lines.push(...generateUnionEnum(enumName, union, defaultEndianness, defaultBitOrder, schema));
   }
 
   // Collect bitfield types with sub-fields and generate structs for them
@@ -2080,82 +2080,11 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
 
   // Handle peek-based discriminator
   if (discriminator.peek) {
-    const peekType = discriminator.peek;
-    const peekEndianness = discriminator.endianness || defaultEndianness;
-    const rustEndianness = mapEndianness(peekEndianness);
-
-    // Generate peek call
-    switch (peekType) {
-      case "uint8":
-        lines.push(`        let value = decoder.peek_uint8()?;`);
-        break;
-      case "uint16":
-        lines.push(`        let value = decoder.peek_uint16(Endianness::${rustEndianness})?;`);
-        break;
-      case "uint32":
-        lines.push(`        let value = decoder.peek_uint32(Endianness::${rustEndianness})?;`);
-        break;
-    }
-
-    // Generate match arms based on variant conditions
-    lines.push(`        // Match on discriminator value`);
-
-    // Find fallback variant (no 'when' condition)
-    const fallbackVariant = variants.find((v: any) => !v.when);
-    const conditionalVariants = variants.filter((v: any) => v.when);
-
-    // Generate if/else chain for conditions
-    for (let i = 0; i < conditionalVariants.length; i++) {
-      const variant = conditionalVariants[i];
-      const variantTypeName = toRustTypeName(variant.type);
-      const needsSuffix = typeNeedsInputOutputSuffix(variant.type, schema);
-      const decodeTypeName = needsSuffix ? `${variantTypeName}Output` : variantTypeName;
-      const condition = translateConditionToRust(variant.when);
-      const variantNeedsContext = typesNeedingContext.has(variant.type);
-
-      if (i === 0) {
-        lines.push(`        if ${condition} {`);
-      } else {
-        lines.push(`        } else if ${condition} {`);
-      }
-      if (variantNeedsContext && anyVariantNeedsContext) {
-        lines.push(`            Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder_and_context(decoder, ctx)?))`);
-      } else {
-        lines.push(`            Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder(decoder)?))`);
-      }
-    }
-
-    // Handle fallback or error
-    if (fallbackVariant) {
-      const variantTypeName = toRustTypeName(fallbackVariant.type);
-      const needsSuffix = typeNeedsInputOutputSuffix(fallbackVariant.type, schema);
-      const decodeTypeName = needsSuffix ? `${variantTypeName}Output` : variantTypeName;
-      const variantNeedsContext = typesNeedingContext.has(fallbackVariant.type);
-
-      if (conditionalVariants.length > 0) {
-        lines.push(`        } else {`);
-        if (variantNeedsContext && anyVariantNeedsContext) {
-          lines.push(`            Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder_and_context(decoder, ctx)?))`);
-        } else {
-          lines.push(`            Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder(decoder)?))`);
-        }
-        lines.push(`        }`);
-      } else {
-        if (variantNeedsContext && anyVariantNeedsContext) {
-          lines.push(`        Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder_and_context(decoder, ctx)?))`);
-        } else {
-          lines.push(`        Ok(${name}::${variantTypeName}(${decodeTypeName}::decode_with_decoder(decoder)?))`);
-        }
-      }
-    } else {
-      if (conditionalVariants.length > 0) {
-        lines.push(`        } else {`);
-        lines.push(`            Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))`);
-        lines.push(`        }`);
-      } else {
-        lines.push(`        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))`);
-      }
-    }
+    lines.push(...generatePeekDispatch(name, {
+      peek: discriminator.peek,
+      endianness: discriminator.endianness || defaultEndianness,
+      arms: variants.map((v: any) => ({ type: v.type, when: v.when })),
+    }, schema));
   } else if (discriminator.field) {
     // Field-based discriminator - would need context from parent
     lines.push(`        // Field-based discriminator not yet fully supported`);
@@ -2166,6 +2095,45 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
   lines.push(`}`);
   lines.push(``);
 
+  return lines;
+}
+
+/** How a union picks its variant from the next bytes: `value` in a `when` is the peeked integer. */
+interface PeekDispatch {
+  peek: "uint8" | "uint16" | "uint32";
+  endianness: string;
+  /** At most one arm has no `when`: the fallback. */
+  arms: { type: string; when?: string }[];
+}
+
+/**
+ * Generates the body of a union enum's decode function: peek the discriminator
+ * and decode the one variant it selects.
+ */
+function generatePeekDispatch(enumName: string, dispatch: PeekDispatch, schema: BinarySchema): string[] {
+  const typesNeedingContext = getTypesNeedingDecodeContext(schema);
+  const decodeArm = (typeName: string): string => {
+    const rustTypeName = toRustTypeName(typeName);
+    const decodeType = typeNeedsInputOutputSuffix(typeName, schema) ? `${rustTypeName}Output` : rustTypeName;
+    const call = typesNeedingContext.has(typeName)
+      ? `decode_with_decoder_and_context(decoder, ctx)`
+      : `decode_with_decoder(decoder)`;
+    return `Ok(${enumName}::${rustTypeName}(${decodeType}::${call}?))`;
+  };
+
+  const peekArg = dispatch.peek === "uint8" ? "" : `Endianness::${mapEndianness(dispatch.endianness)}`;
+  const lines = [`        let value = decoder.peek_${dispatch.peek}(${peekArg})?;`];
+  for (const arm of dispatch.arms) {
+    if (arm.when) {
+      lines.push(`        if ${translateConditionToRust(arm.when)} {`);
+      lines.push(`            return ${decodeArm(arm.type)};`);
+      lines.push(`        }`);
+    }
+  }
+  const fallback = dispatch.arms.find((arm) => !arm.when);
+  lines.push(fallback
+    ? `        ${decodeArm(fallback.type)}`
+    : `        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))`);
   return lines;
 }
 
@@ -2356,10 +2324,6 @@ function correspondingMissingArm(ctxRef: string, arrayPath: string, filterType: 
 }
 
 /**
- * Collects all inline choice and discriminated_union types from the schema
- * Returns a map of enum name -> array of variant type names
- */
-/**
  * Compute the inline enum name from parent type + field name.
  * E.g., parentType="FloorEntry", fieldName="data" → "FloorEntryData"
  */
@@ -2367,8 +2331,33 @@ function inlineEnumName(parentTypeName: string, fieldName: string): string {
   return `${toRustTypeName(parentTypeName)}${toRustTypeName(fieldName)}`;
 }
 
-function collectInlineUnionTypes(schema: BinarySchema): Record<string, string[]> {
-  const unionEnums: Record<string, string[]> = {};
+interface InlineUnion {
+  variantTypes: string[];
+  /** Absent when the bytes themselves do not say which variant follows. */
+  dispatch?: PeekDispatch;
+}
+
+/**
+ * How to tell the types of a `choice` apart: by the constant each starts with.
+ */
+function choiceDispatch(choiceTypes: string[], schema: BinarySchema): PeekDispatch | undefined {
+  const tags = choiceTypes.map((type) => (schema.types[type] as any)?.sequence?.[0]);
+  const first = tags[0];
+  if (!["uint8", "uint16", "uint32"].includes(first?.type)) return undefined;
+  if (!tags.every((tag) => tag?.type === first.type && typeof tag.const === "number")) return undefined;
+  return {
+    peek: first.type,
+    endianness: first.endianness || schema.config?.endianness || "big_endian",
+    arms: choiceTypes.map((type, i) => ({ type, when: `value == ${tags[i].const}` })),
+  };
+}
+
+/**
+ * Collects all inline choice and discriminated_union types from the schema
+ * Returns a map of enum name -> its variants
+ */
+function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUnion> {
+  const unionEnums: Record<string, InlineUnion> = {};
 
   function visitField(field: any, parentTypeName: string): void {
     if (!field) return;
@@ -2377,14 +2366,22 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, string[]>
     if (field.type === "choice" && field.choices) {
       const choiceTypes = field.choices.map((c: any) => c.type);
       const enumName = inlineEnumName(parentTypeName, field.name || "");
-      unionEnums[enumName] = choiceTypes;
+      unionEnums[enumName] = { variantTypes: choiceTypes, dispatch: choiceDispatch(choiceTypes, schema) };
     }
 
     // Handle inline discriminated_union fields
     if (field.type === "discriminated_union" && field.variants) {
       const variantTypes = field.variants.map((v: any) => v.type);
       const enumName = inlineEnumName(parentTypeName, field.name || "");
-      unionEnums[enumName] = variantTypes;
+      const peek = field.discriminator?.peek;
+      unionEnums[enumName] = {
+        variantTypes,
+        dispatch: peek && {
+          peek,
+          endianness: field.discriminator.endianness || schema.config?.endianness || "big_endian",
+          arms: field.variants.map((v: any) => ({ type: v.type, when: v.when })),
+        },
+      };
     }
 
     // Recurse into array items — use the array field's name for the enum name
@@ -2403,7 +2400,9 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, string[]>
       // the instance, the same shape as an inline union field
       for (const instance of (typeDef as any).instances || []) {
         if (typeof instance.type === "object" && Array.isArray(instance.type.variants)) {
-          unionEnums[inlineEnumName(typeName, instance.name)] = instance.type.variants.map((v: any) => v.type);
+          unionEnums[inlineEnumName(typeName, instance.name)] = {
+            variantTypes: instance.type.variants.map((v: any) => v.type),
+          };
         }
       }
     }
@@ -2416,7 +2415,8 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, string[]>
  * Generates an enum for inline union types (choice or discriminated_union)
  * Uses Output types for variants since these are created during decoding
  */
-function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
+function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
+  const { variantTypes, dispatch } = union;
   const lines: string[] = [];
   const bitOrder = mapBitOrder(defaultBitOrder);
 
@@ -2870,7 +2870,6 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
   lines.push(``);
 
   // Generate decode_with_decoder method
-  // Try each variant in order until one succeeds
   lines.push(`    pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {`);
   if (anyVariantNeedsContext) {
     lines.push(`        Self::decode_with_decoder_and_context(decoder, None)`);
@@ -2880,7 +2879,14 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
     // Context-aware version
     lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
   }
-  lines.push(`        // Union type - try each variant in order until one succeeds`);
+  if (dispatch) {
+    lines.push(...generatePeekDispatch(enumName, dispatch, schema));
+    lines.push(`    }`);
+    lines.push(`}`);
+    lines.push(``);
+    return lines;
+  }
+  lines.push(`        // The bytes do not say which variant follows - try each in order until one succeeds`);
 
   // Generate try-each-variant pattern
   for (let i = 0; i < variantTypes.length; i++) {
@@ -6725,24 +6731,17 @@ function generateDecodeCompressed(field: Field, varName: string, defaultEndianne
   const bitOrder = mapBitOrder(schema.config?.bit_order || "msb_first");
   const uSizeVar = `usize_${varName}`;
   const cLenVar = `clen_${varName}`;
-  const sliceVar = `cslice_${varName}`;
-  const codecVar = `codec_${varName}`;
   const decompVar = `decomp_${varName}`;
   const innerDecoderVar = `inner_decoder_${varName}`;
-  const nm = field.name || varName;
 
   const lines: string[] = [];
   lines.push(`${indent}// Compressed region: read framing, decompress, decode inner type`);
   lines.push(rustReadSizeStmt(sizeType, uSizeVar, rustEndianness, indent));
   lines.push(rustReadSizeStmt(lengthType, cLenVar, rustEndianness, indent));
-  lines.push(`${indent}let ${sliceVar} = decoder.read_bytes_vec(${cLenVar} as usize)?;`);
-  lines.push(`${indent}let ${codecVar} = binschema_runtime::resolve_codec("${codec}")?;`);
-  lines.push(`${indent}let ${decompVar} = ${codecVar}.decompress(&${sliceVar}, ${uSizeVar} as usize)?;`);
-  lines.push(`${indent}if ${decompVar}.len() != ${uSizeVar} as usize {`);
-  lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidEncoding(format!("decompressed size mismatch for ${nm}: expected {}, got {}", ${uSizeVar}, ${decompVar}.len())));`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}let mut ${innerDecoderVar} = BitStreamDecoder::new(&${decompVar}, BitOrder::${bitOrder});`);
+  lines.push(`${indent}let ${decompVar} = decoder.read_compressed("${codec}", ${uSizeVar} as u64, ${cLenVar} as u64)?;`);
+  lines.push(`${indent}let mut ${innerDecoderVar} = decoder.enter_region(&${decompVar}, BitOrder::${bitOrder});`);
   lines.push(`${indent}let ${varName} = ${decodeName}::decode_with_decoder(&mut ${innerDecoderVar})?;`);
+  lines.push(`${indent}decoder.leave_region(&${innerDecoderVar});`);
   return lines;
 }
 
@@ -7095,12 +7094,12 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       const needsCtx = variants.some((v: any) => typesNeedingContext.has(v.type));
 
       // If byte_budget, create a sub-decoder from budget-sized slice
-      const decoderVarForVariants = byteBudget ? "sub_decoder" : "decoder";
+      const decoderArgForVariants = byteBudget ? "&mut sub_decoder" : "decoder";
       if (byteBudget) {
         const budgetFieldName = toRustFieldName(byteBudget.field);
         lines.push(`${indent}// byte_budget: read exactly ${byteBudget.field} bytes for variant decoding`);
-        lines.push(`${indent}let budget_slice = decoder.read_bytes_vec(${budgetFieldName} as usize)?;`);
-        lines.push(`${indent}let mut sub_decoder = BitStreamDecoder::new(&budget_slice, BitOrder::${mapBitOrder(fieldAny.bit_order || schema.config?.bit_order || "msb_first")});`);
+        lines.push(`${indent}let budget_slice = decoder.read_bytes_slice(${budgetFieldName} as usize)?;`);
+        lines.push(`${indent}let mut sub_decoder = decoder.enter_region(budget_slice, BitOrder::${mapBitOrder(fieldAny.bit_order || schema.config?.bit_order || "msb_first")});`);
       }
 
       if (discriminator.field) {
@@ -7131,12 +7130,10 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
                 }
               }
             }
-            const decoderArg = byteBudget ? `&mut ${decoderVarForVariants}` : decoderVarForVariants;
-            ctxLines.push(`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder_and_context(${decoderArg}, Some(&union_ctx))?)`);
+            ctxLines.push(`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder_and_context(${decoderArgForVariants}, Some(&union_ctx))?)`);
             return ctxLines;
           } else {
-            const decoderArg = byteBudget ? `&mut ${decoderVarForVariants}` : decoderVarForVariants;
-            return [`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder(${decoderArg})?)`];
+            return [`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder(${decoderArgForVariants})?)`];
           }
         }
 
@@ -7190,8 +7187,9 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
             lines.push(`${indent}} else {`);
           } else {
             // Only fallback, no conditions - just decode directly
-            lines.push(...rustVariantDecodeExpr(fallbackVariant, indent));
-            // No closing brace needed
+            lines.push(`${indent}let ${varName} = {`);
+            lines.push(...rustVariantDecodeExpr(fallbackVariant, indent + "    "));
+            lines.push(`${indent}};`);
           }
           if (conditionalVariants.length > 0) {
             lines.push(...rustVariantDecodeExpr(fallbackVariant, indent + "    "));
@@ -7218,10 +7216,13 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
             }
           }
         }
-        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder_and_context(decoder, Some(&union_ctx))?;`);
+        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder_and_context(${decoderArgForVariants}, Some(&union_ctx))?;`);
       } else {
         // Peek-based without context - delegate to enum
-        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder(decoder)?;`);
+        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder(${decoderArgForVariants})?;`);
+      }
+      if (byteBudget) {
+        lines.push(`${indent}decoder.leave_region(&sub_decoder);`);
       }
       break;
     }

@@ -16,7 +16,7 @@ from .errors import BinSchemaError, ErrorCode
 # Re-exported so generated code (and the test harness, which rewrites the
 # runtime import to `runtime.bitstream`) can pull the codec registry from a
 # single module name.
-from .codecs import resolve_codec, register_codec, Codec
+from .codecs import resolve_codec, register_codec, decompress_region, Codec
 
 Endianness = Literal["big_endian", "little_endian"]
 
@@ -526,7 +526,7 @@ class BitStreamDecoder:
 
     MAX_POSITION_STACK_DEPTH = 128
 
-    # How many array items that take no input one decoder accepts. Their count is
+    # How many array items that take no input one decode accepts. Their count is
     # not limited by the input's size, so without a limit a few bytes could ask
     # for billions of them.
     MAX_ZERO_WIDTH_ITEMS = 65536
@@ -545,6 +545,8 @@ class BitStreamDecoder:
         self._bit_order: BitOrder = bit_order
         self._saved_positions: list[int] = []
         self._zero_width_items: int = 0
+        # What compressed regions so far declared they expand to.
+        self._decompressed_bytes: int = 0
 
     def _end_of_input(self) -> BinSchemaError:
         """The error for a read past the last readable byte.
@@ -600,6 +602,35 @@ class BitStreamDecoder:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, "Items do not fill the declared byte length", position=self._byte_offset)
         self.restore_view(frame.outer)
 
+    def enter_region(self, region: "BitStreamDecoder") -> None:
+        """Set up a decoder for part of the value whose bytes are all there: a
+        decompressed region, or a run of the input.
+
+        As in a frame, running out of bytes inside it means the data is
+        malformed. It continues from what this decoder has used of the limits
+        that hold for a whole decode; leave_region hands the result back, so that
+        splitting up the input never gets it a fresh allowance.
+        """
+        region._in_frame = True
+        region._zero_width_items = self._zero_width_items
+        region._decompressed_bytes = self._decompressed_bytes
+
+    def leave_region(self, region: "BitStreamDecoder") -> None:
+        """Take over what the region's decoder has used of the limits."""
+        self._zero_width_items = region._zero_width_items
+        self._decompressed_bytes = region._decompressed_bytes
+
+    def charge_decompressed(self, size: int, limit: int) -> None:
+        """Count a region that expands to size bytes towards the limit for the
+        whole decode. Called before decompressing it."""
+        if self._decompressed_bytes + size > limit:
+            raise BinSchemaError(
+                ErrorCode.INVALID_VALUE,
+                f"Compressed regions expand to more than {limit} bytes (see set_max_decompressed_size)",
+                position=self._byte_offset,
+            )
+        self._decompressed_bytes += size
+
     def check_item_count(self, count: int, min_item_bits: int) -> int:
         """Validate an item count read from the input before decoding any items.
 
@@ -615,7 +646,7 @@ class BitStreamDecoder:
     def next_item(self, cursor: int) -> int:
         """Called before each item of an array whose items may take no input,
         with the result of the previous call (-1 before the first item). Raises
-        once the decoder has seen more than MAX_ZERO_WIDTH_ITEMS items that took
+        once the decode has seen more than MAX_ZERO_WIDTH_ITEMS items that took
         none."""
         position = self._byte_offset * 8 + self._bit_offset
         if position == cursor:

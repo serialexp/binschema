@@ -296,17 +296,13 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
   // chunk boundary instead of reading to the real end of input.
   let vdec = DEC;
   let vdecRef = DEC;
-  let budgetVar = "";
   if (budget) {
     if (!budget.field) throw new ZigNotImplemented("byte_budget without a field reference");
-    budgetVar = uniqueVar("_budget");
+    const budgetVar = uniqueVar("_budget");
     const bdec = uniqueVar("_bdec");
     const lenRef = siblingDiscRef(budget.field, structVar);
     lines.push(`${indent}const ${budgetVar}: usize = try ${RT}.checkedUsize(${lenRef});`);
-    lines.push(`${indent}if (${budgetVar} > ${DEC}.remainingBytes()) return ${DEC}.endOfInput();`);
-    lines.push(
-      `${indent}var ${bdec} = ${RT}.BitStreamDecoder.init(${DEC}.bytes[${DEC}.byte_offset .. ${DEC}.byte_offset + ${budgetVar}], ${DEC}.bit_order);`,
-    );
+    lines.push(`${indent}var ${bdec} = ${DEC}.enterRegion(try ${DEC}.readBytesSlice(${budgetVar}));`);
     vdec = bdec;
     vdecRef = `&${bdec}`;
   }
@@ -380,7 +376,7 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
   lines.push(`${indent}}`);
 
   if (budget) {
-    lines.push(`${indent}${DEC}.byte_offset += ${budgetVar};`);
+    lines.push(`${indent}${DEC}.leaveRegion(&${vdec});`);
   }
   return lines;
 }

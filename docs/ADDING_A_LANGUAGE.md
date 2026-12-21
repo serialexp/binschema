@@ -525,6 +525,23 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     A signed count needs care too: `0..-1` is an empty loop, not an error. See the
     `untrusted_count_*` and `zero_width_*` suites.
 
+11. **A limit on the whole decode has to survive every sub-decoder.** Compressed
+    regions, `byte_budget` unions and framed items are decoded by a decoder of
+    their own. A fresh one starts its counts at zero, so nesting multiplies the
+    limit. Create them through the runtime (`enterRegion`) and hand the counts
+    back (`leaveRegion`), and mark them as framed, so that running out of bytes is
+    malformed data. Take the region's bytes with the ordinary checked slice read;
+    clamping or advancing the cursor by hand skipped the bounds check in some
+    targets.
+
+12. **A declared decompressed size bounds nothing until it is checked twice.**
+    Charge it to the decode's limit *before* allocating, then inflate into at most
+    that much and probe for one byte more: the probe also makes the library read
+    the end of the stream and its trailer. Libraries differ in what they verify.
+    Zig's std hands you the gzip checksum without comparing it, Python's
+    `decompressobj` returns truncated output unless you look at `eof`, and several
+    accept concatenated gzip members. See `compressed_*_untrusted`.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are
@@ -590,3 +607,9 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     and asserting against that. Lesson: when standing up a new language harness,
     port the `bitsToBytes` fallback alongside the `round_trip_only` fallback — a
     bit-only pin is a normal, common shape, not an edge case.
+
+14. **A test cache does not see what a subprocess read.** `go test` caches a
+    result against the files the test process opened, but the generator runs in a
+    child process, so after a generator change it replayed the previous pass and
+    hid a batch that no longer compiled. The `just` recipes pass `-count=1`; do the
+    same for any harness that shells out to a generator.

@@ -314,6 +314,8 @@ Wrap a named type in a framed compressed payload (`[uncompressed_size][compresse
 
 Built-in codecs: `"store"`, `"deflate"`, `"gzip"`. Custom codecs (e.g. `zstd`, `lz4`) can be registered via `registerCodec` across all five runtimes (TypeScript, Python, Go, Rust, and Zig).
 
+Decoding limits: all `compressed` regions of one decode together may declare at most 256 MiB of output (`INVALID_VALUE` beyond that; change it with `setMaxDecompressedSize`, `set_max_decompressed_size` in Python and Rust, `SetMaxDecompressedSize` in Go). A region must expand to exactly its declared size, and a `gzip` region is exactly one member (`INVALID_ENCODING` otherwise).
+
 ## Computed Fields
 
 Computed fields are automatically calculated during encoding. The user does not provide their value; the encoder computes it from other fields. During decoding, the value is read from the wire format normally.

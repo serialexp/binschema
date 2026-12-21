@@ -13,12 +13,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   encodes messages through the payload structs, so they are never hit. Needs a
   `variant_inlined_choice_*` suite first. Found 2026-11-12.
 
-- **TS generator: choice Input types have no `type` discriminator.** Every
-  `variant_inlined_*_choice` suite fails strict tsc with "Property 'type' does
-  not exist on type 'AInput | BInput'" and is baselined in
-  `typecheck-baseline.json` (2026-11-12 added the two
-  `variant_inlined_builtin_optional_*choice` suites for the same reason).
-
 - **Other varint readers accept non-minimal forms.** Only `leb128_canonical`
   rejects over-long encodings. The `der` reader accepts a long form for values
   below 128 and leading zero length bytes, although DER requires the minimal
@@ -26,26 +20,12 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   `zigzag`/`leb128_signed` readers still have their own 64-bit overflow
   checks rather than the shared LEB128 one. Found 2026-10-26.
 
-- **TS encoder for a top-level `discriminated_union` type references an
-  undefined `<Name>Input` type.** Strict tsc rejects the generated output for
-  a named peek-discriminated union (any `length_type`, reproduced with
-  `uint8` prefixes too). Baselined in `typecheck-baseline.json` as
-  `varlength_prefix_peek_union`. Found 2026-10-26.
-
 - **Doc-only paths don't read `varlength` length prefixes.**
   `schema/encoder.ts` (HTML doc example encoder) and
   `schema/annotate-wire-format.ts` still assume fixed-width
   `length_type`s for `length_prefixed` fields, and `binschema.schema.json`
   is stale (it has no `length_encoding` at all). Generators are correct.
   Found 2026-10-26.
-
-- **Rust `compressed` decode trusts the input's sizes.** `DeflateCodec` and
-  `GzipCodec` in `rust/src/codecs.rs` call `Vec::with_capacity(expected_size)`
-  with a size read from the input, and `read_to_end` has no output limit, so a
-  forged size or a small compression bomb can ask for gigabytes. Cap the
-  reservation (as `BitStreamDecoder::capacity_hint` does for arrays) and stop
-  reading past `expected_size`. Found 2026-09-26 while capping array
-  reservations; the Go/Python/Zig/TS decoders were not checked.
 
 - **Go test harness can't drive bare string-type-alias roots.** `dns_label_*`
   tests fail because `Label` is `type X = string` and has no Encode/Decode
@@ -140,9 +120,9 @@ cases). Work through in order; each item is one commit.
   `corresponding<T>` without a partner encoding a sentinel/zero instead of
   failing; unresolved deferred patches are now an encode error.
 - [ ] **T19 `length_of`/`crc32_of` over `first<T>`/`last<T>` with no match
-  diverges.** TS and Zig raise an encode error; Python writes `0xFFFFFFFF`
+  diverges.** TS, Go and Zig raise an encode error; Python writes `0xFFFFFFFF`
   (length, `python.ts` `generateSelectorLength`) or 0 (crc,
-  `generateSelectorCrc32`). Go and Rust unchecked. Needs a TestSuite.
+  `generateSelectorCrc32`); Rust writes 0. Needs a TestSuite.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
@@ -189,21 +169,32 @@ cases). Work through in order; each item is one commit.
   count of them looped for billions of iterations. Covered by the
   `untrusted_count_*` and `zero_width_*` suites and runtime unit tests.
   Follow-ups:
-  - [ ] TS `choice`/union arms and `compressed` payloads (all targets) decode with
-    a fresh sub-decoder, so each gets its own zero-width budget. Goes with C3
-    (TS arms also copy the rest of the input per item, which is quadratic).
-  - [ ] Go and Rust decode a nested array of a kind other than `length_prefixed`
-    or `fixed` as if it were fixed with length 0 (Rust) or not at all (from
-    reading the generators, not tested).
+  - [x] Sub-decoders had a zero-width budget of their own; they now share the
+    parent's (T13). That TS arms copy the rest of the input per item, which is
+    quadratic, is part of C3.
+  - [ ] Rust decodes a nested array of a kind other than `length_prefixed` or
+    `fixed` as if it were fixed with length 0 (from reading the generator, not
+    tested). Go refuses such a schema with an error.
   - [ ] A negative `computed_count` traps in Zig instead of failing (C12).
-- [ ] **T13 Decompression has no output cap (all 5 runtimes).** Go (`go/runtime/codecs.go:53`)
-  and Rust (`rust/src/codecs.rs:53`) preallocate directly from the untrusted
-  wire-declared size, and all five runtimes (TS `codecs.ts:40`, Python
-  `codecs.py:58`, Zig `codecs.zig:64`, Go, Rust) inflate without an output
-  ceiling. Note: bounding solely by the wire-declared size is insufficient
-  because that size is untrusted — enforce a caller-configurable hard output
-  ceiling before reserving memory and during inflation, then verify exact
-  declared size.
+- [x] **T13 Decompression has no output cap (all 5 runtimes).** All `compressed`
+  regions of one decode share a limit on their declared output (256 MiB, set with
+  `setMaxDecompressedSize`), charged before allocating. The built-in codecs stop
+  at the declared size and require exactly that, the end of the stream, and for
+  gzip one member with a valid checksum. Covered by `decode-limits.test.ts` and
+  runtime unit tests. Also fixed on the way: T12 broke the Go batch compile, which
+  a cached `go test` result hid; `byte_budget` unions past the end of the input;
+  Python `byte_budget`; Rust inline unions tried each variant instead of using the
+  discriminator; TS types of choice arrays.
+  Follow-ups:
+  - [ ] Bytes after the end of a raw `deflate` stream are ignored in every runtime.
+  - [ ] The vendored `fflate` does not verify a stored block's length complement
+    (NLEN); the other runtimes do.
+  - [ ] Rust inline union *instances* with a field discriminator still try each
+    variant in turn.
+  - [ ] Go `length_prefixed_items` emits only a comment for an unsupported
+    primitive item type (`go.ts`, "Unsupported primitive type").
+  - [ ] Python raises a plain `ValueError`, not `BinSchemaError`, for an unknown
+    enum value.
 - [ ] **T14 Float edge cases untested.** NaN is skipped in
   `primitives/floats.test.ts`. The Rust harness maps JSON `null` to ±infinity and
   takes the sign from whether the description contains "negative"; Python's
@@ -338,9 +329,7 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     write. Validate `1..64` and return a typed range error.
   - Python `read_bytes_slice` and lookahead accept negative counts/offsets
     (`python/runtime/bitstream.py:559`, `:798`), rewinding the cursor or indexing
-    from buffer end; Python raw DEFLATE (`python/runtime/codecs.py:58`) never
-    checks `decompressor.eof` and leaks raw zlib errors instead of
-    `BinSchemaError`.
+    from buffer end.
   - TypeScript `seek()` accepts `NaN` and fractional coordinates
     (`packages/binschema/src/runtime/bit-stream.ts:1076`, `:1096`). Validate
     integrality before mutating cursor state.

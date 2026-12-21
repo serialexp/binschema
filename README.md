@@ -176,8 +176,8 @@ on both sides (`value === decoded_value`).
 
 `store`, `deflate`, and `gzip` are **built-in codecs** that work after `generate`
 with no extra wiring — each runtime uses its language's standard library (Go
-`compress/flate`+`compress/gzip`, Python `zlib`+`gzip`, Rust `flate2`, TypeScript
-vendors `fflate`). `store` is the identity codec (compressed bytes == inner
+`compress/flate`+`compress/gzip`, Python `zlib`, Zig `std.compress.flate`), the
+`flate2` crate in Rust, or a vendored `fflate` in TypeScript. `store` is the identity codec (compressed bytes == inner
 bytes), useful when you want the framing without paying for compression.
 
 ```json5
@@ -225,6 +225,37 @@ runtime.RegisterCodec("zstd", myZstdCodec{})
 // Rust
 binschema_runtime::register_codec("zstd", std::sync::Arc::new(MyZstdCodec));
 ```
+
+```zig
+// Zig
+try binschema.registerCodec("zstd", my_zstd_codec);
+```
+
+#### Decompressing untrusted input
+
+`uncompressed_size` comes from the input, so a decoder treats it as a claim:
+
+- The `compressed` regions of one decode, nested ones included, may declare at
+  most **256 MiB** of output between them. More is an `INVALID_VALUE` error,
+  raised before anything is decompressed.
+- A region has to expand to exactly its declared size. A mismatch, corrupt data
+  or a bad gzip checksum is an `INVALID_ENCODING` error. The built-in codecs stop
+  as soon as the output passes the declared size, and refuse a size DEFLATE could
+  not reach from the bytes that are there.
+- A `gzip` region holds one gzip member and nothing after it.
+
+The limit is process-wide and can be changed:
+
+| Language | Call |
+|----------|------|
+| TypeScript | `setMaxDecompressedSize(bytes)` |
+| Python | `set_max_decompressed_size(size)` |
+| Go | `runtime.SetMaxDecompressedSize(bytes)` |
+| Rust | `binschema_runtime::set_max_decompressed_size(bytes)` |
+| Zig | `binschema.setMaxDecompressedSize(bytes)` |
+
+A codec you register receives the declared size as `expected_size`. It should
+stop once its output exceeds that; the runtime can only check the result.
 
 ### Computed Fields
 

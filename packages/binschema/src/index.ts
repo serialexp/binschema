@@ -135,6 +135,7 @@ export {
   type Codec,
   registerCodec,
   resolveCodec,
+  setMaxDecompressedSize,
 } from './runtime/codecs.js';
 
 // =============================================================================

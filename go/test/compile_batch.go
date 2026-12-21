@@ -1087,28 +1087,15 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 
 	// Handle nested arrays (2D arrays, etc.)
 	if itemType == "array" {
-		innerItems, _ := items["items"].(map[string]interface{})
-		innerItemType, _ := innerItems["type"].(string)
-		goInnerType := mapPrimitiveType(innerItemType)
-		if goInnerType == "" {
-			goInnerType = typePrefix + "_" + capitalizeFirst(innerItemType)
-		}
-
-		if len(arr) == 0 {
-			return fmt.Sprintf("[][]%s{}", goInnerType)
-		}
-
+		// An empty row is its type followed by {}.
+		rowType := strings.TrimSuffix(formatArrayWithSchema([]interface{}{}, items, types, typePrefix, schemaTypeName, fieldName), "{}")
 		var rows []string
 		for _, row := range arr {
 			if rowArr, ok := row.([]interface{}); ok {
-				var elements []string
-				for _, elem := range rowArr {
-					elements = append(elements, formatValueWithType(elem, innerItemType))
-				}
-				rows = append(rows, fmt.Sprintf("{%s}", strings.Join(elements, ", ")))
+				rows = append(rows, formatArrayWithSchema(rowArr, items, types, typePrefix, schemaTypeName, fieldName))
 			}
 		}
-		return fmt.Sprintf("[][]%s{%s}", goInnerType, strings.Join(rows, ", "))
+		return fmt.Sprintf("[]%s{%s}", rowType, strings.Join(rows, ", "))
 	}
 
 	// Handle type references

@@ -46,6 +46,9 @@ pub const DecompressFn = codecs.DecompressFn;
 pub const registerCodec = codecs.registerCodec;
 pub const unregisterCodec = codecs.unregisterCodec;
 pub const resolveCodec = codecs.resolveCodec;
+pub const readCompressed = codecs.readCompressed;
+pub const setMaxDecompressedSize = codecs.setMaxDecompressedSize;
+pub const default_max_decompressed_size = codecs.default_max_decompressed_size;
 
 // ---- string transcoding (latin1 / utf16) ----
 pub const encodeLatin1Alloc = strenc.encodeLatin1Alloc;

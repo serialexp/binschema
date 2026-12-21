@@ -584,12 +584,14 @@ export class BitStreamDecoder {
   private static readonly MAX_POSITION_STACK_DEPTH = 128;
 
   /**
-   * How many array items that take no input one decoder accepts. Their count is
+   * How many array items that take no input one decode accepts. Their count is
    * not limited by the input's size, so without a limit a few bytes could ask
    * for billions of them.
    */
   static readonly MAX_ZERO_WIDTH_ITEMS = 65536;
   private zeroWidthItems = 0;
+  /** Bytes that `compressed` regions declared they expand to. */
+  private decompressedBytes = 0;
 
   constructor(bytes: Uint8Array | number[], bitOrder: BitOrder = "msb_first") {
     this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -707,7 +709,7 @@ export class BitStreamDecoder {
   /**
    * Called before each item of an array whose items may take no input, with the
    * result of the previous call (-1 before the first item). Throws once the
-   * decoder has seen more than `MAX_ZERO_WIDTH_ITEMS` items that took none.
+   * decode has seen more than `MAX_ZERO_WIDTH_ITEMS` items that took none.
    */
   nextItem(cursor: number): number {
     const position = this.byteOffset * 8 + this.bitOffset;
@@ -719,6 +721,32 @@ export class BitStreamDecoder {
       );
     }
     return position;
+  }
+
+  /**
+   * Count a region that expands to `size` bytes towards the `limit` for the
+   * whole decode. Called before decompressing it.
+   */
+  chargeDecompressed(size: number, limit: number): void {
+    if (size > limit - this.decompressedBytes) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Compressed regions expand to more than ${limit} bytes (see setMaxDecompressedSize)`,
+        { position: this.byteOffset }
+      );
+    }
+    this.decompressedBytes += size;
+  }
+
+  /**
+   * Continue from what `other` has used of the limits that hold for a whole
+   * decode. Part of a value may be decoded by a decoder of its own: it takes
+   * over its parent's usage before it starts, and the parent takes over the
+   * result, so that splitting up the input never gets it a fresh allowance.
+   */
+  adoptUsage(other: BitStreamDecoder): void {
+    this.zeroWidthItems = other.zeroWidthItems;
+    this.decompressedBytes = other.decompressedBytes;
   }
 
   /** Make the whole input readable, for a read at an absolute position. Returns what `restoreView` needs. */

@@ -7,7 +7,7 @@ from .bitstream import (
     _resolve_deferred_patches,
 )
 from .errors import BinSchemaError, ErrorCode
-from .codecs import Codec, register_codec, resolve_codec
+from .codecs import Codec, decompress_region, register_codec, resolve_codec, set_max_decompressed_size
 
 __all__ = [
     "BitStreamEncoder",
@@ -19,6 +19,8 @@ __all__ = [
     "BinSchemaError",
     "ErrorCode",
     "Codec",
+    "decompress_region",
     "register_codec",
     "resolve_codec",
+    "set_max_decompressed_size",
 ]

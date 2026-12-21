@@ -108,18 +108,22 @@ export function generateDecodeCompressed(
   const suffix = (f.name || target).replace(/[^a-zA-Z0-9_]/g, "_");
   const uSizeVar = `__usize_${suffix}`;
   const cLenVar = `__clen_${suffix}`;
-  const sliceVar = `__cslice_${suffix}`;
   const decompVar = `__decomp_${suffix}`;
+  const innerVar = `__inner_${suffix}`;
 
   let code = "";
   code += `${indent}// Compressed region: read framing, decompress, decode inner type\n`;
   code += `${indent}const ${uSizeVar} = ${readSizeExpr(sizeType, globalEndianness)};\n`;
   code += `${indent}const ${cLenVar} = ${readSizeExpr(lengthType, globalEndianness)};\n`;
-  code += `${indent}const ${sliceVar} = this.readBytesSlice(${cLenVar});\n`;
-  code += `${indent}const ${decompVar} = resolveCodec(${JSON.stringify(codec)}).decompress(${sliceVar}, ${uSizeVar});\n`;
-  code += `${indent}if (${decompVar}.length !== ${uSizeVar}) {\n`;
-  code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_ENCODING, \`Decompressed size mismatch for ${suffix}: expected \${${uSizeVar}}, got \${${decompVar}.length}\`, { context: ${JSON.stringify(codec)} });\n`;
+  code += `${indent}const ${decompVar} = decompressRegion(this, ${JSON.stringify(codec)}, ${uSizeVar}, ${cLenVar});\n`;
+  code += `${indent}const ${innerVar} = new ${decoderClassName(innerType)}(${decompVar});\n`;
+  code += `${indent}${innerVar}.adoptUsage(this);\n`;
+  // The region is complete, so running out of bytes inside it is an error more input cannot fix.
+  code += `${indent}try {\n`;
+  code += `${indent}  ${target} = ${innerVar}.decode();\n`;
+  code += `${indent}} catch (error) {\n`;
+  code += `${indent}  throw this.frameError(error);\n`;
   code += `${indent}}\n`;
-  code += `${indent}${target} = new ${decoderClassName(innerType)}(${decompVar}).decode();\n`;
+  code += `${indent}this.adoptUsage(${innerVar});\n`;
   return code;
 }

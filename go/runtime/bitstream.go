@@ -105,7 +105,8 @@ type BitStreamDecoder struct {
 	bitOffset  int // Bits read from current byte (0-7)
 	bitOrder   BitOrder
 
-	zeroWidthItems int // Array items decoded so far that took no input
+	zeroWidthItems    int    // Array items decoded so far that took no input
+	decompressedBytes uint64 // What compressed regions so far declared they expand to
 }
 
 // NewBitStreamDecoder creates a new decoder with the specified bit order
@@ -126,6 +127,7 @@ func (d *BitStreamDecoder) Reset(bytes []byte, bitOrder BitOrder) {
 	d.bitOffset = 0
 	d.bitOrder = bitOrder
 	d.zeroWidthItems = 0
+	d.decompressedBytes = 0
 }
 
 // Decoder pools for different bit orders
@@ -284,7 +286,7 @@ func (d *BitStreamDecoder) LeaveFrame(frame *DecodeFrame) error {
 	return nil
 }
 
-// MaxZeroWidthItems is how many array items that take no input one decoder
+// MaxZeroWidthItems is how many array items that take no input one decode
 // accepts. Their count is not limited by the input's size, so without a limit a
 // few bytes could ask for billions of them.
 const MaxZeroWidthItems = 1 << 16
@@ -313,7 +315,7 @@ func (d *BitStreamDecoder) ItemCapacity(count int) int {
 }
 
 // NextItem is called before each item of an array whose items may take no
-// input. cursor starts at -1. It fails once the decoder has seen more than
+// input. cursor starts at -1. It fails once the decode has seen more than
 // MaxZeroWidthItems items that took none.
 func (d *BitStreamDecoder) NextItem(cursor *int) error {
 	position := d.byteOffset*8 + d.bitOffset
@@ -325,6 +327,28 @@ func (d *BitStreamDecoder) NextItem(cursor *int) error {
 	}
 	*cursor = position
 	return nil
+}
+
+// EnterRegion returns a decoder for part of the value whose bytes are all there:
+// a decompressed region, or a run of the input. As in a frame, running out of
+// bytes inside it means the data is malformed. It continues from what d has used
+// of the limits that hold for a whole decode; LeaveRegion hands the result back,
+// so that splitting up the input never gets it a fresh allowance.
+func (d *BitStreamDecoder) EnterRegion(bytes []byte, bitOrder BitOrder) *BitStreamDecoder {
+	return &BitStreamDecoder{
+		bytes:             bytes,
+		input:             bytes,
+		inFrame:           true,
+		bitOrder:          bitOrder,
+		zeroWidthItems:    d.zeroWidthItems,
+		decompressedBytes: d.decompressedBytes,
+	}
+}
+
+// LeaveRegion takes over what the region's decoder has used of the limits.
+func (d *BitStreamDecoder) LeaveRegion(region *BitStreamDecoder) {
+	d.zeroWidthItems = region.zeroWidthItems
+	d.decompressedBytes = region.decompressedBytes
 }
 
 // Len returns the length of the readable bytes: inside a frame, up to its end

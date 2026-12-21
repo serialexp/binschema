@@ -2,7 +2,7 @@
 // ABOUTME: Plus back_reference / DNS-style label compression pointers (encode + decode).
 
 import type { BinarySchema } from "../../schema/binary-schema.js";
-import { RT, ENC, CTX, DEC, ALLOC, ERR } from "./context.js";
+import { RT, ENC, CTX, DEC, ALLOC } from "./context.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
@@ -93,9 +93,9 @@ export function emitCompressedEncode(field: any, value: string, ctx: EmitCtx, in
 }
 
 /**
- * Decode a `compressed` region: read the two framing sizes, slice the compressed
- * bytes, decompress (asserting the result matches `uncompressed_size`), and
- * decode the inner type over the decompressed buffer.
+ * Decode a `compressed` region: read the two framing sizes, let the runtime
+ * expand the region within its limits, and decode the inner type over the
+ * decompressed buffer with a decoder that shares those limits.
  */
 export function emitCompressedDecode(field: any, ctx: EmitCtx, lhs: string, indent: string): string[] {
   const innerName = innerStructName(field, ctx.schema);
@@ -103,16 +103,16 @@ export function emitCompressedDecode(field: any, ctx: EmitCtx, lhs: string, inde
   const e = zigEndianness(field.endianness, ctx.endianness);
   const usize = uniqueVar("_usize");
   const clen = uniqueVar("_clen");
-  const slice = uniqueVar("_cslice");
+  const region = uniqueVar("_region");
   const decomp = uniqueVar("_decomp");
   return [
     `${indent}// compressed region: read framing, decompress, decode inner`,
     sizeRead(sizeType, usize, e, indent),
     sizeRead(lengthType, clen, e, indent),
-    `${indent}const ${slice} = try ${DEC}.readBytesSlice(${clen});`,
-    `${indent}const ${decomp} = try (try ${RT}.resolveCodec("${codec}")).decompress(${ALLOC}, ${slice}, ${usize});`,
-    `${indent}if (${decomp}.len != ${usize}) return ${ERR}.InvalidEncoding;`,
-    `${indent}${lhs} = try ${innerName}.decode(${ALLOC}, ${decomp});`,
+    `${indent}const ${decomp} = try ${RT}.readCompressed(${DEC}, ${ALLOC}, "${codec}", ${usize}, ${clen});`,
+    `${indent}var ${region} = ${DEC}.enterRegion(${decomp});`,
+    `${indent}${lhs} = try ${innerName}.decodeWith(${ALLOC}, &${region}, null);`,
+    `${indent}${DEC}.leaveRegion(&${region});`,
   ];
 }
 

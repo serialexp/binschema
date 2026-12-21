@@ -8,7 +8,7 @@ pub mod codecs;
 
 pub use bitstream::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder};
 pub use context::{EncodeContext, FieldValue};
-pub use codecs::{Codec, register_codec, resolve_codec};
+pub use codecs::{Codec, register_codec, resolve_codec, set_max_decompressed_size};
 
 /// Canonical error codes shared with the TypeScript, Go, and Python runtimes.
 ///

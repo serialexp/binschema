@@ -516,9 +516,11 @@ pub struct BitStreamDecoder<'a> {
     bit_order: BitOrder,
     /// Array items decoded so far that took no input.
     zero_width_items: usize,
+    /// What compressed regions so far declared they expand to.
+    decompressed_bytes: u64,
 }
 
-/// How many array items that take no input one decoder accepts. Their count is
+/// How many array items that take no input one decode accepts. Their count is
 /// not limited by the input's size, so without a limit a few bytes could ask for
 /// billions of them.
 pub const MAX_ZERO_WIDTH_ITEMS: usize = 1 << 16;
@@ -534,6 +536,43 @@ impl<'a> BitStreamDecoder<'a> {
             bit_offset: 0,
             bit_order,
             zero_width_items: 0,
+            decompressed_bytes: 0,
+        }
+    }
+
+    /// A decoder for part of the value whose bytes are all there: a decompressed
+    /// region, or a run of the input. As in a frame, running out of bytes inside
+    /// it means the data is malformed. It continues from what this decoder has
+    /// used of the limits that hold for a whole decode; `leave_region` hands the
+    /// result back, so that splitting up the input never gets it a fresh
+    /// allowance.
+    pub fn enter_region<'b>(&self, bytes: &'b [u8], bit_order: BitOrder) -> BitStreamDecoder<'b> {
+        BitStreamDecoder {
+            in_frame: true,
+            zero_width_items: self.zero_width_items,
+            decompressed_bytes: self.decompressed_bytes,
+            ..BitStreamDecoder::new(bytes, bit_order)
+        }
+    }
+
+    /// Take over what the region's decoder has used of the limits.
+    pub fn leave_region(&mut self, region: &BitStreamDecoder<'_>) {
+        self.zero_width_items = region.zero_width_items;
+        self.decompressed_bytes = region.decompressed_bytes;
+    }
+
+    /// Count a region that expands to `size` bytes towards the `limit` for the
+    /// whole decode. Called before decompressing it.
+    pub(crate) fn charge_decompressed(&mut self, size: u64, limit: u64) -> Result<()> {
+        match self.decompressed_bytes.checked_add(size) {
+            Some(total) if total <= limit => {
+                self.decompressed_bytes = total;
+                Ok(())
+            }
+            _ => Err(BinSchemaError::InvalidValue(format!(
+                "compressed regions expand to more than {} bytes (see set_max_decompressed_size)",
+                limit
+            ))),
         }
     }
 
@@ -733,17 +772,22 @@ impl<'a> BitStreamDecoder<'a> {
     /// Only valid when byte-aligned.
     #[inline]
     pub fn read_bytes_vec(&mut self, n: usize) -> Result<Vec<u8>> {
+        self.read_bytes_slice(n).map(<[u8]>::to_vec)
+    }
+
+    /// Read `n` bytes without copying them.
+    pub fn read_bytes_slice(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.bit_offset != 0 {
-            return Err(BinSchemaError::AlignmentRequired("read_bytes_vec requires byte alignment".to_string()));
+            return Err(BinSchemaError::AlignmentRequired("reading a byte run requires byte alignment".to_string()));
         }
         // Compare against what is left rather than adding to the offset: `n`
         // often comes straight from the input and could overflow the sum.
         if n > self.remaining_bytes() {
             return Err(self.end_of_input());
         }
-        let vec = self.bytes[self.byte_offset..self.byte_offset + n].to_vec();
+        let slice = &self.bytes[self.byte_offset..self.byte_offset + n];
         self.byte_offset += n;
-        Ok(vec)
+        Ok(slice)
     }
 
     #[inline]

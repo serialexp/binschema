@@ -2,7 +2,7 @@ import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
-import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName } from "./typescript/type-utils.js";
+import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf } from "./typescript/type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import {
@@ -92,7 +92,7 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
   code += `import { evaluateExpression } from "./expression-evaluator.js";\n`;
   code += `import { BinSchemaError, ErrorCode } from "./errors.js";\n`;
   if (schemaUsesCompression(schema)) {
-    code += `import { resolveCodec } from "./codecs.js";\n`;
+    code += `import { resolveCodec, decompressRegion } from "./codecs.js";\n`;
   }
 
   // Pre-compute streaming wrappers so we can emit their import alongside the
@@ -475,7 +475,9 @@ function generateInstanceClass(
         }
 
         code += `              const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].slice(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
+        code += `              decoder.adoptUsage(this._decoder);\n`;
         code += `              value = { type: '${variant.type}', value: decoder.decode() };\n`;
+        code += `              this._decoder.adoptUsage(decoder);\n`;
         code += `            }`;
 
         if (!isFallback && isLast) {
@@ -490,7 +492,9 @@ function generateInstanceClass(
     } else {
       // Simple type reference
       code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].slice(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
+      code += `            decoder.adoptUsage(this._decoder);\n`;
       code += `            const value = decoder.decode();\n`;
+      code += `            this._decoder.adoptUsage(decoder);\n`;
       code += `            this._lazyCache.set('${instance.name}', value);\n`;
     }
 
@@ -577,7 +581,7 @@ function getElementTypeScriptType(element: any, schema: BinarySchema): string {
         return "bigint";
       case "array":
         const itemType = getElementTypeScriptType(element.items, schema);
-        return `${itemType}[]`;
+        return arrayTypeOf(itemType);
       case "bytes":
         return "number[]";
       case "string":
@@ -871,7 +875,7 @@ function getFieldTypeScriptType(field: Field, schema: BinarySchema): string {
         return "bigint";
       case "array":
         const itemType = getFieldTypeScriptType(field.items as Field, schema);
-        return `${itemType}[]`;
+        return arrayTypeOf(itemType);
       case "bytes":
         return "number[]";
       case "string":
@@ -900,7 +904,7 @@ function getFieldTypeScriptType(field: Field, schema: BinarySchema): string {
       case "choice": {
         // Flat discriminated union: one of the listed types, no `.value` wrapper.
         const choices = (field as any).choices || [];
-        return choices.map((c: any) => resolveTypeReference(c.type, schema)).join(" | ");
+        return choices.map((c: any) => `(${resolveTypeReference(c.type, schema)} & { type: '${c.type}' })`).join(" | ");
       }
       case "padding":
         // Alignment padding has no decoded value; callers are expected to skip
@@ -1677,7 +1681,9 @@ function generateDecodeChoice(
 
     // Choice uses flat structure - decode directly into target without wrapper
     code += `${inner}  const decoder = new ${decoderClassName(choice.type)}(this.bytes.slice(this.byteOffset), ${baseObject});\n`;
+    code += `${inner}  decoder.adoptUsage(this);\n`;
     code += `${inner}  const decodedValue = decoder.decode();\n`;
+    code += `${inner}  this.adoptUsage(decoder);\n`;
     code += `${inner}  this.byteOffset += decoder.byteOffset;\n`;
 
     // Add type property for TypeScript discrimination (flat structure, not wrapped)
@@ -2286,31 +2292,34 @@ function generateDecodeDiscriminatedUnion(
     const baseObject = getOwnerObjectPath(target);
 
     if (byteBudget) {
-      // byte_budget mode: decode from sub-slice, don't advance outer byteOffset
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(new Uint8Array(_budgetSlice), ${baseObject});\n`;
+      // byte_budget mode: decode from the slice, which is already consumed
+      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(_budgetSlice, ${baseObject});\n`;
+      c += `${vi}decoder.adoptUsage(this);\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
     } else if (isBackReference) {
       // Back-reference variant: pass full bytes (may seek to earlier offsets)
       c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, ${baseObject});\n`;
       c += `${vi}decoder.byteOffset = this.byteOffset;\n`;
+      c += `${vi}decoder.adoptUsage(this);\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
       c += `${vi}this.byteOffset = decoder.byteOffset;\n`;
     } else {
       // Non-reference variant: pass sliced bytes (standard pattern)
       c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), ${baseObject});\n`;
+      c += `${vi}decoder.adoptUsage(this);\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
       c += `${vi}this.byteOffset += decoder.byteOffset;\n`;
     }
+    c += `${vi}this.adoptUsage(decoder);\n`;
     c += `${vi}${target} = { type: '${variant.type}', value: ${resultVar} };\n`;
     return c;
   }
 
-  // If byte_budget, create the sub-slice before variant dispatch
-  if (byteBudget) {
-    const baseObject = getOwnerObjectPath(target);
-    code += `${indent}const _budget = ${baseObject}.${byteBudget.field};\n`;
-    code += `${indent}const _budgetSlice = this.bytes.slice(this.byteOffset, this.byteOffset + _budget);\n`;
-  }
+  // With a byte_budget the variant is decoded from exactly that many bytes,
+  // consumed whether or not it uses them all.
+  const readBudget = byteBudget
+    ? `${indent}const _budgetSlice = this.readBytesSlice(Number(${getOwnerObjectPath(target)}.${byteBudget.field}));\n`
+    : "";
 
   // Determine how to read discriminator
   if (discriminator.peek) {
@@ -2321,6 +2330,7 @@ function generateDecodeDiscriminatedUnion(
 
     // Peek discriminator value
     code += `${indent}const discriminator = this.peek${capitalize(peekType)}(${endiannessArg});\n`;
+    code += readBudget;
 
     // Generate if-else chain for each variant
     for (let i = 0; i < variants.length; i++) {
@@ -2341,9 +2351,6 @@ function generateDecodeDiscriminatedUnion(
         code += ` else {\n`;
         code += generateVariantDecode(variant, "decodedValue", indent + "  ");
         code += `${indent}}\n`;
-        if (byteBudget) {
-          code += `${indent}this.byteOffset += _budget;\n`;
-        }
         return code;
       }
     }
@@ -2359,6 +2366,7 @@ function generateDecodeDiscriminatedUnion(
 
     const baseObject = getOwnerObjectPath(target);
     const discriminatorRef = `${baseObject}.${discriminatorField}`;
+    code += readBudget;
 
     // Generate if-else chain for each variant using previously read field
     for (let i = 0; i < variants.length; i++) {
@@ -2379,9 +2387,6 @@ function generateDecodeDiscriminatedUnion(
         code += ` else {\n`;
         code += generateVariantDecode(variant, "payload", indent + "  ");
         code += `${indent}}\n`;
-        if (byteBudget) {
-          code += `${indent}this.byteOffset += _budget;\n`;
-        }
         return code;
       }
     }
@@ -2390,11 +2395,6 @@ function generateDecodeDiscriminatedUnion(
     code += ` else {\n`;
     code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown discriminator value: \${${discriminatorRef}}\`);\n`;
     code += `${indent}}\n`;
-  }
-
-  // After all variants, advance by budget if present
-  if (byteBudget) {
-    code += `${indent}this.byteOffset += _budget;\n`;
   }
 
   return code;
@@ -2439,11 +2439,15 @@ function generateDecodeDiscriminatedUnionInline(
         if (isBackReference) {
           code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
           code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
+          code += `${indent}  decoder.adoptUsage(this);\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
+          code += `${indent}  this.adoptUsage(decoder);\n`;
           code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;
         } else {
           code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), value);\n`;
+          code += `${indent}  decoder.adoptUsage(this);\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
+          code += `${indent}  this.adoptUsage(decoder);\n`;
           code += `${indent}  this.byteOffset += decoder.byteOffset;\n`;
         }
         code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;
@@ -2460,11 +2464,15 @@ function generateDecodeDiscriminatedUnionInline(
         if (isBackReference) {
           code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
           code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
+          code += `${indent}  decoder.adoptUsage(this);\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
+          code += `${indent}  this.adoptUsage(decoder);\n`;
           code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;
         } else {
           code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), value);\n`;
+          code += `${indent}  decoder.adoptUsage(this);\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
+          code += `${indent}  this.adoptUsage(decoder);\n`;
           code += `${indent}  this.byteOffset += decoder.byteOffset;\n`;
         }
         code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;

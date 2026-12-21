@@ -33,16 +33,18 @@ test-ts-tsc-update:
 #   just test-go
 #   just test-go dns
 #   just test-go dns summary
+# -count=1: the generators run in a subprocess, which Go's test cache does not
+# see. Without it a generator change can report the previous run's result.
 test-go filter="" report="":
-    cd go && TEST_FILTER="{{filter}}" TEST_REPORT="{{report}}" go test -v ./test
+    cd go && TEST_FILTER="{{filter}}" TEST_REPORT="{{report}}" go test -count=1 -v ./test
 
 # Run Go tests with summary report
 test-go-summary:
-    cd go && TEST_REPORT=summary go test -v ./test
+    cd go && TEST_REPORT=summary go test -count=1 -v ./test
 
 # Run Go tests with debug output (saves generated code to go/test/tmp-go-debug/)
 test-go-debug filter="" report="":
-    cd go && DEBUG_GENERATED=tmp-go-debug TEST_FILTER="{{filter}}" TEST_REPORT="{{report}}" go test -v ./test
+    cd go && DEBUG_GENERATED=tmp-go-debug TEST_FILTER="{{filter}}" TEST_REPORT="{{report}}" go test -count=1 -v ./test
 
 # Run Rust tests with batched compilation (saves full output to rust/test-output.txt)
 # Examples:

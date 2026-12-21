@@ -120,6 +120,7 @@ Can't write `condition ? value_a : value_b` in conditional or computed expressio
 | Context threading | ✅ Full | ⚠️ Partial | ✅ Full | ✅ Full | ✅ Full |
 | String type aliases | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Pluggable compression codecs | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Decompression output limit | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Shared corpus test pass rate | 100% | 100% | 100% | 100% | 100% |
 
 All five generators (TypeScript, Go, Rust, Python, and Zig) pass 100% of their

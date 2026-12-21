@@ -128,3 +128,8 @@ export function sanitizeEnumMemberName(name: string): string {
   }
   return sanitized;
 }
+
+/** The type of an array of `itemType`. A union needs parentheses: `A | B[]` means `A | (B[])`. */
+export function arrayTypeOf(itemType: string): string {
+  return itemType.includes("|") ? `(${itemType})[]` : `${itemType}[]`;
+}

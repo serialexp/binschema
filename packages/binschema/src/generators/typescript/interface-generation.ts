@@ -1,5 +1,5 @@
 import { BinarySchema, TypeDef, Field, isEnumType } from "../../schema/binary-schema.js";
-import { getTypeFields, sanitizeTypeName, valueTypeName } from "./type-utils.js";
+import { arrayTypeOf, getTypeFields, sanitizeTypeName, valueTypeName } from "./type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./documentation.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -134,7 +134,7 @@ export function getFieldTypeScriptType(
         return "bigint";
       case "array":
         const itemType = getFieldTypeScriptType(field.items as Field, schema, useInputTypes);
-        return `${itemType}[]`;
+        return arrayTypeOf(itemType);
       case "bytes":
         return "number[]";
       case "string":
@@ -161,7 +161,7 @@ export function getFieldTypeScriptType(
         // no `.value` wrapper (unlike `discriminated_union`).
         const choices = (field as any).choices || [];
         return choices
-          .map((c: any) => resolveTypeReference(c.type, schema, useInputTypes))
+          .map((c: any) => `(${resolveTypeReference(c.type, schema, useInputTypes)} & { type: '${c.type}' })`)
           .join(" | ");
       }
       case "compressed":

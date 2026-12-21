@@ -445,9 +445,37 @@ pub const BitStreamDecoder = struct {
     saved_len: usize = 0,
     /// Array items decoded so far that took no input.
     zero_width_items: usize = 0,
+    /// What the `compressed` regions read so far expand to, in bytes.
+    decompressed_bytes: u64 = 0,
 
     pub fn init(data: []const u8, bit_order: BitOrder) BitStreamDecoder {
         return .{ .bytes = data, .input = data, .bit_order = bit_order };
+    }
+
+    /// A decoder for `bytes` that belong to this decode but are read on their own,
+    /// such as a decompressed region. It continues this decoder's count of what
+    /// the limits allow; hand that back with `leaveRegion`. The bytes are all
+    /// there, so running out of them means the data is malformed.
+    pub fn enterRegion(self: *const BitStreamDecoder, bytes: []const u8) BitStreamDecoder {
+        var region = init(bytes, self.bit_order);
+        region.in_frame = true;
+        region.zero_width_items = self.zero_width_items;
+        region.decompressed_bytes = self.decompressed_bytes;
+        return region;
+    }
+
+    /// Take over what the region's decoder has used of the limits.
+    pub fn leaveRegion(self: *BitStreamDecoder, region: *const BitStreamDecoder) void {
+        self.zero_width_items = region.zero_width_items;
+        self.decompressed_bytes = region.decompressed_bytes;
+    }
+
+    /// Count a region that expands to `size` bytes towards the `limit` for the
+    /// whole decode. Called before decompressing it.
+    pub fn chargeDecompressed(self: *BitStreamDecoder, size: u64, limit: u64) Error!void {
+        const total = self.decompressed_bytes +| size;
+        if (total > limit or total == std.math.maxInt(u64)) return error.InvalidValue;
+        self.decompressed_bytes = total;
     }
 
     /// The error for a read past the readable bytes. A frame's bytes were all

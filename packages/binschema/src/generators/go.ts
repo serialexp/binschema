@@ -2878,21 +2878,13 @@ function generateArraySizeCalculation(fieldAny: any, valueExpr: string, schema: 
       lines.push(`${indent}\tsize += ${goVarlengthSizeExpr(items.encoding, itemVar)} // ${fieldName} varlength item`);
       lines.push(`${indent}}`);
     } else if (itemType === "array") {
-      // Nested array (2D array) - iterate outer array and calculate inner array sizes
-      const innerItems = items.items;
+      // Nested array: every row is an array of its own, prefix and all
       const itemVar = fieldName.replace(/\./g, "_") + "_item";
       lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-      if (innerItems && isPrimitiveType(innerItems.type)) {
-        const innerSize = getPrimitiveSizeForType(innerItems.type);
-        lines.push(`${indent}\tsize += len(${itemVar}) * ${innerSize}`);
-      } else {
-        // Nested array of composite types
-        const innerItemVar = itemVar + "_inner";
-        lines.push(`${indent}\tfor _, ${innerItemVar} := range ${itemVar} {`);
-        lines.push(`${indent}\t\tsize += ${innerItemVar}.CalculateSize()`);
-        lines.push(`${indent}\t}`);
-      }
+      lines.push(...generateArraySizeCalculation(items, itemVar, schema, indent + "\t"));
       lines.push(`${indent}}`);
+    } else if (itemType === "bit" || itemType === "int") {
+      lines.push(`${indent}size += (len(${valueExpr})*${items.size} + 7) / 8 // ${fieldName} items`);
     } else if (itemType === "choice" || itemType === "discriminated_union") {
       // Choice or discriminated union items - encode to measure
       const itemVar = fieldName.replace(/\./g, "_") + "_item";
@@ -4405,7 +4397,7 @@ function generateEncodeCompressed(field: Field, fieldName: string, runtimeEndian
  * Generates decoding code for a compressed field. `fieldName` is the PascalCase
  * struct field; `varName` the camelCase local base.
  */
-function generateDecodeCompressed(field: Field, fieldName: string, varName: string, runtimeEndianness: string, indent: string): string[] {
+function generateDecodeCompressed(field: Field, fieldName: string, varName: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
   const f = field as any;
   const innerType = toGoTypeName(f.value_type);
   const codec: string = f.codec;
@@ -4413,9 +4405,8 @@ function generateDecodeCompressed(field: Field, fieldName: string, varName: stri
   const lengthType: string = f.length_type || "uint32";
   const uSizeVar = `${varName}USize`;
   const cLenVar = `${varName}CLen`;
-  const sliceVar = `${varName}Slice`;
-  const codecVar = `${varName}Codec`;
   const decompVar = `${varName}Decomp`;
+  const regionVar = `${varName}Region`;
   const decodedVar = `${varName}Decoded`;
   const nm = field.name || fieldName;
 
@@ -4423,25 +4414,16 @@ function generateDecodeCompressed(field: Field, fieldName: string, varName: stri
   lines.push(`${indent}// Compressed region: read framing, decompress, decode inner type`);
   lines.push(...goReadSizeStmts(sizeType, uSizeVar, runtimeEndianness, indent, nm));
   lines.push(...goReadSizeStmts(lengthType, cLenVar, runtimeEndianness, indent, nm));
-  lines.push(`${indent}${sliceVar}, err := decoder.ReadBytesSlice(int(${cLenVar}))`);
+  lines.push(`${indent}${decompVar}, err := decoder.ReadCompressed("${codec}", uint64(${uSizeVar}), uint64(${cLenVar}))`);
   lines.push(`${indent}if err != nil {`);
-  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to read compressed bytes for ${nm}: %w", err)`);
+  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decompress ${nm}: %w", err)`);
   lines.push(`${indent}}`);
-  lines.push(`${indent}${codecVar}, err := runtime.ResolveCodec("${codec}")`);
-  lines.push(`${indent}if err != nil {`);
-  lines.push(`${indent}\treturn nil, err`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}${decompVar}, err := ${codecVar}.Decompress(${sliceVar}, int(${uSizeVar}))`);
-  lines.push(`${indent}if err != nil {`);
-  lines.push(`${indent}\treturn nil, err`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}if len(${decompVar}) != int(${uSizeVar}) {`);
-  lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidEncoding, "decompressed size mismatch for ${nm}: expected %d, got %d", ${uSizeVar}, len(${decompVar}))`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}${decodedVar}, err := Decode${innerType}(${decompVar})`);
+  lines.push(`${indent}${regionVar} := decoder.EnterRegion(${decompVar}, runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`);
+  lines.push(`${indent}${decodedVar}, err := decode${innerType}WithDecoder(${regionVar})`);
   lines.push(`${indent}if err != nil {`);
   lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode compressed inner ${nm}: %w", err)`);
   lines.push(`${indent}}`);
+  lines.push(`${indent}decoder.LeaveRegion(${regionVar})`);
   if (fieldName) {
     lines.push(`${indent}result.${fieldName} = *${decodedVar}`);
     lines.push(``);
@@ -4857,7 +4839,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       return lines; // Early return - back reference handling includes assignment
 
     case "compressed":
-      lines.push(...generateDecodeCompressed(field, fieldName, varName, runtimeEndianness, indent));
+      lines.push(...generateDecodeCompressed(field, fieldName, varName, runtimeEndianness, indent, schema));
       return lines; // Early return - compressed handling includes assignment
 
     case "optional":
@@ -5298,7 +5280,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     // For length_prefixed_items, handle per-item lengths
     if (kind === "length_prefixed_items") {
-      return [...lines, ...generateDecodeLengthPrefixedItems(field, fieldName, runtimeEndianness, indent)];
+      return [...lines, ...generateDecodeLengthPrefixedItems(field, fieldName, runtimeEndianness, indent, schema)];
     }
   } else if (kind === "field_referenced") {
     // Length is stored in another field - may be local or in context
@@ -5696,7 +5678,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
  * Generates the loop body of a length_prefixed_items array; the caller opened the
  * loop. Every item has a length prefix, so the slice always has its final size.
  */
-function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtimeEndianness: string, indent: string): string[] {
+function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
   const lines: string[] = [];
   const itemLengthType = field.item_length_type || "uint32";
   const items = field.items;
@@ -5779,10 +5761,12 @@ function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtim
 
     // Decode item from bytes
     const typeName = toGoTypeName(itemType);
-    lines.push(`${indent}\titem, err := Decode${typeName}(itemBytes)`);
+    lines.push(`${indent}\titemDecoder := decoder.EnterRegion(itemBytes, runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`);
+    lines.push(`${indent}\titem, err := decode${typeName}WithDecoder(itemDecoder)`);
     lines.push(`${indent}\tif err != nil {`);
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item: %w", err)`);
     lines.push(`${indent}\t}`);
+    lines.push(`${indent}\tdecoder.LeaveRegion(itemDecoder)`);
     lines.push(`${indent}\tresult.${fieldName}[i] = *item`);
   }
 
@@ -6360,7 +6344,7 @@ function generateDecodeInlineDiscriminatedUnion(
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to read byte budget for ${field.name || 'union'}: %w", err)`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}subDecoder := runtime.NewBitStreamDecoder(budgetSlice, runtime.MSBFirst)`);
+    lines.push(`${indent}subDecoder := decoder.EnterRegion(budgetSlice, runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`);
     lines.push(``);
   }
 
@@ -6373,16 +6357,16 @@ function generateDecodeInlineDiscriminatedUnion(
     // Peek at discriminator value
     switch (peekType) {
       case "uint8":
-        lines.push(`${indent}discriminator, err := decoder.PeekUint8()`);
+        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint8()`);
         break;
       case "uint16":
-        lines.push(`${indent}discriminator, err := decoder.PeekUint16(runtime.${peekRuntimeEndianness})`);
+        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint16(runtime.${peekRuntimeEndianness})`);
         break;
       case "uint32":
-        lines.push(`${indent}discriminator, err := decoder.PeekUint32(runtime.${peekRuntimeEndianness})`);
+        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint32(runtime.${peekRuntimeEndianness})`);
         break;
       default:
-        lines.push(`${indent}discriminator, err := decoder.PeekUint8()`);
+        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint8()`);
     }
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to peek discriminator for ${field.name || 'union'}: %w", err)`);
@@ -6491,6 +6475,9 @@ function generateDecodeInlineDiscriminatedUnion(
     }
   } else {
     lines.push(`${indent}return nil, runtime.NewError(runtime.ErrorSchemaMismatch, "unsupported discriminator type for ${field.name || 'union'}")`);
+  }
+  if (byteBudget) {
+    lines.push(`${indent}decoder.LeaveRegion(subDecoder)`);
   }
 
   lines.push(``);

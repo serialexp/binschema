@@ -1143,9 +1143,8 @@ function generateCompressedEncode(field: any, fieldAccess: string, indent: strin
 }
 
 /**
- * Generate decoding for a `compressed` field: read framing, slice the
- * compressed bytes, decompress, verify the uncompressed size, then decode the
- * inner type from a fresh decoder over the decompressed buffer.
+ * Generate decoding for a `compressed` field: read framing, let the runtime read
+ * and expand the region, then decode the inner type from a decoder of its own.
  */
 function generateCompressedDecode(field: any, fieldAssign: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
   const innerType = toPascalCase(typeof field.value_type === "string" ? field.value_type : "");
@@ -1155,18 +1154,18 @@ function generateCompressedDecode(field: any, fieldAssign: string, indent: strin
   const suffix = (field.name || "field").replace(/[^a-zA-Z0-9_]/g, "_");
   const uSizeVar = `_usize_${suffix}`;
   const cLenVar = `_clen_${suffix}`;
-  const sliceVar = `_cslice_${suffix}`;
   const decompVar = `_decomp_${suffix}`;
+  const regionVar = `_region_${suffix}`;
 
   let code = "";
   code += `${indent}# Compressed region: read framing, decompress, decode inner type\n`;
   code += `${indent}${uSizeVar} = ${pyReadSize(sizeType, endianness)}\n`;
   code += `${indent}${cLenVar} = ${pyReadSize(lengthType, endianness)}\n`;
-  code += `${indent}${sliceVar} = decoder.read_bytes_slice(${cLenVar})\n`;
-  code += `${indent}${decompVar} = resolve_codec(${JSON.stringify(codec)}).decompress(${sliceVar}, ${uSizeVar})\n`;
-  code += `${indent}if len(${decompVar}) != ${uSizeVar}:\n`;
-  code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"Decompressed size mismatch for ${suffix}: expected {${uSizeVar}}, got {len(${decompVar})}")\n`;
-  code += `${indent}${fieldAssign} = ${innerType}Decoder(${decompVar}).decode()\n`;
+  code += `${indent}${decompVar} = decompress_region(decoder, ${JSON.stringify(codec)}, ${uSizeVar}, ${cLenVar})\n`;
+  code += `${indent}${regionVar} = ${innerType}Decoder(${decompVar})\n`;
+  code += `${indent}decoder.enter_region(${regionVar})\n`;
+  code += `${indent}${fieldAssign} = ${regionVar}.decode()\n`;
+  code += `${indent}decoder.leave_region(${regionVar})\n`;
   return code;
 }
 
@@ -2483,6 +2482,15 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
   let code = '';
   const variants = field.variants || [];
 
+  // With a byte_budget the union, a peeked discriminator included, is decoded
+  // from exactly that many bytes, consumed whether or not it uses them all.
+  const budget = field.byte_budget?.field;
+  const dec = budget ? "_budget_region" : "decoder";
+  if (budget) {
+    code += `${indent}${dec} = SeekableBitStreamDecoder(decoder.read_bytes_slice(${pyFieldAccessWithRootFallback(budget)}), "${bitOrder}")\n`;
+    code += `${indent}decoder.enter_region(${dec})\n`;
+  }
+
   // Read discriminator
   if (field.discriminator?.type) {
     const discType = field.discriminator.type;
@@ -2503,13 +2511,13 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
     const e = field.discriminator.endianness || endianness;
     switch (peekType) {
       case "uint8":
-        code += `${indent}_disc_val = decoder.peek_uint8()\n`;
+        code += `${indent}_disc_val = ${dec}.peek_uint8()\n`;
         break;
       case "uint16":
-        code += `${indent}_disc_val = decoder.peek_uint16(${pyEndianness(e)})\n`;
+        code += `${indent}_disc_val = ${dec}.peek_uint16(${pyEndianness(e)})\n`;
         break;
       case "uint32":
-        code += `${indent}_disc_val = decoder.peek_uint32(${pyEndianness(e)})\n`;
+        code += `${indent}_disc_val = ${dec}.peek_uint32(${pyEndianness(e)})\n`;
         break;
     }
   } else if (field.discriminator?.field) {
@@ -2539,7 +2547,7 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
       } else {
         code += `${indent}${cond} True:\n`;
       }
-      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`;
+      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`;
     }
   } else {
     for (let i = 0; i < variants.length; i++) {
@@ -2547,10 +2555,15 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
       const discValue = variant.value !== undefined ? variant.value : i;
       const cond = i === 0 ? 'if' : 'elif';
       code += `${indent}${cond} _disc_val == ${discValue}:\n`;
-      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`;
+      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`;
     }
+  }
+  if (!usesWhen || variants.every((v: any) => v.when)) {
     code += `${indent}else:\n`;
     code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VARIANT, f"Unknown discriminator value: {_disc_val}")\n`;
+  }
+  if (budget) {
+    code += `${indent}decoder.leave_region(${dec})\n`;
   }
 
   return code;
@@ -2728,7 +2741,7 @@ export function generatePython(
   lines.push(`from typing import Any`);
   lines.push(`import math`);
   lines.push(`import struct`);
-  const codecImport = schemaUsesCompression(schema) ? ", resolve_codec" : "";
+  const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
   lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, _resolve_deferred_patches, BinSchemaError, ErrorCode, _decode_text${codecImport}`);
   lines.push(``);
   lines.push(``);
