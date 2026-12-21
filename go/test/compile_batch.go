@@ -96,7 +96,7 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 		prefixedCode := prefixTypeNames(code, suite.TestType, prefix)
 
 		// Write to separate file (Go allows multiple files in same package/directory)
-		filename := fmt.Sprintf("gen_%d.go", i)
+		filename := fmt.Sprintf("gen_%d_suite.go", i)
 		codeFile := filepath.Join(tmpDir, filename)
 		if err := os.WriteFile(codeFile, []byte(prefixedCode), 0644); err != nil {
 			return nil, fmt.Errorf("failed to write generated code: %w", err)
