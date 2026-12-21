@@ -1458,10 +1458,10 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
     lines.push(`        let offset = (reference_value & ${offsetMask}) as usize;`);
     lines.push(``);
     lines.push(`        // Save current position and seek to the referenced offset`);
-    lines.push(`        let saved_pos = decoder.position();`);
+    lines.push(`        let outer_view = decoder.view_input();`);
 
     if (offsetFrom === "current_position") {
-      lines.push(`        decoder.seek(saved_pos + offset)?;`);
+      lines.push(`        decoder.seek(decoder.position() + offset)?;`);
     } else {
       // message_start
       lines.push(`        decoder.seek(offset)?;`);
@@ -1472,7 +1472,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
     lines.push(`        let value = ${targetDecodeName}::decode_with_decoder(decoder)?;`);
     lines.push(``);
     lines.push(`        // Restore position`);
-    lines.push(`        decoder.seek(saved_pos)?;`);
+    lines.push(`        decoder.restore(outer_view);`);
     lines.push(``);
     lines.push(`        Ok(Self(value))`);
     lines.push(`    }`);
@@ -2920,7 +2920,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
 
     if (i === 0 && variantTypes.length > 1) {
       // Only needed when there's a follow-up variant to seek back for.
-      lines.push(`        let start_pos = decoder.position();`);
+      lines.push(`        let start = decoder.save();`);
     }
     const variantNeedsSplit = typeNeedsInputOutputSplit(typeName, schema);
     const decodeType = variantNeedsSplit ? `${rustTypeName}Output` : rustTypeName;
@@ -2932,7 +2932,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
     lines.push(`            return Ok(${enumName}::${rustTypeName}(v));`);
     lines.push(`        }`);
     if (i < variantTypes.length - 1) {
-      lines.push(`        decoder.seek(start_pos)?;`);
+      lines.push(`        decoder.restore(start);`);
     }
   }
   lines.push(`        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))`);
@@ -5943,7 +5943,7 @@ function generateInstanceFieldDecoding(
 
   lines.push(``);
   lines.push(`${indent}// Decode instance fields (position-based)`);
-  lines.push(`${indent}let saved_position = decoder.position();`);
+  lines.push(`${indent}let outer_view = decoder.view_input();`);
   lines.push(``);
 
   // Composite instances decoded so far, in order: a later instance may reference
@@ -6035,7 +6035,7 @@ function generateInstanceFieldDecoding(
   }
 
   // Restore position
-  lines.push(`${indent}decoder.seek(saved_position)?;`);
+  lines.push(`${indent}decoder.restore(outer_view);`);
 
   return lines;
 }
@@ -6329,164 +6329,18 @@ function generateEncodeStringWithRef(field: any, valueVar: string, endianness: s
  * Uses .iter() instead of & to avoid double reference
  */
 function generateEncodeArrayWithRef(field: any, valueVar: string, endianness: string, rustEndianness: string, indent: string): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const items = field.items;
+  return generateEncodeArray(field, valueVar, endianness, rustEndianness, indent);
+}
 
-  // Write length prefix for length_prefixed and length_prefixed_items arrays
-  if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    lines.push(`${indent}${emitLengthPrefixWrite(field, `${valueVar}.len()`, rustEndianness, false)}`);
-  }
-
-  // Handle byte_length_prefixed arrays - need to write total byte length, not item count
-  if (kind === "byte_length_prefixed") {
-    const lengthType = field.length_type || "uint8";
-    const itemType = items?.type;
-
-    const lengthEncoding = field.length_encoding || "der";
-
-    // For uint8 items, byte length = item count (optimization)
-    if (itemType === "uint8") {
-      switch (lengthType) {
-        case "uint8":
-          lines.push(`${indent}encoder.write_uint8(${valueVar}.len() as u8);`);
-          break;
-        case "uint16":
-          lines.push(`${indent}encoder.write_uint16(${valueVar}.len() as u16, Endianness::${rustEndianness});`);
-          break;
-        case "uint32":
-          lines.push(`${indent}encoder.write_uint32(${valueVar}.len() as u32, Endianness::${rustEndianness});`);
-          break;
-        case "uint64":
-          lines.push(`${indent}encoder.write_uint64(${valueVar}.len() as u64, Endianness::${rustEndianness});`);
-          break;
-        case "varlength":
-          lines.push(`${indent}encoder.write_varlength(${valueVar}.len() as u64, "${lengthEncoding}")?;`);
-          break;
-      }
-    } else {
-      // For other types, need to compute byte size
-      // Get the fixed item size if possible
-      const itemSize = getItemSizeForRust(items);
-      if (itemSize !== null) {
-        // Fixed-size items: byte_length = item_count * item_size
-        switch (lengthType) {
-          case "uint8":
-            lines.push(`${indent}encoder.write_uint8((${valueVar}.len() * ${itemSize}) as u8);`);
-            break;
-          case "uint16":
-            lines.push(`${indent}encoder.write_uint16((${valueVar}.len() * ${itemSize}) as u16, Endianness::${rustEndianness});`);
-            break;
-          case "uint32":
-            lines.push(`${indent}encoder.write_uint32((${valueVar}.len() * ${itemSize}) as u32, Endianness::${rustEndianness});`);
-            break;
-          case "uint64":
-            lines.push(`${indent}encoder.write_uint64((${valueVar}.len() * ${itemSize}) as u64, Endianness::${rustEndianness});`);
-            break;
-          case "varlength":
-            lines.push(`${indent}encoder.write_varlength((${valueVar}.len() * ${itemSize}) as u64, "${lengthEncoding}")?;`);
-            break;
-        }
-      } else {
-        // Variable-size items: encode to temp buffer first to measure
-        lines.push(`${indent}// Encode items to temp encoder to measure byte length`);
-        lines.push(`${indent}let mut temp_encoder = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-        lines.push(`${indent}for item in ${valueVar}.iter() {`);
-        lines.push(`${indent}    item.encode_into(&mut temp_encoder)?;`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}let byte_length = temp_encoder.finish().len();`);
-        switch (lengthType) {
-          case "uint8":
-            lines.push(`${indent}encoder.write_uint8(byte_length as u8);`);
-            break;
-          case "uint16":
-            lines.push(`${indent}encoder.write_uint16(byte_length as u16, Endianness::${rustEndianness});`);
-            break;
-          case "uint32":
-            lines.push(`${indent}encoder.write_uint32(byte_length as u32, Endianness::${rustEndianness});`);
-            break;
-          case "uint64":
-            lines.push(`${indent}encoder.write_uint64(byte_length as u64, Endianness::${rustEndianness});`);
-            break;
-          case "varlength":
-            lines.push(`${indent}encoder.write_varlength(byte_length as u64, "${lengthEncoding}")?;`);
-            break;
-        }
-      }
-    }
-  }
-
-  // Generate loop for encoding items - use .iter() since value is already a reference
-  lines.push(`${indent}for item in ${valueVar}.iter() {`);
-
-  // For length_prefixed_items, write item length prefix before each item
-  if (kind === "length_prefixed_items" && field.item_length_type) {
-    const itemLengthType = field.item_length_type;
-    const itemSize = getItemSizeForRust(items);
-
-    if (itemSize !== null) {
-      // Fixed-size item - write constant size
-      switch (itemLengthType) {
-        case "uint8":
-          lines.push(`${indent}    encoder.write_uint8(${itemSize});`);
-          break;
-        case "uint16":
-          lines.push(`${indent}    encoder.write_uint16(${itemSize}, Endianness::${rustEndianness});`);
-          break;
-        case "uint32":
-          lines.push(`${indent}    encoder.write_uint32(${itemSize}, Endianness::${rustEndianness});`);
-          break;
-        case "uint64":
-          lines.push(`${indent}    encoder.write_uint64(${itemSize}, Endianness::${rustEndianness});`);
-          break;
-      }
-    } else {
-      // Variable-size item - need to encode to temp buffer to measure size
-      lines.push(`${indent}    // Encode item to measure size`);
-      lines.push(`${indent}    let item_bytes = item.encode()?;`);
-      switch (itemLengthType) {
-        case "uint8":
-          lines.push(`${indent}    encoder.write_uint8(item_bytes.len() as u8);`);
-          break;
-        case "uint16":
-          lines.push(`${indent}    encoder.write_uint16(item_bytes.len() as u16, Endianness::${rustEndianness});`);
-          break;
-        case "uint32":
-          lines.push(`${indent}    encoder.write_uint32(item_bytes.len() as u32, Endianness::${rustEndianness});`);
-          break;
-        case "uint64":
-          lines.push(`${indent}    encoder.write_uint64(item_bytes.len() as u64, Endianness::${rustEndianness});`);
-          break;
-      }
-      lines.push(`${indent}    for b in item_bytes {`);
-      lines.push(`${indent}        encoder.write_uint8(b);`);
-      lines.push(`${indent}    }`);
-      lines.push(`${indent}}`);
-
-      // Write null terminator if needed
-      if (kind === "null_terminated") {
-        lines.push(`${indent}encoder.write_uint8(0);`);
-      }
-
-      return lines;
-    }
-  }
-
-  const itemField: Field = {
-    name: "",
-    type: items.type,
-    ...(items as any)
-  };
-
-  lines.push(...generateEncodeArrayItem(itemField, "item", endianness, `${indent}    `));
-  lines.push(`${indent}}`);
-
-  // Write null terminator if needed
-  if (kind === "null_terminated") {
-    lines.push(`${indent}encoder.write_uint8(0);`);
-  }
-
-  return lines;
+/**
+ * Whether the items of a byte_length_prefixed array are encoded inline and have
+ * no fixed width (strings, nested arrays, varlengths, bits, ...): neither their
+ * count nor a method on the item gives the byte length.
+ */
+function isInlineVariableWidthItem(items: any): boolean {
+  return isBuiltinFieldType(items?.type)
+    && items.type !== "choice" && items.type !== "discriminated_union"
+    && getItemSizeForRust(items) === null;
 }
 
 /**
@@ -6516,41 +6370,37 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     lines.push(`${indent}}`);
   }
 
-  // Handle byte_length_prefixed arrays - need to write total byte length, not item count
+  // The prefix of a byte_length_prefixed array is the items' total byte length
   if (kind === "byte_length_prefixed") {
-    const lengthType = field.length_type || "uint8";
-    const lengthEncoding = field.length_encoding || "der";
-    const itemType = items?.type;
+    if (isInlineVariableWidthItem(items)) {
+      // Encode the items once, into a body of their own; its size is the prefix.
+      const bitOrder = mapBitOrder(schema?.config?.bit_order || "msb_first");
+      lines.push(`${indent}let framed_bytes = {`);
+      lines.push(`${indent}    let mut framed_encoder = BitStreamEncoder::new(BitOrder::${bitOrder});`);
+      lines.push(`${indent}    let encoder = &mut framed_encoder;`);
+      lines.push(...generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, rustEndianness, `${indent}    `, schema, choiceEncodeCtxVar, aligned));
+      lines.push(`${indent}    framed_encoder.whole_byte_length()?;`);
+      lines.push(`${indent}    framed_encoder.finish()`);
+      lines.push(`${indent}};`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, "framed_bytes.len()", rustEndianness, aligned)}`);
+      lines.push(`${indent}for b in framed_bytes {`);
+      lines.push(`${indent}    ${aligned ? "encoder.write_byte(b);" : "encoder.write_uint8(b);"}`);
+      lines.push(`${indent}}`);
+      return lines;
+    }
 
-    // Helper to emit byte_length_prefixed length write
-    const emitByteLenPrefix = (lenExpr: string) => {
-      if (lengthType === "varlength") {
-        lines.push(`${indent}encoder.write_varlength(${lenExpr} as u64, "${lengthEncoding}")?;`);
-      } else {
-        const castType = lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64";
-        lines.push(`${indent}${emitEncoderWrite(lengthType, `${lenExpr} as ${castType}`, rustEndianness, aligned)}`);
-      }
-    };
-
-    // For uint8 items, byte length = item count (optimization)
-    if (itemType === "uint8") {
-      emitByteLenPrefix(`${fieldName}.len()`);
+    const itemSize = getItemSizeForRust(items);
+    if (itemSize !== null) {
+      const lenExpr = itemSize === 1 ? `${fieldName}.len()` : `${fieldName}.len() * ${itemSize}`;
+      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness, aligned)}`);
     } else {
-      // For other types, need to compute byte size
-      const itemSize = getItemSizeForRust(items);
-      if (itemSize !== null) {
-        // Fixed-size items: byte_length = item_count * item_size
-        emitByteLenPrefix(`(${fieldName}.len() * ${itemSize})`);
-      } else {
-        // Variable-size items: encode to temp buffer first to measure
-        lines.push(`${indent}// Encode items to temp encoder to measure byte length`);
-        lines.push(`${indent}let mut temp_encoder = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-        lines.push(`${indent}for item in &${fieldName} {`);
-        lines.push(`${indent}    item.encode_into(&mut temp_encoder)?;`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}let byte_length = temp_encoder.finish().len();`);
-        emitByteLenPrefix("byte_length");
-      }
+      lines.push(`${indent}// Encode items to temp encoder to measure byte length`);
+      lines.push(`${indent}let mut temp_encoder = BitStreamEncoder::new(BitOrder::MsbFirst);`);
+      lines.push(`${indent}for item in ${fieldName}.iter() {`);
+      lines.push(`${indent}    item.encode_into(&mut temp_encoder)?;`);
+      lines.push(`${indent}}`);
+      lines.push(`${indent}let byte_length = temp_encoder.whole_byte_length()?;`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, "byte_length", rustEndianness, aligned)}`);
     }
   }
 
@@ -6570,7 +6420,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     lines.push(`${indent}    // Track array iteration for corresponding<Type> correlation`);
     lines.push(`${indent}    ${choiceEncodeCtxVar}.set_array_iteration("${arrayFieldName}", ${arrayFieldName}_idx);`);
   } else {
-    lines.push(`${indent}for item in &${fieldName} {`);
+    lines.push(`${indent}for item in ${fieldName}.iter() {`);
   }
 
   // For length_prefixed_items, write item length prefix before each item
@@ -7796,10 +7646,10 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
   lines.push(`${indent}let offset = (reference_value & ${offsetMask}) as usize;`);
   lines.push(``);
   lines.push(`${indent}// Save current position and seek to the referenced offset`);
-  lines.push(`${indent}let saved_pos = decoder.position();`);
+  lines.push(`${indent}let outer_view = decoder.view_input();`);
 
   if (offsetFrom === "current_position") {
-    lines.push(`${indent}decoder.seek(saved_pos + offset)?;`);
+    lines.push(`${indent}decoder.seek(decoder.position() + offset)?;`);
   } else {
     // message_start
     lines.push(`${indent}decoder.seek(offset)?;`);
@@ -7810,7 +7660,7 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
   lines.push(`${indent}let ${varName} = ${targetDecodeName}::decode_with_decoder(decoder)?;`);
   lines.push(``);
   lines.push(`${indent}// Restore position`);
-  lines.push(`${indent}decoder.seek(saved_pos)?;`);
+  lines.push(`${indent}decoder.restore(outer_view);`);
 
   return lines;
 }
@@ -8215,11 +8065,11 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}        break;`);
     lines.push(`${indent}    }`);
   } else if (kind === "byte_length_prefixed") {
-    // Read length in bytes, then decode items until we've consumed that many bytes
-    lines.push(`${indent}let byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
-    lines.push(`${indent}let start_pos = decoder.position();`);
+    // The items have to fill the declared bytes exactly, and cannot read past them
+    lines.push(`${indent}let ${varName}_byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
+    lines.push(`${indent}let mut ${varName}_frame = decoder.enter_frame(${varName}_byte_length)?;`);
     lines.push(`${indent}let mut ${varName}: Vec<${itemType}> = Vec::new();`);
-    lines.push(`${indent}while decoder.position() < start_pos + byte_length {`);
+    lines.push(`${indent}while decoder.next_in_frame(&mut ${varName}_frame)? {`);
   } else if (kind === "length_prefixed_items") {
     // Each item has a length prefix
     lines.push(`${indent}let count = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
@@ -8343,6 +8193,9 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   }
 
   lines.push(`${indent}}`);
+  if (kind === "byte_length_prefixed") {
+    lines.push(`${indent}decoder.leave_frame(${varName}_frame)?;`);
+  }
 
   return lines;
 }

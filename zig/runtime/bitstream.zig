@@ -278,6 +278,14 @@ pub const BitStreamEncoder = struct {
         return self.bytes.items.len;
     }
 
+    /// Length in bytes of what was written since (`start_byte`, `start_bit`).
+    /// Fails if that is not a whole number of bytes: such content has no byte
+    /// length to put in a length prefix.
+    pub fn wholeBytesSince(self: *const BitStreamEncoder, start_byte: usize, start_bit: u4) Error!usize {
+        if (self.bit_offset != start_bit) return error.AlignmentRequired;
+        return self.bytes.items.len - start_byte;
+    }
+
     /// Reserve a fixed-width little/big-endian slot to be patched later. Writes
     /// zero bytes now and returns a handle recording the offset + width. The
     /// canonical two-pass primitive: write placeholder, encode content, patch.
@@ -382,22 +390,91 @@ pub const BitStreamEncoder = struct {
     }
 };
 
+/// Where a decoder stands and which bytes it may read.
+pub const DecodeView = struct {
+    bytes: []const u8,
+    in_frame: bool,
+    byte_offset: usize,
+    bit_offset: u4,
+};
+
+/// A run of bytes that has to be filled exactly by whole items. Made by
+/// `BitStreamDecoder.enterFrame`.
+pub const DecodeFrame = struct {
+    outer_bytes: []const u8,
+    outer_in_frame: bool,
+    end_byte: usize,
+    end_bit: u4,
+    /// Cursor before the current item; null before the first one.
+    last_byte: ?usize = null,
+    last_bit: u4 = 0,
+};
+
 pub const BitStreamDecoder = struct {
     pub const max_position_stack_depth: usize = 128;
 
+    /// The bytes reads may touch: the whole input, or, inside a frame, the input
+    /// up to the frame's end. Offsets are the same either way.
     bytes: []const u8,
+    input: []const u8,
+    in_frame: bool = false,
     byte_offset: usize = 0,
     bit_offset: u4 = 0,
     bit_order: BitOrder,
-    saved_positions: [max_position_stack_depth]usize = undefined,
+    saved_positions: [max_position_stack_depth]DecodeView = undefined,
     saved_len: usize = 0,
 
     pub fn init(data: []const u8, bit_order: BitOrder) BitStreamDecoder {
-        return .{ .bytes = data, .bit_order = bit_order };
+        return .{ .bytes = data, .input = data, .bit_order = bit_order };
+    }
+
+    /// The error for a read past the readable bytes. A frame's bytes were all
+    /// there when it was entered, so running out inside one means the data is
+    /// malformed; reported as IncompleteData, a streaming caller would keep
+    /// waiting for input that cannot help.
+    pub fn endOfInput(self: *const BitStreamDecoder) Error {
+        return if (self.in_frame) error.InvalidValue else error.IncompleteData;
+    }
+
+    /// Start decoding a run of `byte_length` bytes. Until `leaveFrame`, reads
+    /// stop at the end of the run as they would at the end of the input.
+    pub fn enterFrame(self: *BitStreamDecoder, byte_length: usize) Error!DecodeFrame {
+        const partial: usize = if (self.bit_offset > 0) 1 else 0;
+        if (byte_length > self.remainingBytes() -| partial) return self.endOfInput();
+        const end = self.byte_offset + byte_length;
+        const frame: DecodeFrame = .{
+            .outer_bytes = self.bytes,
+            .outer_in_frame = self.in_frame,
+            .end_byte = end,
+            .end_bit = self.bit_offset,
+        };
+        self.bytes = self.bytes[0 .. end + partial];
+        self.in_frame = true;
+        return frame;
+    }
+
+    /// Whether another item follows in the frame. Fails if the previous item
+    /// took no input: such items would repeat forever.
+    pub fn nextInFrame(self: *const BitStreamDecoder, frame: *DecodeFrame) Error!bool {
+        if (self.byte_offset > frame.end_byte or
+            (self.byte_offset == frame.end_byte and self.bit_offset >= frame.end_bit)) return false;
+        if (frame.last_byte) |last| {
+            if (last == self.byte_offset and frame.last_bit == self.bit_offset) return error.InvalidValue;
+        }
+        frame.last_byte = self.byte_offset;
+        frame.last_bit = self.bit_offset;
+        return true;
+    }
+
+    /// End the frame. Fails unless its items filled it exactly.
+    pub fn leaveFrame(self: *BitStreamDecoder, frame: DecodeFrame) Error!void {
+        if (self.byte_offset != frame.end_byte or self.bit_offset != frame.end_bit) return error.InvalidValue;
+        self.bytes = frame.outer_bytes;
+        self.in_frame = frame.outer_in_frame;
     }
 
     pub fn readBit(self: *BitStreamDecoder) Error!u1 {
-        if (self.byte_offset >= self.bytes.len) return error.IncompleteData;
+        if (self.byte_offset >= self.bytes.len) return self.endOfInput();
         const current_byte = self.bytes[self.byte_offset];
         const bit: u1 = if (self.bit_order == .msb_first)
             @intCast((current_byte >> @as(u3, @intCast(7 - self.bit_offset))) & 1)
@@ -434,7 +511,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn readUint8(self: *BitStreamDecoder) Error!u8 {
         if (self.bit_offset == 0) {
-            if (self.byte_offset >= self.bytes.len) return error.IncompleteData;
+            if (self.byte_offset >= self.bytes.len) return self.endOfInput();
             const val = self.bytes[self.byte_offset];
             self.byte_offset += 1;
             return val;
@@ -451,7 +528,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn readBytesSlice(self: *BitStreamDecoder, n: usize) Error![]const u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (n > self.bytes.len - self.byte_offset) return error.IncompleteData;
+        if (n > self.bytes.len - self.byte_offset) return self.endOfInput();
         const result = self.bytes[self.byte_offset .. self.byte_offset + n];
         self.byte_offset += n;
         return result;
@@ -471,7 +548,7 @@ pub const BitStreamDecoder = struct {
                 return self.bytes[start..i];
             }
         }
-        return error.IncompleteData;
+        return self.endOfInput();
     }
 
     pub fn readUint16(self: *BitStreamDecoder, endianness: Endianness) Error!u16 {
@@ -670,28 +747,43 @@ pub const BitStreamDecoder = struct {
         self.bit_offset = 0;
     }
 
+    /// Make the whole input readable for a read at an absolute position, which
+    /// may lie outside the current frame. `popPosition` undoes it.
+    pub fn viewInput(self: *BitStreamDecoder) void {
+        self.bytes = self.input;
+        self.in_frame = false;
+    }
+
     pub fn pushPosition(self: *BitStreamDecoder) Error!void {
         if (self.saved_len >= max_position_stack_depth) return error.StackOverflow;
-        self.saved_positions[self.saved_len] = self.byte_offset;
+        self.saved_positions[self.saved_len] = .{
+            .bytes = self.bytes,
+            .in_frame = self.in_frame,
+            .byte_offset = self.byte_offset,
+            .bit_offset = self.bit_offset,
+        };
         self.saved_len += 1;
     }
 
     pub fn popPosition(self: *BitStreamDecoder) Error!void {
         if (self.saved_len == 0) return error.InvalidValue;
         self.saved_len -= 1;
-        self.byte_offset = self.saved_positions[self.saved_len];
-        self.bit_offset = 0;
+        const saved = self.saved_positions[self.saved_len];
+        self.bytes = saved.bytes;
+        self.in_frame = saved.in_frame;
+        self.byte_offset = saved.byte_offset;
+        self.bit_offset = saved.bit_offset;
     }
 
     pub fn peekUint8(self: *const BitStreamDecoder) Error!u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (self.byte_offset >= self.bytes.len) return error.IncompleteData;
+        if (self.byte_offset >= self.bytes.len) return self.endOfInput();
         return self.bytes[self.byte_offset];
     }
 
     pub fn peekUint16(self: *const BitStreamDecoder, endianness: Endianness) Error!u16 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (2 > self.bytes.len - self.byte_offset) return error.IncompleteData;
+        if (2 > self.bytes.len - self.byte_offset) return self.endOfInput();
         const b0 = self.bytes[self.byte_offset];
         const b1 = self.bytes[self.byte_offset + 1];
         return if (endianness == .big_endian)
@@ -702,7 +794,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn peekUint32(self: *const BitStreamDecoder, endianness: Endianness) Error!u32 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (4 > self.bytes.len - self.byte_offset) return error.IncompleteData;
+        if (4 > self.bytes.len - self.byte_offset) return self.endOfInput();
         const b = self.bytes[self.byte_offset .. self.byte_offset + 4];
         return if (endianness == .big_endian)
             (@as(u32, b[0]) << 24) | (@as(u32, b[1]) << 16) | (@as(u32, b[2]) << 8) | b[3]
@@ -712,7 +804,7 @@ pub const BitStreamDecoder = struct {
 
     pub fn peekUint8At(self: *const BitStreamDecoder, offset: usize) Error!u8 {
         if (self.bit_offset != 0) return error.AlignmentRequired;
-        if (offset >= self.bytes.len - self.byte_offset) return error.IncompleteData;
+        if (offset >= self.bytes.len - self.byte_offset) return self.endOfInput();
         return self.bytes[self.byte_offset + offset];
     }
 
@@ -927,4 +1019,52 @@ test "checkedUsize, checkedIntCast, and remainingBytes" {
 test "crc32 matches known vector" {
     // CRC32 of "123456789" is 0xCBF43926.
     try testing.expectEqual(@as(u32, 0xCBF43926), computeCrc32("123456789"));
+}
+
+test "frame bounds reads and has to be filled exactly" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2, 3, 4 }, .msb_first);
+    try testing.expectError(error.IncompleteData, dec.enterFrame(std.math.maxInt(usize)));
+    var frame = try dec.enterFrame(3);
+    try testing.expect(try dec.nextInFrame(&frame));
+    _ = try dec.readUint16(.big_endian);
+    try testing.expect(try dec.nextInFrame(&frame));
+    try testing.expectError(error.InvalidValue, dec.enterFrame(2));
+    try testing.expectError(error.InvalidValue, dec.peekUint16(.big_endian));
+    try testing.expectError(error.InvalidValue, dec.leaveFrame(frame));
+    _ = try dec.readUint8();
+    try testing.expect(!try dec.nextInFrame(&frame));
+    try dec.leaveFrame(frame);
+    try testing.expectEqual(@as(u8, 4), try dec.readUint8());
+    try testing.expectError(error.IncompleteData, dec.readUint8());
+}
+
+test "frame rejects a zero-width item" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2 }, .msb_first);
+    var frame = try dec.enterFrame(2);
+    try testing.expect(try dec.nextInFrame(&frame));
+    try testing.expectError(error.InvalidValue, dec.nextInFrame(&frame));
+}
+
+test "viewInput reads outside the frame and popPosition restores it" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2, 3, 4 }, .msb_first);
+    const frame = try dec.enterFrame(2);
+    _ = try dec.readBits(3);
+    try dec.pushPosition();
+    dec.viewInput();
+    try dec.seek(3);
+    try testing.expectEqual(@as(u8, 4), try dec.readUint8());
+    try dec.popPosition();
+    _ = try dec.readBits(5);
+    try testing.expectEqual(@as(u8, 2), try dec.readUint8());
+    try testing.expectError(error.InvalidValue, dec.readUint8());
+    try dec.leaveFrame(frame);
+}
+
+test "wholeBytesSince rejects a partial byte" {
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+    try enc.writeUint8(1);
+    try testing.expectEqual(@as(usize, 1), try enc.wholeBytesSince(0, 0));
+    try enc.writeBits(1, 4);
+    try testing.expectError(error.AlignmentRequired, enc.wholeBytesSince(0, 0));
 }

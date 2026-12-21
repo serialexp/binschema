@@ -429,7 +429,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}const ${cntVar}: usize = try ${RT}.checkedUsize(${lenVar});`);
     const minItemBytes = minLengthPrefixBytes(field.item_length_type || "uint32") + minElemBytes;
-    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minItemBytes}) return error.IncompleteData;`);
+    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minItemBytes}) return ${DEC}.endOfInput();`);
     const buf = uniqueVar("_buf");
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
     // Free the slice if any element decode below fails (e.g. a truncated buffer).
@@ -542,23 +542,27 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     return lines;
   }
 
-  // byte_length_prefixed: a byte-count prefix bounds the elements. Read items
-  // until the decoder reaches start+len.
+  // byte_length_prefixed: a byte-count prefix bounds the elements, which have to
+  // fill it exactly and cannot read past it.
   if (kind === "byte_length_prefixed") {
     const lenVar = uniqueVar("_blen");
     const lenUsize = uniqueVar("_blen_u");
-    const endVar = uniqueVar("_bend");
+    const frame = uniqueVar("_frame");
+    const isDelta = field.transform === "delta";
+    const runVar = isDelta ? uniqueVar("_delta_run") : "";
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}const ${lenUsize}: usize = try ${RT}.checkedUsize(${lenVar});`);
-    lines.push(`${indent}if (${lenUsize} > ${DEC}.remainingBytes()) return error.IncompleteData;`);
-    lines.push(`${indent}const ${endVar} = ${DEC}.position() + ${lenUsize};`);
+    lines.push(`${indent}var ${frame} = try ${DEC}.enterFrame(${lenUsize});`);
+    if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
     lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
-    lines.push(`${indent}while (${DEC}.position() < ${endVar}) {`);
+    lines.push(`${indent}while (try ${DEC}.nextInFrame(&${frame})) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
+    if (isDelta) lines.push(`${indent}    ${runVar} += ${item};`);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${isDelta ? runVar : item});`);
     lines.push(`${indent}}`);
+    lines.push(`${indent}try ${DEC}.leaveFrame(${frame});`);
     lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
     return lines;
   }
@@ -618,7 +622,7 @@ function emitCountedArrayLoop(
   const dit = isDelta ? uniqueVar("_dit") : "";
 
   if (minElemBytes >= 1) {
-    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minElemBytes}) return error.IncompleteData;`);
+    lines.push(`${indent}if (${cntVar} > ${DEC}.remainingBytes() / ${minElemBytes}) return ${DEC}.endOfInput();`);
     const buf = uniqueVar("_buf");
     if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);

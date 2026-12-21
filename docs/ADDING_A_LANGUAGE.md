@@ -488,6 +488,21 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    size-only calls turned any failure into a size of `0` and mis-sized the ZIP end
    record without an error. Never swallow the error there.
 
+8. **A byte-length prefix is a boundary, not a loop condition.** All five
+   generators first looped `while position < start + length` on the enclosing
+   decoder. An item could then read past the declared end, an `eof_terminated`
+   item swallowed the rest of the message, and an item that takes no input looped
+   forever on a few crafted bytes. The decoder has to enforce the boundary: enter
+   a frame, fail on an item that does not move the cursor (compare byte *and* bit
+   offset), and check on leaving that the frame was filled exactly. Three details
+   are easy to miss. Absolute reads (instances, back-references) need the whole
+   input back for their duration. A union that tries variants in turn has to
+   restore the frame as well as the position. Running out of bytes *inside* a
+   frame is malformed data, not `INCOMPLETE_DATA`, or a streaming caller waits
+   for input that cannot help. On the encode side, measure what is actually
+   written (deltas, not absolutes) and reject content that ends mid-byte. See the
+   `byte_length_prefixed_*` suites.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

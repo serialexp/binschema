@@ -2502,10 +2502,24 @@ function foldConstantSizeLinesGo(
  * region depends on the codec's output, and a back_reference is either a
  * pointer or the literal target depending on the message's dictionary.
  */
-function fieldHasContextDependentSize(field: Field): boolean {
+function fieldHasContextDependentSize(field: Field, schema: BinarySchema): boolean {
   const fieldAny = field as any;
   const types = [fieldAny.type, fieldAny.items?.type, fieldAny.value_type?.type];
-  return types.some((t) => t === "compressed" || t === "back_reference");
+  return types.some((t) => t === "compressed" || t === "back_reference") || isInlineByteFramedArray(field, schema);
+}
+
+/**
+ * A byte_length_prefixed array whose items are encoded inline and have no fixed
+ * width (strings, nested arrays, varlengths, bits, ...): neither their count nor
+ * a method on the item gives the byte length, so the items have to be encoded.
+ */
+function isInlineByteFramedArray(field: any, schema: BinarySchema | undefined): boolean {
+  if (field.type !== "array" || field.kind !== "byte_length_prefixed") return false;
+  const itemType = field.items?.type;
+  if (schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema)) return true;
+  return isBuiltinFieldType(itemType)
+    && itemType !== "choice" && itemType !== "discriminated_union"
+    && getPrimitiveSize(itemType) === 0;
 }
 
 function generateCalculateSizeMethod(name: string, fields: Field[], schema: BinarySchema): string[] {
@@ -2516,7 +2530,7 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
     const fieldAny = f as any;
     return fieldAny.computed?.type === "length_of" && fieldAny.computed?.from_after_field;
   });
-  const hasContextDependentField = fields.some(fieldHasContextDependentSize);
+  const hasContextDependentField = fields.some((f) => fieldHasContextDependentSize(f, schema));
 
   lines.push(`func (m *${name}) CalculateSize() int {`);
 
@@ -2942,18 +2956,9 @@ function generateArraySizeCalculation(fieldAny: any, valueExpr: string, schema: 
       } else {
         // Composite type items
         const itemVar = fieldName.replace(/\./g, "_") + "_item";
-        if (schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema)) {
-          // String type alias — inline size calc
-          const typeDef = schema.types[itemType] as any;
-          const syntheticField = { name: itemType, ...typeDef };
-          lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-          lines.push(...generateFieldSizeForType('string', itemVar, schema, indent + "\t", syntheticField));
-          lines.push(`${indent}}`);
-        } else {
-          lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-          lines.push(`${indent}\t${itemsSizeVar} += ${itemVar}.CalculateSize()`);
-          lines.push(`${indent}}`);
-        }
+        lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
+        lines.push(`${indent}\t${itemsSizeVar} += ${itemVar}.CalculateSize()`);
+        lines.push(`${indent}}`);
       }
     }
 
@@ -3120,6 +3125,7 @@ function generateInstanceFieldDecoding(
 
   lines.push(`${indent}// Decode instance fields (position-based)`);
   lines.push(`${indent}savedPosition := decoder.Position()`);
+  lines.push(`${indent}savedView := decoder.ViewInput()`);
   lines.push(``);
 
   // Track decoded instance fields so subsequent instances can reference them
@@ -3216,6 +3222,7 @@ function generateInstanceFieldDecoding(
   lines.push(`${indent}if err := decoder.Seek(savedPosition); err != nil {`);
   lines.push(`${indent}\treturn nil, fmt.Errorf("failed to restore decoder position: %w", err)`);
   lines.push(`${indent}}`);
+  lines.push(`${indent}decoder.RestoreView(savedView)`);
 
   return lines;
 }
@@ -4193,12 +4200,28 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
   // Write byte length prefix for byte_length_prefixed arrays
   // For primitive types, byte length = len(arr) * item_size
   if (kind === "byte_length_prefixed") {
-    const lengthType = field.length_type || "uint8";
     const itemType = items.type;
     let byteLengthExpr = "";
+    let inlineBodyVar = "";
 
     // Calculate byte length based on item type
-    if (isPrimitiveType(itemType)) {
+    if (isInlineByteFramedArray(field, schema)) {
+      // Encode the items once, into a body of their own; its size is the prefix.
+      inlineBodyVar = `${fieldName.replace(/\./g, "_")}_body`;
+      const bitOrder = mapBitOrder(schema?.config?.bit_order || "msb_first");
+      lines.push(`${indent}${inlineBodyVar}, err := func() ([]byte, error) {`);
+      lines.push(`${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${bitOrder})`);
+      lines.push(...generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, runtimeEndianness, indent + "\t", schema));
+      lines.push(`${indent}\tif _, err := encoder.WholeByteLength(); err != nil {`);
+      lines.push(`${indent}\t\treturn nil, err`);
+      lines.push(`${indent}\t}`);
+      lines.push(`${indent}\treturn encoder.Finish(), nil`);
+      lines.push(`${indent}}()`);
+      lines.push(`${indent}if err != nil {`);
+      lines.push(`${indent}\treturn nil, err`);
+      lines.push(`${indent}}`);
+      byteLengthExpr = `len(${inlineBodyVar})`;
+    } else if (isPrimitiveType(itemType)) {
       const primitiveSize = getPrimitiveSize(itemType);
       byteLengthExpr = `len(${fieldName}) * ${primitiveSize}`;
     } else {
@@ -4223,37 +4246,11 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     }
 
     // Write the byte length prefix
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}encoder.WriteUint8(uint8(${byteLengthExpr}))`);
-        break;
-      case "uint16":
-        lines.push(`${indent}encoder.WriteUint16(uint16(${byteLengthExpr}), runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}encoder.WriteUint32(uint32(${byteLengthExpr}), runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}encoder.WriteUint64(uint64(${byteLengthExpr}), runtime.${runtimeEndianness})`);
-        break;
-      case "varlength": {
-        // Handle varlength length_type with different encodings
-        const lengthEncoding = (field as any).length_encoding || "der";
-        const methodMap: { [key: string]: string } = {
-          'der': 'WriteVarlengthDER',
-          'leb128': 'WriteVarlengthLEB128',
-          'leb128_canonical': 'WriteVarlengthLEB128',
-          'ebml': 'WriteVarlengthEBML',
-          'vlq': 'WriteVarlengthVLQ'
-        };
-        const writeMethod = methodMap[lengthEncoding] || 'WriteVarlengthDER';
-        if (writeMethod === 'WriteVarlengthVLQ') {
-          lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${byteLengthExpr})); err != nil { return nil, err }`);
-        } else {
-          lines.push(`${indent}encoder.${writeMethod}(uint64(${byteLengthExpr}))`);
-        }
-        break;
-      }
+    lines.push(goLengthPrefixWrite(field, byteLengthExpr, runtimeEndianness, indent));
+
+    if (inlineBodyVar) {
+      lines.push(`${indent}encoder.WriteBytes(${inlineBodyVar})`);
+      return lines;
     }
   }
 
@@ -5356,6 +5353,13 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}var ${deltaRunVar} int64 = 0`);
   }
 
+  const frameVar = `${varName}Frame`;
+  const leaveFrame = kind === "byte_length_prefixed" ? [
+    `${indent}if err := decoder.LeaveFrame(&${frameVar}); err != nil {`,
+    `${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`,
+    `${indent}}`,
+  ] : [];
+
   // Read length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
     // Per-field length var (varName is unique per field): two length-prefixed
@@ -5452,49 +5456,25 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${countVar})`);
     lines.push(`${indent}for i := range result.${fieldName} {`);
   } else if (kind === "byte_length_prefixed") {
-    // Read byte length prefix, then read items until we've consumed N bytes
-    const lengthType = field.length_type || "uint8";
+    // The byte length bounds the items: decode them in a frame of that size.
     const byteLengthVar = `${varName}ByteLength`;
-    const startOffsetVar = `${varName}StartOffset`;
-    const endOffsetVar = `${varName}EndOffset`;
-
-    // Read the byte length prefix
-    switch (lengthType) {
-      case "uint8":
-        lines.push(`${indent}${byteLengthVar}, err := decoder.ReadUint8()`);
-        break;
-      case "uint16":
-        lines.push(`${indent}${byteLengthVar}, err := decoder.ReadUint16(runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}${byteLengthVar}, err := decoder.ReadUint32(runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}${byteLengthVar}, err := decoder.ReadUint64(runtime.${runtimeEndianness})`);
-        break;
-      case "varlength": {
-        const lengthEncoding = (field as any).length_encoding || "der";
-        const methodMap: { [key: string]: string } = {
-          'der': 'ReadVarlengthDER',
-          'leb128': 'ReadVarlengthLEB128',
-          'leb128_canonical': 'ReadVarlengthLEB128Canonical',
-          'ebml': 'ReadVarlengthEBML',
-          'vlq': 'ReadVarlengthVLQ'
-        };
-        const readMethod = methodMap[lengthEncoding] || 'ReadVarlengthDER';
-        lines.push(`${indent}${byteLengthVar}, err := decoder.${readMethod}()`);
-        break;
-      }
-    }
+    lines.push(`${indent}${byteLengthVar}, err := ${goLengthPrefixReadCall(field, runtimeEndianness)}`);
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} byte length: %w", err)`);
     lines.push(`${indent}}`);
-
-    // Track start and end offsets
-    lines.push(`${indent}${startOffsetVar} := decoder.Position()`);
-    lines.push(`${indent}${endOffsetVar} := ${startOffsetVar} + int(${byteLengthVar})`);
+    lines.push(`${indent}${frameVar}, err := decoder.EnterFrame(uint64(${byteLengthVar}))`);
+    lines.push(`${indent}if err != nil {`);
+    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
+    lines.push(`${indent}}`);
     lines.push(`${indent}result.${fieldName} = []${itemType}{}`);
-    lines.push(`${indent}for decoder.Position() < ${endOffsetVar} {`);
+    lines.push(`${indent}for {`);
+    lines.push(`${indent}\tmore, err := decoder.NextInFrame(&${frameVar})`);
+    lines.push(`${indent}\tif err != nil {`);
+    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
+    lines.push(`${indent}\t}`);
+    lines.push(`${indent}\tif !more {`);
+    lines.push(`${indent}\t\tbreak`);
+    lines.push(`${indent}\t}`);
   } else if (kind === "fixed") {
     const length = field.length || 0;
     lines.push(`${indent}result.${fieldName} = make([]${itemType}, ${length})`);
@@ -5583,6 +5563,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     const innerItems = items.items;
     const innerItemType = mapFieldToGoType(innerItems);
     const innerKind = items.kind || "length_prefixed";
+    const rowVar = `${varName}Row`;
 
     // Read inner array length
     if (innerKind === "length_prefixed") {
@@ -5590,12 +5571,14 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode nested array length: %w", err)`);
       lines.push(`${indent}\t}`);
-      lines.push(`${indent}\tresult.${fieldName}[i] = make([]${innerItemType}, innerLength)`);
-      lines.push(`${indent}\tfor j := range result.${fieldName}[i] {`);
+      lines.push(`${indent}\t${rowVar} := make([]${innerItemType}, innerLength)`);
+      lines.push(`${indent}\tfor j := range ${rowVar} {`);
     } else if (innerKind === "fixed") {
       const innerLength = items.length || 0;
-      lines.push(`${indent}\tresult.${fieldName}[i] = make([]${innerItemType}, ${innerLength})`);
+      lines.push(`${indent}\t${rowVar} := make([]${innerItemType}, ${innerLength})`);
       lines.push(`${indent}\tfor j := 0; j < ${innerLength}; j++ {`);
+    } else {
+      throw new Error(`Go: array items of kind '${innerKind}' are not supported (field '${field.name}')`);
     }
 
     // Decode inner array items
@@ -5616,15 +5599,16 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       !["string", "array", "bit", "int", "bitfield", "discriminated_union"].includes(innerItems.type) &&
       !isInnerDiscriminatedUnionTypeRef;
     const innerItemValue = isInnerStructItem ? `*${innerItemVar}` : innerItemVar;
-    lines.push(`${indent}\t\tresult.${fieldName}[i][j] = ${innerItemValue}`);
+    lines.push(`${indent}\t\t${rowVar}[j] = ${innerItemValue}`);
     lines.push(`${indent}\t}`);
 
-    // Close outer loop
     if (kind === "fixed" || kind === "length_prefixed" || kind === "field_referenced" || kind === "computed_count" || kind === "packed_count") {
-      lines.push(`${indent}}`);
-    } else if (kind === "null_terminated" || kind === "eof_terminated") {
-      lines.push(`${indent}}`);
+      lines.push(`${indent}\tresult.${fieldName}[i] = ${rowVar}`);
+    } else {
+      lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${rowVar})`);
     }
+    lines.push(`${indent}}`);
+    lines.push(...leaveFrame);
 
     lines.push(``);
     return lines;
@@ -5709,6 +5693,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       // For these kinds, we use append since we don't know the count in advance
       lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemVar})`);
       lines.push(`${indent}}`);
+      lines.push(...leaveFrame);
     }
 
     lines.push(``);
@@ -5768,6 +5753,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     // For these kinds, we use append and check loop condition at the start
     lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemValue})`);
     lines.push(`${indent}}`);
+    lines.push(...leaveFrame);
   }
 
   lines.push(``);
@@ -6728,6 +6714,7 @@ function generateDecodeBackReference(
   // Save current position and seek to offset
   lines.push(`${indent}// Save current position and seek to referenced offset`);
   lines.push(`${indent}savedPos := decoder.Position()`);
+  lines.push(`${indent}savedView := decoder.ViewInput()`);
 
   if (offsetFrom === "current_position") {
     lines.push(`${indent}if err := decoder.Seek(savedPos + int(offset)); err != nil {`);
@@ -6753,6 +6740,7 @@ function generateDecodeBackReference(
   lines.push(`${indent}if err := decoder.Seek(savedPos); err != nil {`);
   lines.push(`${indent}\treturn nil, fmt.Errorf("failed to restore position after back_reference: %w", err)`);
   lines.push(`${indent}}`);
+  lines.push(`${indent}decoder.RestoreView(savedView)`);
   lines.push(``);
 
   if (fieldName) {

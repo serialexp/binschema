@@ -117,6 +117,7 @@ export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, indent = "      
   const lines: string[] = [];
   lines.push(`${indent}// instance (random-access) fields: seek, decode, restore`);
   lines.push(`${indent}try ${DEC}.pushPosition();`);
+  lines.push(`${indent}${DEC}.viewInput();`);
   for (const inst of insts) {
     const posVar = uniqueVar("_ipos");
     lines.push(`${indent}{`);

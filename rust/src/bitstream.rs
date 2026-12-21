@@ -439,6 +439,19 @@ impl BitStreamEncoder {
         self.buffer.len()
     }
 
+    /// The encoded length in bytes. Fails if the last byte is only partly
+    /// written: such content has no byte length to put in a length prefix.
+    #[inline]
+    pub fn whole_byte_length(&self) -> Result<usize> {
+        if self.bit_position > 0 {
+            return Err(BinSchemaError::AlignmentRequired(format!(
+                "length-prefixed content ends {} bits into a byte",
+                self.bit_position
+            )));
+        }
+        Ok(self.buffer.len())
+    }
+
     #[inline]
     pub fn finish(mut self) -> Vec<u8> {
         if self.bit_position > 0 {
@@ -448,9 +461,34 @@ impl BitStreamEncoder {
     }
 }
 
+/// Where a decoder stands and which bytes it may read, as taken by
+/// [`BitStreamDecoder::save`] and put back by [`BitStreamDecoder::restore`].
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeView<'a> {
+    bytes: &'a [u8],
+    in_frame: bool,
+    byte_offset: usize,
+    bit_offset: u8,
+}
+
+/// A run of bytes that has to be filled exactly by whole items. Made by
+/// [`BitStreamDecoder::enter_frame`].
+#[derive(Debug)]
+pub struct DecodeFrame<'a> {
+    outer_bytes: &'a [u8],
+    outer_in_frame: bool,
+    end: (usize, u8),
+    /// Cursor before the current item.
+    last: Option<(usize, u8)>,
+}
+
 /// Decoder for reading bit-level data from a byte stream
 pub struct BitStreamDecoder<'a> {
+    /// The bytes reads may touch: the whole input, or, inside a frame, the input
+    /// up to the frame's end. Offsets are the same either way.
     bytes: &'a [u8],
+    input: &'a [u8],
+    in_frame: bool,
     byte_offset: usize,
     bit_offset: u8,
     bit_order: BitOrder,
@@ -461,10 +499,106 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn new(bytes: &'a [u8], bit_order: BitOrder) -> Self {
         Self {
             bytes,
+            input: bytes,
+            in_frame: false,
             byte_offset: 0,
             bit_offset: 0,
             bit_order,
         }
+    }
+
+    /// The error for a read past the readable bytes. A frame's bytes were all
+    /// there when it was entered, so running out inside one means the data is
+    /// malformed; reported as `UnexpectedEof`, a streaming caller would keep
+    /// waiting for input that cannot help.
+    #[cold]
+    fn end_of_input(&self) -> BinSchemaError {
+        if self.in_frame {
+            BinSchemaError::InvalidValue("item runs past the declared byte length".to_string())
+        } else {
+            BinSchemaError::UnexpectedEof
+        }
+    }
+
+    /// Start decoding a run of `byte_length` bytes. Until
+    /// [`leave_frame`](Self::leave_frame), reads stop at the end of the run as
+    /// they would at the end of the input.
+    pub fn enter_frame(&mut self, byte_length: usize) -> Result<DecodeFrame<'a>> {
+        let partial = usize::from(self.bit_offset > 0);
+        if byte_length > self.remaining_bytes().saturating_sub(partial) {
+            return Err(self.end_of_input());
+        }
+        let end = self.byte_offset + byte_length;
+        let frame = DecodeFrame {
+            outer_bytes: self.bytes,
+            outer_in_frame: self.in_frame,
+            end: (end, self.bit_offset),
+            last: None,
+        };
+        let outer: &'a [u8] = self.bytes;
+        self.bytes = &outer[..end + partial];
+        self.in_frame = true;
+        Ok(frame)
+    }
+
+    /// Whether another item follows in the frame. Fails if the previous item
+    /// took no input: such items would repeat forever.
+    #[inline]
+    pub fn next_in_frame(&self, frame: &mut DecodeFrame<'a>) -> Result<bool> {
+        let cursor = (self.byte_offset, self.bit_offset);
+        if cursor >= frame.end {
+            return Ok(false);
+        }
+        if frame.last == Some(cursor) {
+            return Err(BinSchemaError::InvalidValue(
+                "item in a byte-length-prefixed array takes no input, so it can never fill the declared length".to_string(),
+            ));
+        }
+        frame.last = Some(cursor);
+        Ok(true)
+    }
+
+    /// End the frame. Fails unless its items filled it exactly.
+    pub fn leave_frame(&mut self, frame: DecodeFrame<'a>) -> Result<()> {
+        if (self.byte_offset, self.bit_offset) != frame.end {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "items do not fill the declared byte length: ended at byte {} bit {}, frame ends at byte {} bit {}",
+                self.byte_offset, self.bit_offset, frame.end.0, frame.end.1
+            )));
+        }
+        self.bytes = frame.outer_bytes;
+        self.in_frame = frame.outer_in_frame;
+        Ok(())
+    }
+
+    /// The cursor and the readable bytes, for [`restore`](Self::restore).
+    #[inline]
+    pub fn save(&self) -> DecodeView<'a> {
+        DecodeView {
+            bytes: self.bytes,
+            in_frame: self.in_frame,
+            byte_offset: self.byte_offset,
+            bit_offset: self.bit_offset,
+        }
+    }
+
+    /// [`save`](Self::save), then make the whole input readable for a read at an
+    /// absolute position, which may lie outside the current frame.
+    #[inline]
+    pub fn view_input(&mut self) -> DecodeView<'a> {
+        let view = self.save();
+        self.bytes = self.input;
+        self.in_frame = false;
+        view
+    }
+
+    /// Go back to a saved cursor and its readable bytes.
+    #[inline]
+    pub fn restore(&mut self, view: DecodeView<'a>) {
+        self.bytes = view.bytes;
+        self.in_frame = view.in_frame;
+        self.byte_offset = view.byte_offset;
+        self.bit_offset = view.bit_offset;
     }
 
     #[inline]
@@ -476,7 +610,7 @@ impl<'a> BitStreamDecoder<'a> {
         // Fast path: MSB-first reads of <=8 bits
         if self.bit_order == BitOrder::MsbFirst && num_bits <= 8 {
             if self.byte_offset >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bits_available = 8 - self.bit_offset;
             if num_bits <= bits_available {
@@ -494,7 +628,7 @@ impl<'a> BitStreamDecoder<'a> {
             }
             // Cross byte boundary — read from two bytes
             if self.byte_offset + 1 >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bits_from_first = bits_available;
             let bits_from_second = num_bits - bits_from_first;
@@ -529,7 +663,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     fn read_single_bit(&mut self) -> Result<u8> {
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
 
         let bit_index = match self.bit_order {
@@ -559,7 +693,7 @@ impl<'a> BitStreamDecoder<'a> {
         // Compare against what is left rather than adding to the offset: `n`
         // often comes straight from the input and could overflow the sum.
         if n > self.remaining_bytes() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let vec = self.bytes[self.byte_offset..self.byte_offset + n].to_vec();
         self.byte_offset += n;
@@ -571,7 +705,7 @@ impl<'a> BitStreamDecoder<'a> {
         if self.bit_offset == 0 {
             // Byte-aligned: read directly (same as TypeScript fast path)
             if self.byte_offset >= self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let value = self.bytes[self.byte_offset];
             self.byte_offset += 1;
@@ -593,7 +727,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint16(&mut self, endianness: Endianness) -> Result<u16> {
         if self.bit_offset == 0 {
             if self.byte_offset + 2 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let v = match endianness {
                 Endianness::BigEndian =>
@@ -623,7 +757,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint32(&mut self, endianness: Endianness) -> Result<u32> {
         if self.bit_offset == 0 {
             if self.byte_offset + 4 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let bytes: [u8; 4] = [
                 self.bytes[self.byte_offset],
@@ -661,7 +795,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_uint64(&mut self, endianness: Endianness) -> Result<u64> {
         if self.bit_offset == 0 {
             if self.byte_offset + 8 > self.bytes.len() {
-                return Err(BinSchemaError::UnexpectedEof);
+                return Err(self.end_of_input());
             }
             let mut bytes = [0u8; 8];
             bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -726,7 +860,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_byte(&mut self) -> Result<u8> {
         debug_assert_eq!(self.bit_offset, 0, "read_byte called when not byte-aligned");
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let value = self.bytes[self.byte_offset];
         self.byte_offset += 1;
@@ -737,7 +871,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u16_le(&mut self) -> Result<u16> {
         debug_assert_eq!(self.bit_offset, 0, "read_u16_le called when not byte-aligned");
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let v = u16::from_le_bytes([self.bytes[self.byte_offset], self.bytes[self.byte_offset + 1]]);
         self.byte_offset += 2;
@@ -748,7 +882,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u16_be(&mut self) -> Result<u16> {
         debug_assert_eq!(self.bit_offset, 0, "read_u16_be called when not byte-aligned");
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let v = u16::from_be_bytes([self.bytes[self.byte_offset], self.bytes[self.byte_offset + 1]]);
         self.byte_offset += 2;
@@ -759,7 +893,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u32_le(&mut self) -> Result<u32> {
         debug_assert_eq!(self.bit_offset, 0, "read_u32_le called when not byte-aligned");
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let bytes: [u8; 4] = [
             self.bytes[self.byte_offset],
@@ -775,7 +909,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u32_be(&mut self) -> Result<u32> {
         debug_assert_eq!(self.bit_offset, 0, "read_u32_be called when not byte-aligned");
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let bytes: [u8; 4] = [
             self.bytes[self.byte_offset],
@@ -791,7 +925,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u64_le(&mut self) -> Result<u64> {
         debug_assert_eq!(self.bit_offset, 0, "read_u64_le called when not byte-aligned");
         if self.byte_offset + 8 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -803,7 +937,7 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn read_u64_be(&mut self) -> Result<u64> {
         debug_assert_eq!(self.bit_offset, 0, "read_u64_be called when not byte-aligned");
         if self.byte_offset + 8 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         let mut bytes = [0u8; 8];
         bytes.copy_from_slice(&self.bytes[self.byte_offset..self.byte_offset + 8]);
@@ -1052,7 +1186,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint8(&self) -> Result<u8> {
         if self.byte_offset >= self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         // If we're in the middle of a byte, we can't peek properly
         if self.bit_offset != 0 {
@@ -1065,7 +1199,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint16(&self, endianness: Endianness) -> Result<u16> {
         if self.byte_offset + 2 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         if self.bit_offset != 0 {
             return Err(BinSchemaError::AlignmentRequired("Cannot peek when not byte-aligned".to_string()));
@@ -1088,7 +1222,7 @@ impl<'a> BitStreamDecoder<'a> {
     #[inline]
     pub fn peek_uint32(&self, endianness: Endianness) -> Result<u32> {
         if self.byte_offset + 4 > self.bytes.len() {
-            return Err(BinSchemaError::UnexpectedEof);
+            return Err(self.end_of_input());
         }
         if self.bit_offset != 0 {
             return Err(BinSchemaError::AlignmentRequired("Cannot peek when not byte-aligned".to_string()));
@@ -1218,6 +1352,78 @@ mod tests {
         ));
         assert_eq!(decoder.read_bytes_vec(2).unwrap(), vec![2, 3]);
         assert_eq!(decoder.remaining_bytes(), 0);
+    }
+
+    #[test]
+    fn frame_bounds_reads_and_has_to_be_filled() {
+        let bytes = [1u8, 2, 3, 4];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        assert!(matches!(decoder.enter_frame(usize::MAX), Err(BinSchemaError::UnexpectedEof)));
+
+        let mut frame = decoder.enter_frame(3).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        decoder.read_uint16(Endianness::BigEndian).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        // One byte is left in the frame, though the input has two.
+        assert!(matches!(
+            decoder.read_uint16(Endianness::BigEndian),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+        assert!(matches!(decoder.enter_frame(2), Err(BinSchemaError::InvalidValue(_))));
+        decoder.read_uint8().unwrap();
+        assert!(!decoder.next_in_frame(&mut frame).unwrap());
+        decoder.leave_frame(frame).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 4);
+        assert!(matches!(decoder.read_uint8(), Err(BinSchemaError::UnexpectedEof)));
+    }
+
+    #[test]
+    fn frame_rejects_unfilled_and_zero_width_items() {
+        let bytes = [1u8, 2];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        let mut frame = decoder.enter_frame(2).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        assert!(matches!(decoder.next_in_frame(&mut frame), Err(BinSchemaError::InvalidValue(_))));
+        assert!(matches!(decoder.leave_frame(frame), Err(BinSchemaError::InvalidValue(_))));
+    }
+
+    #[test]
+    fn frame_keeps_an_unaligned_start() {
+        let bytes = [0xAB, 0xCD, 0xEF];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        decoder.read_bits(4).unwrap();
+        assert!(decoder.enter_frame(3).is_err());
+        let mut frame = decoder.enter_frame(1).unwrap();
+        assert!(decoder.next_in_frame(&mut frame).unwrap());
+        assert_eq!(decoder.read_bits(8).unwrap(), 0xBC);
+        assert!(!decoder.next_in_frame(&mut frame).unwrap());
+        decoder.leave_frame(frame).unwrap();
+        assert_eq!(decoder.read_bits(4).unwrap(), 0xD);
+    }
+
+    #[test]
+    fn view_input_reads_outside_the_frame_and_restores_it() {
+        let bytes = [1u8, 2, 3, 4];
+        let mut decoder = BitStreamDecoder::new(&bytes, BitOrder::MsbFirst);
+        let frame = decoder.enter_frame(2).unwrap();
+        decoder.read_bits(3).unwrap();
+        let view = decoder.view_input();
+        decoder.seek(3).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 4);
+        decoder.restore(view);
+        decoder.read_bits(5).unwrap();
+        assert_eq!(decoder.read_uint8().unwrap(), 2);
+        assert!(matches!(decoder.read_uint8(), Err(BinSchemaError::InvalidValue(_))));
+        decoder.leave_frame(frame).unwrap();
+    }
+
+    #[test]
+    fn whole_byte_length_rejects_a_partial_byte() {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        encoder.write_uint8(1);
+        assert_eq!(encoder.whole_byte_length().unwrap(), 1);
+        encoder.write_bits(1, 4);
+        assert!(matches!(encoder.whole_byte_length(), Err(BinSchemaError::AlignmentRequired(_))));
     }
 
     #[test]

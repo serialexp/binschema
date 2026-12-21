@@ -2291,7 +2291,7 @@ function generateDecodeDiscriminatedUnion(
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
     } else if (isBackReference) {
       // Back-reference variant: pass full bytes (may seek to earlier offsets)
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.bytes, ${baseObject});\n`;
+      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, ${baseObject});\n`;
       c += `${vi}decoder.byteOffset = this.byteOffset;\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
       c += `${vi}this.byteOffset = decoder.byteOffset;\n`;
@@ -2437,7 +2437,7 @@ function generateDecodeDiscriminatedUnionInline(
         const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
 
         if (isBackReference) {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes, value);\n`;
+          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
           code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
           code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;
@@ -2458,7 +2458,7 @@ function generateDecodeDiscriminatedUnionInline(
         const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
 
         if (isBackReference) {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes, value);\n`;
+          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
           code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
           code += `${indent}  const decodedValue = decoder.decode();\n`;
           code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;

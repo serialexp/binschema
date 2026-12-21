@@ -303,7 +303,7 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
     const bdec = uniqueVar("_bdec");
     const lenRef = siblingDiscRef(budget.field, structVar);
     lines.push(`${indent}const ${budgetVar}: usize = try ${RT}.checkedUsize(${lenRef});`);
-    lines.push(`${indent}if (${budgetVar} > ${DEC}.remainingBytes()) return error.IncompleteData;`);
+    lines.push(`${indent}if (${budgetVar} > ${DEC}.remainingBytes()) return ${DEC}.endOfInput();`);
     lines.push(
       `${indent}var ${bdec} = ${RT}.BitStreamDecoder.init(${DEC}.bytes[${DEC}.byte_offset .. ${DEC}.byte_offset + ${budgetVar}], ${DEC}.bit_order);`,
     );

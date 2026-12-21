@@ -740,28 +740,29 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     code += `${indent}    encoder.write_varlength_leb128(len(${fieldAccess}))\n`;
   } else if (kind === "byte_length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
-    // Need to encode items first to measure byte length
-    code += `${indent}_temp_encoder = BitStreamEncoder("${bitOrder}")\n`;
-    code += `${indent}for _temp_item in ${fieldAccess}:\n`;
-    if (items && typeof items === 'object' && items.type) {
-      code += generateFieldEncode({ ...items, name: undefined }, '_temp_item', indent + '    ', endianness, schema, bitOrder);
+    // Encode the items into an encoder of their own; its size is the prefix.
+    // Names are numbered because nested arrays of this kind share the scope.
+    const uid = _varCounter++;
+    const framedEncoder = `_framed_encoder_${uid}`;
+    const framedItem = `_framed_item_${uid}`;
+    const framedBytes = `_framed_bytes_${uid}`;
+    const framedPrev = `_framed_prev_${uid}`;
+    const isDelta = field.transform === "delta";
+    code += `${indent}${framedEncoder} = BitStreamEncoder("${bitOrder}")\n`;
+    if (isDelta) {
+      code += `${indent}${framedPrev} = 0\n`;
     }
-    // Replace encoder reference in temp section
-    const tempCode = code.split(`_temp_encoder = BitStreamEncoder`);
-    if (tempCode.length > 1) {
-      // Actually, simpler approach: encode to temp, measure, write length, write bytes
-      code = code.substring(0, code.lastIndexOf(`${indent}_temp_encoder`));
-      code += `${indent}_temp_encoder_arr = BitStreamEncoder("${bitOrder}")\n`;
-      code += `${indent}for _temp_item in ${fieldAccess}:\n`;
-      if (items && typeof items === 'object' && items.type) {
-        const itemEncCode = generateFieldEncode({ ...items, name: undefined }, '_temp_item', indent + '    ', endianness, schema, bitOrder);
-        code += itemEncCode.replace(/\bencoder\b/g, '_temp_encoder_arr');
-      }
-      code += `${indent}_arr_bytes = _temp_encoder_arr.finish()\n`;
-      code += generateLengthPrefixEncode(lengthType, 'len(_arr_bytes)', indent, endianness);
-      code += `${indent}encoder.write_bytes(_arr_bytes)\n`;
-      return code;
+    code += `${indent}for ${framedItem} in ${fieldAccess}:\n`;
+    const itemCode = generateArrayItemEncode(items, isDelta ? `(${framedItem} - ${framedPrev})` : framedItem, indent + '    ', endianness, schema, bitOrder);
+    code += itemCode.replace(/\bencoder\b/g, framedEncoder);
+    if (isDelta) {
+      code += `${indent}    ${framedPrev} = ${framedItem}\n`;
     }
+    code += `${indent}${framedEncoder}.whole_byte_length()\n`;
+    code += `${indent}${framedBytes} = ${framedEncoder}.finish()\n`;
+    code += generateLengthPrefixEncode(lengthType, `len(${framedBytes})`, indent, endianness);
+    code += `${indent}encoder.write_bytes(${framedBytes})\n`;
+    return code;
   } else if (kind === "length_prefixed_items") {
     const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixEncode(lengthType, `len(${fieldAccess})`, indent, endianness);
@@ -2238,7 +2239,7 @@ function generateStringDecode(field: any, fieldAssign: string, resultPath: strin
     code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
     code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
   } else {
-    code += `${indent}_remaining = len(decoder._bytes) - decoder.position\n`;
+    code += `${indent}_remaining = decoder.remaining_bytes\n`;
     code += `${indent}_str_bytes = decoder.read_bytes_slice(_remaining)\n`;
     code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
   }
@@ -2264,7 +2265,7 @@ function generateBytesDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}_bytes_len = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
     code += `${indent}${fieldAssign} = list(decoder.read_bytes_slice(_bytes_len))\n`;
   } else {
-    code += `${indent}_remaining = len(decoder._bytes) - decoder.position\n`;
+    code += `${indent}_remaining = decoder.remaining_bytes\n`;
     code += `${indent}${fieldAssign} = list(decoder.read_bytes_slice(_remaining))\n`;
   }
   return code;
@@ -2377,12 +2378,13 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
   } else if (kind === "byte_length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
     const byteLenVar = `_arr_byte_len_${uid}`;
-    const endVar = `_arr_end_${uid}`;
+    const frameVar = `_arr_frame_${uid}`;
     code += generateLengthPrefixDecode(lengthType, byteLenVar, indent, endianness);
-    code += `${indent}${endVar} = decoder.position + ${byteLenVar}\n`;
+    code += `${indent}${frameVar} = decoder.enter_frame(${byteLenVar})\n`;
     code += `${indent}${fieldAssign} = []\n`;
-    code += `${indent}while decoder.position < ${endVar}:\n`;
+    code += `${indent}while decoder.next_in_frame(${frameVar}):\n`;
     code += generateArrayItemDecode(items, fieldAssign, itemVar, indent + '    ', endianness, schema, bitOrder, deltaArg);
+    code += `${indent}decoder.leave_frame(${frameVar})\n`;
   } else if (kind === "variant_terminated") {
     const terminalVariants = field.terminal_variants || [];
     code += `${indent}${fieldAssign} = []\n`;
@@ -2997,10 +2999,12 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   if (hasInstances) {
     lines.push(`    # Decode instance fields (position-based, random access)`);
     lines.push(`    _saved_pos = decoder.position`);
+    lines.push(`    _saved_view = decoder.view_input()`);
     for (const inst of instances) {
       lines.push(...generateInstanceDecode(inst, schema, '    '));
     }
     lines.push(`    decoder.seek(_saved_pos)`);
+    lines.push(`    decoder.restore_view(_saved_view)`);
   }
 
   lines.push(`    return result`);
@@ -3428,15 +3432,16 @@ function generateBackReferenceTypeCode(
   lines.push(`    if _offset in decoder._visited_offsets:`);
   lines.push(`        raise RuntimeError(f"Circular back_reference detected at offset {_offset}")`);
   lines.push(`    decoder._visited_offsets.add(_offset)`);
+  lines.push(`    _saved_pos = decoder.position`);
+  lines.push(`    _saved_view = decoder.view_input()`);
   if (offsetFrom === "current_position") {
-    lines.push(`    _saved_pos = decoder.position`);
     lines.push(`    decoder.seek(_saved_pos + _offset)`);
   } else {
-    lines.push(`    _saved_pos = decoder.position`);
     lines.push(`    decoder.seek(_offset)`);
   }
   lines.push(`    _result = decode_${toSnakeCase(targetType)}(decoder, _root)`);
   lines.push(`    decoder.seek(_saved_pos)`);
+  lines.push(`    decoder.restore_view(_saved_view)`);
   lines.push(`    decoder._visited_offsets.discard(_offset)`);
   lines.push(`    return _result`);
   lines.push(``);

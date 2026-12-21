@@ -53,6 +53,16 @@ func (e *BitStreamEncoder) Position() int {
 	return len(e.bytes)
 }
 
+// WholeByteLength is the number of bytes written, for use as a byte-length
+// prefix. It fails when the last byte is only partly written: no byte count
+// describes that length.
+func (e *BitStreamEncoder) WholeByteLength() (int, error) {
+	if e.bitOffset > 0 {
+		return 0, NewErrorf(ErrorAlignmentRequired, "content of a byte-length-prefixed field must be a whole number of bytes, but it ends %d bits into byte %d", e.bitOffset, len(e.bytes))
+	}
+	return len(e.bytes), nil
+}
+
 // Finish returns the encoded bytes, flushing any partial byte
 func (e *BitStreamEncoder) Finish() []byte {
 	// Flush partial byte if any
@@ -66,16 +76,19 @@ func (e *BitStreamEncoder) Finish() []byte {
 
 // BitStreamDecoder reads bits from a byte stream
 type BitStreamDecoder struct {
-	bytes         []byte
-	byteOffset    int
-	bitOffset     int // Bits read from current byte (0-7)
-	bitOrder      BitOrder
+	bytes      []byte // What reads may touch: the input, or the input up to the current frame's end
+	input      []byte // The whole input; offsets into bytes and input are the same
+	inFrame    bool   // Whether bytes is bounded by a frame
+	byteOffset int
+	bitOffset  int // Bits read from current byte (0-7)
+	bitOrder   BitOrder
 }
 
 // NewBitStreamDecoder creates a new decoder with the specified bit order
 func NewBitStreamDecoder(bytes []byte, bitOrder BitOrder) *BitStreamDecoder {
 	return &BitStreamDecoder{
 		bytes:    bytes,
+		input:    bytes,
 		bitOrder: bitOrder,
 	}
 }
@@ -83,6 +96,8 @@ func NewBitStreamDecoder(bytes []byte, bitOrder BitOrder) *BitStreamDecoder {
 // Reset resets the decoder to read from new data, allowing reuse
 func (d *BitStreamDecoder) Reset(bytes []byte, bitOrder BitOrder) {
 	d.bytes = bytes
+	d.input = bytes
+	d.inFrame = false
 	d.byteOffset = 0
 	d.bitOffset = 0
 	d.bitOrder = bitOrder
@@ -120,6 +135,7 @@ func ReleaseDecoder(d *BitStreamDecoder) {
 		return
 	}
 	d.bytes = nil // Allow GC of the byte slice
+	d.input = nil
 	if d.bitOrder == MSBFirst {
 		decoderPoolMSB.Put(d)
 	} else {
@@ -138,7 +154,7 @@ func (d *BitStreamDecoder) SkipBytes(n int) error {
 		return NewErrorf(ErrorInvalidValue, "cannot skip negative bytes: %d", n)
 	}
 	if n > len(d.bytes)-d.byteOffset {
-		return NewErrorAt(ErrorIncompleteData, "unexpected end of stream while skipping bytes", d.byteOffset)
+		return d.endOfInput()
 	}
 	d.byteOffset += n
 	return nil
@@ -154,12 +170,101 @@ func (d *BitStreamDecoder) Seek(offset int) error {
 	return nil
 }
 
-// Len returns the total length of the underlying byte slice
+// endOfInput is the error for a read past the last readable byte. A frame's
+// bytes were all available when it was entered, so running out inside one means
+// the data is malformed. Reported as incomplete, a streaming caller would keep
+// waiting for input that cannot help.
+func (d *BitStreamDecoder) endOfInput() error {
+	if d.inFrame {
+		return NewErrorAt(ErrorInvalidValue, "item runs past the declared byte length", d.byteOffset)
+	}
+	return NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+}
+
+// DecodeView is what a decoder may read: the whole input or a frame of it.
+type DecodeView struct {
+	bytes   []byte
+	inFrame bool
+}
+
+// ViewInput makes the whole input readable, for a read at an absolute position
+// that may lie outside the current frame. Hand the result to RestoreView.
+func (d *BitStreamDecoder) ViewInput() DecodeView {
+	view := DecodeView{d.bytes, d.inFrame}
+	d.bytes = d.input
+	d.inFrame = false
+	return view
+}
+
+// RestoreView undoes ViewInput.
+func (d *BitStreamDecoder) RestoreView(view DecodeView) {
+	d.bytes = view.bytes
+	d.inFrame = view.inFrame
+}
+
+// DecodeFrame is a run of input whose byte length was declared up front, being
+// decoded item by item.
+type DecodeFrame struct {
+	outer    DecodeView
+	endByte  int
+	endBit   int
+	lastByte int // Cursor before the current item, -1 before the first one
+	lastBit  int
+}
+
+// EnterFrame starts decoding a run of byteLength bytes. Until LeaveFrame, reads
+// stop at the end of the run as they would at the end of the input.
+func (d *BitStreamDecoder) EnterFrame(byteLength uint64) (DecodeFrame, error) {
+	available := len(d.bytes) - d.byteOffset
+	partial := 0
+	if d.bitOffset > 0 {
+		partial = 1
+		available--
+	}
+	if available < 0 || byteLength > uint64(available) {
+		return DecodeFrame{}, d.endOfInput()
+	}
+	endByte := d.byteOffset + int(byteLength)
+	frame := DecodeFrame{
+		outer:    DecodeView{d.bytes, d.inFrame},
+		endByte:  endByte,
+		endBit:   d.bitOffset,
+		lastByte: -1,
+	}
+	d.bytes = d.bytes[:endByte+partial]
+	d.inFrame = true
+	return frame, nil
+}
+
+// NextInFrame reports whether another item follows in the frame. It fails if the
+// previous item took no input: nothing would ever fill the frame.
+func (d *BitStreamDecoder) NextInFrame(frame *DecodeFrame) (bool, error) {
+	if d.byteOffset > frame.endByte || (d.byteOffset == frame.endByte && d.bitOffset >= frame.endBit) {
+		return false, nil
+	}
+	if d.byteOffset == frame.lastByte && d.bitOffset == frame.lastBit {
+		return false, NewErrorAt(ErrorInvalidValue, "item in a byte-length-prefixed array takes no input, so it can never fill the declared length", d.byteOffset)
+	}
+	frame.lastByte = d.byteOffset
+	frame.lastBit = d.bitOffset
+	return true, nil
+}
+
+// LeaveFrame ends the frame. It fails unless the items filled it exactly.
+func (d *BitStreamDecoder) LeaveFrame(frame *DecodeFrame) error {
+	if d.byteOffset != frame.endByte || d.bitOffset != frame.endBit {
+		return NewErrorAt(ErrorInvalidValue, "items do not fill the declared byte length", d.byteOffset)
+	}
+	d.RestoreView(frame.outer)
+	return nil
+}
+
+// Len returns the length of the readable bytes: inside a frame, up to its end
 func (d *BitStreamDecoder) Len() int {
 	return len(d.bytes)
 }
 
-// Bytes returns the underlying byte slice (for calculating EOF-relative positions)
+// Bytes returns the readable bytes: inside a frame, the input up to its end
 func (d *BitStreamDecoder) Bytes() []byte {
 	return d.bytes
 }
@@ -175,7 +280,7 @@ func (d *BitStreamDecoder) ReadBytesSlice(n int) ([]byte, error) {
 		return nil, NewErrorf(ErrorInvalidValue, "invalid slice length: %d", n)
 	}
 	if n > len(d.bytes)-d.byteOffset {
-		return nil, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+		return nil, d.endOfInput()
 	}
 	slice := d.bytes[d.byteOffset : d.byteOffset+n]
 	d.byteOffset += n
@@ -187,7 +292,7 @@ func (d *BitStreamDecoder) ReadUint8() (uint8, error) {
 	if d.bitOffset == 0 {
 		// Byte-aligned: read directly
 		if d.byteOffset >= len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		val := d.bytes[d.byteOffset]
 		d.byteOffset++
@@ -209,7 +314,7 @@ func (d *BitStreamDecoder) ReadUint8() (uint8, error) {
 // ReadBit reads a single bit
 func (d *BitStreamDecoder) ReadBit() (uint8, error) {
 	if d.byteOffset >= len(d.bytes) {
-		return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+		return 0, d.endOfInput()
 	}
 
 	currentByte := d.bytes[d.byteOffset]
@@ -240,7 +345,7 @@ func (d *BitStreamDecoder) ReadBits(numBits int) (uint64, error) {
 	// Fast path: MSB-first reads of <=8 bits
 	if d.bitOrder == MSBFirst && numBits <= 8 && numBits > 0 {
 		if d.byteOffset >= len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		bitsAvailable := 8 - d.bitOffset
 		if numBits <= bitsAvailable {
@@ -257,7 +362,7 @@ func (d *BitStreamDecoder) ReadBits(numBits int) (uint64, error) {
 		}
 		// Cross byte boundary — read from two bytes
 		if d.byteOffset+1 >= len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		// Bits from current byte (high bits of result)
 		bitsFromFirst := bitsAvailable
@@ -387,7 +492,7 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) {
 func (d *BitStreamDecoder) ReadUint16(endianness Endianness) (uint16, error) {
 	if d.bitOffset == 0 {
 		if d.byteOffset+2 > len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		var v uint16
 		if endianness == BigEndian {
@@ -427,7 +532,7 @@ func (d *BitStreamDecoder) ReadUint16(endianness Endianness) (uint16, error) {
 func (d *BitStreamDecoder) ReadUint32(endianness Endianness) (uint32, error) {
 	if d.bitOffset == 0 {
 		if d.byteOffset+4 > len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		var v uint32
 		if endianness == BigEndian {
@@ -483,7 +588,7 @@ func (d *BitStreamDecoder) ReadUint32(endianness Endianness) (uint32, error) {
 func (d *BitStreamDecoder) ReadUint64(endianness Endianness) (uint64, error) {
 	if d.bitOffset == 0 {
 		if d.byteOffset+8 > len(d.bytes) {
-			return 0, NewErrorAt(ErrorIncompleteData, "unexpected end of stream", d.byteOffset)
+			return 0, d.endOfInput()
 		}
 		var v uint64
 		if endianness == BigEndian {

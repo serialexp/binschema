@@ -653,11 +653,13 @@ function generateArrayLikeSizeCalc(
 }
 
 /**
- * Array items whose size depends on their value and that have no encoder class
- * of their own (inline strings, arrays, bytes and varlength integers).
+ * Array items that are built-in types, so have no encoder class of their own,
+ * and that the fixed-width table does not size (strings, arrays, bytes,
+ * varlength integers, bools, bit fields, optionals, ...). Choices are
+ * dispatched by the callers.
  */
 function isInlineVariableItem(items: any): boolean {
-  return items.type === "string" || items.type === "array" || items.type === "bytes" || items.type === "varlength";
+  return isBuiltinFieldType(items.type) && items.type !== "choice" && getBuiltInTypeSize(items.type) === 0;
 }
 
 /**
@@ -674,6 +676,14 @@ function emitInlineItemsSize(
   indent: string,
   targetVar: string
 ): string {
+  // Items narrower than a byte pack together, so size the run, not each item.
+  if (["bit", "int", "bitfield"].includes(items.type) && typeof items.size === "number" && items.size % 8 !== 0) {
+    const bits = `${valuePrefix}${fieldName}.length * ${items.size}`;
+    return `${indent}if ((${bits}) % 8 !== 0) {\n`
+      + `${indent}  throw new Error(\`calculateSize cannot size array '${fieldName}': \${${bits}} bits is not a whole number of bytes\`);\n`
+      + `${indent}}\n`
+      + `${indent}${targetVar} += (${bits}) / 8;\n`;
+  }
   const elemVar = `${fieldName.replace(/[^A-Za-z0-9_]/g, "_")}_elem`;
   const inner = generateFieldSizeCalculation({ ...items, name: elemVar } as Field, schema, globalEndianness, indent + "    ", "");
   let code = `${indent}for (const ${elemVar} of ${valuePrefix}${fieldName}) {\n`;

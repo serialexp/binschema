@@ -202,6 +202,7 @@ export function emitBackReferenceDecode(
     sizeRead(br.storage, raw, e, indent),
     `${indent}const ${off}: usize = @as(usize, ${raw}) & ${br.mask};`,
     `${indent}try ${DEC}.pushPosition();`,
+    `${indent}${DEC}.viewInput();`,
     `${indent}try ${DEC}.seek(${off});`,
     ...emitDecodeValue({ type: br.targetType }, ctx, lhs, structVar, indent),
     `${indent}try ${DEC}.popPosition();`,

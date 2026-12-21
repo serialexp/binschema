@@ -3,7 +3,6 @@
 
 import { BitStreamDecoder, Endianness, BitOrder } from "./bit-stream.js";
 import { BinaryReader, BufferReader, createReader } from "./binary-reader.js";
-import { BinSchemaError, ErrorCode } from "./errors.js";
 
 /**
  * SeekableBitStreamDecoder - Extends BitStreamDecoder with BinaryReader support
@@ -20,8 +19,7 @@ import { BinSchemaError, ErrorCode } from "./errors.js";
  */
 export class SeekableBitStreamDecoder extends BitStreamDecoder {
   private reader: BinaryReader;
-  private _cachedBytes: Uint8Array | null = null;
-  
+
   constructor(input: Uint8Array | number[] | BinaryReader, bitOrder: BitOrder = "msb_first") {
     // If it's already a reader, check if it's a BufferReader with direct bytes access
     if (input && typeof input === 'object' && 'readAt' in input) {
@@ -44,33 +42,6 @@ export class SeekableBitStreamDecoder extends BitStreamDecoder {
       super(buffer, bitOrder);
       this.reader = new BufferReader(buffer);
     }
-  }
-
-  /**
-   * Override bytes property to maintain backward compatibility
-   * WARNING: This may trigger full file load for large files!
-   */
-  override get bytes(): Uint8Array {
-    if (!this._cachedBytes) {
-      // Check if reader has direct bytes access (BufferReader)
-      if ('bytes' in this.reader) {
-        this._cachedBytes = (this.reader as any).bytes;
-      } else if (this.reader.seekable) {
-        // For seekable sources, load entire content (with warning)
-        console.warn(
-          'SeekableBitStreamDecoder: Accessing .bytes property forces full file load. ' +
-          'Consider using position-based reads instead.'
-        );
-        this._cachedBytes = this.reader.slice(0);
-      } else {
-        throw new BinSchemaError(
-          ErrorCode.INVALID_VALUE,
-          'Cannot access bytes property on non-seekable source. ' +
-          'Use position-based methods instead.'
-        );
-      }
-    }
-    return this._cachedBytes!;
   }
 
   /**

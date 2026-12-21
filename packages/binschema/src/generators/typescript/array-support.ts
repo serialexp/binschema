@@ -4,6 +4,7 @@
  */
 
 import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
+import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
 import { detectCorrespondingTracking, detectFirstLastTracking, getVarlengthWriteMethod, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
@@ -127,6 +128,10 @@ export function generateEncodeArray(
     code += `${indent}const ${tempEncoderVar} = new (this.constructor as any)();\n`;
 
     const itemVar = valuePath.replace(/[.\[\]]/g, "_") + "_measure_item";
+    const measurePrevVar = `${itemVar}_delta_prev`;
+    if (field.transform === "delta") {
+      code += `${indent}let ${measurePrevVar} = 0;\n`;
+    }
     code += `${indent}for (const ${itemVar} of ${valuePath}) {\n`;
 
     // Encode each item to measure its size
@@ -148,6 +153,18 @@ export function generateEncodeArray(
       // Primitive type: directly write to temp encoder
       const writeMethod = getWriteMethodForType(itemType || '', globalEndianness, itemVar);
       code += `${indent}  ${tempEncoderVar}.${writeMethod};\n`;
+    } else if (isBuiltinFieldType(itemType)) {
+      // Inline item type without an encoder class of its own (string, nested
+      // array, bit, ...): run its inline encoding against the temp encoder.
+      let measuredVar = itemVar;
+      if (field.transform === "delta") {
+        // The wire carries the deltas, so those are what must be measured.
+        measuredVar = `${itemVar}_delta`;
+        code += `${indent}  const ${measuredVar} = ${itemVar} - ${measurePrevVar};\n`;
+        code += `${indent}  ${measurePrevVar} = ${itemVar};\n`;
+      }
+      code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, measuredVar, indent + "  ")
+        .replace(/\bthis\./g, `${tempEncoderVar}.`);
     } else {
       // Custom type: encode to measure size
       code += `${indent}  const itemEncoder = new ${encoderClassName(itemType)}();\n`;
@@ -155,7 +172,7 @@ export function generateEncodeArray(
       code += `${indent}  ${tempEncoderVar}.writeBytes(itemBytes);\n`;
     }
     code += `${indent}}\n`;
-    code += `${indent}const ${byteLengthVarName} = ${tempEncoderVar}.byteOffset;\n\n`;
+    code += `${indent}const ${byteLengthVarName} = ${tempEncoderVar}.wholeByteLength();\n\n`;
 
     // Now write the computed byte length using length_type
     code += `${indent}// Write computed byte length prefix\n`;
@@ -551,6 +568,9 @@ export function generateDecodeArray(
 
   code += `${indent}${target} = [];\n`;
 
+  // Bounds a byte_length_prefixed array to its declared length.
+  const frameVar = fieldName.replace(/[.\[\]]/g, "_") + "_frame";
+
   // Delta transform: loop-local running accumulator. Each wire value is a delta;
   // the decoded array is the running sum (absolutes), so value === decoded_value.
   const isDeltaTransform = (field as any).transform === "delta";
@@ -711,11 +731,9 @@ export function generateDecodeArray(
       throw new Error(`Unsupported length_type for byte_length_prefixed array: ${lengthType}`);
     }
 
-    const startOffsetVar = fieldName.replace(/\./g, "_") + "_startOffset";
-    const endOffsetVar = fieldName.replace(/\./g, "_") + "_endOffset";
-    code += `${indent}const ${startOffsetVar} = this.byteOffset;\n`;
-    code += `${indent}const ${endOffsetVar} = ${startOffsetVar} + ${lengthVarName};\n`;
-    code += `${indent}while (this.byteOffset < ${endOffsetVar}) {\n`;
+    code += `${indent}const ${frameVar} = this.enterFrame(${lengthVarName});\n`;
+    code += `${indent}try {\n`;
+    code += `${indent}while (this.nextInFrame(${frameVar})) {\n`;
   } else if (field.kind === "null_terminated") {
     // For null-terminated arrays, we need to peek ahead to check for null terminator
     // If item type is uint8, we can optimize by reading bytes directly
@@ -761,8 +779,7 @@ export function generateDecodeArray(
   } else if (field.kind === "eof_terminated") {
     // For EOF-terminated arrays, read items until end of stream
     code += `${indent}while (this.byteOffset < this.bytes.length) {\n`;
-    code += `${indent}  try {\n`;
-    // Fall through to normal item decoding below (inside try block)
+    // Fall through to normal item decoding below (inside the loop)
   } else if (field.kind === "variant_terminated") {
     // For variant-terminated arrays, read items until a terminal variant is encountered
     code += `${indent}while (true) {\n`;
@@ -815,18 +832,14 @@ export function generateDecodeArray(
     }
   }
 
-  // Close eof_terminated try-catch block
-  if (field.kind === "eof_terminated") {
-    code += `${indent}  } catch (error) {\n`;
-    code += `${indent}    // EOF reached - stop reading items\n`;
-    code += `${indent}    if (error instanceof Error && error.message.includes('Unexpected end of stream')) {\n`;
-    code += `${indent}      break;\n`;
-    code += `${indent}    }\n`;
-    code += `${indent}    throw error; // Re-throw other errors\n`;
-    code += `${indent}  }\n`;
-  }
-
   code += `${indent}}\n`;
+
+  if (field.kind === "byte_length_prefixed") {
+    code += `${indent}} catch (error) {\n`;
+    code += `${indent}  throw this.frameError(error);\n`;
+    code += `${indent}}\n`;
+    code += `${indent}this.leaveFrame(${frameVar});\n`;
+  }
 
   return code;
 }

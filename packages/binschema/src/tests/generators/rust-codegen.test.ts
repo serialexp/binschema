@@ -162,7 +162,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "MagicHeader");
 
     const hasVecType = result.code.includes("pub magic: Vec<u8>");
-    const hasLoopEncode = result.code.includes("for item in &self.magic");
+    const hasLoopEncode = result.code.includes("for item in self.magic.iter()");
     const hasBulkDecode = result.code.includes("let magic = decoder.read_bytes_vec(4)?;");
 
     if (hasVecType && hasLoopEncode && hasBulkDecode) {

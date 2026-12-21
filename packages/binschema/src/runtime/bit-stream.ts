@@ -429,6 +429,20 @@ export class BitStreamEncoder {
   }
 
   /**
+   * Bytes written so far, for use as a byte-length prefix. Throws when the last
+   * byte is only partly written: no byte count describes that length.
+   */
+  wholeByteLength(): number {
+    if (this.bitOffset > 0) {
+      throw new BinSchemaError(
+        ErrorCode.ALIGNMENT_REQUIRED,
+        `Content of a byte-length-prefixed field must be a whole number of bytes, but it ends ${this.bitOffset} bits into byte ${this.bytes.length}`
+      );
+    }
+    return this.bytes.length;
+  }
+
+  /**
    * Get current byte position (alias for byteOffset)
    * Used by alignment padding to calculate padding bytes needed
    */
@@ -507,10 +521,28 @@ export class BitStreamEncoder {
 }
 
 /**
+ * A run of input whose byte length was declared up front, being decoded item by
+ * item. Made by `enterFrame`, passed back to `nextInFrame` and `leaveFrame`.
+ */
+export interface DecodeFrame {
+  /** What was visible before the frame was entered. */
+  readonly outerBytes: Uint8Array;
+  /** Byte offset of the frame's end; the bit offset there equals `endBit`. */
+  readonly endByte: number;
+  readonly endBit: number;
+  /** Cursor before the current item, -1 before the first one. */
+  lastByte: number;
+  lastBit: number;
+}
+
+/**
  * BitStreamDecoder - Read bits from a byte stream
  */
 export class BitStreamDecoder {
+  // The bytes reads may touch: the whole input, or, inside a frame, the input
+  // up to the frame's end. Offsets are the same either way.
   protected _bytes: Uint8Array;
+  private readonly _input: Uint8Array;
   private _dataView: DataView;
   // Public so generated sub-decoders can read/advance it across the class
   // hierarchy and across sibling decoder instances (e.g.
@@ -526,13 +558,104 @@ export class BitStreamDecoder {
 
   constructor(bytes: Uint8Array | number[], bitOrder: BitOrder = "msb_first") {
     this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this._input = this._bytes;
     this._dataView = new DataView(this._bytes.buffer, this._bytes.byteOffset, this._bytes.byteLength);
     this.bitOrder = bitOrder;
   }
 
-  /** Access to underlying bytes (can be overridden by subclasses) */
+  /** The bytes reads may touch: inside a frame, the input up to the frame's end. */
   get bytes(): Uint8Array {
     return this._bytes;
+  }
+
+  /** The whole input, whatever frame is being decoded. Absolute positions address this. */
+  get inputBytes(): Uint8Array {
+    return this._input;
+  }
+
+  /**
+   * Start decoding a run of `byteLength` bytes. Until `leaveFrame`, reads stop
+   * at the end of the run as they would at the end of the input.
+   */
+  enterFrame(byteLength: number): DecodeFrame {
+    const available = this._bytes.length - this.byteOffset - (this.bitOffset > 0 ? 1 : 0);
+    if (byteLength > available) {
+      throw new BinSchemaError(
+        ErrorCode.INCOMPLETE_DATA,
+        `Unexpected end of stream: ${byteLength} bytes declared, ${available} left`,
+        { position: this.byteOffset }
+      );
+    }
+    const endByte = this.byteOffset + byteLength;
+    const frame: DecodeFrame = {
+      outerBytes: this._bytes,
+      endByte,
+      endBit: this.bitOffset,
+      lastByte: -1,
+      lastBit: 0,
+    };
+    this._bytes = this._bytes.subarray(0, this.bitOffset > 0 ? endByte + 1 : endByte);
+    return frame;
+  }
+
+  /**
+   * Whether another item follows in the frame. Throws if the previous item took
+   * no input: nothing would ever fill the frame.
+   */
+  nextInFrame(frame: DecodeFrame): boolean {
+    if (this.byteOffset > frame.endByte || (this.byteOffset === frame.endByte && this.bitOffset >= frame.endBit)) {
+      return false;
+    }
+    if (this.byteOffset === frame.lastByte && this.bitOffset === frame.lastBit) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        "Item in a byte-length-prefixed array takes no input, so it can never fill the declared length",
+        { position: this.byteOffset }
+      );
+    }
+    frame.lastByte = this.byteOffset;
+    frame.lastBit = this.bitOffset;
+    return true;
+  }
+
+  /** End the frame. Throws unless its items filled it exactly. */
+  leaveFrame(frame: DecodeFrame): void {
+    if (this.byteOffset !== frame.endByte || this.bitOffset !== frame.endBit) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Items do not fill the declared byte length: ended at byte ${this.byteOffset} bit ${this.bitOffset}, frame ends at byte ${frame.endByte} bit ${frame.endBit}`,
+        { position: this.byteOffset }
+      );
+    }
+    this._bytes = frame.outerBytes;
+  }
+
+  /**
+   * The error to report when decoding an item of a frame failed. The whole frame
+   * was available when it was entered, so running out of bytes inside it means
+   * the data is malformed; reported as INCOMPLETE_DATA, a streaming caller would
+   * keep waiting for input that cannot help.
+   */
+  frameError(error: unknown): unknown {
+    if (error instanceof BinSchemaError && error.code === ErrorCode.INCOMPLETE_DATA) {
+      return new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Item runs past the declared byte length: ${error.message}`,
+        { position: this.byteOffset }
+      );
+    }
+    return error;
+  }
+
+  /** Make the whole input readable, for a read at an absolute position. Returns what `restoreView` needs. */
+  viewInput(): Uint8Array {
+    const view = this._bytes;
+    this._bytes = this._input;
+    return view;
+  }
+
+  restoreView(view: Uint8Array): void {
+    this._bytes = view;
   }
 
   /**

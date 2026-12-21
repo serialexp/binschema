@@ -135,10 +135,12 @@ export function generateDecodeBackReference(
   if (offsetFrom === "current_position") {
     code += `${indent}const currentPos = this.position;\n`;
     code += `${indent}this.pushPosition();\n`;
+    code += `${indent}const outerView = this.viewInput();\n`;
     code += `${indent}this.seek(currentPos + offset);\n`;
   } else {
     // message_start
     code += `${indent}this.pushPosition();\n`;
+    code += `${indent}const outerView = this.viewInput();\n`;
     code += `${indent}this.seek(offset);\n`;
   }
 
@@ -147,6 +149,7 @@ export function generateDecodeBackReference(
   code += generateDecodeTypeReference(targetType, schema, globalEndianness, fieldName, indent);
 
   // Restore position
+  code += `${indent}this.restoreView(outerView);\n`;
   code += `${indent}this.popPosition();\n\n`;
 
   // Remove from visited set (allow same offset from different paths)

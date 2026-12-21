@@ -255,13 +255,26 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
 - [x] **C1 Zig CI can pass after code generation crashes.**
   `zig/test/run_tests.ts` exits non-zero on a codegen crash, on a codegen skip,
   and when an unfiltered run emits no cases.
-- [ ] **C2 Byte-length-prefixed arrays can overrun their frame or infinite-loop (all 5 generators).**
-  `typescript/array-support.ts:714`, `go.ts:5495`, `python.ts:2377`,
-  `rust.ts:8217`, and `zig/decode.ts:547` check cursor position before each item
-  on the enclosing decoder instead of decoding against a bounded sub-frame. An
-  item can consume past the declared byte length, and a zero-width item loops
-  forever. Decode inside a bounded frame, require progress on the full bit
-  cursor, and verify exact consumption.
+- [x] **C2 Byte-length-prefixed arrays can overrun their frame or infinite-loop (all 5 generators).**
+  Every runtime decoder now has a bounded frame (`enterFrame` / `nextInFrame` /
+  `leaveFrame`): reads stop at the declared end, a zero-width item is an error,
+  and the items have to fill the frame exactly. Ten `byte_length_prefixed_*`
+  suites cover it. They also turned up encoder bugs, fixed in the same commit:
+  inline item types (strings, nested arrays, varlengths, bits) and `delta`
+  arrays were mis-measured or did not compile in some targets.
+  Follow-ups:
+  - [ ] Nested `byte_length_prefixed` arrays are encoded twice per level (once to
+    measure) in TS, and for struct items in Go and Rust, so cost is exponential
+    in nesting depth. Encode once and splice, or reserve and patch as Zig does.
+  - [ ] TS sub-decoders (`choice`/union arms) drop the child's bit offset when
+    control returns to the parent.
+  - [ ] Zig fixed-width placeholders assume a byte-aligned encoder: after a bit
+    field, `patch` overwrites whole bytes at the wrong bit position.
+  - [ ] Rust struct items of a `byte_length_prefixed` array are measured without
+    the compression context, so back-references inside them can mis-size it.
+  - [ ] TS instance classes do not declare their lazy fields (TS2420/TS2352), so
+    every schema with `instances` fails strict `tsc`; and a string
+    `description` on an instance is emitted one character per JSDoc line.
 - [ ] **C3 Quadratic copying & re-decoding in TypeScript's streaming decoder.**
   `packages/binschema/src/runtime/stream-decoder.ts:117` allocates a new buffer
   and copies the entire pending item on every non-empty chunk, and the greedy

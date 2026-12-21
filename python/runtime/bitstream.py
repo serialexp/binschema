@@ -471,6 +471,16 @@ class BitStreamEncoder:
             for i in range(8):
                 self._bytes[offset + i] = (value >> (i * 8)) & 0xFF
 
+    def whole_byte_length(self) -> int:
+        """The encoded length in bytes. Fails if the last byte is only partly
+        written: such content has no byte length to put in a length prefix."""
+        if self._bit_offset > 0:
+            raise BinSchemaError(
+                ErrorCode.ALIGNMENT_REQUIRED,
+                f"Length-prefixed content ends {self._bit_offset} bits into a byte",
+            )
+        return len(self._bytes)
+
     def finish(self) -> bytes:
         if self._bit_offset > 0:
             self._bytes.append(self._current_byte)
@@ -493,6 +503,19 @@ class BitStreamEncoder:
         return bits
 
 
+class DecodeFrame:
+    """A run of input whose byte length was declared up front, being decoded
+    item by item. Made by BitStreamDecoder.enter_frame."""
+
+    __slots__ = ("outer", "end_byte", "end_bit", "last_cursor")
+
+    def __init__(self, outer: tuple[int, bool], end_byte: int, end_bit: int):
+        self.outer = outer
+        self.end_byte = end_byte
+        self.end_bit = end_bit
+        self.last_cursor: tuple[int, int] | None = None
+
+
 class BitStreamDecoder:
     """Read bits from a byte stream."""
 
@@ -503,14 +526,77 @@ class BitStreamDecoder:
             self._bytes = bytes(data)
         else:
             self._bytes = bytes(data)
+        # Reads stop here: the end of the input, or of the current frame. A
+        # limit rather than a slice, because slicing bytes copies them.
+        self._end: int = len(self._bytes)
+        self._in_frame: bool = False
         self._byte_offset: int = 0
         self._bit_offset: int = 0
         self._bit_order: BitOrder = bit_order
         self._saved_positions: list[int] = []
 
+    def _end_of_input(self) -> BinSchemaError:
+        """The error for a read past the last readable byte.
+
+        A frame's bytes were all available when it was entered, so running out
+        inside one means the data is malformed. Reported as INCOMPLETE_DATA, a
+        streaming caller would keep waiting for input that cannot help.
+        """
+        if self._in_frame:
+            return BinSchemaError(ErrorCode.INVALID_VALUE, "Item runs past the declared byte length", position=self._byte_offset)
+        return BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", position=self._byte_offset)
+
+    def view_input(self) -> tuple[int, bool]:
+        """Make the whole input readable, for a read at an absolute position
+        that may lie outside the current frame. Hand the result to restore_view."""
+        view = (self._end, self._in_frame)
+        self._end = len(self._bytes)
+        self._in_frame = False
+        return view
+
+    def restore_view(self, view: tuple[int, bool]) -> None:
+        self._end, self._in_frame = view
+
+    def enter_frame(self, byte_length: int) -> "DecodeFrame":
+        """Start decoding a run of byte_length bytes. Until leave_frame, reads
+        stop at the end of the run as they would at the end of the input."""
+        partial = 1 if self._bit_offset > 0 else 0
+        if byte_length > self._end - self._byte_offset - partial:
+            raise self._end_of_input()
+        frame = DecodeFrame((self._end, self._in_frame), self._byte_offset + byte_length, self._bit_offset)
+        self._end = frame.end_byte + partial
+        self._in_frame = True
+        return frame
+
+    def next_in_frame(self, frame: "DecodeFrame") -> bool:
+        """Whether another item follows in the frame. Raises if the previous
+        item took no input: nothing would ever fill the frame."""
+        cursor = (self._byte_offset, self._bit_offset)
+        if cursor >= (frame.end_byte, frame.end_bit):
+            return False
+        if cursor == frame.last_cursor:
+            raise BinSchemaError(
+                ErrorCode.INVALID_VALUE,
+                "Item in a byte-length-prefixed array takes no input, so it can never fill the declared length",
+                position=self._byte_offset,
+            )
+        frame.last_cursor = cursor
+        return True
+
+    def leave_frame(self, frame: "DecodeFrame") -> None:
+        """End the frame. Raises unless its items filled it exactly."""
+        if self._byte_offset != frame.end_byte or self._bit_offset != frame.end_bit:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, "Items do not fill the declared byte length", position=self._byte_offset)
+        self.restore_view(frame.outer)
+
+    @property
+    def remaining_bytes(self) -> int:
+        """Bytes left to read: inside a frame, up to its end."""
+        return self._end - self._byte_offset
+
     def read_bit(self) -> int:
-        if self._byte_offset >= len(self._bytes):
-            raise BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", position=self._byte_offset)
+        if self._byte_offset >= self._end:
+            raise self._end_of_input()
 
         current_byte = self._bytes[self._byte_offset]
 
@@ -544,8 +630,8 @@ class BitStreamDecoder:
 
     def read_uint8(self) -> int:
         if self._bit_offset == 0:
-            if self._byte_offset >= len(self._bytes):
-                raise BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", position=self._byte_offset)
+            if self._byte_offset >= self._end:
+                raise self._end_of_input()
             val = self._bytes[self._byte_offset]
             self._byte_offset += 1
             return val
@@ -559,14 +645,14 @@ class BitStreamDecoder:
     def read_bytes_slice(self, n: int) -> bytes:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, "read_bytes_slice requires byte alignment")
-        if self._byte_offset + n > len(self._bytes):
-            raise BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", position=self._byte_offset)
+        if self._byte_offset + n > self._end:
+            raise self._end_of_input()
         result = self._bytes[self._byte_offset:self._byte_offset + n]
         self._byte_offset += n
         return result
 
     def read_uint16(self, endianness: Endianness) -> int:
-        if self._bit_offset == 0 and self._byte_offset + 2 <= len(self._bytes):
+        if self._bit_offset == 0 and self._byte_offset + 2 <= self._end:
             b0 = self._bytes[self._byte_offset]
             b1 = self._bytes[self._byte_offset + 1]
             self._byte_offset += 2
@@ -584,7 +670,7 @@ class BitStreamDecoder:
             return (high << 8) | low
 
     def read_uint32(self, endianness: Endianness) -> int:
-        if self._bit_offset == 0 and self._byte_offset + 4 <= len(self._bytes):
+        if self._bit_offset == 0 and self._byte_offset + 4 <= self._end:
             b = self._bytes[self._byte_offset:self._byte_offset + 4]
             self._byte_offset += 4
             if endianness == "big_endian":
@@ -748,8 +834,8 @@ class BitStreamDecoder:
         return self._byte_offset
 
     def seek(self, offset: int) -> None:
-        if offset < 0 or offset > len(self._bytes):
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Seek offset {offset} out of bounds (valid range: 0-{len(self._bytes)})")
+        if offset < 0 or offset > self._end:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Seek offset {offset} out of bounds (valid range: 0-{self._end})")
         self._byte_offset = offset
         self._bit_offset = 0
 
@@ -768,15 +854,15 @@ class BitStreamDecoder:
     def peek_uint8(self) -> int:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
-        if self._byte_offset >= len(self._bytes):
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {len(self._bytes)})", position=self._byte_offset)
+        if self._byte_offset >= self._end:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
         return self._bytes[self._byte_offset]
 
     def peek_uint16(self, endianness: Endianness) -> int:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
-        if self._byte_offset + 2 > len(self._bytes):
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {len(self._bytes)})", position=self._byte_offset)
+        if self._byte_offset + 2 > self._end:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
         b0 = self._bytes[self._byte_offset]
         b1 = self._bytes[self._byte_offset + 1]
         if endianness == "big_endian":
@@ -787,8 +873,8 @@ class BitStreamDecoder:
     def peek_uint32(self, endianness: Endianness) -> int:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
-        if self._byte_offset + 4 > len(self._bytes):
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {len(self._bytes)})", position=self._byte_offset)
+        if self._byte_offset + 4 > self._end:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
         b = self._bytes[self._byte_offset:self._byte_offset + 4]
         if endianness == "big_endian":
             return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
@@ -802,12 +888,12 @@ class BitStreamDecoder:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         idx = self._byte_offset + offset
-        if idx >= len(self._bytes):
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {idx} (buffer size: {len(self._bytes)})", position=idx)
+        if idx >= self._end:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {idx} (buffer size: {self._end})", position=idx)
         return self._bytes[idx]
 
     def has_more(self) -> bool:
-        return self._byte_offset < len(self._bytes) or self._bit_offset > 0
+        return self._byte_offset < self._end or self._bit_offset > 0
 
 
 class SeekableBitStreamDecoder(BitStreamDecoder):
