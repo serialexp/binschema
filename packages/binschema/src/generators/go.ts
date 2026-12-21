@@ -2207,39 +2207,44 @@ function generateFromAfterFieldEncoding(
 }
 
 /**
+ * Returns true if any type in `schema` reads from `EncodingContext` during
+ * encoding (parent `../` refs, `first<T>`/`last<T>`/`corresponding<T>`
+ * selectors, or `back_reference` compression dictionaries). Schemas that don't
+ * use any of those skip `parentFields` map + `EncodingContext` allocations.
+ */
+function schemaNeedsEncodeContext(schema?: BinarySchema): boolean {
+  if (!schema || !schema.types) return true;
+  const hasCtxRef = (s: unknown): boolean =>
+    typeof s === "string" && (s.includes("../") || s.includes("<") || s.includes("["));
+  const scanNode = (node: any): boolean => {
+    if (!node || typeof node !== "object") return false;
+    if (node.type === "back_reference") return true;
+    if (node.computed) {
+      if (hasCtxRef(node.computed.target)) return true;
+      if (Array.isArray(node.computed.targets) && node.computed.targets.some(hasCtxRef)) return true;
+    }
+    if (hasCtxRef(node.length_field) || hasCtxRef(node.count_field)) return true;
+    if (typeof node.conditional === "string" && node.conditional.includes("../")) return true;
+    if (Array.isArray(node.sequence) && node.sequence.some(scanNode)) return true;
+    if (node.items && scanNode(node.items)) return true;
+    if (node.value_type && typeof node.value_type === "object" && scanNode(node.value_type)) return true;
+    if (Array.isArray(node.variants) && node.variants.some(scanNode)) return true;
+    if (Array.isArray(node.choices) && node.choices.some(scanNode)) return true;
+    return false;
+  };
+  for (const typeDef of Object.values(schema.types)) {
+    if (scanNode(typeDef)) return true;
+  }
+  return false;
+}
+
+/**
  * Generates an Encode method for a struct
  */
 function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: string, defaultBitOrder: string = "msb_first", schema?: BinarySchema): string[] {
-  const lines: string[] = [];
   const runtimeBitOrder = mapBitOrder(defaultBitOrder);
-
-  // Public Encode method - delegates to EncodeWithContext
-  lines.push(`func (m *${name}) Encode() ([]byte, error) {`);
-  lines.push(`\treturn m.EncodeWithContext(runtime.NewEncodingContext())`);
-  lines.push(`}`);
-  lines.push(``);
-
-  // Context-aware encoding method
-  lines.push(`func (m *${name}) EncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error) {`);
-  lines.push(`\tencoder := runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder})`);
-  lines.push(``);
-
-  // Always build parent context for nested struct encoding and computed fields
-  // This enables child types to access parent fields via ../ syntax
-  lines.push(`\t// Build parent context for nested struct encoding`);
-  lines.push(`\tparentFields := map[string]interface{}{`);
-  for (const field of fields) {
-    // Skip padding fields - they don't exist in the struct
-    if (field.type === "padding") continue;
-    // Skip computed fields - they don't exist in the struct
-    if ((field as any).computed) continue;
-    const goFieldName = toGoFieldName(field.name);
-    lines.push(`\t\t"${field.name}": m.${goFieldName},`);
-  }
-  lines.push(`\t}`);
-  lines.push(`\tchildCtx := ctx.ExtendWithParent(parentFields)`);
-  lines.push(`\t_ = childCtx // Used by nested struct encoding`);
-  lines.push(``);
+  const bodyLines: string[] = [];
+  const lines = bodyLines;
 
   // Add pre-pass for array fields that need position tracking
   if (schema) {
@@ -2389,12 +2394,49 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
     lines.push(...generateEncodeField(field, defaultEndianness, "\t", fields, i, schema, name));
   }
 
-  lines.push(``);
-  lines.push(`\treturn encoder.Finish(), nil`);
-  lines.push(`}`);
-  lines.push(``);
+  bodyLines.push(``);
+  bodyLines.push(`\treturn encoder.Finish(), nil`);
+  bodyLines.push(`}`);
+  bodyLines.push(``);
 
-  return lines;
+  const usesChildCtx = bodyLines.some(l => /\bchildCtx\b/.test(l));
+  const usesCtx = usesChildCtx || bodyLines.some(l => /\bctx\b/.test(l));
+
+  const out: string[] = [];
+  // Public Encode method - delegates to EncodeWithContext
+  out.push(`func (m *${name}) Encode() ([]byte, error) {`);
+  if (usesCtx) {
+    out.push(`\treturn m.EncodeWithContext(runtime.NewEncodingContext())`);
+  } else {
+    out.push(`\treturn m.EncodeWithContext(nil)`);
+  }
+  out.push(`}`);
+  out.push(``);
+
+  // Context-aware encoding method
+  out.push(`func (m *${name}) EncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error) {`);
+  out.push(`\tencoder := runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder})`);
+  out.push(``);
+
+  if (usesChildCtx) {
+    out.push(`\t// Build parent context for nested struct encoding`);
+    out.push(`\tparentFields := map[string]interface{}{`);
+    for (const field of fields) {
+      // Skip padding fields - they don't exist in the struct
+      if (field.type === "padding") continue;
+      // Skip computed fields - they don't exist in the struct
+      if ((field as any).computed) continue;
+      const goFieldName = toGoFieldName(field.name);
+      out.push(`\t\t"${field.name}": m.${goFieldName},`);
+    }
+    out.push(`\t}`);
+    out.push(`\tchildCtx := ctx.ExtendWithParent(parentFields)`);
+    out.push(`\t_ = childCtx // Used by nested struct encoding`);
+    out.push(``);
+  }
+
+  out.push(...bodyLines);
+  return out;
 }
 
 /**
@@ -3787,7 +3829,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
       lines.push(...generateEncodeString(syntheticField, fieldName, endianness, indent));
     } else {
       // Type reference - nested struct
-      lines.push(...generateEncodeNestedStruct(field, fieldName, indent));
+      lines.push(...generateEncodeNestedStruct(field, fieldName, indent, schema));
     }
     return lines;
   }
@@ -3895,12 +3937,12 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
 
     case "choice":
       // Inline choice field - encode via type switch (same pattern as discriminated_union)
-      lines.push(...generateEncodeInlineChoice(field as any, fieldName, indent));
+      lines.push(...generateEncodeInlineChoice(field as any, fieldName, indent, schema));
       break;
 
     case "discriminated_union":
       // Inline discriminated union - encode via interface method
-      lines.push(...generateEncodeInlineDiscriminatedUnion(field as any, fieldName, endianness, runtimeEndianness, indent));
+      lines.push(...generateEncodeInlineDiscriminatedUnion(field as any, fieldName, endianness, runtimeEndianness, indent, schema));
       break;
 
     case "back_reference":
@@ -4167,7 +4209,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}// Calculate byte length by encoding to temp buffer`);
       lines.push(`${indent}${tempEncoderVar} := runtime.NewBitStreamEncoder(runtime.MSBFirst)`);
       lines.push(`${indent}for _, item := range ${fieldName} {`);
-      lines.push(`${indent}\titemBytes, err := item.EncodeWithContext(childCtx)`);
+      lines.push(`${indent}\titemBytes, err := item.EncodeWithContext(${schemaNeedsEncodeContext(schema) ? "childCtx" : "nil"})`);
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, err`);
       lines.push(`${indent}\t}`);
@@ -4273,8 +4315,12 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       // For struct types, encode to bytes first
       // Update context with current absolute position for compression dictionary support
       const itemBytesVar = `${itemVar}_bytes`;
-      lines.push(`${indent}\t${itemVar}_ctx := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
-      lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(${itemVar}_ctx)`);
+      if (schemaNeedsEncodeContext(schema)) {
+        lines.push(`${indent}\t${itemVar}_ctx := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
+        lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(${itemVar}_ctx)`);
+      } else {
+        lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(nil)`);
+      }
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, err`);
       lines.push(`${indent}\t}`);
@@ -4390,7 +4436,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
  * Uses childCtx (extended with parent fields) instead of ctx
  * Updates ByteOffset to track absolute position for compression dictionary support
  */
-function generateEncodeNestedStruct(field: Field, fieldName: string, indent: string): string[] {
+function generateEncodeNestedStruct(field: Field, fieldName: string, indent: string, schema?: BinarySchema): string[] {
   const lines: string[] = [];
   // Strip leading * (dereference) for variable naming
   const cleanFieldName = fieldName.replace(/^\*/, "");
@@ -4400,9 +4446,13 @@ function generateEncodeNestedStruct(field: Field, fieldName: string, indent: str
   // If fieldName starts with * (dereference), wrap in parens for method call
   // e.g., *m.Name.Encode() parses as *(m.Name.Encode()) but we need (*m.Name).Encode()
   const encodeTarget = fieldName.startsWith("*") ? `(${fieldName})` : fieldName;
-  // Update context with current absolute position for compression dictionary support
-  lines.push(`${indent}${ctxVar} := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
-  lines.push(`${indent}${bytesVar}, err := ${encodeTarget}.EncodeWithContext(${ctxVar})`);
+  if (schemaNeedsEncodeContext(schema)) {
+    // Update context with current absolute position for compression dictionary support
+    lines.push(`${indent}${ctxVar} := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
+    lines.push(`${indent}${bytesVar}, err := ${encodeTarget}.EncodeWithContext(${ctxVar})`);
+  } else {
+    lines.push(`${indent}${bytesVar}, err := ${encodeTarget}.EncodeWithContext(nil)`);
+  }
   lines.push(`${indent}if err != nil {`);
   lines.push(`${indent}\treturn nil, err`);
   lines.push(`${indent}}`);
@@ -6721,10 +6771,12 @@ function generateEncodeInlineDiscriminatedUnion(
   fieldName: string,
   endianness: string,
   runtimeEndianness: string,
-  indent: string
+  indent: string,
+  schema?: BinarySchema
 ): string[] {
   const lines: string[] = [];
   const variants = field.variants || [];
+  const ctxArg = schemaNeedsEncodeContext(schema) ? "childCtx" : "nil";
 
   // For encoding, we use type assertion to determine variant type
   lines.push(`${indent}// Encode discriminated union variant`);
@@ -6733,7 +6785,7 @@ function generateEncodeInlineDiscriminatedUnion(
   for (const variant of variants) {
     const variantTypeName = toGoTypeName(variant.type);
     lines.push(`${indent}case *${variantTypeName}:`);
-    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(childCtx)`);
+    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(${ctxArg})`);
     lines.push(`${indent}\tif err != nil {`);
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${variant.type} variant: %w", err)`);
     lines.push(`${indent}\t}`);
@@ -6755,10 +6807,12 @@ function generateEncodeInlineDiscriminatedUnion(
 function generateEncodeInlineChoice(
   field: any,
   fieldName: string,
-  indent: string
+  indent: string,
+  schema?: BinarySchema
 ): string[] {
   const lines: string[] = [];
   const choices = field.choices || [];
+  const ctxArg = schemaNeedsEncodeContext(schema) ? "childCtx" : "nil";
 
   // For encoding, use type assertion to determine variant type (same as discriminated_union)
   lines.push(`${indent}// Encode choice variant`);
@@ -6767,7 +6821,7 @@ function generateEncodeInlineChoice(
   for (const choice of choices) {
     const variantTypeName = toGoTypeName(choice.type);
     lines.push(`${indent}case *${variantTypeName}:`);
-    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(childCtx)`);
+    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(${ctxArg})`);
     lines.push(`${indent}\tif err != nil {`);
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`);
     lines.push(`${indent}\t}`);
