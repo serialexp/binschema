@@ -63,6 +63,28 @@ func (e *BitStreamEncoder) WholeByteLength() (int, error) {
 	return len(e.bytes), nil
 }
 
+// WriteLength writes a length, count, size or position as an unsigned integer of
+// width bytes (1, 2, 4 or 8). It fails if the value does not fit: a wrapped
+// length would decode, without any error, to different data.
+func (e *BitStreamEncoder) WriteLength(value uint64, width int, endianness Endianness) error {
+	if width < 8 && value>>(8*width) != 0 {
+		return NewErrorf(ErrorInvalidValue, "length %d does not fit in uint%d", value, 8*width)
+	}
+	switch width {
+	case 1:
+		e.WriteUint8(uint8(value))
+	case 2:
+		e.WriteUint16(uint16(value), endianness)
+	case 4:
+		e.WriteUint32(uint32(value), endianness)
+	case 8:
+		e.WriteUint64(value, endianness)
+	default:
+		return NewErrorf(ErrorInvalidValue, "invalid length width: %d bytes", width)
+	}
+	return nil
+}
+
 // Finish returns the encoded bytes, flushing any partial byte
 func (e *BitStreamEncoder) Finish() []byte {
 	// Flush partial byte if any

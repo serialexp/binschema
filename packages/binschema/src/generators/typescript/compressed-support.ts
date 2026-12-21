@@ -14,6 +14,7 @@
  */
 
 import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
+import { generateLengthWrite } from "./computed-fields.js";
 import { encoderClassName, decoderClassName } from "./type-utils.js";
 
 type SizeType = "uint8" | "uint16" | "uint32" | "uint64";
@@ -36,28 +37,6 @@ export function schemaUsesCompression(schema: BinarySchema): boolean {
     return Object.values(obj).some(scan);
   };
   return scan(schema.types);
-}
-
-/**
- * Emit a statement writing a length value (a plain JS number) using the given
- * size type and endianness.
- */
-function writeSizeStmt(
-  sizeType: SizeType,
-  valueExpr: string,
-  endianness: Endianness,
-  indent: string
-): string {
-  switch (sizeType) {
-    case "uint8":
-      return `${indent}this.writeUint8(${valueExpr});\n`;
-    case "uint16":
-      return `${indent}this.writeUint16(${valueExpr}, "${endianness}");\n`;
-    case "uint32":
-      return `${indent}this.writeUint32(${valueExpr}, "${endianness}");\n`;
-    case "uint64":
-      return `${indent}this.writeUint64(BigInt(${valueExpr}), "${endianness}");\n`;
-  }
 }
 
 /**
@@ -103,8 +82,8 @@ export function generateEncodeCompressed(
   code += `${indent}// Compressed region: encode inner type, compress, frame\n`;
   code += `${indent}const ${innerVar} = new ${encoderClassName(innerType)}().encode(${valuePath});\n`;
   code += `${indent}const ${compVar} = resolveCodec(${JSON.stringify(codec)}).compress(${innerVar});\n`;
-  code += writeSizeStmt(sizeType, `${innerVar}.length`, globalEndianness, indent);
-  code += writeSizeStmt(lengthType, `${compVar}.length`, globalEndianness, indent);
+  code += generateLengthWrite(sizeType, `${innerVar}.length`, globalEndianness, indent);
+  code += generateLengthWrite(lengthType, `${compVar}.length`, globalEndianness, indent);
   code += `${indent}this.writeBytes(${compVar});\n`;
   return code;
 }

@@ -6,7 +6,7 @@
 import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
-import { detectCorrespondingTracking, detectFirstLastTracking, getVarlengthWriteMethod, getVarlengthReadMethod } from "./computed-fields.js";
+import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
 import { schemaRequiresContext } from "./context-analysis.js";
@@ -85,24 +85,7 @@ export function generateEncodeArray(
 
   // Write length prefix if length_prefixed or length_prefixed_items
   if (field.kind === "length_prefixed" || field.kind === "length_prefixed_items") {
-    const lengthType = field.length_type;
-    switch (lengthType) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${valuePath}.length);\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${valuePath}.length, "${globalEndianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${valuePath}.length, "${globalEndianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${valuePath}.length), "${globalEndianness}");\n`;
-        break;
-      case "varlength":
-        code += `${indent}this.${getVarlengthWriteMethod(field.length_encoding || "der")}(${valuePath}.length);\n`;
-        break;
-    }
+    code += generateLengthWrite(field.length_type, `${valuePath}.length`, globalEndianness, indent, field.length_encoding);
   }
 
   // Write Thrift packed collection header: (count<<4)|element_type_tag, with a
@@ -176,22 +159,7 @@ export function generateEncodeArray(
 
     // Now write the computed byte length using length_type
     code += `${indent}// Write computed byte length prefix\n`;
-    const lengthType = field.length_type;
-    if (lengthType === "uint8") {
-      code += `${indent}this.writeUint8(${byteLengthVarName});\n`;
-    } else if (lengthType === "uint16") {
-      code += `${indent}this.writeUint16(${byteLengthVarName}, "${globalEndianness}");\n`;
-    } else if (lengthType === "uint32") {
-      code += `${indent}this.writeUint32(${byteLengthVarName}, "${globalEndianness}");\n`;
-    } else if (lengthType === "uint64") {
-      code += `${indent}this.writeUint64(BigInt(${byteLengthVarName}), "${globalEndianness}");\n`;
-    } else if (lengthType === "varlength") {
-      const encoding = field.length_encoding || "der";
-      const methodName = getVarlengthWriteMethod(encoding);
-      code += `${indent}this.${methodName}(${byteLengthVarName});\n`;
-    } else {
-      throw new Error(`Unsupported length_type for byte_length_prefixed array: ${lengthType}`);
-    }
+    code += generateLengthWrite(field.length_type, byteLengthVarName, globalEndianness, indent, field.length_encoding);
   }
 
   // Note: field_referenced arrays don't write their own length -
@@ -410,20 +378,7 @@ export function generateEncodeArray(
     if (isFixedSizePrimitive) {
       // For fixed-size primitives, we can write the size directly as a constant
       const itemSize = getItemSize(field.items, schema, globalEndianness);
-      switch (itemLengthType) {
-        case "uint8":
-          code += `${indent}  this.writeUint8(${itemSize});\n`;
-          break;
-        case "uint16":
-          code += `${indent}  this.writeUint16(${itemSize}, "${globalEndianness}");\n`;
-          break;
-        case "uint32":
-          code += `${indent}  this.writeUint32(${itemSize}, "${globalEndianness}");\n`;
-          break;
-        case "uint64":
-          code += `${indent}  this.writeUint64(BigInt(${itemSize}), "${globalEndianness}");\n`;
-          break;
-      }
+      code += generateLengthWrite(itemLengthType, `${itemSize}`, globalEndianness, indent + "  ");
     } else {
       // For variable-length types, encode to temporary encoder and measure
       code += `${indent}  // Encode item to temporary encoder to measure size\n`;
@@ -446,33 +401,7 @@ export function generateEncodeArray(
       code += `${indent}  const ${itemVar}_bytes = ${itemVar}_temp.finish();\n`;
       code += `${indent}  const ${itemVar}_length = ${itemVar}_bytes.length;\n`;
 
-      // Validate size doesn't exceed max for item_length_type
-      const maxSizes: {[key: string]: number} = {
-        'uint8': 255,
-        'uint16': 65535,
-        'uint32': 4294967295,
-        'uint64': Number.MAX_SAFE_INTEGER
-      };
-      const maxSize = maxSizes[itemLengthType];
-      code += `${indent}  if (${itemVar}_length > ${maxSize}) {\n`;
-      code += `${indent}    throw new Error(\`Item size \${${itemVar}_length} exceeds maximum ${maxSize} bytes for ${itemLengthType}\`);\n`;
-      code += `${indent}  }\n`;
-
-      // Write item length
-      switch (itemLengthType) {
-        case "uint8":
-          code += `${indent}  this.writeUint8(${itemVar}_length);\n`;
-          break;
-        case "uint16":
-          code += `${indent}  this.writeUint16(${itemVar}_length, "${globalEndianness}");\n`;
-          break;
-        case "uint32":
-          code += `${indent}  this.writeUint32(${itemVar}_length, "${globalEndianness}");\n`;
-          break;
-        case "uint64":
-          code += `${indent}  this.writeUint64(BigInt(${itemVar}_length), "${globalEndianness}");\n`;
-          break;
-      }
+      code += generateLengthWrite(itemLengthType, `${itemVar}_length`, globalEndianness, indent + "  ");
 
       // Write item bytes
       code += `${indent}  for (const byte of ${itemVar}_bytes) {\n`;

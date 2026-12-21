@@ -23,6 +23,7 @@ import {
   emitCorrelationArrayLoop,
   emitFieldIdDeltaEncode,
   PLACEHOLDER_SUFFIX,
+  emitIntWrite,
 } from "./computed.js";
 import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
@@ -472,7 +473,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
     lines.push(`${indent}const ${start} = ${ENC}.byteOffset();`);
     lines.push(`${indent}const ${startBit} = ${ENC}.bit_offset;`);
     lines.push(...itemLoop);
-    lines.push(`${indent}${ENC}.patch(${ph}, @intCast(try ${ENC}.wholeBytesSince(${start}, ${startBit})), ${e});`);
+    lines.push(`${indent}try ${ENC}.patch(${ph}, try ${ENC}.wholeBytesSince(${start}, ${startBit}), ${e});`);
     return lines;
   }
 
@@ -590,7 +591,7 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
   lines.push(`${indent}    const ${ph} = try ${ENC}.placeholder${suffix}();`);
   lines.push(`${indent}    const ${start} = ${ENC}.byteOffset();`);
   lines.push(...itemEncode);
-  lines.push(`${indent}    ${ENC}.patch(${ph}, @intCast(${ENC}.byteOffset() - ${start}), ${e});`);
+  lines.push(`${indent}    try ${ENC}.patch(${ph}, ${ENC}.byteOffset() - ${start}, ${e});`);
   lines.push(`${indent}}`);
   return lines;
 }
@@ -601,21 +602,11 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
 
 function emitLengthPrefixEncode(prefixType: string, lenExpr: string, ctx: EmitCtx, indent: string, encoding?: string): string[] {
   const e = zigEndianness(undefined, ctx.endianness);
-  switch (prefixType) {
-    case "uint8":
-      return [`${indent}try ${ENC}.writeUint8(@intCast(${lenExpr}));`];
-    case "uint16":
-      return [`${indent}try ${ENC}.writeUint16(@intCast(${lenExpr}), ${e});`];
-    case "uint32":
-      return [`${indent}try ${ENC}.writeUint32(@intCast(${lenExpr}), ${e});`];
-    case "uint64":
-      return [`${indent}try ${ENC}.writeUint64(@intCast(${lenExpr}), ${e});`];
-    case "varlength":
-      // Varlength length prefix (length_encoding, default DER).
-      return [`${indent}try ${ENC}.${varlengthWriteMethod({ type: "varlength", encoding })}(@intCast(${lenExpr}));`];
-    default:
-      throw new ZigNotImplemented(`length prefix type '${prefixType}'`);
+  if (prefixType === "varlength") {
+    // Varlength length prefix (length_encoding, default DER).
+    return [`${indent}try ${ENC}.${varlengthWriteMethod({ type: "varlength", encoding })}(@intCast(${lenExpr}));`];
   }
+  return emitIntWrite(prefixType, lenExpr, e, indent);
 }
 
 function cap(t: string): string {

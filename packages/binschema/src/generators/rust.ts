@@ -85,7 +85,7 @@ function generateInlineArrayEncode(
 
   // Length-prefix emission (mirrors the regular array path).
   if (kind === "length_prefixed") {
-    lines.push(`${indent}${emitLengthPrefixWrite(field, `${accessor}.len()`, rustEndianness, false)}`);
+    lines.push(`${indent}${emitLengthPrefixWrite(field, `${accessor}.len()`, rustEndianness)}`);
   }
   // Other kinds (fixed / eof_terminated / signature_terminated) need no prefix.
 
@@ -256,15 +256,41 @@ function emitDecoderRead(type: string, rustEndianness: string, byteAligned: bool
  * uint8..uint64, or a varlength integer in `field.length_encoding` (default
  * DER). `lenExpr` is a usize expression.
  */
-function emitLengthPrefixWrite(field: any, lenExpr: string, rustEndianness: string, byteAligned: boolean): string {
-  const lengthType = field.length_type || "uint8";
+function emitLengthPrefixWrite(field: any, lenExpr: string, rustEndianness: string): string {
+  return emitLengthWrite(field.length_type || "uint8", field.length_encoding, lenExpr, rustEndianness);
+}
+
+/**
+ * Emit the statement writing a length, count, size or position in the integer
+ * type that carries it. The generated code returns an error when the type
+ * cannot hold the value. `valueExpr` is an integer expression.
+ */
+function emitLengthWrite(lengthType: string, varlengthEncoding: string | undefined, valueExpr: string, rustEndianness: string): string {
   // Parenthesize compound expressions only, so simple `x.len()` casts read as before.
-  const operand = /^[\w.()]+$/.test(lenExpr) ? lenExpr : `(${lenExpr})`;
+  const operand = /^[\w.()]+$/.test(valueExpr) ? valueExpr : `(${valueExpr})`;
   if (lengthType === "varlength") {
-    return `encoder.write_varlength(${operand} as u64, "${field.length_encoding || "der"}")?;`;
+    return `encoder.write_varlength(${operand} as u64, "${varlengthEncoding || "der"}")?;`;
   }
-  const castType = lengthType === "uint8" ? "u8" : lengthType === "uint16" ? "u16" : lengthType === "uint32" ? "u32" : "u64";
-  return emitEncoderWrite(lengthType, `${operand} as ${castType}`, rustEndianness, byteAligned);
+  const widths: Record<string, number> = { uint8: 1, uint16: 2, uint32: 4, uint64: 8 };
+  if (!(lengthType in widths)) {
+    throw new Error(`Rust generator: unsupported length type '${lengthType}'`);
+  }
+  return `encoder.write_length(${operand} as u64, ${widths[lengthType]}, Endianness::${rustEndianness})?;`;
+}
+
+/** Lines that add a computed length's `offset` to `varName`, failing below zero. */
+function emitLengthOffset(varName: string, offset: number | undefined, indent: string): string[] {
+  if (!offset) return [];
+  return [`${indent}let ${varName} = binschema_runtime::offset_length(${varName}, ${offset})?;`];
+}
+
+/** What position_of first<T>/last<T> writes when no item matches: all ones, up to 32 bits. */
+function notFoundPosition(fieldType: string): string {
+  switch (fieldType) {
+    case "uint8": return "0xFF";
+    case "uint16": return "0xFFFF";
+    default: return "0xFFFFFFFF";
+  }
 }
 
 /**
@@ -1927,9 +1953,7 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
                 lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
               }
 
-                if (computed.offset !== undefined && computed.offset !== 0) {
-                  lines.push(`                let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-                }
+                lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
                 lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
                 continue;
             } else if (computed.type === "count_of") {
@@ -2611,9 +2635,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
                 lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
               }
 
-                if (computed.offset !== undefined && computed.offset !== 0) {
-                  lines.push(`                let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-                }
+                lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
                 lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
                 continue;
             } else if (computed.type === "count_of") {
@@ -2641,9 +2663,9 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
               const positionKey = `${arrayPath}_${filterType}`;
               lines.push(`                // Computed field '${field.name}': position_of with ${selector}<${filterType}> selector`);
               if (selector === "first") {
-                lines.push(`                let ${computedVarName} = ctx.get_first_position("${positionKey}").unwrap_or(0xFFFFFFFF);`);
+                lines.push(`                let ${computedVarName} = ctx.get_first_position("${positionKey}").unwrap_or(${notFoundPosition(field.type)});`);
               } else {
-                lines.push(`                let ${computedVarName} = ctx.get_last_position("${positionKey}").unwrap_or(0xFFFFFFFF);`);
+                lines.push(`                let ${computedVarName} = ctx.get_last_position("${positionKey}").unwrap_or(${notFoundPosition(field.type)});`);
               }
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
               continue;
@@ -2713,6 +2735,9 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
               } else {
                 lines.push(`                let ${computedVarName} = 0_usize; // ${computed.type} with corresponding not fully implemented`);
               }
+              if (computed.type === "length_of") {
+                lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
+              }
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
               continue;
             }
@@ -2744,9 +2769,7 @@ function generateUnionEnum(enumName: string, variantTypes: string[], defaultEndi
               } else {
                 lines.push(`                let ${computedVarName} = 0_usize; // ${computed.type} with parent ref not fully implemented in choice`);
               }
-              if (computed.offset !== undefined && computed.offset !== 0) {
-                lines.push(`                let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-              }
+              lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
               continue;
             }
@@ -3780,7 +3803,7 @@ function generateComputeComputedValue(
     }
 
     if (computed.offset != null && computed.offset !== 0) {
-      lines.push(`${indent}let ${computedVarName}: usize = ${computedVarName} + ${computed.offset};`);
+      lines.push(`${indent}let ${computedVarName}: usize = binschema_runtime::offset_length(${computedVarName}, ${computed.offset}).unwrap_or(0);`);
     }
     return { lines, valueExpr: computedVarName };
   }
@@ -3895,28 +3918,35 @@ function generateFieldByteSizeExpr(
   const ps = primSize(t);
   if (ps != null) return `${ps}usize`;
 
-  if (!accessor) return null;
+  // A conditional field is an Option that may not be on the wire at all.
+  if (!accessor || isFieldConditional(field)) return null;
 
   switch (t) {
     case "string": {
       const encoding = fa.encoding || "utf8";
-      if (encoding === "latin1" || encoding === "ascii") {
-        return `${accessor}.chars().count()`;
+      let content: string;
+      if (encoding === "latin1" || encoding === "ascii") content = `${accessor}.chars().count()`;
+      else if (encoding === "utf8") content = `${accessor}.len()`;
+      else return null;
+      switch (fa.kind) {
+        case "fixed": return `${fa.length ?? 0}usize`;
+        case "length_prefixed": return `${rustLengthPrefixSizeExpr(fa, content)} + ${content}`;
+        case "null_terminated": return `${content} + 1`;
+        case "field_referenced": return content;
+        default: return null;
       }
-      return `${accessor}.len()`;
     }
     case "array": {
-      const kind = fa.kind;
-      const items = fa.items;
-      if (kind === "fixed" && items?.type) {
-        const itemPrim = primSize(items.type);
-        if (itemPrim != null) {
-          return `${(fa.length ?? 0) * itemPrim}usize`;
-        }
+      const itemPrim = fa.items?.type ? primSize(fa.items.type) : null;
+      if (itemPrim == null) return null;
+      const content = `${accessor}.len() * ${itemPrim}`;
+      switch (fa.kind) {
+        case "fixed": return `${(fa.length ?? 0) * itemPrim}usize`;
+        case "field_referenced": return content;
+        case "length_prefixed": return `${rustLengthPrefixSizeExpr(fa, `${accessor}.len()`)} + ${content}`;
+        case "byte_length_prefixed": return `${rustLengthPrefixSizeExpr(fa, content)} + ${content}`;
+        default: return null;
       }
-      // Other array kinds (field_referenced/byte_length_prefixed/...) plus
-      // composite items: fall back to encoding the field to measure.
-      return null;
     }
     case "varlength":
       return null;
@@ -4484,7 +4514,23 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
           const pNeedsContext = pTypeDef && "sequence" in pTypeDef &&
             (typeHasParentReferences((pTypeDef as any).sequence as Field[]) ||
              hasNestedStructFields((pTypeDef as any).sequence as Field[], schema));
-          if (pNeedsContext && hasNestedStructs) {
+          if (!pTypeDef) {
+            // Strings, arrays, varlengths and optionals have no encode method of
+            // their own, so the field is measured by its own encode statements.
+            const sizeVar = `${rustFieldName}_lead_${dynamicParts.length}`;
+            const body = generateLeadingFieldEncode(precedingField, fields, defaultEndianness, schema, hasNestedStructs, needsContext);
+            lines.push(`        let ${sizeVar} = {`);
+            lines.push(`            let mut scratch = BitStreamEncoder::new(BitOrder::${bitOrder});`);
+            lines.push(`            let encoder = &mut scratch;`);
+            if (body.some(l => l.includes("child_ctx"))) {
+              // Selectors cannot resolve yet: the positions are what this measures.
+              lines.push(`            let child_ctx = child_ctx.as_measuring();`);
+            }
+            lines.push(...body);
+            lines.push(`            scratch.finish().len()`);
+            lines.push(`        };`);
+            dynamicParts.push(sizeVar);
+          } else if (pNeedsContext && hasNestedStructs) {
             dynamicParts.push(`self.${prustFieldName}.encode_with_context(&child_ctx.as_measuring())?.len()`);
           } else {
             dynamicParts.push(`self.${prustFieldName}.encode_measuring()?.len()`);
@@ -4655,6 +4701,33 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
   }
 
   return lines;
+}
+
+/**
+ * The encode statements of a field without a type of its own (string, array,
+ * varlength, optional), for measuring what precedes a position-tracked array.
+ */
+function generateLeadingFieldEncode(
+  field: Field,
+  fields: Field[],
+  defaultEndianness: string,
+  schema: BinarySchema,
+  hasNestedStructs: boolean,
+  needsContext: boolean,
+): string[] {
+  const indent = "            ";
+  const fieldAny = field as any;
+  if (fieldAny.const != null) {
+    return generateEncodeConstField(field, fieldAny.const, defaultEndianness, indent);
+  }
+  if (fieldAny.computed != null) {
+    const ctxVar = hasNestedStructs ? "child_ctx" : (needsContext ? "ctx" : undefined);
+    return generateEncodeComputedField(field, fields, defaultEndianness, indent, ctxVar, schema, ctxVar === undefined ? undefined : "ctx");
+  }
+  if (isFieldConditional(field)) {
+    return generateEncodeConditionalField(field, fields, defaultEndianness, indent);
+  }
+  return generateEncodeField(field, defaultEndianness, indent, schema, hasNestedStructs);
 }
 
 /**
@@ -4904,26 +4977,7 @@ function generateEncodeComputedField(
               throw new Error(`Rust generator: unsupported target type '${targetField?.type}' for computed length_of '${targetName}'`);
             }
 
-            // Write the varlength
-            if (afterField.type === "varlength") {
-              const encoding = afterFieldAny.encoding || "der";
-              lines.push(`${indent}    temp.write_varlength(target_len as u64, "${encoding}")?;`);
-            } else {
-              // Fixed-size length type
-              switch (afterField.type) {
-                case "uint8":
-                  lines.push(`${indent}    temp.write_uint8(target_len as u8);`);
-                  break;
-                case "uint16":
-                  lines.push(`${indent}    temp.write_uint16(target_len as u16, Endianness::${afterRustEndianness});`);
-                  break;
-                case "uint32":
-                  lines.push(`${indent}    temp.write_uint32(target_len as u32, Endianness::${afterRustEndianness});`);
-                  break;
-                default:
-                  lines.push(`${indent}    temp.write_uint8(target_len as u8); // fallback`);
-              }
-            }
+            lines.push(`${indent}    ${emitLengthWrite(afterField.type as string, afterFieldAny.encoding, "target_len", afterRustEndianness).replace(/^encoder\./, "temp.")}`);
 
             lines.push(`${indent}    let bytes = temp.finish();`);
             lines.push(`${indent}    ${computedVarName} += bytes.len();`);
@@ -5135,12 +5189,7 @@ function generateEncodeComputedField(
 
       // Phase 2: Write the varlength length
       lines.push(`${indent}// Phase 2: Write the length (now we know the exact size)`);
-      if (field.type === "varlength") {
-        const encoding = fieldAny.encoding || "der";
-        lines.push(`${indent}encoder.write_varlength(${computedVarName} as u64, "${encoding}")?;`);
-      } else {
-        lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
-      }
+      lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
 
       // Phase 3: Write the collected content
       lines.push(`${indent}// Phase 3: Write the collected content bytes`);
@@ -5185,10 +5234,7 @@ function generateEncodeComputedField(
       lines.push(`${indent}    },`);
       lines.push(`${indent}    None => 0,`);
       lines.push(`${indent}};`);
-      // Apply offset if specified
-      if (computed.offset !== undefined && computed.offset !== 0) {
-        lines.push(`${indent}let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-      }
+      lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;
     }
@@ -5230,6 +5276,7 @@ function generateEncodeComputedField(
       lines.push(`${indent}    },`);
       lines.push(`${indent}    None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
       lines.push(`${indent}};`);
+      lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;
     }
@@ -5251,10 +5298,7 @@ function generateEncodeComputedField(
       lines.push(`${indent}    )),`);
       lines.push(`${indent}};`);
 
-      // Apply offset if specified
-      if (computed.offset !== undefined && computed.offset !== 0) {
-        lines.push(`${indent}let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-      }
+      lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
 
       // Write the computed value
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
@@ -5290,10 +5334,7 @@ function generateEncodeComputedField(
       lines.push(`${indent}let ${computedVarName} = ${targetPath}.len();`);
     }
 
-    // Apply offset if specified
-    if (computed.offset !== undefined && computed.offset !== 0) {
-      lines.push(`${indent}let ${computedVarName} = ${computedVarName} + ${computed.offset};`);
-    }
+    lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
 
     // Write the computed value
     lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
@@ -5448,12 +5489,12 @@ function generateEncodeComputedField(
 
       lines.push(`${indent}// Computed field '${fieldName}': position_of '${target}' (${selector}<${filterType}> selector)`);
 
-      // Use sentinel value (0xFFFFFFFF) when position not found
+      // Write the not-found marker when position not found
       const ctxRef = ctxVar || "child_ctx";
       if (selector === "first") {
-        lines.push(`${indent}let ${computedVarName} = ${ctxRef}.get_first_position("${positionKey}").unwrap_or(0xFFFFFFFF);`);
+        lines.push(`${indent}let ${computedVarName} = ${ctxRef}.get_first_position("${positionKey}").unwrap_or(${notFoundPosition(field.type)});`);
       } else {
-        lines.push(`${indent}let ${computedVarName} = ${ctxRef}.get_last_position("${positionKey}").unwrap_or(0xFFFFFFFF);`);
+        lines.push(`${indent}let ${computedVarName} = ${ctxRef}.get_last_position("${positionKey}").unwrap_or(${notFoundPosition(field.type)});`);
       }
 
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
@@ -5586,31 +5627,7 @@ function generateEncodeComputedField(
  * Generates code to write a computed field value to the encoder
  */
 function generateComputedFieldWrite(field: Field, varName: string, rustEndianness: string, indent: string): string[] {
-  const lines: string[] = [];
-
-  switch (field.type) {
-    case "uint8":
-      lines.push(`${indent}encoder.write_uint8(${varName} as u8);`);
-      break;
-    case "uint16":
-      lines.push(`${indent}encoder.write_uint16(${varName} as u16, Endianness::${rustEndianness});`);
-      break;
-    case "uint32":
-      lines.push(`${indent}encoder.write_uint32(${varName} as u32, Endianness::${rustEndianness});`);
-      break;
-    case "uint64":
-      lines.push(`${indent}encoder.write_uint64(${varName} as u64, Endianness::${rustEndianness});`);
-      break;
-    case "varlength": {
-      const encoding = (field as any).encoding || "der";
-      lines.push(`${indent}encoder.write_varlength(${varName} as u64, "${encoding}")?;`);
-      break;
-    }
-    default:
-      throw new Error(`Unsupported computed field type: ${field.type}`);
-  }
-
-  return lines;
+  return [`${indent}${emitLengthWrite(field.type as string, (field as any).encoding, varName, rustEndianness)}`];
 }
 
 /**
@@ -6231,7 +6248,7 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
     switch (kind) {
       case "length_prefixed": {
         // Length is in bytes (code_units * 2)
-        lines.push(`${indent}${emitLengthPrefixWrite(field, `code_units.len() * 2`, rustEndianness, aligned)}`);
+        lines.push(`${indent}${emitLengthPrefixWrite(field, `code_units.len() * 2`, rustEndianness)}`);
         lines.push(`${indent}for &cu in code_units.iter() {`);
         lines.push(`${indent}    ${emitEncoderWrite("uint16", "cu", stringRustEndianness, aligned)}`);
         lines.push(`${indent}}`);
@@ -6270,7 +6287,7 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
     case "length_prefixed": {
       const lenExpr = generateStringLen(fieldName, encoding);
       // Write length prefix
-      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness, aligned)}`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness)}`);
       // Write bytes
       lines.push(...generateStringToBytes(fieldName, encoding, indent));
       lines.push(`${indent}for &b in string_bytes.iter() {`);
@@ -6354,7 +6371,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
 
   // Write length prefix for length_prefixed and length_prefixed_items arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    lines.push(`${indent}${emitLengthPrefixWrite(field, `${fieldName}.len()`, rustEndianness, aligned)}`);
+    lines.push(`${indent}${emitLengthPrefixWrite(field, `${fieldName}.len()`, rustEndianness)}`);
   }
 
   // Write Thrift packed collection header: (count<<4)|element_type_tag, with a
@@ -6382,7 +6399,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}    framed_encoder.whole_byte_length()?;`);
       lines.push(`${indent}    framed_encoder.finish()`);
       lines.push(`${indent}};`);
-      lines.push(`${indent}${emitLengthPrefixWrite(field, "framed_bytes.len()", rustEndianness, aligned)}`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, "framed_bytes.len()", rustEndianness)}`);
       lines.push(`${indent}for b in framed_bytes {`);
       lines.push(`${indent}    ${aligned ? "encoder.write_byte(b);" : "encoder.write_uint8(b);"}`);
       lines.push(`${indent}}`);
@@ -6392,7 +6409,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     const itemSize = getItemSizeForRust(items);
     if (itemSize !== null) {
       const lenExpr = itemSize === 1 ? `${fieldName}.len()` : `${fieldName}.len() * ${itemSize}`;
-      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness, aligned)}`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, lenExpr, rustEndianness)}`);
     } else {
       lines.push(`${indent}// Encode items to temp encoder to measure byte length`);
       lines.push(`${indent}let mut temp_encoder = BitStreamEncoder::new(BitOrder::MsbFirst);`);
@@ -6400,7 +6417,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}    item.encode_into(&mut temp_encoder)?;`);
       lines.push(`${indent}}`);
       lines.push(`${indent}let byte_length = temp_encoder.whole_byte_length()?;`);
-      lines.push(`${indent}${emitLengthPrefixWrite(field, "byte_length", rustEndianness, aligned)}`);
+      lines.push(`${indent}${emitLengthPrefixWrite(field, "byte_length", rustEndianness)}`);
     }
   }
 
@@ -6430,14 +6447,12 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
 
     if (itemSize !== null) {
       // Fixed-size item - write constant size
-      const castType = itemLengthType === "uint8" ? "u8" : itemLengthType === "uint16" ? "u16" : itemLengthType === "uint32" ? "u32" : "u64";
-      lines.push(`${indent}    ${emitEncoderWrite(itemLengthType, `${itemSize} as ${castType}`, rustEndianness, aligned)}`);
+      lines.push(`${indent}    ${emitLengthWrite(itemLengthType, undefined, `${itemSize}`, rustEndianness)}`);
     } else {
       // Variable-size item - need to encode to temp buffer to measure size
       lines.push(`${indent}    // Encode item to measure size`);
       lines.push(`${indent}    let item_bytes = item.encode()?;`);
-      const castType = itemLengthType === "uint8" ? "u8" : itemLengthType === "uint16" ? "u16" : itemLengthType === "uint32" ? "u32" : "u64";
-      lines.push(`${indent}    ${emitEncoderWrite(itemLengthType, `item_bytes.len() as ${castType}`, rustEndianness, aligned)}`);
+      lines.push(`${indent}    ${emitLengthWrite(itemLengthType, undefined, "item_bytes.len()", rustEndianness)}`);
       lines.push(`${indent}    for b in item_bytes {`);
       lines.push(`${indent}        ${aligned ? "encoder.write_byte(b);" : "encoder.write_uint8(b);"}`);
       lines.push(`${indent}    }`);
@@ -6595,7 +6610,7 @@ function generateEncodeArrayItem(field: Field, itemVar: string, endianness: stri
       const writeByteCall = aligned ? "encoder.write_byte" : "encoder.write_uint8";
       switch (kind) {
         case "length_prefixed": {
-          lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness, aligned)}`);
+          lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness)}`);
           lines.push(`${indent}for b in ${itemVar}.as_bytes() {`);
           lines.push(`${indent}    ${writeByteCall}(*b);`);
           lines.push(`${indent}}`);
@@ -6635,7 +6650,7 @@ function generateEncodeArrayItem(field: Field, itemVar: string, endianness: stri
       const innerKind = (field as any).kind;
       // Write length prefix if length_prefixed
       if (innerKind === "length_prefixed") {
-        lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness, aligned)}`);
+        lines.push(`${indent}${emitLengthPrefixWrite(field, `${itemVar}.len()`, rustEndianness)}`);
       }
 
       // Encode inner items
@@ -6692,24 +6707,6 @@ function generateEncodeNestedStruct(field: Field, fieldName: string, indent: str
 }
 
 /**
- * Emit a statement writing a length value (`lenExpr` is a usize expression)
- * using the given size type and endianness.
- */
-function rustWriteSizeStmt(sizeType: string, lenExpr: string, rustEndianness: string, indent: string): string {
-  switch (sizeType) {
-    case "uint8":
-      return `${indent}encoder.write_uint8(${lenExpr} as u8);`;
-    case "uint16":
-      return `${indent}encoder.write_uint16(${lenExpr} as u16, Endianness::${rustEndianness});`;
-    case "uint64":
-      return `${indent}encoder.write_uint64(${lenExpr} as u64, Endianness::${rustEndianness});`;
-    case "uint32":
-    default:
-      return `${indent}encoder.write_uint32(${lenExpr} as u32, Endianness::${rustEndianness});`;
-  }
-}
-
-/**
  * Emit a `let <target> = decoder.read_*()?;` statement reading a length value.
  */
 function rustReadSizeStmt(sizeType: string, target: string, rustEndianness: string, indent: string): string {
@@ -6746,8 +6743,8 @@ function generateEncodeCompressed(field: Field, fieldName: string, defaultEndian
   lines.push(`${indent}let ${innerVar} = ${fieldName}.encode()?;`);
   lines.push(`${indent}let ${codecVar} = binschema_runtime::resolve_codec("${codec}")?;`);
   lines.push(`${indent}let ${compVar} = ${codecVar}.compress(&${innerVar})?;`);
-  lines.push(rustWriteSizeStmt(sizeType, `${innerVar}.len()`, rustEndianness, indent));
-  lines.push(rustWriteSizeStmt(lengthType, `${compVar}.len()`, rustEndianness, indent));
+  lines.push(`${indent}${emitLengthWrite(sizeType, undefined, `${innerVar}.len()`, rustEndianness)}`);
+  lines.push(`${indent}${emitLengthWrite(lengthType, undefined, `${compVar}.len()`, rustEndianness)}`);
   lines.push(`${indent}for b in &${compVar} { encoder.write_uint8(*b); }`);
   return lines;
 }
@@ -6933,7 +6930,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
       const kind = (typeof rawValueType === "object" ? rawValueType.kind : undefined) || "fixed";
       const innerInd = `${indent}    `;
       if (kind === "length_prefixed") {
-        lines.push(`${innerInd}${emitLengthPrefixWrite(rawValueType, "v.len()", rustEndianness, false)}`);
+        lines.push(`${innerInd}${emitLengthPrefixWrite(rawValueType, "v.len()", rustEndianness)}`);
       }
       lines.push(`${innerInd}for b in v.iter() {`);
       lines.push(`${innerInd}    encoder.write_byte(*b);`);

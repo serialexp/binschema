@@ -6,7 +6,7 @@
 
 import { Endianness } from "../../schema/binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
-import { getVarlengthWriteMethod, getVarlengthReadMethod } from "./computed-fields.js";
+import { generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 
 /**
  * Resolve the effective endianness for a string field.
@@ -70,23 +70,7 @@ export function generateEncodeString(
   if (kind === "length_prefixed") {
     const lengthType = field.length_type || "uint8";
     // Write length prefix (always byte count, even for UTF-16)
-    switch (lengthType) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${bytesVarName}.length);\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${bytesVarName}.length, "${globalEndianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${bytesVarName}.length, "${globalEndianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${bytesVarName}.length), "${globalEndianness}");\n`;
-        break;
-      case "varlength":
-        code += `${indent}this.${getVarlengthWriteMethod(field.length_encoding || "der")}(${bytesVarName}.length);\n`;
-        break;
-    }
+    code += generateLengthWrite(lengthType, `${bytesVarName}.length`, globalEndianness, indent, field.length_encoding);
     // Write bytes
     code += `${indent}for (const byte of ${bytesVarName}) {\n`;
     code += `${indent}  this.writeUint8(byte);\n`;

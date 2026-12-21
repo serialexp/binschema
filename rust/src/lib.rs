@@ -107,6 +107,14 @@ impl std::error::Error for BinSchemaError {}
 
 pub type Result<T> = std::result::Result<T, BinSchemaError>;
 
+/// Add a computed length's schema `offset`. Fails when the result is negative.
+#[inline]
+pub fn offset_length(length: usize, offset: isize) -> Result<usize> {
+    length.checked_add_signed(offset).ok_or_else(|| {
+        BinSchemaError::InvalidValue(format!("length {} with offset {} is out of range", length, offset))
+    })
+}
+
 /// CRC32 implementation (IEEE polynomial)
 /// Used for computed crc32_of fields
 pub fn crc32(data: &[u8]) -> u32 {

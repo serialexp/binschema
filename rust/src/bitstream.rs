@@ -282,6 +282,28 @@ impl BitStreamEncoder {
         self.buffer.extend_from_slice(&value.to_be_bytes());
     }
 
+    /// Write a length, count, size or position as an unsigned integer of
+    /// `width` bytes (1, 2, 4 or 8). Fails if the value does not fit: a
+    /// wrapped length would decode, without any error, to different data.
+    #[inline]
+    pub fn write_length(&mut self, value: u64, width: u8, endianness: Endianness) -> Result<()> {
+        if width < 8 && value >> (8 * width as u32) != 0 {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "length {} does not fit in uint{}",
+                value,
+                8 * width as u32
+            )));
+        }
+        match width {
+            1 => self.write_uint8(value as u8),
+            2 => self.write_uint16(value as u16, endianness),
+            4 => self.write_uint32(value as u32, endianness),
+            8 => self.write_uint64(value, endianness),
+            _ => return Err(BinSchemaError::InvalidValue(format!("invalid length width: {} bytes", width))),
+        }
+        Ok(())
+    }
+
     /// Write variable-length integer with specified encoding
     /// Supported encodings: "der", "leb128", "leb128_canonical", "ebml", "vlq"
     #[inline]
@@ -1352,6 +1374,31 @@ mod tests {
         ));
         assert_eq!(decoder.read_bytes_vec(2).unwrap(), vec![2, 3]);
         assert_eq!(decoder.remaining_bytes(), 0);
+    }
+
+    #[test]
+    fn write_length_takes_every_value_the_width_holds() {
+        for (width, max) in [(1u8, 0xFFu64), (2, 0xFFFF), (4, 0xFFFF_FFFF), (8, u64::MAX)] {
+            let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+            encoder.write_length(max, width, Endianness::LittleEndian).unwrap();
+            assert_eq!(encoder.finish(), vec![0xFF; width as usize]);
+        }
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        encoder.write_length(0x0102, 2, Endianness::BigEndian).unwrap();
+        encoder.write_length(0x0102, 2, Endianness::LittleEndian).unwrap();
+        assert_eq!(encoder.finish(), vec![1, 2, 2, 1]);
+    }
+
+    #[test]
+    fn write_length_rejects_overflow_without_writing() {
+        for (width, value) in [(1u8, 0x100u64), (2, 0x1_0000), (4, 0x1_0000_0000), (3, 1)] {
+            let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+            assert!(matches!(
+                encoder.write_length(value, width, Endianness::BigEndian),
+                Err(BinSchemaError::InvalidValue(_))
+            ));
+            assert!(encoder.finish().is_empty());
+        }
     }
 
     #[test]

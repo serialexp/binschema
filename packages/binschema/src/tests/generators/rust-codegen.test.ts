@@ -201,7 +201,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "Message");
 
     const hasStringType = result.code.includes("pub text: std::string::String");
-    const writesLength = result.code.includes("write_byte(self.text.len() as u8)");
+    const writesLength = result.code.includes("encoder.write_length(self.text.len() as u64, 1,");
     const readsLength = result.code.includes("let length = decoder.read_byte()? as usize");
     const handlesUtf8 = result.code.includes("String::from_utf8");
 
@@ -377,7 +377,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
 
     const hasWhileLoop = result.code.includes("while decoder.position() < decoder.bytes_len()");
     const hasVecDecl = result.code.includes("let mut data: Vec<u8> = Vec::new()");
-    const hasNoLengthPrefix = !result.code.includes("encoder.write_uint8(self.data.len()");
+    const hasNoLengthPrefix = !result.code.includes("encoder.write_length(");
 
     if (hasWhileLoop && hasVecDecl && hasNoLengthPrefix) {
       passed++;

@@ -75,6 +75,45 @@ export function getVarlengthWriteMethod(encoding: string): string {
   return methodMap[encoding] || 'writeVarlengthDER'; // Default to DER
 }
 
+/** Field types that can carry a computed length, count, size or position. */
+const LENGTH_FIELD_TYPES = new Set<string>(["uint8", "uint16", "uint32", "uint64", "varlength"]);
+
+/**
+ * Emit the write of a length, count, size or position in the integer type that
+ * carries it. The generated code throws when the type cannot hold the value.
+ */
+export function generateLengthWrite(
+  lengthType: string,
+  valueExpr: string,
+  endianness: Endianness,
+  indent: string,
+  varlengthEncoding: string = "der"
+): string {
+  switch (lengthType) {
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "uint64":
+      return `${indent}this.writeLength(${valueExpr}, "${lengthType}", "${endianness}");\n`;
+    case "varlength":
+      return `${indent}this.${getVarlengthWriteMethod(varlengthEncoding)}(${valueExpr});\n`;
+    default:
+      throw new Error(`Unsupported length type: ${lengthType}. Supported types: ${[...LENGTH_FIELD_TYPES].join(", ")}`);
+  }
+}
+
+/**
+ * The value a position_of first<T>/last<T> field carries when the array has no
+ * T: 0xFFFFFFFF, or all ones in a field too narrow for that.
+ */
+function notFoundPosition(fieldType: string): string {
+  switch (fieldType) {
+    case "uint8": return "0xFF";
+    case "uint16": return "0xFFFF";
+    default: return "0xFFFFFFFF";
+  }
+}
+
 /**
  * Convert conditional expression to TypeScript
  */
@@ -644,6 +683,11 @@ export function generateEncodeComputedField(
 
   let code = "";
 
+  const writesLength = computed.type !== "field_id_delta" && computed.type !== "crc32_of";
+  if (writesLength && !LENGTH_FIELD_TYPES.has(field.type)) {
+    throw new Error(`Computed field '${fieldName}' (${computed.type}) has unsupported type '${field.type}'. Supported types: ${[...LENGTH_FIELD_TYPES].join(", ")}`);
+  }
+
   // Generate computation based on computed field type
   if (computed.type === "field_id_delta") {
     // Stateful field-id delta: value = id - last_emitted; last_emitted = id.
@@ -655,30 +699,10 @@ export function generateEncodeComputedField(
     code += `${indent}// Computed field '${fieldName}': field_id_delta from last emitted id (id=${id})\n`;
     code += `${indent}const ${computedVar} = ${id} - __field_id_acc;\n`;
     code += `${indent}__field_id_acc = ${id};\n`;
-    switch (field.type) {
-      case "bit":
-        code += `${indent}this.writeBits(${computedVar}, ${(fieldAny.size ?? 8)});\n`;
-        break;
-      case "uint8":
-        code += `${indent}this.writeUint8(${computedVar});\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${computedVar}), "${endianness}");\n`;
-        break;
-      case "varlength": {
-        const encoding = (fieldAny.encoding as string) || "leb128";
-        const methodName = getVarlengthWriteMethod(encoding);
-        code += `${indent}this.${methodName}(${computedVar});\n`;
-        break;
-      }
-      default:
-        throw new Error(`Computed field '${fieldName}' (field_id_delta) has unsupported type '${field.type}'. Supported types: bit, uint8, uint16, uint32, uint64, varlength`);
+    if (field.type === "bit") {
+      code += `${indent}this.writeBits(${computedVar}, ${(fieldAny.size ?? 8)});\n`;
+    } else {
+      code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "leb128");
     }
   } else if (computed.type === "sum_of_type_sizes") {
     const target = computed.target || "";
@@ -705,28 +729,7 @@ export function generateEncodeComputedField(
     code += `${indent}}\n`;
 
     // Write the computed sum
-    switch (field.type) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${computedVar});\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${computedVar}), "${endianness}");\n`;
-        break;
-      case "varlength": {
-        const encoding = (fieldAny.encoding as string) || "der";
-        const methodName = getVarlengthWriteMethod(encoding);
-        code += `${indent}this.${methodName}(${computedVar});\n`;
-        break;
-      }
-      default:
-        throw new Error(`Computed field '${fieldName}' (sum_of_type_sizes) has unsupported type '${field.type}'. Supported types: uint8, uint16, uint32, uint64, varlength`);
-    }
+    code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   } else if (computed.type === "sum_of_sizes") {
     const targets: string[] = computed.targets || [];
     const computedVar = makeUniqueComputedVar(fieldName);
@@ -749,28 +752,7 @@ export function generateEncodeComputedField(
     }
 
     // Write the computed sum
-    switch (field.type) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${computedVar});\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${computedVar}), "${endianness}");\n`;
-        break;
-      case "varlength": {
-        const encoding = (fieldAny.encoding as string) || "der";
-        const methodName = getVarlengthWriteMethod(encoding);
-        code += `${indent}this.${methodName}(${computedVar});\n`;
-        break;
-      }
-      default:
-        throw new Error(`Computed field '${fieldName}' (sum_of_sizes) has unsupported type '${field.type}'. Supported types: uint8, uint16, uint32, uint64, varlength`);
-    }
+    code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   } else if (computed.type === "length_of") {
     const fromAfterField = (computed as any).from_after_field;
     const computedVar = makeUniqueComputedVar(fieldName);
@@ -988,11 +970,6 @@ export function generateEncodeComputedField(
           }
         }
 
-        // Apply offset if specified
-        const offset = (computed as any).offset;
-        if (offset !== undefined && offset !== 0) {
-          code += `${indent}${computedVar} += ${offset}; // Apply offset\n`;
-        }
       }
     } else if (firstLastInfo) {
       // first/last selector - need to look up from tracking array
@@ -1060,11 +1037,6 @@ export function generateEncodeComputedField(
           }
         }
 
-        // Apply offset if specified
-        const offset = (computed as any).offset;
-        if (offset !== undefined && offset !== 0) {
-          code += `${indent}${computedVar} += ${offset}; // Apply offset\n`;
-        }
       }
     } else {
       // Regular path resolution
@@ -1126,36 +1098,15 @@ export function generateEncodeComputedField(
           }
         }
 
-        // Apply offset if specified
-        const offset = (computed as any).offset;
-        if (offset !== undefined && offset !== 0) {
-          code += `${indent}${computedVar} += ${offset}; // Apply offset\n`;
-        }
       }
     }
 
-    // Write the computed value using appropriate write method
-    switch (field.type) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${computedVar});\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${computedVar}), "${endianness}");\n`;
-        break;
-      case "varlength":
-        const encoding = (fieldAny.encoding as string) || "der";
-        const methodName = getVarlengthWriteMethod(encoding);
-        code += `${indent}this.${methodName}(${computedVar});\n`;
-        break;
-      default:
-        throw new Error(`Computed field '${fieldName}' has unsupported type '${field.type}'. Supported types: uint8, uint16, uint32, uint64, varlength`);
+    if (computed.offset) {
+      code += `${indent}${computedVar} += ${computed.offset}; // Apply offset\n`;
     }
+
+    // Write the computed value using appropriate write method
+    code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   } else if (computed.type === "crc32_of") {
     const targetField = computed.target;
     const computedVar = makeUniqueComputedVar(fieldName);
@@ -1375,10 +1326,11 @@ export function generateEncodeComputedField(
 
       code += `${indent}const ${fieldName}_positions = context.positions.get('${arrayPath}_${filterType}') || [];\n`;
 
+      const notFound = notFoundPosition(field.type);
       if (selector === "first") {
-        code += `${indent}const ${computedVar} = ${fieldName}_positions.length > 0 ? ${fieldName}_positions[0] : 0xFFFFFFFF;\n`;
+        code += `${indent}const ${computedVar} = ${fieldName}_positions.length > 0 ? ${fieldName}_positions[0] : ${notFound};\n`;
       } else { // last
-        code += `${indent}const ${computedVar} = ${fieldName}_positions.length > 0 ? ${fieldName}_positions[${fieldName}_positions.length - 1] : 0xFFFFFFFF;\n`;
+        code += `${indent}const ${computedVar} = ${fieldName}_positions.length > 0 ? ${fieldName}_positions[${fieldName}_positions.length - 1] : ${notFound};\n`;
       }
     } else {
       // Regular position_of - compute from current offset
@@ -1416,28 +1368,7 @@ export function generateEncodeComputedField(
     }
 
     // Write the computed position using appropriate write method
-    switch (field.type) {
-      case "uint8":
-        code += `${indent}this.writeUint8(${computedVar});\n`;
-        break;
-      case "uint16":
-        code += `${indent}this.writeUint16(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint32":
-        code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;
-        break;
-      case "uint64":
-        code += `${indent}this.writeUint64(BigInt(${computedVar}), "${endianness}");\n`;
-        break;
-      case "varlength": {
-        const encoding = (fieldAny.encoding as string) || "der";
-        const methodName = getVarlengthWriteMethod(encoding);
-        code += `${indent}this.${methodName}(${computedVar});\n`;
-        break;
-      }
-      default:
-        throw new Error(`Computed field '${fieldName}' (position_of) has unsupported type '${field.type}'. Supported types: uint8, uint16, uint32, uint64, varlength`);
-    }
+    code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   }
 
   return code;

@@ -381,7 +381,7 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
 }
 
 /**
- * The `length_of` value a parent should register for a field so a child's
+ * The call by which a parent registers a field's `length_of` value so a child's
  * `length_of ../field` resolves synchronously: array/string/bytes -> `.len`
  * (element/byte count), integer scalar -> the value itself (matching the
  * reference generator's "int target → use the value" rule). Returns null for
@@ -389,18 +389,19 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
  * sub-byte) — a child referencing one will fault at runtime rather than silently
  * miscompute.
  */
-function frameLengthExpr(field: any, schema: any, selfPath: string): string | null {
+function frameLengthCall(field: any, schema: any, selfPath: string, frameVar: string): string | null {
   if (!field.name || field.computed || field.const !== undefined) return null;
   const access = `${selfPath}.${zigFieldName(field.name)}`;
-  if (INT_FIELD_TYPES.has(field.type)) return `@intCast(${access})`;
+  const setLen = `setLength(${frameVar}, "${field.name}", ${access}.len)`;
+  if (INT_FIELD_TYPES.has(field.type)) return `setScalarLength(${frameVar}, "${field.name}", ${access})`;
   if (field.type === "string" || field.type === "bytes" || field.type === "array") {
-    return `@intCast(${access}.len)`;
+    return setLen;
   }
   // Type reference resolving to a string/bytes/array alias also has a `.len`.
   if (typeof field.type === "string" && !zigPrimitiveType(field)) {
     const resolved = resolveAlias(schema, field.type);
     const cls = classifyTypeDef(resolved);
-    if (cls === "string" || cls === "bytes" || cls === "array") return `@intCast(${access}.len)`;
+    if (cls === "string" || cls === "bytes" || cls === "array") return setLen;
   }
   return null;
 }
@@ -418,9 +419,8 @@ export function emitFrameLengthRegistration(
 ): string[] {
   const lines: string[] = [];
   for (const f of fields) {
-    const expr = frameLengthExpr(f, ctx.schema, ctx.selfPath);
-    if (expr === null) continue;
-    lines.push(`${indent}try ${CTX}.setLength(${frameVar}, "${f.name}", ${expr});`);
+    const call = frameLengthCall(f, ctx.schema, ctx.selfPath, frameVar);
+    if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
   }
   return lines;
 }
@@ -483,26 +483,22 @@ export function emitFieldIdDeltaEncode(field: any, ctx: EmitCtx, indent: string)
   const e = zigEndianness(field.endianness, ctx.endianness);
   const delta = uniqueVar("_fid_delta");
   return [
-    `${indent}const ${delta}: u64 = ${id} - ${FIELD_ID_ACC};`,
+    // Ids that go backwards have no unsigned delta.
+    `${indent}const ${delta} = std.math.sub(u64, ${id}, ${FIELD_ID_ACC}) catch return ${ERR}.InvalidValue;`,
     `${indent}${FIELD_ID_ACC} = ${id};`,
     ...emitIntWrite(intType, delta, e, indent),
   ];
 }
 
-/** Emit a write of a computed integer VALUE (`expr`) as the field's int type. */
-function emitIntWrite(intType: string, expr: string, e: string, indent: string): string[] {
-  switch (intType) {
-    case "uint8":
-      return [`${indent}try ${ENC}.writeUint8(@intCast(${expr}));`];
-    case "uint16":
-      return [`${indent}try ${ENC}.writeUint16(@intCast(${expr}), ${e});`];
-    case "uint32":
-      return [`${indent}try ${ENC}.writeUint32(@intCast(${expr}), ${e});`];
-    case "uint64":
-      return [`${indent}try ${ENC}.writeUint64(@intCast(${expr}), ${e});`];
-    default:
-      throw new ZigNotImplemented(`computed field storage type '${intType}'`);
-  }
+/**
+ * Emit a write of a computed integer VALUE (`expr`) as an unsigned int type.
+ * `writeLength` fails on a value that doesn't fit, where `@intCast` would trap
+ * or, in ReleaseFast, write a wrong length.
+ */
+export function emitIntWrite(intType: string, expr: string, e: string, indent: string): string[] {
+  const width = PATCH_WIDTH[intType];
+  if (!width) throw new ZigNotImplemented(`length storage type '${intType}'`);
+  return [`${indent}try ${ENC}.writeLength(${width}, ${expr}, ${e});`];
 }
 
 /**
@@ -533,7 +529,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
   // Emit a synchronous write of a known computed value, dispatching on the
   // field's storage shape (fixed int vs. varlength).
   const writeValue = (expr: string): string[] => {
-    const v = offset ? `(${expr}) + ${offset}` : expr;
+    const v = offset ? `(try ${RT}.offsetLength(${expr}, ${offset}))` : expr;
     return isVarlen
       ? [`${indent}try ${ENC}.${varlengthWriteMethod(field)}(@intCast(${v}));`]
       : emitIntWrite(intType, v, e, indent);
@@ -562,7 +558,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (sel.subPath.includes(".")) {
         throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
       }
-      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, ctx.selfTypeName);
+      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, ctx.selfTypeName, offset);
     }
     const parent = parsePlainParentRef(target);
     if (parent) {
@@ -763,7 +759,7 @@ function emitOccurrenceCapture(
  * Emit a placeholder + a deferred `selector_position` patch for
  * `position_of arr[first<T>|last<T>|corresponding<T>]`. The resolver matches the
  * recorded element positions (see emitSelectorArrayRecording) by `filter_type`
- * and `selector`, returning 0xFFFFFFFF when nothing matches (e.g. empty array).
+ * and `selector`, returning all ones when nothing matches (e.g. empty array).
  */
 function emitSelectorPositionPatch(
   field: any,
@@ -803,17 +799,19 @@ function emitSelectorFramePatch(
   op: "selector_length" | "selector_crc32",
   indent: string,
   selfTypeName: string | undefined,
+  offset = 0,
 ): string[] {
   const ph = placeholderVar(field.name);
   const width = PATCH_WIDTH[intType];
   const { lines: occLines, occ } = emitOccurrenceCapture(field, sel, selfTypeName, indent);
+  const off = offset ? `, .offset = ${offset}` : "";
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
     ...occLines,
     `${indent}try ${CTX}.addDeferredPatch(.{ .${op} = .{ ` +
       `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
       `.array_name = "${sel.arrayName}", .selector = .${sel.selector}, ` +
-      `.filter_type = "${sel.filterType}", .sub_field = "${sel.subPath}"${occ} } });`,
+      `.filter_type = "${sel.filterType}", .sub_field = "${sel.subPath}"${occ}${off} } });`,
   ];
 }
 
@@ -858,22 +856,23 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
         const v = `_pos_${f.name}`;
         lines.push(`${indent}var ${v}: usize = ${fieldOffVar(c.target)};`);
         lines.push(`${indent}if (${v} % ${align} != 0) ${v} += ${align} - (${v} % ${align});`);
-        lines.push(`${indent}${ENC}.patch(${placeholderVar(f.name)}, @intCast(${v}), ${e});`);
+        lines.push(`${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ${v}, ${e});`);
       } else {
-        lines.push(`${indent}${ENC}.patch(${placeholderVar(f.name)}, @intCast(${fieldOffVar(c.target)}), ${e});`);
+        lines.push(`${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ${fieldOffVar(c.target)}, ${e});`);
       }
     } else if (c.type === "crc32_of") {
       lines.push(
-        `${indent}${ENC}.patch(${placeholderVar(f.name)}, ` +
+        `${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ` +
           `${RT}.computeCrc32(${ENC}.view()[${fieldOffVar(c.target)}..${fieldEndVar(c.target)}]), ${e});`,
       );
     } else if (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields)) {
       // Measured byte span: end - start of the target field's encoded bytes,
       // plus any constant `offset` (e.g. a BIT STRING's leading unused-bits byte).
-      const off = c.offset ? ` + ${c.offset}` : "";
+      const span = `${fieldEndVar(c.target)} - ${fieldOffVar(c.target)}`;
+      const len = c.offset ? `try ${RT}.offsetLength(${span}, ${c.offset})` : span;
       lines.push(
-        `${indent}${ENC}.patch(${placeholderVar(f.name)}, ` +
-          `@intCast(${fieldEndVar(c.target)} - ${fieldOffVar(c.target)}${off}), ${e});`,
+        `${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ` +
+          `${len}, ${e});`,
       );
     }
   }

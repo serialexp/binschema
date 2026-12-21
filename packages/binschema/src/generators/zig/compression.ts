@@ -7,6 +7,7 @@ import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
+import { emitIntWrite } from "./computed.js";
 
 export function schemaUsesCompression(schema: any): boolean {
   // Mirrors python.ts schemaUsesCompression: scan for compressed/back_reference shapes.
@@ -25,16 +26,6 @@ export function schemaUsesCompression(schema: any): boolean {
 
 const SIZE_TYPES = new Set(["uint8", "uint16", "uint32", "uint64"]);
 
-/** Emit a write of a length value (`expr`) using the given size type + endianness. */
-function sizeWrite(sizeType: string, expr: string, e: string, indent: string): string {
-  switch (sizeType) {
-    case "uint8": return `${indent}try ${ENC}.writeUint8(@intCast(${expr}));`;
-    case "uint16": return `${indent}try ${ENC}.writeUint16(@intCast(${expr}), ${e});`;
-    case "uint32": return `${indent}try ${ENC}.writeUint32(@intCast(${expr}), ${e});`;
-    case "uint64": return `${indent}try ${ENC}.writeUint64(@intCast(${expr}), ${e});`;
-    default: throw new ZigNotImplemented(`compressed size type '${sizeType}'`);
-  }
-}
 
 /** Emit a `const <name> = read…;` for a size field using the given size type. */
 function sizeRead(sizeType: string, name: string, e: string, indent: string): string {
@@ -95,8 +86,8 @@ export function emitCompressedEncode(field: any, value: string, ctx: EmitCtx, in
     `${indent}defer ${ENC}.allocator.free(${inner});`,
     `${indent}const ${comp} = try (try ${RT}.resolveCodec("${codec}")).compress(${ENC}.allocator, ${inner});`,
     `${indent}defer ${ENC}.allocator.free(${comp});`,
-    sizeWrite(sizeType, `${inner}.len`, e, indent),
-    sizeWrite(lengthType, `${comp}.len`, e, indent),
+    ...emitIntWrite(sizeType, `${inner}.len`, e, indent),
+    ...emitIntWrite(lengthType, `${comp}.len`, e, indent),
     `${indent}try ${ENC}.writeBytes(${comp});`,
   ];
 }
@@ -178,7 +169,7 @@ export function emitBackReferenceEncode(def: any, value: string, ctx: EmitCtx, i
   const off = uniqueVar("_bref_off");
   return [
     `${indent}if (${CTX}.compressionLookup(${value})) |${off}| {`,
-    sizeWrite(br.storage, `(${br.topBits} | (${off} & ${br.mask}))`, e, indent + "    "),
+    ...emitIntWrite(br.storage, `(${br.topBits} | (${off} & ${br.mask}))`, e, indent + "    "),
     `${indent}} else {`,
     `${indent}    try ${CTX}.compressionInsert(${value}, ${CTX}.absolute_byte_offset + ${ENC}.byteOffset());`,
     ...emitEncodeValue({ type: br.targetType }, value, ctx, indent + "    "),

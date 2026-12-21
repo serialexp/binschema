@@ -465,9 +465,6 @@ function generateComputedValue(
 
   switch (computedType) {
     case "length_of": {
-      const goType = mapPrimitiveToGoType(fieldType);
-      const offset = computed.offset || 0; // Handle offset property (e.g., for BIT STRING where length = data + unused_bits byte)
-
       if (parentRef) {
         // Parent reference - will be handled by generateComputedFieldEncoding
         // Return a marker that indicates parent reference
@@ -484,10 +481,7 @@ function generateComputedValue(
       if (computed.encoding) {
         // For UTF-8 encoded strings, we need the byte length
         const baseExpr = `len([]byte(m.${goFieldName}))`;
-        if (offset !== 0) {
-          return `${goType}(${baseExpr} + ${offset})`;
-        }
-        return `${goType}(${baseExpr})`;
+        return baseExpr;
       }
 
       // Check if target is a discriminated_union (inline, calculates size via variant dispatch)
@@ -525,27 +519,18 @@ function generateComputedValue(
                 } else {
                   baseExpr = `len([]byte(m.${goFieldName}))`;
                 }
-                if (offset !== 0) {
-                  return `${goType}(${baseExpr} + ${offset})`;
-                }
-                return `${goType}(${baseExpr})`;
+                return baseExpr;
               }
               // Type alias to another type (type is a type reference)
               if (typeDefType && !isPrimitiveType(typeDefType) && schema.types?.[typeDefType]) {
                 // It references another type - it has CalculateSize
                 const baseExpr = `m.${goFieldName}.CalculateSize()`;
-                if (offset !== 0) {
-                  return `${goType}(${baseExpr} + ${offset})`;
-                }
-                return `${goType}(${baseExpr})`;
+                return baseExpr;
               }
               // Struct type (has sequence, no type field) - has CalculateSize
               if (!typeDefType || typeDefType === undefined) {
                 const baseExpr = `m.${goFieldName}.CalculateSize()`;
-                if (offset !== 0) {
-                  return `${goType}(${baseExpr} + ${offset})`;
-                }
-                return `${goType}(${baseExpr})`;
+                return baseExpr;
               }
             }
           }
@@ -554,15 +539,10 @@ function generateComputedValue(
 
       // For arrays, len() gives element count (which equals byte length for uint8 arrays)
       const baseExpr = `len(m.${goFieldName})`;
-      if (offset !== 0) {
-        return `${goType}(${baseExpr} + ${offset})`;
-      }
-      return `${goType}(${baseExpr})`;
+      return baseExpr;
     }
 
     case "count_of": {
-      const goType = mapPrimitiveToGoType(fieldType);
-
       if (parentRef) {
         // Parent reference - will be handled by generateComputedFieldEncoding
         return `__PARENT_REF__`;
@@ -571,12 +551,10 @@ function generateComputedValue(
       // Compute count of elements in target array
       // Similar to length_of but conceptually for count
       const goFieldName = toGoFieldName(target);
-      return `${goType}(len(m.${goFieldName}))`;
+      return `len(m.${goFieldName})`;
     }
 
     case "position_of": {
-      const goType = mapPrimitiveToGoType(fieldType);
-
       if (parentRef) {
         // Parent reference - will be handled by generateComputedFieldEncoding
         return `__PARENT_REF__`;
@@ -609,19 +587,19 @@ function generateComputedValue(
           }
 
           if (allStatic && sizeToTarget > 0) {
-            return `${goType}(encoder.Position() + ${sizeToTarget})`;
+            return `encoder.Position() + ${sizeToTarget}`;
           } else if (allStatic) {
             // sizeToTarget is 0, which means position_of field is immediately before target
             // This shouldn't happen with valid position_of fields (they take space)
             // But just in case, return current position
-            return `${goType}(encoder.Position())`;
+            return `encoder.Position()`;
           }
           // Fall through to default if not all static
         }
       }
 
       // Fallback: just use current encoder position (won't be accurate for most cases)
-      return `${goType}(encoder.Position())`;
+      return `encoder.Position()`;
     }
 
     case "crc32_of": {
@@ -658,44 +636,24 @@ function generateComputedValue(
  * Generates code to write a computed value to the encoder.
  * Helper function used by generateComputedFieldEncoding.
  */
-function generateComputedFieldWrite(field: Field, computedVarName: string, runtimeEndianness: string, indent: string): string[] {
-  const lines: string[] = [];
+function generateComputedFieldWrite(field: Field, valueExpr: string, runtimeEndianness: string, indent: string): string[] {
+  const fieldAny = field as any;
+  return [goLengthWrite(fieldAny.type, fieldAny.encoding, valueExpr, runtimeEndianness, indent)];
+}
 
-  switch (field.type) {
-    case "uint8":
-      lines.push(`${indent}encoder.WriteUint8(${computedVarName})`);
-      break;
-    case "uint16":
-      lines.push(`${indent}encoder.WriteUint16(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "uint32":
-      lines.push(`${indent}encoder.WriteUint32(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "uint64":
-      lines.push(`${indent}encoder.WriteUint64(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "varlength": {
-      const encoding = (field as any).encoding || "der";
-      const methodMap: { [key: string]: string } = {
-        'der': 'WriteVarlengthDER',
-        'leb128': 'WriteVarlengthLEB128',
-        'leb128_canonical': 'WriteVarlengthLEB128',
-        'ebml': 'WriteVarlengthEBML',
-        'vlq': 'WriteVarlengthVLQ'
-      };
-      const method = methodMap[encoding] || 'WriteVarlengthDER';
-      if (method === 'WriteVarlengthVLQ') {
-        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${computedVarName})); err != nil { return nil, err }`);
-      } else {
-        lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
-      }
-      break;
-    }
-    default:
-      throw new Error(`Unsupported field type for computed field: ${field.type}`);
-  }
-
-  return lines;
+/**
+ * Lines that add a computed length's `offset` to `varName`, a uint64. Fails when
+ * a negative offset would take the length below zero.
+ */
+function goApplyLengthOffset(varName: string, offset: number | undefined, indent: string): string[] {
+  if (!offset) return [];
+  if (offset > 0) return [`${indent}${varName} += ${offset}`];
+  return [
+    `${indent}if ${varName} < ${-offset} {`,
+    `${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "length %d with offset ${offset} is negative", ${varName})`,
+    `${indent}}`,
+    `${indent}${varName} -= ${-offset}`,
+  ];
 }
 
 /**
@@ -717,7 +675,8 @@ function generateComputedFieldEncoding(
   const lines: string[] = [];
   const target = computed.target;
   const computedType = computed.type;
-  const goType = mapPrimitiveToGoType(field.type);
+  // Computed wide, narrowed to the field's type by the checked write at the end.
+  const goType = "uint64";
   const computedVarName = `${toGoFieldName(field.name)}_computed`;
 
   // Check for first/last/corresponding selectors first - they don't need parent field lookup
@@ -738,7 +697,7 @@ function generateComputedFieldEncoding(
       }
 
       // Use sentinel value when position not found (empty array case)
-      const sentinel = getSentinelValue(goType);
+      const sentinel = notFoundPosition(field.type);
       lines.push(`${indent}var ${computedVarName} ${goType}`);
       lines.push(`${indent}if ${computedVarName}Ok {`);
       lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}Pos)`);
@@ -887,6 +846,9 @@ function generateComputedFieldEncoding(
         lines.push(`${indent}${computedVarName} := uint32(runtime.CRC32(${computedVarName}Bytes))`);
       }
 
+      if (computedType === "length_of") {
+        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
+      }
       return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
     }
   }
@@ -1071,6 +1033,7 @@ function generateComputedFieldEncoding(
         lines.push(`${indent}\t// Handle scalar types`);
         lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Uint())`);
         lines.push(`${indent}}`);
+        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
         break;
 
       case "count_of":
@@ -1296,46 +1259,15 @@ function generateComputedFieldEncoding(
       throw new Error(`Unsupported computed field type for parent reference: ${computedType}`);
   }
 
-  // Generate code to write the computed value
-  switch (field.type) {
-    case "uint8":
-      lines.push(`${indent}encoder.WriteUint8(${computedVarName})`);
-      break;
-    case "uint16":
-      lines.push(`${indent}encoder.WriteUint16(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "uint32":
-      lines.push(`${indent}encoder.WriteUint32(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "uint64":
-      lines.push(`${indent}encoder.WriteUint64(${computedVarName}, runtime.${runtimeEndianness})`);
-      break;
-    case "varlength": {
-      const encoding = (field as any).encoding || "der";
-      const methodMap: { [key: string]: string } = {
-        'der': 'WriteVarlengthDER',
-        'leb128': 'WriteVarlengthLEB128',
-        'leb128_canonical': 'WriteVarlengthLEB128',
-        'ebml': 'WriteVarlengthEBML',
-        'vlq': 'WriteVarlengthVLQ'
-      };
-      const method = methodMap[encoding] || 'WriteVarlengthDER';
-      if (method === 'WriteVarlengthVLQ') {
-        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(uint64(${computedVarName})); err != nil { return nil, err }`);
-      } else {
-        lines.push(`${indent}encoder.${method}(uint64(${computedVarName}))`);
-      }
-      break;
-    }
-    default:
-      throw new Error(`Unsupported field type for computed field: ${field.type}`);
+  if (computedType === "length_of") {
+    lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
   }
 
-  return lines;
+  return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
 }
 
 /**
- * Maps a primitive type name to Go type
+ * Maps a primitive schema type to its Go type
  */
 function mapPrimitiveToGoType(typeName: string): string {
   switch (typeName) {
@@ -2170,33 +2102,9 @@ function generateFromAfterFieldEncoding(
   lines.push(`${indent}${contentBytesVar} := ${tempEncoderVar}.Finish()`);
   lines.push(``);
 
-  // Write the varlength length
-  const encoding = fieldAny.encoding || "der";
-  let writeMethod: string;
-  switch (encoding) {
-    case "der":
-      writeMethod = "WriteVarlengthDER";
-      break;
-    case "leb128":
-    case "leb128_canonical":
-      writeMethod = "WriteVarlengthLEB128";
-      break;
-    case "ebml":
-      writeMethod = "WriteVarlengthEBML";
-      break;
-    case "vlq":
-      writeMethod = "WriteVarlengthVLQ";
-      break;
-    default:
-      writeMethod = "WriteVarlengthDER";
-  }
-
-  lines.push(`${indent}// Write the computed length (${encoding}) to ${targetEncoder}`);
-  if (writeMethod === "WriteVarlengthVLQ") {
-    lines.push(`${indent}if err := ${targetEncoder}.WriteVarlengthVLQ(uint64(len(${contentBytesVar}))); err != nil { return nil, err }`);
-  } else {
-    lines.push(`${indent}${targetEncoder}.${writeMethod}(uint64(len(${contentBytesVar})))`);
-  }
+  lines.push(`${indent}// Write the computed length to ${targetEncoder}`);
+  lines.push(goLengthWrite(fieldAny.type, fieldAny.encoding, `len(${contentBytesVar})`, mapEndianness(fieldAny.endianness || defaultEndianness), indent)
+    .replace(/\bencoder\./g, `${targetEncoder}.`));
   lines.push(``);
 
   lines.push(`${indent}// Write the buffered content to ${targetEncoder}`);
@@ -2265,48 +2173,25 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
 
       // Calculate initial offset as sum of sizes of all fields BEFORE this array field
       let staticOffset = 0;
-      const dynamicOffsetParts: string[] = [];
+      const variableSizeLines: string[] = [];
       for (let i = 0; i < fieldIndex; i++) {
-        const precedingField = fields[i];
-        const fieldSize = getStaticFieldSize(precedingField, schema);
+        const fieldSize = getStaticFieldSize(fields[i], schema);
         if (fieldSize > 0) {
           staticOffset += fieldSize;
         } else {
-          // Variable-size field - need to compute dynamically
-          const goName = toGoFieldName(precedingField.name);
-          const precedingType = (precedingField as any).type;
-          if (schema && typeof precedingType === "string" && isStringTypeAlias(precedingType, schema)) {
-            // String type alias — inline size calculation
-            const strDef = schema.types[precedingType] as any;
-            const strKind = strDef.kind || "null_terminated";
-            if (strKind === "fixed") {
-              dynamicOffsetParts.push(`${strDef.length || 0}`);
-            } else if (strKind === "length_prefixed") {
-              dynamicOffsetParts.push(`${goLengthPrefixSizeExpr(strDef, `len([]byte(m.${goName}))`)} + len([]byte(m.${goName}))`);
-            } else if (strKind === "null_terminated") {
-              dynamicOffsetParts.push(`len([]byte(m.${goName})) + 1`);
-            } else {
-              dynamicOffsetParts.push(`len([]byte(m.${goName}))`);
-            }
-          } else {
-            dynamicOffsetParts.push(`m.${goName}.CalculateSize()`);
-          }
+          variableSizeLines.push(...generateFieldSizeCalculation(fields[i], schema, "\t\t"));
         }
-      }
-      // Build the offset expression
-      let initialOffsetCode: string;
-      if (staticOffset === 0 && dynamicOffsetParts.length === 0) {
-        initialOffsetCode = "encoder.Position()";
-      } else if (dynamicOffsetParts.length === 0) {
-        initialOffsetCode = `${staticOffset}`;
-      } else if (staticOffset === 0) {
-        initialOffsetCode = dynamicOffsetParts.join(" + ");
-      } else {
-        initialOffsetCode = `${staticOffset} + ${dynamicOffsetParts.join(" + ")}`;
       }
 
       lines.push(`\t// Pre-pass: compute positions for ${field.name} array (first/last selectors)`);
-      lines.push(`\t${field.name}_offset := ${initialOffsetCode}`);
+      lines.push(`\t${field.name}_offset := ${staticOffset}`);
+      if (variableSizeLines.length > 0) {
+        lines.push(`\t{`);
+        lines.push(`\t\tsize := 0`);
+        lines.push(...variableSizeLines);
+        lines.push(`\t\t${field.name}_offset += size`);
+        lines.push(`\t}`);
+      }
 
       // Account for length prefix if present
       const kind = fieldAny.kind;
@@ -3446,13 +3331,18 @@ function generateEncodeField(
     if (computed.type === "field_id_delta") {
       const id = computed.id ?? 0;
       const computedVarName = `${toGoFieldName(field.name)}_computed`;
-      const goType = mapPrimitiveToGoType(field.type);
       const body: string[] = [];
       const innerIndent = fieldAny.conditional ? indent + "\t" : indent;
       body.push(`${innerIndent}// Computed field '${field.name}': field_id_delta (id=${id})`);
-      body.push(`${innerIndent}${computedVarName} := ${goType}(${id} - __fieldIdAcc)`);
-      body.push(`${innerIndent}__fieldIdAcc = ${id}`);
-      body.push(...generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, innerIndent, schema));
+      if (field.type === "bit" || field.type === "int") {
+        body.push(`${innerIndent}${computedVarName} := ${mapPrimitiveToGoType(field.type)}(${id} - __fieldIdAcc)`);
+        body.push(`${innerIndent}__fieldIdAcc = ${id}`);
+        body.push(...generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, innerIndent, schema));
+      } else {
+        body.push(`${innerIndent}${computedVarName} := ${id} - __fieldIdAcc`);
+        body.push(`${innerIndent}__fieldIdAcc = ${id}`);
+        body.push(...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, innerIndent));
+      }
       if (fieldAny.conditional) {
         const condition = convertConditionalToGo(fieldAny.conditional);
         lines.push(`${indent}if ${condition} {`);
@@ -3488,29 +3378,28 @@ function generateEncodeField(
       schema
     );
 
-    // Handle discriminated_union length_of: use CalculateSize interface assertion
-    if (computedValue === '__DU_LENGTH_OF__') {
-      const lines: string[] = [];
-      const targetFieldName = computed.target;
-      const goTargetField = toGoFieldName(targetFieldName);
-      const goType = mapPrimitiveToGoType(field.type);
-      const offset = computed.offset || 0;
-      const computedVarName = `${toGoFieldName(field.name)}_computed`;
-
-      lines.push(`${indent}// Compute length_of discriminated_union field '${targetFieldName}'`);
-      lines.push(`${indent}var ${computedVarName} ${goType}`);
-      lines.push(`${indent}if sizable, ok := m.${goTargetField}.(interface{ CalculateSize() int }); ok {`);
-      lines.push(`${indent}\t${computedVarName} = ${goType}(sizable.CalculateSize())`);
-      lines.push(`${indent}}`);
-
-      if (offset !== 0) {
-        lines.push(`${indent}${computedVarName} += ${offset}`);
-      }
-
-      return [...lines, ...generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, indent, schema)];
+    // Checksums are full-width values of the field's own type
+    if (computed.type !== "length_of" && computed.type !== "count_of" && computed.type !== "position_of") {
+      return generateEncodeFieldImpl(field, computedValue, endianness, runtimeEndianness, indent, schema);
     }
 
-    return generateEncodeFieldImpl(field, computedValue, endianness, runtimeEndianness, indent, schema);
+    // Everything else is computed as a uint64 and narrowed by the checked write
+    const computedVarName = `${toGoFieldName(field.name)}_computed`;
+    if (computedValue === '__DU_LENGTH_OF__') {
+      // A discriminated_union is an interface value: assert that it can report its size
+      lines.push(`${indent}// Compute length_of discriminated_union field '${computed.target}'`);
+      lines.push(`${indent}var ${computedVarName} uint64`);
+      lines.push(`${indent}if sizable, ok := m.${toGoFieldName(computed.target)}.(interface{ CalculateSize() int }); ok {`);
+      lines.push(`${indent}\t${computedVarName} = uint64(sizable.CalculateSize())`);
+      lines.push(`${indent}}`);
+    } else {
+      lines.push(`${indent}${computedVarName} := uint64(${computedValue})`);
+    }
+    if (computed.type === "length_of") {
+      lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
+    }
+    lines.push(...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent));
+    return lines;
   }
 
   const fieldName = `m.${toGoFieldName(field.name)}`;
@@ -4323,20 +4212,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}\t}`);
 
       // Write item length
-      switch (itemLengthType) {
-        case "uint8":
-          lines.push(`${indent}\tencoder.WriteUint8(uint8(len(${itemBytesVar})))`);
-          break;
-        case "uint16":
-          lines.push(`${indent}\tencoder.WriteUint16(uint16(len(${itemBytesVar})), runtime.${runtimeEndianness})`);
-          break;
-        case "uint32":
-          lines.push(`${indent}\tencoder.WriteUint32(uint32(len(${itemBytesVar})), runtime.${runtimeEndianness})`);
-          break;
-        case "uint64":
-          lines.push(`${indent}\tencoder.WriteUint64(uint64(len(${itemBytesVar})), runtime.${runtimeEndianness})`);
-          break;
-      }
+      lines.push(goLengthWrite(itemLengthType, undefined, `len(${itemBytesVar})`, runtimeEndianness, `${indent}\t`));
 
       // Write item bytes
       lines.push(`${indent}\tfor _, b := range ${itemBytesVar} {`);
@@ -4461,24 +4337,6 @@ function generateEncodeNestedStruct(field: Field, fieldName: string, indent: str
 }
 
 /**
- * Emit a statement writing a length value (lengthExpr is a Go int expression)
- * using the given size type and endianness.
- */
-function goWriteSizeStmt(sizeType: string, lengthExpr: string, runtimeEndianness: string, indent: string): string {
-  switch (sizeType) {
-    case "uint8":
-      return `${indent}encoder.WriteUint8(uint8(${lengthExpr}))`;
-    case "uint16":
-      return `${indent}encoder.WriteUint16(uint16(${lengthExpr}), runtime.${runtimeEndianness})`;
-    case "uint64":
-      return `${indent}encoder.WriteUint64(uint64(${lengthExpr}), runtime.${runtimeEndianness})`;
-    case "uint32":
-    default:
-      return `${indent}encoder.WriteUint32(uint32(${lengthExpr}), runtime.${runtimeEndianness})`;
-  }
-}
-
-/**
  * Emit statements reading a length value into `targetVar` (declared with :=)
  * using the given size type and endianness, including error handling.
  */
@@ -4536,8 +4394,8 @@ function generateEncodeCompressed(field: Field, fieldName: string, runtimeEndian
   lines.push(`${indent}if err != nil {`);
   lines.push(`${indent}\treturn nil, err`);
   lines.push(`${indent}}`);
-  lines.push(goWriteSizeStmt(sizeType, `len(${innerVar})`, runtimeEndianness, indent));
-  lines.push(goWriteSizeStmt(lengthType, `len(${compVar})`, runtimeEndianness, indent));
+  lines.push(goLengthWrite(sizeType, undefined, `len(${innerVar})`, runtimeEndianness, indent));
+  lines.push(goLengthWrite(lengthType, undefined, `len(${compVar})`, runtimeEndianness, indent));
   lines.push(`${indent}encoder.WriteBytes(${compVar})`);
   return lines;
 }
@@ -5989,19 +5847,26 @@ function goVarlengthReadMethod(encoding: string | undefined): string {
  * varlength integer in `def.length_encoding` (default DER). `lenExpr` is an int.
  */
 function goLengthPrefixWrite(def: any, lenExpr: string, runtimeEndianness: string, indent: string): string {
-  switch (def.length_type || "uint8") {
-    case "uint8": return `${indent}encoder.WriteUint8(uint8(${lenExpr}))`;
-    case "uint16": return `${indent}encoder.WriteUint16(uint16(${lenExpr}), runtime.${runtimeEndianness})`;
-    case "uint32": return `${indent}encoder.WriteUint32(uint32(${lenExpr}), runtime.${runtimeEndianness})`;
-    case "uint64": return `${indent}encoder.WriteUint64(uint64(${lenExpr}), runtime.${runtimeEndianness})`;
-    case "varlength": {
-      const m = goVarlengthWriteMethod(def.length_encoding);
-      return m === "WriteVarlengthVLQ"
-        ? `${indent}if err := encoder.WriteVarlengthVLQ(uint64(${lenExpr})); err != nil { return nil, err }`
-        : `${indent}encoder.${m}(uint64(${lenExpr}))`;
-    }
-    default: throw new Error(`Unsupported length_type: ${def.length_type}`);
+  return goLengthWrite(def.length_type || "uint8", def.length_encoding, lenExpr, runtimeEndianness, indent);
+}
+
+/**
+ * Statement writing a length, count, size or position in the integer type that
+ * carries it. The generated code returns an error when the type cannot hold the
+ * value. `valueExpr` is an integer expression that is not negative.
+ */
+function goLengthWrite(lengthType: string, varlengthEncoding: string | undefined, valueExpr: string, runtimeEndianness: string, indent: string): string {
+  const widths: Record<string, number> = { uint8: 1, uint16: 2, uint32: 4, uint64: 8 };
+  if (lengthType in widths) {
+    return `${indent}if err := encoder.WriteLength(uint64(${valueExpr}), ${widths[lengthType]}, runtime.${runtimeEndianness}); err != nil { return nil, err }`;
   }
+  if (lengthType === "varlength") {
+    const method = goVarlengthWriteMethod(varlengthEncoding);
+    return method === "WriteVarlengthVLQ"
+      ? `${indent}if err := encoder.WriteVarlengthVLQ(uint64(${valueExpr})); err != nil { return nil, err }`
+      : `${indent}encoder.${method}(uint64(${valueExpr}))`;
+  }
+  throw new Error(`Go generator: unsupported length type '${lengthType}'`);
 }
 
 /**
@@ -6255,18 +6120,14 @@ function mapBitOrder(bitOrder: string): string {
  * Returns the sentinel value for "not found" based on Go type.
  * Used for position_of fields when array is empty.
  */
-function getSentinelValue(goType: string): string {
-  switch (goType) {
+function notFoundPosition(fieldType: string): string {
+  switch (fieldType) {
     case "uint8":
       return "0xFF";
     case "uint16":
       return "0xFFFF";
-    case "uint32":
-      return "0xFFFFFFFF";
-    case "uint64":
-      return "0xFFFFFFFFFFFFFFFF";
     default:
-      return "0xFFFFFFFF"; // Default to uint32 sentinel
+      return "0xFFFFFFFF";
   }
 }
 

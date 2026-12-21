@@ -503,6 +503,16 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    written (deltas, not absolutes) and reject content that ends mid-byte. See the
    `byte_length_prefixed_*` suites.
 
+9. **A length that doesn't fit its field has to fail, everywhere a length is
+   written.** All five generators cast at the write (`as u8`, `uint8(len(x))`,
+   `& 0xFF`, `@intCast`), so 300 items behind a `uint8` prefix encoded as 44 and
+   every reader misparsed the rest. Compute lengths wide and route *every* one
+   (prefixes, computed lengths, counts, sums, positions, back-patches) through one
+   checked runtime writer, so there is a single place to get right. Apply the
+   schema's `offset` before the check, in signed arithmetic: a negative result is
+   an error too. A sentinel such as "no match" must be chosen for the field's own
+   width, or the check rejects it. See the `length_overflow_*` suites.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

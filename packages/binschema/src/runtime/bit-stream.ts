@@ -10,6 +10,16 @@ import { BinSchemaError, ErrorCode } from "./errors.js";
 export type Endianness = "big_endian" | "little_endian";
 export type BitOrder = "msb_first" | "lsb_first";
 
+/** Fixed-width integer types that can carry a length, count, size or position. */
+export type LengthType = "uint8" | "uint16" | "uint32" | "uint64";
+
+const MAX_LENGTH: Record<LengthType, number | bigint> = {
+  uint8: 0xff,
+  uint16: 0xffff,
+  uint32: 0xffffffff,
+  uint64: 0xffffffffffffffffn,
+};
+
 /**
  * BitStreamEncoder - Write bits to a byte stream
  */
@@ -440,6 +450,23 @@ export class BitStreamEncoder {
       );
     }
     return this.bytes.length;
+  }
+
+  /**
+   * Write a length, count, size or position. Throws when `type` cannot hold it:
+   * a wrapped length would decode, without any error, to different data.
+   */
+  writeLength(value: number | bigint, type: LengthType, endianness: Endianness): void {
+    // Written so that NaN fails too.
+    if (!(value >= 0 && value <= MAX_LENGTH[type])) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Length ${value} does not fit in ${type}`);
+    }
+    switch (type) {
+      case "uint8": return this.writeUint8(Number(value));
+      case "uint16": return this.writeUint16(Number(value), endianness);
+      case "uint32": return this.writeUint32(Number(value), endianness);
+      case "uint64": return this.writeUint64(BigInt(value), endianness);
+    }
   }
 
   /**

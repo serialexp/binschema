@@ -355,12 +355,27 @@ pub const BitStreamEncoder = struct {
         }
     }
 
-    /// Patch a placeholder, validating the width matches the value method used.
-    pub fn patch(self: *BitStreamEncoder, p: Placeholder, value: u64, endianness: Endianness) void {
+    /// Write a computed length, count or offset as an unsigned `T`. Fails with
+    /// `error.InvalidValue` if it doesn't fit, since a truncated length makes
+    /// every reader misparse what follows.
+    pub fn writeLength(self: *BitStreamEncoder, comptime T: type, value: anytype, endianness: Endianness) Error!void {
+        const v = try checkedIntCast(T, value);
+        switch (T) {
+            u8 => try self.writeUint8(v),
+            u16 => try self.writeUint16(v, endianness),
+            u32 => try self.writeUint32(v, endianness),
+            u64 => try self.writeUint64(v, endianness),
+            else => @compileError("writeLength takes u8, u16, u32 or u64"),
+        }
+    }
+
+    /// Patch a placeholder. Fails with `error.InvalidValue` if the value doesn't
+    /// fit the width that was reserved.
+    pub fn patch(self: *BitStreamEncoder, p: Placeholder, value: u64, endianness: Endianness) Error!void {
         switch (p.width) {
-            1 => self.patchUint8(p.offset, @intCast(value & 0xFF)),
-            2 => self.patchUint16(p.offset, @intCast(value & 0xFFFF), endianness),
-            4 => self.patchUint32(p.offset, @intCast(value & 0xFFFFFFFF), endianness),
+            1 => self.patchUint8(p.offset, try checkedIntCast(u8, value)),
+            2 => self.patchUint16(p.offset, try checkedIntCast(u16, value), endianness),
+            4 => self.patchUint32(p.offset, try checkedIntCast(u32, value), endianness),
             8 => self.patchUint64(p.offset, value, endianness),
             else => unreachable,
         }
@@ -829,6 +844,12 @@ pub fn checkedIntCast(comptime Dst: type, value: anytype) Error!Dst {
     return std.math.cast(Dst, value) orelse return error.InvalidValue;
 }
 
+/// A computed length plus the schema's constant `offset`. Fails with
+/// `error.InvalidValue` if the sum is negative or exceeds a u64.
+pub fn offsetLength(len: anytype, offset: i64) Error!u64 {
+    return checkedIntCast(u64, @as(i128, len) + offset);
+}
+
 // ---------------------------------------------------------------------------
 // Tests — round-trip the encoder against the decoder for every primitive so
 // the two-pass machinery and bit ordering are exercised from day one.
@@ -901,12 +922,36 @@ test "two-pass placeholder/patch length prefix" {
     const start = enc.byteOffset();
     try enc.writeBytes(&[_]u8{ 1, 2, 3, 4, 5 });
     const len = enc.byteOffset() - start;
-    enc.patch(ph, len, .big_endian);
+    try enc.patch(ph, len, .big_endian);
     const out = try enc.finish();
     defer testing.allocator.free(out);
     try testing.expectEqual(@as(u8, 0x00), out[0]);
     try testing.expectEqual(@as(u8, 0x05), out[1]);
     try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5 }, out[2..]);
+}
+
+test "writeLength and patch refuse a value wider than the field" {
+    var enc = newEncoder();
+    defer enc.deinit();
+    try enc.writeLength(u8, @as(usize, 255), .big_endian);
+    try testing.expectError(error.InvalidValue, enc.writeLength(u8, @as(usize, 256), .big_endian));
+    try enc.writeLength(u16, @as(usize, 65535), .little_endian);
+    try testing.expectError(error.InvalidValue, enc.writeLength(u16, @as(usize, 65536), .big_endian));
+    try testing.expectError(error.InvalidValue, enc.writeLength(u32, @as(u64, 1) << 32, .big_endian));
+    try testing.expectError(error.InvalidValue, enc.writeLength(u64, @as(i64, -1), .big_endian));
+
+    const ph = try enc.placeholderU8();
+    try enc.patch(ph, 255, .big_endian);
+    try testing.expectError(error.InvalidValue, enc.patch(ph, 256, .big_endian));
+    // Nothing that failed left a byte behind.
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, enc.view());
+}
+
+test "offsetLength refuses a negative result" {
+    try testing.expectEqual(@as(u64, 3), try offsetLength(@as(usize, 2), 1));
+    try testing.expectEqual(@as(u64, 0), try offsetLength(@as(usize, 2), -2));
+    try testing.expectError(error.InvalidValue, offsetLength(@as(usize, 2), -3));
+    try testing.expectError(error.InvalidValue, offsetLength(@as(u64, std.math.maxInt(u64)), 1));
 }
 
 test "varlength encodings round-trip" {

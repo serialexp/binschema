@@ -121,6 +121,8 @@ pub const Patch = union(enum) {
         filter_type: ?[]const u8,
         sub_field: []const u8,
         occurrence: ?usize = null,
+        /// The schema's constant `offset`, added to the length.
+        offset: i64 = 0,
     },
     /// `crc32_of(array[first<T>|last<T>|corresponding<T>].subfield)` — CRC32 over
     /// the encoded byte range of a sub-field on the selected element.
@@ -226,6 +228,13 @@ pub const EncodeContext = struct {
         const gop = try frame.fields.getOrPut(self.alloc(), name);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.length = length;
+    }
+
+    /// Record an integer field's value as the length `length_of ../field` reads.
+    /// A negative value is no length, so it is left unrecorded: only a child
+    /// that asks for it fails.
+    pub fn setScalarLength(self: *EncodeContext, frame: *Frame, name: []const u8, value: anytype) Error!void {
+        if (std.math.cast(u64, value)) |length| try self.setLength(frame, name, length);
     }
 
     pub fn setRange(self: *EncodeContext, frame: *Frame, name: []const u8, start: usize, end: usize) Error!void {
@@ -348,13 +357,14 @@ pub const EncodeContext = struct {
         return if (rem == 0) value else value + (alignment - rem);
     }
 
-    fn writePatch(enc: *BitStreamEncoder, off: usize, width: PatchWidth, value: u64, e: Endianness) void {
-        switch (width) {
-            .u8 => enc.patchUint8(off, @intCast(value & 0xFF)),
-            .u16 => enc.patchUint16(off, @intCast(value & 0xFFFF), e),
-            .u32 => enc.patchUint32(off, @intCast(value & 0xFFFFFFFF), e),
-            .u64 => enc.patchUint64(off, value, e),
-        }
+    /// What `position_of arr[first<T>|last<T>]` holds when no element matches:
+    /// all ones in the field's own width, up to 32 bits.
+    fn notFoundPosition(width: PatchWidth) u64 {
+        return switch (width) {
+            .u8 => 0xFF,
+            .u16 => 0xFFFF,
+            .u32, .u64 => 0xFFFFFFFF,
+        };
     }
 
     /// Resolve every deferred patch against current ctx state, writing the values
@@ -397,7 +407,7 @@ pub const EncodeContext = struct {
                     const e = self.selectorEntry(sp.array_name, sp.filter_type, sp.selector, sp.occurrence) orelse break :blk null;
                     const fr = e.frame orelse break :blk null;
                     const info = fr.fields.get(sp.sub_field) orelse break :blk null;
-                    break :blk (info.length orelse break :blk null);
+                    break :blk try bitstream.offsetLength(info.length orelse break :blk null, sp.offset);
                 },
                 .selector_crc32 => |sp| blk: {
                     const e = self.selectorEntry(sp.array_name, sp.filter_type, sp.selector, sp.occurrence) orelse break :blk null;
@@ -430,7 +440,7 @@ pub const EncodeContext = struct {
 
             const value = resolved orelse return error.InvalidValue;
             const off, const width, const e = patchTarget(p);
-            writePatch(enc, off, width, value, e);
+            try enc.patch(.{ .offset = off, .width = @intFromEnum(width) }, value, e);
         }
         self.deferred_patches = .empty;
     }
@@ -500,11 +510,11 @@ pub const EncodeContext = struct {
 
     fn resolveSelectorFirstLast(self: *EncodeContext, sp: anytype, first: bool) u64 {
         const sel: SelectorKind = if (first) .first else .last;
-        const e = self.selectorEntry(sp.array_name, sp.filter_type, sel, null) orelse return 0xFFFFFFFF;
+        const e = self.selectorEntry(sp.array_name, sp.filter_type, sel, null) orelse return notFoundPosition(sp.width);
         return applyAlignment(e.offset, sp.alignment);
     }
 
-    /// Unlike first/last, whose "no such element" is encoded as 0xFFFFFFFF, a
+    /// Unlike first/last, whose "no such element" is encoded as all ones, a
     /// correlation without a partner is an error (null here).
     fn resolveSelectorCorresponding(self: *EncodeContext, sp: anytype) ?u64 {
         const e = self.selectorEntry(sp.array_name, sp.filter_type, .corresponding, sp.occurrence) orelse return null;
@@ -603,6 +613,35 @@ test "deferred parent_crc32 patch resolves over field range" {
     try testing.expectEqual(@as(u8, 0xF4), out[1]);
     try testing.expectEqual(@as(u8, 0x39), out[2]);
     try testing.expectEqual(@as(u8, 0x26), out[3]);
+}
+
+test "a deferred patch refuses a value wider than its slot" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+
+    const parent = try ctx.pushParent();
+    const ph = try enc.placeholderU8();
+    try ctx.setRange(parent, "data", 256, 300);
+    try ctx.addDeferredPatch(.{ .parent_position = .{
+        .local_offset = ph.offset,
+        .width = .u8,
+        .endianness = .big_endian,
+        .frame = parent,
+        .field_name = "data",
+    } });
+    try testing.expectError(error.InvalidValue, ctx.resolveDeferredPatches(&enc));
+}
+
+test "a negative scalar is not recorded as a length" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    const f = try ctx.pushParent();
+    try ctx.setScalarLength(f, "ok", @as(i32, 7));
+    try ctx.setScalarLength(f, "negative", @as(i32, -1));
+    try testing.expectEqual(@as(u64, 7), ctx.parentLength(0, "ok").?);
+    try testing.expect(ctx.parentLength(0, "negative") == null);
 }
 
 test "position tracking and selector resolution" {

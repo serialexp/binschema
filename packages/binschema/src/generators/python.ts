@@ -617,16 +617,18 @@ function pyLengthPrefixType(field: any): string {
   return lengthType === "varlength" ? `varlength_${field.length_encoding || "der"}` : lengthType;
 }
 
+/**
+ * Emit the write of a length, count, size or position in the integer type that
+ * carries it (see pyLengthPrefixType). The generated code raises when the type
+ * cannot hold the value.
+ */
 function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, indent: string, endianness: string): string {
   switch (prefixType) {
     case "uint8":
-      return `${indent}encoder.write_uint8(${lengthExpr})\n`;
     case "uint16":
-      return `${indent}encoder.write_uint16(${lengthExpr}, ${pyEndianness(endianness)})\n`;
     case "uint32":
-      return `${indent}encoder.write_uint32(${lengthExpr}, ${pyEndianness(endianness)})\n`;
     case "uint64":
-      return `${indent}encoder.write_uint64(${lengthExpr}, ${pyEndianness(endianness)})\n`;
+      return `${indent}encoder.write_length(${lengthExpr}, "${prefixType}", ${pyEndianness(endianness)})\n`;
     case "varlength":
     case "varlength_der":
       return `${indent}encoder.write_varlength_der(${lengthExpr})\n`;
@@ -638,7 +640,7 @@ function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, inde
     case "varlength_vlq":
       return `${indent}encoder.write_varlength_vlq(${lengthExpr})\n`;
     default:
-      return `${indent}encoder.write_uint8(${lengthExpr})\n`;
+      throw new Error(`Python generator: unsupported length type '${prefixType}'`);
   }
 }
 
@@ -976,7 +978,7 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
         for (const subfield of typeDef.sequence) {
           const sfAny = subfield as any;
           if (needsCtx && sfAny.name) {
-            code += `${indent}    _ctx["field_offset_stacks"][-1]["${sfAny.name}"] = {"start": encoder.byte_offset, "end": encoder.byte_offset}\n`;
+            code += `${indent}    _ctx["field_offset_stacks"][-1]["${sfAny.name}"] = {"start": encoder.byte_offset}\n`;
           }
           code += generateFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
           if (needsCtx && sfAny.name) {
@@ -1104,17 +1106,6 @@ function schemaUsesCompression(schema: BinarySchema): boolean {
   return scan(schema.types);
 }
 
-/** Emit a statement writing a size/length value with the given width. */
-function pyWriteSize(sizeType: string, valueExpr: string, endianness: string, indent: string): string {
-  switch (sizeType) {
-    case "uint8":  return `${indent}encoder.write_uint8(${valueExpr})\n`;
-    case "uint16": return `${indent}encoder.write_uint16(${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint64": return `${indent}encoder.write_uint64(${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint32":
-    default:       return `${indent}encoder.write_uint32(${valueExpr}, ${pyEndianness(endianness)})\n`;
-  }
-}
-
 /** Emit an expression reading a size/length value of the given width. */
 function pyReadSize(sizeType: string, endianness: string): string {
   switch (sizeType) {
@@ -1144,8 +1135,8 @@ function generateCompressedEncode(field: any, fieldAccess: string, indent: strin
   code += `${indent}# Compressed region: encode inner type, compress, frame\n`;
   code += `${indent}${innerVar} = ${innerType}Encoder().encode(${fieldAccess})\n`;
   code += `${indent}${compVar} = resolve_codec(${JSON.stringify(codec)}).compress(${innerVar})\n`;
-  code += pyWriteSize(sizeType, `len(${innerVar})`, endianness, indent);
-  code += pyWriteSize(lengthType, `len(${compVar})`, endianness, indent);
+  code += generateLengthPrefixEncode(sizeType, `len(${innerVar})`, indent, endianness);
+  code += generateLengthPrefixEncode(lengthType, `len(${compVar})`, indent, endianness);
   code += `${indent}encoder.write_bytes(${compVar})\n`;
   return code;
 }
@@ -1193,14 +1184,14 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     code += `${indent}# Computed: field_id_delta (id=${id})\n`;
     code += `${indent}_fid_delta = ${id} - __field_id_acc\n`;
     code += `${indent}__field_id_acc = ${id}\n`;
-    code += generateComputedWrite(field.type, "_fid_delta", indent, e);
+    code += generateComputedWrite(field, "_fid_delta", indent, e);
     return code;
   } else if (computed.type === "count_of") {
     const target = computed.target;
     const targetAccess = resolveComputedTarget(target, valuePath);
     const lengthExpr = `len(${targetAccess})`;
 
-    code += generateComputedWrite(field.type, lengthExpr, indent, e);
+    code += generateComputedWrite(field, lengthExpr, indent, e);
   } else if (computed.type === "length_of") {
     const target = computed.target;
 
@@ -1349,9 +1340,9 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         return `len(${toPascalCase(getTargetFieldType(t, schema, valuePath))}Encoder().encode(${tAccess}, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))`;
       });
       if (terms.length > 0) {
-        code += generateComputedWrite(field.type, terms.join(' + '), indent, e);
+        code += generateComputedWrite(field, terms.join(' + '), indent, e);
       } else {
-        code += generateComputedWrite(field.type, '0', indent, e);
+        code += generateComputedWrite(field, '0', indent, e);
       }
     }
   } else if (computed.type === "sum_of_type_sizes") {
@@ -1376,7 +1367,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     }
     const offset = computed.offset || 0;
     if (offset) code += `${indent}${sumVar} += ${offset}\n`;
-    code += generateComputedWrite(field.type, sumVar, indent, e);
+    code += generateComputedWrite(field, sumVar, indent, e);
   }
 
   return code;
@@ -1482,7 +1473,7 @@ function generateFromAfterFieldEncode(
 
   // Write the computed length to the OUTER encoder
   const e = lengthField.endianness || endianness;
-  const writeLen = generateComputedWrite(lengthField.type, `_total_${uniq}`, indent, e).trimEnd();
+  const writeLen = generateComputedWrite(lengthField, `_total_${uniq}`, indent, e).trimEnd();
   // generateComputedWrite hard-codes "encoder" as the target; rewrite to the
   // caller-supplied encoder name.
   lines.push(writeLen.replace(/\bencoder\b/g, targetEncoder));
@@ -1605,7 +1596,10 @@ function generateSelectorLength(
     code += `${indent}    _sel_payload = _sel_v.get("value", _sel_v) if isinstance(_sel_v, dict) else _sel_v\n`;
     code += `${indent}    ${lengthVar} = len(${toPascalCase(filterType)}Encoder().encode(_sel_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
   }
-  code += generateComputedWrite(field.type, lengthVar, indent, endianness);
+  if (field.computed.offset) {
+    code += `${indent}    ${lengthVar} += ${field.computed.offset}\n`;
+  }
+  code += generateComputedWrite(field, lengthVar, indent, endianness);
   return code;
 }
 
@@ -1666,7 +1660,10 @@ function generateCorrespondingLength(
     code += `${indent}    _corr_payload = _corr_target_${field.name}.get("value", _corr_target_${field.name}) if isinstance(_corr_target_${field.name}, dict) else _corr_target_${field.name}\n`;
     code += `${indent}    ${lengthVar} = len(${toPascalCase(filterType)}Encoder().encode(_corr_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
   }
-  code += generateComputedWrite(field.type, lengthVar, indent, endianness);
+  if (field.computed.offset) {
+    code += `${indent}    ${lengthVar} += ${field.computed.offset}\n`;
+  }
+  code += generateComputedWrite(field, lengthVar, indent, endianness);
   return code;
 }
 
@@ -1707,7 +1704,7 @@ function generateCorrespondingPositionOf(
   if (alignment > 1) {
     code += `${indent}${posVar} = ${posVar} // ${alignment}\n`;
   }
-  code += generateComputedWrite(field.type, posVar, indent, endianness);
+  code += generateComputedWrite(field, posVar, indent, endianness);
   return code;
 }
 
@@ -1778,7 +1775,7 @@ function generateSelectorCrc32(
     code += `${indent}    _crc_payload = ${itemVar}.get("value", ${itemVar}) if isinstance(${itemVar}, dict) else ${itemVar}\n`;
     code += `${indent}    _crc_val_${field.name} = compute_crc32(${toPascalCase(filterType)}Encoder().encode(_crc_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
   }
-  code += generateComputedWrite(field.type, `_crc_val_${field.name}`, indent, endianness);
+  code += generateComputedWrite(field, `_crc_val_${field.name}`, indent, endianness);
   return code;
 }
 
@@ -1862,56 +1859,32 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += `${indent}${lengthVar} += ${offset}\n`;
   }
 
-  code += generateComputedWrite(field.type, lengthVar, indent, endianness);
+  code += generateComputedWrite(field, lengthVar, indent, endianness);
   return code;
 }
 
-function generateComputedWrite(fieldType: string, valueExpr: string, indent: string, endianness: string): string {
-  switch (fieldType) {
-    case "uint8":
-      return `${indent}encoder.write_uint8(${valueExpr})\n`;
-    case "uint16":
-      return `${indent}encoder.write_uint16(${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint32":
-      return `${indent}encoder.write_uint32(${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint64":
-      return `${indent}encoder.write_uint64(${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "varlength":
-      return `${indent}encoder.write_varlength_der(${valueExpr})\n`;
-    default:
-      return `${indent}encoder.write_uint8(${valueExpr})\n`;
+function generateComputedWrite(field: any, valueExpr: string, indent: string, endianness: string): string {
+  if (field.type === "bit") {
+    return `${indent}encoder.write_bits(${valueExpr}, ${field.size ?? 8})\n`;
   }
+  const lengthType = field.type === "varlength" ? `varlength_${field.encoding || "der"}` : field.type;
+  return generateLengthPrefixEncode(lengthType, valueExpr, indent, endianness);
 }
 
 function generatePatchCall(fieldType: string, offsetVar: string, valueExpr: string, indent: string, endianness: string): string {
-  switch (fieldType) {
-    case "uint8":
-      return `${indent}encoder.patch_uint8(${offsetVar}, ${valueExpr})\n`;
-    case "uint16":
-      return `${indent}encoder.patch_uint16(${offsetVar}, ${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint32":
-      return `${indent}encoder.patch_uint32(${offsetVar}, ${valueExpr}, ${pyEndianness(endianness)})\n`;
-    case "uint64":
-      return `${indent}encoder.patch_uint64(${offsetVar}, ${valueExpr}, ${pyEndianness(endianness)})\n`;
-    default:
-      return `${indent}encoder.patch_uint32(${offsetVar}, ${valueExpr}, ${pyEndianness(endianness)})\n`;
-  }
+  return `${indent}encoder.patch_length(${offsetVar}, ${valueExpr}, "${fieldType}", ${pyEndianness(endianness)})\n`;
 }
 
+/** Reserve the bytes of a computed field whose value is patched in later. */
 function generatePlaceholderWrite(fieldType: string, indent: string, endianness: string): string {
   switch (fieldType) {
     case "uint8":
-      return `${indent}encoder.write_uint8(0)  # placeholder\n`;
     case "uint16":
-      return `${indent}encoder.write_uint16(0, ${pyEndianness(endianness)})  # placeholder\n`;
     case "uint32":
-      return `${indent}encoder.write_uint32(0, ${pyEndianness(endianness)})  # placeholder\n`;
     case "uint64":
-      return `${indent}encoder.write_uint64(0, ${pyEndianness(endianness)})  # placeholder\n`;
-    case "varlength":
-      return `${indent}encoder.write_varlength_der(0)  # placeholder\n`;
+      return `${indent}encoder.write_length(0, "${fieldType}", ${pyEndianness(endianness)})  # placeholder\n`;
     default:
-      return `${indent}encoder.write_uint8(0)  # placeholder\n`;
+      throw new Error(`Python generator: a computed field that is patched in later must have a fixed width, not '${fieldType}'`);
   }
 }
 
@@ -2855,7 +2828,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     // children can resolve `../<fieldname>` parent-ref position_of / crc32_of
     // via deferred patches. End offset is recorded after the field is written.
     if (needsCtx && fieldAny.name) {
-      lines.push(`        _ctx["field_offset_stacks"][-1]["${fieldAny.name}"] = {"start": encoder.byte_offset, "end": encoder.byte_offset}`);
+      lines.push(`        _ctx["field_offset_stacks"][-1]["${fieldAny.name}"] = {"start": encoder.byte_offset}`);
     }
 
     // Handle from_after_field length computed fields specially

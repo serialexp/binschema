@@ -47,14 +47,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   is stale (it has no `length_encoding` at all). Generators are correct.
   Found 2026-10-26.
 
-- **Rust encoders truncate over-long length prefixes.** A `length_prefixed`
-  array, string, or bytes field writes its count as `self.x.len() as u32`
-  (or `as u8`/`as u16` for the narrower `length_type`s), so a longer value
-  encodes a wrong count and bytes that decode as something else, with no
-  error. `encode` already returns `Result`; it should refuse the value
-  instead. Found 2026-10-17 from Wheat, whose wrappers now check the lengths
-  themselves; the other generators were not checked.
-
 - **Rust `compressed` decode trusts the input's sizes.** `DeflateCodec` and
   `GzipCodec` in `rust/src/codecs.rs` call `Vec::with_capacity(expected_size)`
   with a size read from the input, and `read_to_end` has no output limit, so a
@@ -170,13 +162,33 @@ cases). Work through in order; each item is one commit.
   longer hides failures: function tests, unloadable test files, a missing
   streaming decoder and a crash all exit non-zero, it works from any cwd, and
   stale exported suites are cleared.
-- [ ] **T11 Length prefixes silently wrap or trap on encode (all 5 targets).**
-  A 300-element `uint8`-prefixed array encodes with prefix 44 and decodes 44
-  items, no error, in TS (`writeUint8` masks `& 0xFF`), Python (same), Go
-  (`uint8(len(...))`, `go.ts:6005`), and Rust (`as u8/u16/u32`); Zig emits
-  unchecked `@intCast` (`zig/encode.ts:606`) which traps in safe builds and is
-  UB in ReleaseFast. Check representability through a common prefix writer
-  before emitting payload bytes.
+- [x] **T11 Length prefixes silently wrap or trap on encode (all 5 targets).**
+  Every length prefix and every computed length, count, size and position is now
+  computed wide and written through one checked writer per runtime (`writeLength`
+  / `write_length`, and a fallible `patch` in Zig), which fails with
+  `INVALID_VALUE`. Covered by the `length_overflow_*` and `length_offset_*`
+  suites. Also fixed on the way: `offset` was ignored on selector and encoded
+  `length_of` targets in some generators; the "no match" marker of
+  `position_of first/last` is all ones in the field's own width; a variable-size
+  field before a selected array did not compile in Go and Rust; Rust `From<Input>`
+  left framing out of `position_of`.
+  Follow-ups:
+  - [ ] `field_id_delta` in a `bit` field masks a delta that does not fit.
+  - [ ] TS emits nothing for a `count_of` computed field; the other four
+    implement it. Check whether the schema should allow it.
+  - [ ] Python leaves a deferred patch that never resolves as a zero.
+  - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
+    marker, so it is an encode error there.
+  - [ ] The schema accepts a non-integer computed `offset`.
+  - [ ] Go `generateFieldSizeCalculation` ignores bit fields and padding, and
+    sizes computed/const varlengths from a struct field that does not exist
+    (see C9).
+  - [ ] `length_of ../field` on a negative signed scalar wraps to a uint64 in Go;
+    Zig fails.
+  - [ ] A `length_of` over a latin1 or utf16 string uses the UTF-8 length in Zig
+    (from reading the generator, not tested).
+  - [ ] Six of the new suites are baselined in `typecheck-baseline.json`, for the
+    same strict-tsc errors as the existing selector and parent-reference suites.
 - [ ] **T12 Go allocates slices directly from untrusted counts.** Count-prefixed,
   field-referenced, computed, packed, and nested arrays pass decoded counts
   directly into `make([]T, count)` before decoding elements (`go.ts:5365`,
@@ -468,8 +480,8 @@ when a test schema uses them):
 - `optional<choice>` and direct (non-array) choice/DU fields with
   split variants — same refresh story as the array case above; the
   refresher only handles arrays today.
-- `varlength` field sizes inside `position_of` sums — value-dependent.
-- Array kinds beyond fixed-with-primitive-items inside `position_of`
+- `varlength` and conditional field sizes inside `position_of` sums.
+- Arrays of composite items, and terminated arrays, inside `position_of`
   sums — would need to encode the field to measure.
 
 The encode pipeline is unchanged; encode still does the compute work

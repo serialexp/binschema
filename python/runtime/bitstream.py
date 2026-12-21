@@ -41,20 +41,45 @@ def _decode_text(data: bytes | bytearray, encoding: str) -> str:
         ) from e
 
 
+_MAX_LENGTH = {
+    "uint8": 0xFF,
+    "uint16": 0xFFFF,
+    "uint32": 0xFFFFFFFF,
+    "uint64": 0xFFFFFFFFFFFFFFFF,
+}
+
+
+def _check_length(value: int, length_type: str) -> None:
+    """Fail if `length_type` cannot hold `value`. A wrapped length would decode,
+    without any error, to different data."""
+    if not 0 <= value <= _MAX_LENGTH[length_type]:
+        raise BinSchemaError(
+            ErrorCode.INVALID_VALUE,
+            f"Length {value} does not fit in {length_type}",
+        )
+
+
+def _not_found_position(length_type: str) -> int:
+    """What a position_of first<T>/last<T> field carries when the array has no
+    T: 0xFFFFFFFF, or all ones in a field too narrow for that."""
+    return min(0xFFFFFFFF, _MAX_LENGTH[length_type])
+
+
 def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations):
     """Try to resolve deferred selector-target position_of patches against
     the current ctx state. Returns the list of still-unresolved patches.
 
     Each patch is a dict with:
       local_offset:  byte position in `encoder._bytes` to patch
-      patch_type:    "uint8" | "uint16" | "uint32" | "uint64" | "varlength"
+      patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
       endianness:    "big_endian" | "little_endian"
       alignment:     1 (default) or higher for aligned positions
       target_spec:   the unparsed target string, e.g. "../items[first<T>]"
 
     Patches that successfully resolve are written into `encoder._bytes` via
-    the appropriate patch_* method. Unresolved ones (e.g. target array not
-    yet encoded) are returned so the next outer encoder gets another shot.
+    patch_length, which fails if the field cannot hold the value. Unresolved
+    ones (e.g. target array not yet encoded) are returned so the next outer
+    encoder gets another shot.
     """
     import re
     remaining = []
@@ -76,37 +101,24 @@ def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations)
                 if pname not in pdict:
                     all_done = False
                     break
-                entry = pdict[pname]
-                start = entry["start"] if isinstance(entry, dict) else entry
-                end = entry.get("end", start) if isinstance(entry, dict) else start
-                if end <= start:
+                start, end = pdict[pname]["start"], pdict[pname].get("end")
+                if end is None:  # still being written
                     all_done = False
                     break
                 total += end - start
             if not all_done:
                 remaining.append(p)
                 continue
-            off = p["local_offset"]
-            ptype = p["patch_type"]
-            e = p["endianness"]
-            if ptype == "uint8":
-                encoder.patch_uint8(off, total & 0xFF)
-            elif ptype == "uint16":
-                encoder.patch_uint16(off, total & 0xFFFF, e)
-            elif ptype == "uint32":
-                encoder.patch_uint32(off, total & 0xFFFFFFFF, e)
+            encoder.patch_length(p["local_offset"], total, p["patch_type"], p["endianness"])
             continue
         if "parent_field_dict" in p:
             pdict = p["parent_field_dict"]
             pname = p["parent_field_name"]
             op = p.get("operation", "position")
             if pname in pdict:
-                entry = pdict[pname]
-                start = entry["start"] if isinstance(entry, dict) else entry
-                end = entry.get("end", start) if isinstance(entry, dict) else start
+                start, end = pdict[pname]["start"], pdict[pname].get("end")
                 if op == "crc32":
-                    # Field must be fully written before CRC is meaningful.
-                    if end <= start:
+                    if end is None:  # still being written
                         remaining.append(p)
                         continue
                     resolved = zlib.crc32(bytes(encoder._bytes[start:end])) & 0xFFFFFFFF
@@ -115,29 +127,14 @@ def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations)
                     alignment = p.get("alignment", 1)
                     if alignment > 1:
                         resolved = resolved + ((alignment - (resolved % alignment)) % alignment)
-                off = p["local_offset"]
-                ptype = p["patch_type"]
-                e = p["endianness"]
-                if ptype == "uint8":
-                    encoder.patch_uint8(off, resolved & 0xFF)
-                elif ptype == "uint16":
-                    encoder.patch_uint16(off, resolved & 0xFFFF, e)
-                elif ptype == "uint32":
-                    encoder.patch_uint32(off, resolved & 0xFFFFFFFF, e)
-                elif ptype == "uint64":
-                    v = resolved & 0xFFFFFFFFFFFFFFFF
-                    if e == "big_endian":
-                        for i in range(8):
-                            encoder._bytes[off + i] = (v >> (56 - i * 8)) & 0xFF
-                    else:
-                        for i in range(8):
-                            encoder._bytes[off + i] = (v >> (i * 8)) & 0xFF
+                encoder.patch_length(p["local_offset"], resolved, p["patch_type"], p["endianness"])
                 continue
             else:
                 remaining.append(p)
                 continue
         target = p.get("target_spec", "")
         resolved = None
+        found = True
         m_fl = re.match(r"^(?:\.\./)*([^[]+)\[(first|last)<(\w+)>\](.*)$", target)
         m_co = re.match(r"^(?:\.\./)*([^[]+)\[corresponding<(\w+)>\](.*)$", target)
         if m_fl:
@@ -160,7 +157,8 @@ def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations)
                     break
             if resolved is None:
                 # Array exists, fully encoded, but no matching item — sentinel.
-                resolved = 0xFFFFFFFF
+                found = False
+                resolved = _not_found_position(p["patch_type"])
         elif m_co:
             arr_name = m_co.group(1)
             filter_type = m_co.group(2)
@@ -186,7 +184,8 @@ def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations)
                     # Target occurrence not yet encoded — try again later.
                     remaining.append(p)
                     continue
-                resolved = 0xFFFFFFFF
+                found = False
+                resolved = _not_found_position(p["patch_type"])
         else:
             # Not a selector target — let the caller handle it (e.g. plain ../field
             # parent refs which are not deferred-patched).
@@ -199,33 +198,13 @@ def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations)
 
         # Apply alignment.
         alignment = p.get("alignment", 1)
-        if alignment > 1 and resolved != 0xFFFFFFFF:
+        if alignment > 1 and found:
             resolved = resolved + ((alignment - (resolved % alignment)) % alignment)
 
-        # Patch via the appropriate method on the encoder.
-        off = p["local_offset"]
-        ptype = p["patch_type"]
-        e = p["endianness"]
-        if ptype == "uint8":
-            encoder.patch_uint8(off, resolved & 0xFF)
-        elif ptype == "uint16":
-            encoder.patch_uint16(off, resolved & 0xFFFF, e)
-        elif ptype == "uint32":
-            encoder.patch_uint32(off, resolved & 0xFFFFFFFF, e)
-        elif ptype == "uint64":
-            # No patch_uint64 in current runtime — write 8 bytes manually.
-            v = resolved & 0xFFFFFFFFFFFFFFFF
-            if e == "big_endian":
-                for i in range(8):
-                    encoder._bytes[off + i] = (v >> (56 - i * 8)) & 0xFF
-            else:
-                for i in range(8):
-                    encoder._bytes[off + i] = (v >> (i * 8)) & 0xFF
-        elif ptype == "varlength":
-            # Variable-length patching isn't supported in-place — caller
-            # should use a fixed-width slot. Skip.
-            pass
+        encoder.patch_length(p["local_offset"], resolved, p["patch_type"], p["endianness"])
     return remaining
+
+
 BitOrder = Literal["msb_first", "lsb_first"]
 
 
@@ -439,6 +418,32 @@ class BitStreamEncoder:
 
     def get_byte_position(self) -> int:
         return len(self._bytes)
+
+    def write_length(self, value: int, length_type: str, endianness: Endianness) -> None:
+        """Write a length, count, size or position. Fails if `length_type`
+        cannot hold it."""
+        _check_length(value, length_type)
+        if length_type == "uint8":
+            self.write_uint8(value)
+        elif length_type == "uint16":
+            self.write_uint16(value, endianness)
+        elif length_type == "uint32":
+            self.write_uint32(value, endianness)
+        else:
+            self.write_uint64(value, endianness)
+
+    def patch_length(self, offset: int, value: int, length_type: str, endianness: Endianness) -> None:
+        """write_length for a value that was not known yet when its field was
+        written: overwrites the placeholder at `offset`."""
+        _check_length(value, length_type)
+        if length_type == "uint8":
+            self.patch_uint8(offset, value)
+        elif length_type == "uint16":
+            self.patch_uint16(offset, value, endianness)
+        elif length_type == "uint32":
+            self.patch_uint32(offset, value, endianness)
+        else:
+            self.patch_uint64(offset, value, endianness)
 
     def patch_uint8(self, offset: int, value: int) -> None:
         self._bytes[offset] = value & 0xFF

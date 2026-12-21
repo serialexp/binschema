@@ -22,6 +22,7 @@ pub const Placeholder = bitstream.Placeholder;
 pub const computeCrc32 = bitstream.computeCrc32;
 pub const checkedUsize = bitstream.checkedUsize;
 pub const checkedIntCast = bitstream.checkedIntCast;
+pub const offsetLength = bitstream.offsetLength;
 
 // ---- context ----
 pub const EncodeContext = context.EncodeContext;
