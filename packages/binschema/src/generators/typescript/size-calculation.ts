@@ -100,13 +100,17 @@ function generateVLQLengthSizeCalculation(valueExpr: string): string {
 function generateVarlengthSizeExpr(encoding: string, valueExpr: string): string {
   switch (encoding) {
     case "der":
-      return `((v: number) => { if (v < 128) return 1; let n = 0; while (v > 0) { n++; v = Math.floor(v / 256); } return 1 + n; })(${valueExpr})`;
+      return `((raw: number | bigint) => { let v = BigInt(raw); if (v < 128n) return 1; let n = 0; while (v > 0n) { n++; v >>= 8n; } return 1 + n; })(${valueExpr})`;
     case "leb128":
     case "leb128_canonical":
     case "vlq":
-      return `((v: number) => { let n = 1; while (v >= 128) { n++; v = Math.floor(v / 128); } return n; })(${valueExpr})`;
+      return `((raw: number | bigint) => { let v = BigInt(raw); let n = 1; while (v >= 128n) { n++; v >>= 7n; } return n; })(${valueExpr})`;
     case "ebml":
-      return `((v: number) => { let n = 1; while (v >= Math.pow(2, 7 * n) - 1) n++; return n; })(${valueExpr})`;
+      return `((raw: number | bigint) => { const v = BigInt(raw); let n = 1; while (n < 8 && v >= (1n << BigInt(7 * n)) - 1n) n++; return n; })(${valueExpr})`;
+    case "zigzag":
+      return `((raw: number | bigint) => { const s = BigInt(raw); let u = s >= 0n ? (s << 1n) : ((-s << 1n) - 1n); let n = 1; while (u >= 128n) { n++; u >>= 7n; } return n; })(${valueExpr})`;
+    case "leb128_signed":
+      return `((raw: number | bigint) => { let v = BigInt(raw); let n = 0; while (true) { const b = v & 0x7fn; v >>= 7n; n++; if ((v === 0n && (b & 0x40n) === 0n) || (v === -1n && (b & 0x40n) !== 0n)) return n; } })(${valueExpr})`;
     default:
       throw new Error(`Unknown varlength encoding: ${encoding}`);
   }
@@ -149,71 +153,55 @@ export function generateFieldSizeCalculation(
       } else if (fieldType === "uint64" || fieldType === "int64" || fieldType === "float64") {
         code += `${indent}size += 8; // ${fieldName} (computed)\n`;
       } else if (fieldType === "varlength") {
-        // For varlength fields, we need to calculate the size based on what will be encoded
+        // For varlength fields, calculate the encoded width using the target value and encoding
         const encoding = fieldAny.encoding || "der";
 
-        if (encoding === "der") {
-          if (fieldAny.computed.from_after_field) {
-            // from_after_field: handled at type level by calling encode()
-            // Just skip this field in size calculation - it's already accounted for
-            code += `${indent}// ${fieldName} (from_after_field): handled by type-level encode()\n`;
-          } else if (computedType === "length_of") {
-            // length_of: calculate based on target field's encoded size
-            const target = fieldAny.computed.target;
-            const offset = fieldAny.computed.offset || 0;
-            code += `${indent}// ${fieldName} (computed length_of ${target}${offset !== 0 ? `, offset ${offset}` : ''})\n`;
-            code += `${indent}{\n`;
-            code += `${indent}  // Calculate encoded size of target field to determine length field size\n`;
+        if (fieldAny.computed.from_after_field) {
+          // from_after_field: handled at type level by calling encode()
+          code += `${indent}// ${fieldName} (from_after_field): handled by type-level encode()\n`;
+        } else if (computedType === "length_of") {
+          const target = fieldAny.computed.target;
+          const offset = fieldAny.computed.offset || 0;
+          code += `${indent}// ${fieldName} (computed length_of ${target}${offset !== 0 ? `, offset ${offset}` : ''})\n`;
+          code += `${indent}{\n`;
+          code += `${indent}  let ${fieldName}_targetSize: number;\n`;
 
-            // Find the target field to determine if it's a composite type
-            let targetFieldDef: any = null;
-            if (containingFields) {
-              targetFieldDef = containingFields.find(f => (f as any).name === target);
-            }
-
-            const isCompositeType = targetFieldDef &&
-                                    (targetFieldDef as any).type &&
-                                    schema.types[(targetFieldDef as any).type] !== undefined &&
-                                    (targetFieldDef as any).type !== 'array';
-
-            if (isCompositeType) {
-              // For composite types, call the encoder's calculateSize
-              const typeName = (targetFieldDef as any).type;
-              code += `${indent}  const ${fieldName}_encoder = new ${encoderClassName(typeName)}();\n`;
-              code += `${indent}  let ${fieldName}_targetSize = ${fieldName}_encoder.calculateSize(${valuePrefix}${target});\n`;
-              if (offset !== 0) {
-                code += `${indent}  ${fieldName}_targetSize += ${offset}; // Apply offset\n`;
-              }
-              code += `${indent}  size += ${generateDERLengthSizeCalculation(`${fieldName}_targetSize`)};\n`;
-            } else {
-              // For simple types (arrays, strings, primitives)
-              code += `${indent}  let ${fieldName}_targetSize: number;\n`;
-              code += `${indent}  if (typeof ${valuePrefix}${target} === 'number' || typeof ${valuePrefix}${target} === 'bigint') {\n`;
-              code += `${indent}    ${fieldName}_targetSize = ${valuePrefix}${target} as number;\n`;
-              code += `${indent}  } else if (Array.isArray(${valuePrefix}${target})) {\n`;
-              code += `${indent}    ${fieldName}_targetSize = ${valuePrefix}${target}.length;\n`;
-              code += `${indent}  } else if (typeof ${valuePrefix}${target} === 'string') {\n`;
-              code += `${indent}    ${fieldName}_targetSize = new TextEncoder().encode(${valuePrefix}${target}).length;\n`;
-              code += `${indent}  } else {\n`;
-              code += `${indent}    throw new BinSchemaError(ErrorCode.INVALID_VARIANT, "Unknown target type for length_of computation");\n`;
-              code += `${indent}  }\n`;
-              if (offset !== 0) {
-                code += `${indent}  ${fieldName}_targetSize += ${offset}; // Apply offset\n`;
-              }
-              code += `${indent}  size += ${generateDERLengthSizeCalculation(`${fieldName}_targetSize`)};\n`;
-            }
-
-            code += `${indent}}\n`;
-          } else if (computedType === "count_of") {
-            // count_of: array element count (usually small, < 128)
-            code += `${indent}size += 1; // ${fieldName} (computed count_of) - assume short form DER\n`;
-          } else {
-            // Other computed types
-            code += `${indent}size += 1; // ${fieldName} (computed ${computedType}) - assume short form DER\n`;
+          let targetFieldDef: any = null;
+          if (containingFields) {
+            targetFieldDef = containingFields.find(f => (f as any).name === target);
           }
+
+          const isCompositeType = targetFieldDef &&
+                                  (targetFieldDef as any).type &&
+                                  schema.types[(targetFieldDef as any).type] !== undefined &&
+                                  (targetFieldDef as any).type !== 'array';
+
+          if (isCompositeType) {
+            const typeName = (targetFieldDef as any).type;
+            code += `${indent}  const ${fieldName}_encoder = new ${encoderClassName(typeName)}();\n`;
+            code += `${indent}  ${fieldName}_targetSize = ${fieldName}_encoder.calculateSize(${valuePrefix}${target});\n`;
+          } else {
+            code += `${indent}  const ${fieldName}_targetVal: unknown = ${valuePrefix}${target};\n`;
+            code += `${indent}  if (typeof ${fieldName}_targetVal === 'number' || typeof ${fieldName}_targetVal === 'bigint') {\n`;
+            code += `${indent}    ${fieldName}_targetSize = Number(${fieldName}_targetVal);\n`;
+            code += `${indent}  } else if (Array.isArray(${fieldName}_targetVal) || ${fieldName}_targetVal instanceof Uint8Array) {\n`;
+            code += `${indent}    ${fieldName}_targetSize = ${fieldName}_targetVal.length;\n`;
+            code += `${indent}  } else if (typeof ${fieldName}_targetVal === 'string') {\n`;
+            code += `${indent}    ${fieldName}_targetSize = new TextEncoder().encode(${fieldName}_targetVal).length;\n`;
+            code += `${indent}  } else {\n`;
+            code += `${indent}    throw new BinSchemaError(ErrorCode.INVALID_VARIANT, "Unknown target type for length_of computation");\n`;
+            code += `${indent}  }\n`;
+          }
+          if (offset !== 0) {
+            code += `${indent}  ${fieldName}_targetSize += ${offset}; // Apply offset\n`;
+          }
+          code += `${indent}  size += ${generateVarlengthSizeExpr(encoding, `${fieldName}_targetSize`)};\n`;
+          code += `${indent}}\n`;
+        } else if (computedType === "count_of" && fieldAny.computed.target) {
+          const target = fieldAny.computed.target;
+          code += `${indent}size += ${generateVarlengthSizeExpr(encoding, `${valuePrefix}${target}.length`)}; // ${fieldName} (computed count_of)\n`;
         } else {
-          code += `${indent}// TODO: Size calculation for ${encoding} varlength not yet implemented\n`;
-          code += `${indent}size += 1; // ${fieldName} (estimated)\n`;
+          code += `${indent}throw new Error("calculateSize does not support computed ${computedType} for varlength field '${fieldName}'");\n`;
         }
       }
 
@@ -309,19 +297,7 @@ export function generateFieldSizeCalculation(
     case "varlength": {
       const encoding = fieldAny.encoding || "der";
       code += `${indent}// ${fieldName}: varlength (${encoding})\n`;
-
-      if (encoding === "der") {
-        // DER encoding: calculate based on value
-        code += `${indent}size += ${generateDERLengthSizeCalculation(`${valuePrefix}${fieldName}`)};\n`;
-      } else if (encoding === "vlq") {
-        // VLQ encoding: 7 bits per byte, MSB continuation
-        code += `${indent}size += ${generateVLQLengthSizeCalculation(`${valuePrefix}${fieldName}`)};\n`;
-      } else {
-        // For other encodings (leb128, ebml), we need more complex logic
-        // For now, use approximate: assume worst case or encode to measure
-        code += `${indent}// TODO: Implement size calculation for ${encoding} encoding\n`;
-        code += `${indent}throw new Error("Size calculation for ${encoding} varlength not yet implemented");\n`;
-      }
+      code += `${indent}size += ${generateVarlengthSizeExpr(encoding, `${valuePrefix}${fieldName}`)};\n`;
       break;
     }
 

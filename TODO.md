@@ -233,8 +233,8 @@ New findings beyond `T1`–`T19` above, ordered by impact.
   Fixed 10-byte `sleb128` shift-before-check overflow, rejected DER `0x80` indefinite length, and fixed EBML `0x00` zero-byte rejection.
 - [ ] **R4 Remaining Zig `decode.ts` safety (`@intCast`, untrusted `allocator.alloc`, `errdefer`) & Go `WriteVarlengthVLQ` range check.**
   Done: Go `WriteVarlengthEBML` 64-bit shift, Go `Seek`/`SkipBytes`/`ReadBytesSlice` bounds checks (plus Go generator call sites), TS `readBytesSlice` bounds check, Zig `readBytesSlice` overflow check, Zig `peekUint*` `IncompleteData` error. Remaining: Zig `decode.ts` unchecked `@intCast` + untrusted `allocator.alloc(T, count)` + missing `errdefer` for struct fields/element internals.
-- [ ] **R5 Eliminate silent `TODO: unsupported` codegen and add a regression test.**
-  `python.ts` (5 sites) emits `# TODO: unsupported ...` comments and skips fields silently; `rust.ts:4861` emits `let target_len = 0usize; // TODO: unsupported ...`; dead `generateSizeComputation` in `typescript/computed-fields.ts` has `// TODO` stubs and broken width guessing. Replace with explicit errors and add a test failing on any `TODO: unsupported` in generators.
+- [x] **R5 Eliminate silent `TODO: unsupported` codegen and add a regression test.**
+  Replaced silent `TODO:` emissions across Python, Rust, TypeScript, and Go generators with explicit errors or exact size-calculation logic (`generateVarlengthSizeExpr` for all encodings), and added `packages/binschema/src/tests/generators/no-todo-codegen.test.ts` (auto-run by `run-tests.ts`).
 - [ ] **R6 Fix all shipped `examples/*.schema.json` across every generator and add an examples × generators matrix test.**
   `examples/png.schema.json` fails `BinarySchemaSchema.parse` (lowercase type names); `png` and `midi` crash Rust/Python/Zig on `const` array fields; `sensornet` and `superchat` crash Zig with `null is not an object (evaluating 'field.type')` after protocol transformation.
 - [ ] **R7 CLI & packaging bugs.**

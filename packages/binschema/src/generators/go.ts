@@ -1857,10 +1857,8 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
       lines.push(`\t}`);
     }
   } else if (discriminator.field) {
-    // Field-based discriminator - need to read the field value first
-    // This is more complex as we need to track the field in the parent struct
-    lines.push(`\t// TODO: Field-based discriminator not yet implemented`);
-    lines.push(`\treturn nil, fmt.Errorf("field-based discriminator not implemented")`);
+    // Standalone decode cannot access the parent's discriminator field; callers dispatch inline via generateDecodeStandaloneDUFieldDiscriminator.
+    lines.push(`\treturn nil, fmt.Errorf("field-based discriminator requires parent struct context")`);
   } else {
     lines.push(`\treturn nil, fmt.Errorf("no discriminator specified for union")`);
   }
@@ -6382,7 +6380,6 @@ function generateDecodeInlineDiscriminatedUnion(
       lines.push(`${indent}}`);
     }
   } else {
-    lines.push(`${indent}// TODO: Unknown discriminator type for inline discriminated_union`);
     lines.push(`${indent}return nil, runtime.NewError(runtime.ErrorSchemaMismatch, "unsupported discriminator type for ${field.name || 'union'}")`);
   }
 

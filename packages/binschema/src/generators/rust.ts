@@ -4854,11 +4854,18 @@ function generateEncodeComputedField(
                 lines.push(`${indent}    for item in &self.${targetRustName} { let ib = item.encode()?; for b in ib { arr_temp.write_uint8(b); } }`);
                 lines.push(`${indent}    let target_len = arr_temp.finish().len();`);
               }
-            } else if (targetField && targetField.type === "string") {
+            } else if (targetField && (targetField.type === "string" || targetField.type === "bytes")) {
               lines.push(`${indent}    let target_len = self.${targetRustName}.len();`);
+            } else if (targetField && (targetField.type === "uint8" || targetField.type === "int8" || targetField.type === "bool")) {
+              lines.push(`${indent}    let target_len = 1usize;`);
+            } else if (targetField && (targetField.type === "uint16" || targetField.type === "int16")) {
+              lines.push(`${indent}    let target_len = 2usize;`);
+            } else if (targetField && (targetField.type === "uint32" || targetField.type === "int32" || targetField.type === "float32")) {
+              lines.push(`${indent}    let target_len = 4usize;`);
+            } else if (targetField && (targetField.type === "uint64" || targetField.type === "int64" || targetField.type === "float64")) {
+              lines.push(`${indent}    let target_len = 8usize;`);
             } else {
-              // Fallback: primitive type — use fixed size
-              lines.push(`${indent}    let target_len = 0usize; // TODO: unsupported target type '${targetField?.type}'`);
+              throw new Error(`Rust generator: unsupported target type '${targetField?.type}' for computed length_of '${targetName}'`);
             }
 
             // Write the varlength

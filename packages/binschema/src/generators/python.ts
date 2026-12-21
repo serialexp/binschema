@@ -299,7 +299,7 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
     if (fieldType && schema.types[fieldType]) {
       code += generateTypeRefEncode(field, fieldAccess, indent, endianness, schema, bitOrder, valuePath);
     } else {
-      code += `${indent}# TODO: unsupported type ${fieldType}\n`;
+      throw new Error(`Python generator: unsupported field type '${fieldType}' on field '${field.name}'`);
     }
     return code;
   }
@@ -390,7 +390,7 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
       break;
     case "back_reference":
       // Not implemented in the Python generator. Previously this fell into the
-      // type-reference default and emitted `# TODO: unsupported type`, so the
+      // type-reference default and emitted a placeholder comment, so the
       // field vanished from the generated encoder and the output silently did
       // not match the schema. Failing at generation time is the honest answer.
       throw new Error(
@@ -1029,7 +1029,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
     // Alias: typeDef is { type: "OtherType" } - recurse with target type
     code += generateTypeRefEncode({ ...field, type: (typeDef as any).type }, fieldAccess, indent, endianness, schema, bitOrder, valuePath);
   } else {
-    code += `${indent}# TODO: type ref encode for ${field.type}\n`;
+    throw new Error(`Python generator: unsupported type reference encode for '${field.type}' on field '${field.name}'`);
   }
 
   return code;
@@ -1926,7 +1926,7 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
     if (fieldType && schema.types[fieldType]) {
       code += generateTypeRefDecode(field, fieldAssign, indent, endianness, schema, bitOrder);
     } else {
-      code += `${indent}# TODO: unsupported decode type ${fieldType}\n`;
+      throw new Error(`Python generator: unsupported decode field type '${fieldType}' on field '${field.name}'`);
     }
     return code;
   }
@@ -2601,7 +2601,7 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
       case "float32": return `${indent}${fieldAssign} = decoder.read_float32(${ee})\n`;
       case "float64": return `${indent}${fieldAssign} = decoder.read_float64(${ee})\n`;
     }
-    return `${indent}# TODO: type ref decode for unknown type ${field.type}\n`;
+    throw new Error(`Python generator: unknown type reference '${field.type}' on field '${field.name}'`);
   }
 
   if (isEnumType(typeDef)) {
@@ -2633,7 +2633,7 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
     // Alias: typeDef is { type: "OtherType" } - recurse with target type
     code += generateTypeRefDecode({ ...field, type: (typeDef as any).type }, fieldAssign, indent, endianness, schema, bitOrder);
   } else {
-    code += `${indent}# TODO: type ref decode for ${field.type}\n`;
+    throw new Error(`Python generator: unsupported type reference decode for '${field.type}' on field '${field.name}'`);
   }
 
   return code;

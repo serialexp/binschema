@@ -2439,7 +2439,6 @@ function generateDecodeDiscriminatedUnionInline(
     }
   } else {
     // Field-based discriminator
-    code += `${indent}// TODO: Field-based discriminator for discriminated union inline\n`;
     code += `${indent}throw new Error('Field-based discriminator not yet supported in inline discriminated unions');\n`;
   }
 

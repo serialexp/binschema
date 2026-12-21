@@ -570,7 +570,7 @@ function generateRuntimeSizeComputation(
   code += `${indent}    } else if (typeof item === 'bigint') {\n`;
   code += `${indent}      ${sizeVar}_temp.writeUint64(item, "${globalEndianness}");\n`;
   code += `${indent}    } else if (typeof item === 'object') {\n`;
-  code += `${indent}      // TODO: Handle array of objects/structs\n`;
+  code += `${indent}      throw new Error("sum_of_sizes does not support object array elements at runtime; use sum_of_type_sizes instead");\n`;
   code += `${indent}    }\n`;
   code += `${indent}  }\n`;
   code += `${indent}} else if (typeof ${sizeVar}_val === 'string') {\n`;
@@ -581,7 +581,7 @@ function generateRuntimeSizeComputation(
   code += `${indent}    ${sizeVar}_temp.writeUint8(byte);\n`;
   code += `${indent}  }\n`;
   code += `${indent}} else if (typeof ${sizeVar}_val === 'object' && ${sizeVar}_val !== null) {\n`;
-  code += `${indent}  // TODO: Handle struct encoding\n`;
+  code += `${indent}  throw new Error("sum_of_sizes does not support struct targets at runtime; use sum_of_type_sizes or length_of instead");\n`;
   code += `${indent}}\n`;
   code += `${indent}const ${sizeVar} = ${sizeVar}_temp.byteOffset;\n`;
 
