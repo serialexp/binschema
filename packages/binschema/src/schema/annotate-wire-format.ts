@@ -4,7 +4,7 @@
 import type { BinarySchema } from "./binary-schema.js";
 import { isEnumType } from "./binary-schema.js";
 import { BitStreamDecoder, type TextEncoding } from "../runtime/bit-stream.js";
-import { OPTIONAL_TEMPLATE, asField, fieldEndianness, plainFields, schemaEndianness, textBytes } from "./encoder.js";
+import { OPTIONAL_TEMPLATE, asField, fieldEndianness, isLeftOut, plainFields, schemaEndianness, textBytes } from "./encoder.js";
 
 export interface Annotation {
   offset: number;
@@ -62,8 +62,7 @@ class Annotator {
     for (let i = 0; i < fields.length; i++) {
       const field = fields[i];
       const fieldValue = value?.[field.name] ?? field.const;
-      // The example shows whether the condition holds
-      if (field.conditional !== undefined && value?.[field.name] === undefined) continue;
+      if (isLeftOut(field, prefix.replace(/\.$/, "") || "example", value)) continue;
 
       const parts = bitParts(field, prefix + field.name, fieldValue);
       if (!parts) {

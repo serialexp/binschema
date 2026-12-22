@@ -160,11 +160,11 @@ export function classifyTypeDef(typeDef: any): TypeClass {
 export function zigDeclaredType(field: any, schema: BinarySchema): string {
   // A conditional field is present only when its guard is true, so it is stored
   // as an optional (`?T`) — null when absent. Strip the marker and wrap the
-  // underlying type.
+  // underlying type, unless that is an optional already.
   if (field.conditional) {
     const inner = { ...field };
     delete inner.conditional;
-    return `?${zigDeclaredType(inner, schema)}`;
+    return `${field.type === "optional" ? "" : "?"}${zigDeclaredType(inner, schema)}`;
   }
   if (isPointer(field)) return `*const ${zigDeclaredType(withoutBox(field), schema)}`;
 

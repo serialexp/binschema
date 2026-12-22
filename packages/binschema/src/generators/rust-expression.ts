@@ -90,6 +90,22 @@ function conditionToRust(condition: Condition<ResolvedPath>, access: Access, isN
   }
 }
 
+/** Whether a field is only on the wire when its condition holds. */
+export function isFieldConditional(field: Field): boolean {
+  const fieldAny = field as any;
+  // Check for conditional property that is not null/undefined
+  // (Rust serde serializes Option::None as null in JSON)
+  return 'conditional' in fieldAny && fieldAny.conditional != null;
+}
+
+/**
+ * Whether a struct holds the field as an `Option` because of its condition. An
+ * optional is one already, which is `None` for either reason.
+ */
+export function isOptionByCondition(field: Field): boolean {
+  return isFieldConditional(field) && field.type !== "optional" && field.type !== "padding";
+}
+
 /**
  * Access to the fields of a struct: `base` is what comes before the name of a field, like
  * "self.", or "" while decoding, when the fields are local variables.
@@ -99,8 +115,7 @@ const accessIn = (base: string, schema: BinarySchema): Access => ({ steps }) => 
   let isOption = false;
   steps.forEach((step, i) => {
     const name = i === 0 && base === "" ? toRustLocalName(step.name) : toRustFieldName(step.name);
-    const isConditional = step.isConditional && step.field.type !== "padding";
-    const layers = (isConditional ? 1 : 0) + (step.isOptional ? 1 : 0);
+    const layers = (isOptionByCondition(step.field) ? 1 : 0) + (step.isOptional ? 1 : 0);
     // An alias is a struct around the value. The one of a string dereferences to it.
     const wrappers = step.aliases.map((alias) => (schema.types[alias] as any).type)
       .map((type) => (type === "string" ? "" : type === "back_reference" ? ".0" : ".value"))

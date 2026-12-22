@@ -393,9 +393,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [x] Zig had no codegen for a struct with a measured varlength length and a
     parent reference, `position_of` or `crc32_of`, and misplaced those of nested
     structs without an error.
-  - [ ] When a condition holds but the value is missing, TS and Rust encode nothing
-    for it, which cannot be decoded; Zig unwraps it with `.?`, a panic; Go writes a
-    zero value. Python is not checked. It should be an encode error everywhere.
+  - [x] When a condition holds but the value is missing, TS and Rust encoded nothing
+    for it, which cannot be decoded, and Zig panicked. It is an encode error now,
+    except in Go: a conditional field is a plain value there, so a missing one is
+    its zero value and gives valid bytes. Suites `conditional_missing_*`.
   - [ ] `length_of ../field` with a conditional parent field still measures the value
     and ignores the condition.
   - [ ] A second `encode()` on one generated TS encoder appends to the first output.
@@ -441,12 +442,15 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   comparison false and a count an error. Covered by `expression_*`. Also fixed on
   the way: Python could not use an alias of a built-in type (`Level: uint16`).
   Follow-ups:
-  - [ ] A field that is both `conditional` and `optional`: TypeScript and Zig
-    write no absence marker when the condition holds and there is no value, and
-    the Rust generator refuses it.
-  - [ ] A `conditional` field whose condition holds but that has no value is
-    left out silently by Rust (check the other targets): the bytes no longer
-    decode.
+  - [x] A field that is both `conditional` and `optional` had no absence marker in
+    TypeScript and Zig and did not generate in Go. Rust had `Option<Option<T>>` for
+    it, which is one `Option` now. `conditional` padding was never written by
+    TypeScript, always written by Go and Rust, and did not generate in Zig.
+    Suites `conditional_optional*`, `conditional_padding`.
+  - [ ] A named optional (`Maybe: { type: "optional", … }`) as the type of a field:
+    Zig cannot generate it, Python needs the key to be there, Go and Rust are not
+    checked. With `conditional` it needs the marker when there is no value
+    (`needsConditionalValue` looks at the field's own type only).
 - [x] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
   Every object in the Zod schema is strict: a property that a type does not have
   is an error, and `conditional` is a property of every field schema instead of a

@@ -30,6 +30,7 @@ import {
   generateEncodeString,
   generateDecodeString
 } from "./typescript/string-support.js";
+import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constLiteral, generateConstCheck } from "./typescript/const-support.js";
 import {
   generateEncodeArray,
@@ -1136,8 +1137,10 @@ function generateEncodeFieldCore(
     const lastDotIndex = valuePath.lastIndexOf('.');
     const basePath = lastDotIndex > 0 ? valuePath.substring(0, lastDotIndex) : "value";
     const tsCondition = convertConditionalToTypeScript(condition, basePath, containingFields && { fields: containingFields, schema });
-    // Encode field if condition is true AND value is defined
-    code += `${indent}if (${tsCondition} && ${valuePath} !== undefined) {\n`;
+    code += `${indent}if (${tsCondition}) {\n`;
+    if (needsConditionalValue(fieldAny)) {
+      code += `${indent}  if (${valuePath} == null) throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(fieldAny))});\n`;
+    }
     code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", contextVar);
     code += `${indent}}\n`;
   }

@@ -830,8 +830,8 @@ fn generate_value_construction(
             None => continue,
         };
 
-        // Skip computed and const fields - they're not in the Input struct
-        if field.computed.is_some() || field.r#const.is_some() {
+        // Skip padding, computed and const fields - they're not in the Input struct
+        if field.field_type == "padding" || field.computed.is_some() || field.r#const.is_some() {
             continue;
         }
 
@@ -1544,6 +1544,11 @@ fn format_nested_struct_with_suffix(
             None => continue,
         };
 
+        // Padding has no member in either struct
+        if field.field_type == "padding" {
+            continue;
+        }
+
         let rust_field_name = escape_rust_keyword(&to_snake_case(field_name_lower));
 
         // Handle const fields - for Output types, include them with their constant values
@@ -1604,7 +1609,7 @@ fn format_nested_struct_with_suffix(
                     // correct construction is None — never the type's default
                     // literal (which wouldn't even type-check against Option<T>).
                     result.push_str(&format!("{}: None, ", rust_field_name));
-                } else if suffix == "Output" && field.field_type != "padding" {
+                } else if suffix == "Output" {
                     // A required field of the decoded value that the case does not state.
                     EXPECTED_GAP.with(|g| g.set(true));
                 }

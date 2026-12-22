@@ -40,7 +40,11 @@ export function generateFieldDecode(
   if (field.if) throw new ZigNotImplemented("if-form conditional fields");
   // Alignment padding has no struct member: consume the zero bytes that align
   // the decoder's position to `align_to` and assign nothing.
-  if (field.type === "padding") return emitPaddingDecode(field, indent);
+  if (field.type === "padding") {
+    if (!field.conditional) return emitPaddingDecode(field, indent);
+    const cond = translateConditional(field.conditional, target, ctx.fields, ctx.schema);
+    return [`${indent}if (${cond}) {`, ...emitPaddingDecode(field, indent + "    "), `${indent}}`];
+  }
   const fname = zigFieldName(field.name);
   // Conditional field: decode only when the guard (evaluated over already-decoded
   // siblings in `target`) is true; otherwise the `?T` field is null.

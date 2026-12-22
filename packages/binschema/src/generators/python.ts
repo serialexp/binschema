@@ -5,6 +5,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
@@ -239,6 +240,11 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
   if (field.const !== undefined) {
     code += `${indent}_const = ${JSON.stringify(field.const)}\n`;
     fieldAccess = "_const";
+  }
+
+  if (needsConditionalValue(field)) {
+    code += `${indent}if ${fieldAccess} is None:\n`;
+    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(field))})\n`;
   }
 
   // Handle computed fields

@@ -465,6 +465,13 @@ func main() {
 				continue
 			}
 
+			// Likewise a conditional field that is there but was given no value: Encode
+			// writes its zero value, which are valid bytes.
+			if tc.NeedsAbsentValue {
+				fmt.Fprintf(os.Stderr, "Not run: %s: %s (a conditional field without a value is its zero value in Go)\n", suite.Name, tc.Description)
+				continue
+			}
+
 			harness += fmt.Sprintf("\t\t// Test case %d: %s\n", j, tc.Description)
 			harness += "\t\tfunc() {\n"
 			harness += fmt.Sprintf("\t\t\tresult := TestResult{Description: %q}\n", tc.Description)

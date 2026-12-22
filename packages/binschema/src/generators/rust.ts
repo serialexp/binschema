@@ -8,7 +8,7 @@ import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import {
-  countOfTarget, callOnTarget, isFieldConditional, itemField, optionalValue,
+  countOfTarget, callOnTarget, itemField, optionalValue,
   rustLengthPrefixSizeExpr,
 } from "./rust-common.js";
 import {
@@ -17,7 +17,7 @@ import {
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
-import { convertConditionalToRust, convertWhenToRust, rustCount, rustDiscriminator } from "./rust-expression.js";
+import { convertConditionalToRust, convertWhenToRust, isFieldConditional, isOptionByCondition, rustCount, rustDiscriminator } from "./rust-expression.js";
 import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName,
   toRustLocalName, toRustTypeName,
@@ -440,7 +440,7 @@ function fieldIsOption(field: Field): boolean {
  */
 function structFieldType(valueType: string, containingType: string | undefined, field: Field, schema: BinarySchema): string {
   const boxed = fieldIsRecursive(containingType, field, schema);
-  if (isFieldConditional(field)) return boxed ? `Option<${BOX}<${valueType}>>` : `Option<${valueType}>`;
+  if (isOptionByCondition(field)) return boxed ? `Option<${BOX}<${valueType}>>` : `Option<${valueType}>`;
   if (!boxed) return valueType;
   return field.type === "optional" ? valueType.replace(/^Option<(.*)>$/, `Option<${BOX}<$1>>`) : `${BOX}<${valueType}>`;
 }
@@ -1599,7 +1599,7 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
  * Composite types need .into(), arrays of composites need .into_iter().map().collect(), etc.
  */
 function generateFromFieldConversion(fieldName: string, containingType: string, field: Field, schema: BinarySchema): string {
-  const isConditional = isFieldConditional(field);
+  const isConditional = isOptionByCondition(field);
 
   // Helper: check if an array item type needs conversion. A type only
   // needs `.into()` when its Output and Input differ — i.e. when it has
@@ -1696,7 +1696,6 @@ function generateFromFieldConversion(fieldName: string, containingType: string, 
 
   // `into` does not reach into a box, so the value is converted and boxed again.
   if (fieldIsRecursive(containingType, field, schema)) {
-    if (isConditional && field.type === "optional") return `${accessor}.map(|v| ${BOX}::new((*v).map(|x| x.into())))`;
     return fieldIsOption(field) ? `${accessor}.map(|x| ${BOX}::new((*x).into()))` : `${BOX}::new((*${accessor}).into())`;
   }
 
@@ -1707,14 +1706,6 @@ function generateFromFieldConversion(fieldName: string, containingType: string, 
       case "array": {
         if (arrayItemNeedsConversion((field as any).items)) {
           return `${accessor}.map(|v| v.into_iter().map(|x| x.into()).collect())`;
-        }
-        return accessor;
-      }
-      case "optional": {
-        // Optional + conditional = Option<Option<T>>, but let's handle the inner
-        const valueTypeName = (field as any).value_type;
-        if (valueTypeName && typeof valueTypeName === "string" && isCompositeType(valueTypeName, schema)) {
-          return `${accessor}.map(|v| v.map(|x| x.into()))`;
         }
         return accessor;
       }
@@ -1981,11 +1972,11 @@ function generateFieldByteSizeExpr(
   // A conditional field may not be on the wire at all.
   if (isFieldConditional(field)) {
     const { conditional, ...unconditional } = fa;
-    const hasNoValue = fa.const != null || fa.computed != null;
-    const present = generateFieldByteSizeExpr(unconditional, schema, selfRef, allFields, hasNoValue ? accessor : "value");
+    const isOption = fa.const == null && fa.computed == null && isOptionByCondition(field);
+    const present = generateFieldByteSizeExpr(unconditional, schema, selfRef, allFields, isOption ? "value" : accessor);
     if (present === null) return null;
     const condition = convertConditionalToRust(conditional, `${selfRef}.`, allFields, schema);
-    if (hasNoValue) return `(if ${condition} { ${present} } else { 0usize })`;
+    if (!isOption) return `(if ${condition} { ${present} } else { 0usize })`;
     const binding = /\bvalue\b/.test(present) ? "value" : "_";
     return `(match &${accessor} { Some(${binding}) if ${condition} => ${present}, _ => 0usize })`;
   }
@@ -2640,6 +2631,15 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     // Pass allFields so we can detect conditional parent fields for Option-safe access
     const rustCondition = convertConditionalToRust(condition, "", allFields ?? [], schema);
 
+    if (field.type === "padding") {
+      const { conditional, ...unconditional } = fieldAny;
+      return [
+        `${indent}if ${rustCondition} {`,
+        ...generateDecodeField(unconditional, defaultEndianness, `${indent}    `, containingTypeName, schema, allFields, hasContext, byteAligned),
+        `${indent}}`,
+      ];
+    }
+
     // Generate: let field = if condition { Some(decode_value) } else { None };
     lines.push(`${indent}let ${varName} = if ${rustCondition} {`);
 
@@ -2655,7 +2655,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);
     lines.push(...innerLines);
     lines.push(...generateConstCheck(field, `${varName}inner_`, defaultEndianness, `${indent}    `));
-    lines.push(`${indent}    Some(${varName}inner_)`);
+    lines.push(`${indent}    ${isOptionByCondition(field) ? `Some(${varName}inner_)` : `${varName}inner_`}`);
     lines.push(`${indent}} else {`);
     lines.push(`${indent}    None`);
     lines.push(`${indent}};`);

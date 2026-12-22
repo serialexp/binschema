@@ -4,7 +4,11 @@ Bart asked to work through the open items of `TODO.md`, one commit per item. C1â
 and T7â€“T19 are done except T8 and T15, which need a decision by Bart, and T4/T5, which
 are for Bart to close. The follow-ups below the items are next. Nothing is pushed.
 
-**Next:** the known bugs at the top of `TODO.md`, then the follow-ups below its items.
+**In progress:** named optionals (follow-up of C12). Two suites are ready in
+`tmp/optional-alias.test.ts.txt`: TypeScript and Python fail the conditional one, Zig
+generates neither, Go and Rust have not run them.
+
+**After that:** the known bugs at the top of `TODO.md`, then the follow-ups below its items.
 
 ---
 

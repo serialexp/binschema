@@ -7,6 +7,7 @@ import { inlineNumbers } from "../schema/inline-numbers.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
+import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
@@ -2394,7 +2395,7 @@ function generateEncodeField(
   const runtimeEndianness = mapEndianness(endianness);
 
   // Handle padding fields - write zero bytes for alignment
-  if (field.type === "padding") {
+  if (field.type === "padding" && !fieldAny.conditional) {
     const alignTo = fieldAny.align_to || 4;
     lines.push(`${indent}// Alignment padding to ${alignTo}-byte boundary`);
     lines.push(`${indent}{`);
@@ -2407,8 +2408,9 @@ function generateEncodeField(
     return lines;
   }
 
-  // A const or computed field has no value of its own to check, but can be left out
-  if (fieldAny.conditional && (fieldAny.const !== undefined || fieldAny.computed)) {
+  // Padding, a const and a computed field have no value of their own to check, and an
+  // optional has a marker for one that is not there, but all of them can be left out
+  if (fieldAny.conditional && !needsConditionalValue(fieldAny)) {
     const { conditional, ...unconditional } = fieldAny;
     return [
       `${indent}if ${convertConditionalToGo(conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName)} {`,
@@ -2546,7 +2548,7 @@ function generateEncodeField(
     lines.push(`${indent}if ${condition} {`);
     if (goFieldIsPointer(containingTypeName, field, schema)) {
       lines.push(`${indent}\tif ${fieldName} == nil {`);
-      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "field '${field.name}' is required when ${fieldAny.conditional.replace(/["\\]/g, "\\$&").replace(/%/g, "%%")}")`);
+      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "%s", ${JSON.stringify(missingConditionalMessage(fieldAny))})`);
       lines.push(`${indent}\t}`);
     }
     const innerLines = generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent + "\t", schema);
@@ -3472,6 +3474,16 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
   const lines: string[] = [];
   const fieldAny = field as any;
 
+  if (fieldAny.conditional) {
+    const { conditional, ...unconditional } = fieldAny;
+    return [
+      `${indent}if ${convertConditionalToGo(conditional, "result", structFields(parentTypeName, schema), schema, parentTypeName)} {`,
+      ...generateDecodeField(unconditional, defaultEndianness, indent + "\t", schema, parentTypeName),
+      `${indent}}`,
+      ``,
+    ];
+  }
+
   // Handle padding fields - skip alignment bytes
   if (field.type === "padding") {
     const alignTo = fieldAny.align_to || 4;
@@ -3491,18 +3503,6 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
   const varName = toGoVarName(field.name);
   const endianness = fieldAny.endianness || defaultEndianness;
   const runtimeEndianness = mapEndianness(endianness);
-
-  // Handle conditional fields
-  if (fieldAny.conditional) {
-    const condition = convertConditionalToGo(fieldAny.conditional, "result", structFields(parentTypeName, schema), schema, parentTypeName);
-    lines.push(`${indent}if ${condition} {`);
-    const innerLines = generateDecodeFieldImpl(field, fieldName, varName, endianness, runtimeEndianness, indent + "\t", schema, parentTypeName);
-    lines.push(...innerLines);
-    lines.push(...generateConstCheck(fieldAny, fieldName, indent + "\t"));
-    lines.push(`${indent}}`);
-    lines.push(``);
-    return lines;
-  }
 
   // Handle optional fields
   if (field.type === "optional") {

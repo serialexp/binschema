@@ -3,16 +3,17 @@
 
 import { type BinarySchema, type Field, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { missingConditionalMessage } from "./conditional-value.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import {
-  isFieldConditional, itemField, optionalValue,
+  itemField, optionalValue,
 } from "./rust-common.js";
 import {
   combineNeeds, contextNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, unionMembers,
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
-import { convertConditionalToRust } from "./rust-expression.js";
+import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName, toRustTypeName,
 } from "./rust-names.js";
@@ -366,11 +367,13 @@ function encodeField(field: Field, aligned: boolean, scope: EncodeScope, indent:
 /** The statements of `emit` on the value of a field, if it is there. */
 function onValue(field: Field, scope: EncodeScope, indent: string, emit: (place: string, indent: string) => string[]): string[] {
   const path = `${scope.base}.${toRustFieldName(field.name)}`;
-  if (!isFieldConditional(field)) return emit(path, indent);
+  if (!isOptionByCondition(field)) return onlyIfPresent(field, scope, indent, (inner) => emit(path, inner));
   const inner = deeper(indent);
   return onlyIfPresent(field, scope, indent, () => [
     `${inner}if let Some(value) = &${path} {`,
     ...emit("*value", deeper(inner)),
+    `${inner}} else {`,
+    `${deeper(inner)}return Err(BinSchemaError::InvalidValue(${JSON.stringify(missingConditionalMessage(field))}.to_string()));`,
     `${inner}}`,
   ]);
 }
@@ -795,6 +798,7 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
 function onTarget(target: Field, scope: EncodeScope, absent: string, emit: (place: string) => string): string {
   const path = `${scope.base}.${toRustFieldName(target.name)}`;
   if (!isFieldConditional(target)) return emit(path);
+  if (!isOptionByCondition(target)) return `if ${conditionOf(target, scope)} { ${emit(path)} } else { ${absent} }`;
   return `match &${path} { Some(target) if ${conditionOf(target, scope)} => ${emit("*target")}, _ => ${absent} }`;
 }
 
@@ -1055,6 +1059,9 @@ function parentField(
 ): string {
   const path = `${scope.base}.${toRustFieldName(field.name)}`;
   if (!isFieldConditional(field)) return emit(path, indent);
+  if (!isOptionByCondition(field)) {
+    return `if ${conditionOf(field, scope)} { ${emit(path, indent)} } else { ${noValue(aspect)} }`;
+  }
   return [
     `match &${path} {`,
     `${indent}    Some(value) if ${conditionOf(field, scope)} => ${emit("*value", deeper(indent))},`,

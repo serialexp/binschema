@@ -3,7 +3,7 @@
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
-import { convertConditionalToRust } from "./rust-expression.js";
+import { convertConditionalToRust, isFieldConditional } from "./rust-expression.js";
 
 /**
  * Rust expression for the encoded byte width of length prefix `lenExpr`
@@ -32,21 +32,6 @@ export function rustLengthPrefixSizeExpr(field: any, lenExpr: string): string {
     default:
       throw new Error(`Unknown varlength length_encoding: ${field.length_encoding}`);
   }
-}
-
-/**
- * Check if field is conditional
- * Note: padding fields are never considered conditional (they don't have values)
- */
-export function isFieldConditional(field: Field): boolean {
-  // Padding fields are never conditional (they don't produce values)
-  if (field.type === "padding") {
-    return false;
-  }
-  const fieldAny = field as any;
-  // Check for conditional property that is not null/undefined
-  // (Rust serde serializes Option::None as null in JSON)
-  return 'conditional' in fieldAny && fieldAny.conditional != null;
 }
 
 /**

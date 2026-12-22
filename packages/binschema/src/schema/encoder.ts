@@ -69,11 +69,23 @@ export function plainFields(definition: any, path: string): any[] {
   return definition.sequence;
 }
 
+/**
+ * Whether the condition of `field` does not hold for `value`, which the example
+ * shows by having no value for it. Fails for a field that may be on the wire
+ * without a value.
+ */
+export function isLeftOut(field: any, path: string, value: any): boolean {
+  if (field.conditional === undefined || value?.[field.name] !== undefined) return false;
+  if (field.type === "padding" || field.type === "optional" || OPTIONAL_TEMPLATE.test(field.type)) {
+    throw new Error(`Cannot lay out "${path}.${field.name}": a condition that the value does not show is not supported in examples`);
+  }
+  return true;
+}
+
 function encodeStruct(fields: any[], path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
   for (const field of fields) {
+    if (isLeftOut(field, path, value)) continue;
     const fieldValue = field.const ?? value?.[field.name];
-    // The example shows whether the condition holds
-    if (field.conditional !== undefined && value?.[field.name] === undefined) continue;
     encodeField(field, `${path}.${field.name}`, fieldValue, schema, out);
   }
 }

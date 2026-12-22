@@ -16,6 +16,7 @@
 import type { Field, BinarySchema } from "../../schema/binary-schema.js";
 import { encoderClassName, valueTypeName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
+import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
@@ -62,12 +63,13 @@ function generateFieldSizeCalculation(
   if (!isFieldConditional(field)) {
     return generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent, objectPath, containingFields);
   }
-  // Same condition as the encoder: a computed or const field has no value that
-  // could be missing.
-  const suppliedByCaller = !fieldAny.computed && fieldAny.const === undefined && fieldAny.type !== "padding";
-  const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath, { fields: containingFields, schema })
-    + (suppliedByCaller ? ` && ${valueExpr} !== undefined` : "");
+  const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath, { fields: containingFields, schema });
+  // The encoder refuses the same values.
+  const check = needsConditionalValue(fieldAny)
+    ? `${indent}  if (${valueExpr} == null) throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(fieldAny))});\n`
+    : "";
   return `${indent}if (${condition}) {\n`
+    + check
     + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields)
     + `${indent}}\n`;
 }

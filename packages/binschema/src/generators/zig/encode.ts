@@ -25,6 +25,7 @@ import {
   checkMovable,
   insertLengthCall,
 } from "./computed.js";
+import { needsConditionalValue } from "../conditional-value.js";
 import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
 import { emitOptionalEncode } from "./optional.js";
@@ -90,9 +91,20 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
     if (field.const !== undefined) {
       return [`${indent}if (${cond}) {`, ...emitConstEncode(unconditional, ctx, indent + "    "), `${indent}}`];
     }
-    const value = `${ctx.selfPath}.${zigFieldName(field.name)}.?`;
-    const inner = emitEncodeValue(unconditional, value, ctx, indent + "    ");
-    return [`${indent}if (${cond}) {`, ...inner, `${indent}}`];
+    if (field.type === "padding") {
+      return [`${indent}if (${cond}) {`, ...emitPaddingEncode(field, indent + "    "), `${indent}}`];
+    }
+    const path = `${ctx.selfPath}.${zigFieldName(field.name)}`;
+    if (!needsConditionalValue(field)) {
+      return [`${indent}if (${cond}) {`, ...emitEncodeValue(unconditional, path, ctx, indent + "    "), `${indent}}`];
+    }
+    const value = uniqueVar("_present");
+    return [
+      `${indent}if (${cond}) {`,
+      `${indent}    const ${value} = ${path} orelse return error.InvalidValue;`,
+      ...emitEncodeValue(unconditional, value, ctx, indent + "    "),
+      `${indent}}`,
+    ];
   }
   if (field.type === "padding") return emitPaddingEncode(field, indent);
   if (field.computed?.type === "field_id_delta") return emitFieldIdDeltaEncode(field, ctx, indent);

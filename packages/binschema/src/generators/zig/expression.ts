@@ -85,7 +85,7 @@ const accessIn = (struct: string): Access => ({ steps }) => {
   const optionals: string[] = [];
   for (const step of steps) {
     code += `.${zigFieldName(step.name)}`;
-    for (const isOptional of [step.isConditional, step.isOptional]) {
+    for (const isOptional of [step.isConditional && step.field.type !== "optional", step.isOptional]) {
       if (!isOptional) continue;
       optionals.push(code);
       code += ".?";

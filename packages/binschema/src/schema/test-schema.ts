@@ -48,6 +48,11 @@ export const TestCaseSchema = z.object({
   // Optional: expect this test to error during encode
   should_error_on_encode: z.boolean().optional(),
 
+  // Optional: the value leaves out a conditional field whose condition holds. In
+  // Go such a field is a plain value and the zero value stands for "left out" as
+  // well, so the Go harness reports the case instead of running it.
+  needs_absent_value: z.boolean().optional(),
+
   // Optional: expected error message (partial match)
   error_message: z.string().optional(),
 }).refine(
