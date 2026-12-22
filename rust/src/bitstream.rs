@@ -22,6 +22,9 @@ pub struct BitStreamEncoder {
     current_byte: u8,
     bit_position: u8,
     bit_order: BitOrder,
+    /// Where the buffer goes in the output, for content that is encoded apart
+    /// from what precedes it.
+    base_offset: usize,
 }
 
 impl BitStreamEncoder {
@@ -32,6 +35,7 @@ impl BitStreamEncoder {
             current_byte: 0,
             bit_position: 0,
             bit_order,
+            base_offset: 0,
         }
     }
 
@@ -42,7 +46,16 @@ impl BitStreamEncoder {
             current_byte: 0,
             bit_position: 0,
             bit_order,
+            base_offset: 0,
         }
+    }
+
+    /// Start over with an empty buffer, keeping its allocation. `base_offset` is where
+    /// the content goes in the output, which `byte_offset` counts from.
+    #[inline]
+    pub fn restart_at(&mut self, base_offset: usize) {
+        self.clear();
+        self.base_offset = base_offset;
     }
 
     /// Reset the encoder for reuse without deallocating the internal buffer.
@@ -51,6 +64,7 @@ impl BitStreamEncoder {
         self.buffer.clear();
         self.current_byte = 0;
         self.bit_position = 0;
+        self.base_offset = 0;
     }
 
     /// Returns a reference to the encoded bytes so far.
@@ -120,6 +134,26 @@ impl BitStreamEncoder {
         self.buffer.push(self.current_byte);
         self.current_byte = 0;
         self.bit_position = 0;
+    }
+
+    /// Writes bytes that were encoded before.
+    #[inline]
+    pub fn write_slice(&mut self, bytes: &[u8]) {
+        if self.bit_position == 0 {
+            self.buffer.extend_from_slice(bytes);
+        } else {
+            for byte in bytes {
+                self.write_uint8(*byte);
+            }
+        }
+    }
+
+    /// Fills up a partly written last byte with zero bits.
+    #[inline]
+    pub fn pad_to_byte(&mut self) {
+        if self.bit_position > 0 {
+            self.flush_byte();
+        }
     }
 
     #[inline]
@@ -461,7 +495,7 @@ impl BitStreamEncoder {
     /// Get the current byte offset (number of complete bytes written)
     #[inline]
     pub fn byte_offset(&self) -> usize {
-        self.buffer.len()
+        self.base_offset + self.buffer.len()
     }
 
     /// The encoded length in bytes. Fails if the last byte is only partly

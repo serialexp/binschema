@@ -1217,17 +1217,24 @@ fn format_unboxed_value(
         return format!("Some({})", inner);
     }
 
-    // Handle conditional fields - they are also Option<T> in Rust
+    let present = format_present_value(value, field, schema, prefix, containing_type_name, suffix);
     if field.conditional.is_some() {
-        // Format the inner value based on field type, then wrap in Some(...)
-        // A compressed field holds the inner type; its framing is not part of the value.
-        let held_type = match (field_type.as_str(), field.value_type_name()) {
-            ("compressed", Some(value_type)) => value_type,
-            _ => field_type,
-        };
-        let inner = format_conditional_inner_value(value, held_type, schema, prefix, suffix, containing_type_name);
-        return format!("Some({})", inner);
+        format!("Some({})", present)
+    } else {
+        present
     }
+}
+
+/// Format the value of a field that is there, without the `Some` of a conditional
+fn format_present_value(
+    value: &serde_json::Value,
+    field: &Field,
+    schema: &Schema,
+    prefix: &str,
+    containing_type_name: &str,
+    suffix: &str,
+) -> String {
+    let field_type = &field.field_type;
 
     // Handle bitfield with sub-fields
     if field_type == "bitfield" && field.fields.is_some() {
@@ -1289,6 +1296,7 @@ fn format_unboxed_value(
                     _ => {}
                 }
             }
+            return format_value_typed(value, value_type);
         }
     }
 
@@ -1328,68 +1336,6 @@ fn format_unboxed_value(
                 return format!("{}::from_value(0).unwrap()", prefixed_type);
             }
         }
-    }
-
-    // Primitive or string
-    format_value_typed(value, field_type)
-}
-
-/// Format the inner value for a conditional field
-/// This handles the value formatting without the Some() wrapper
-fn format_conditional_inner_value(
-    value: &serde_json::Value,
-    field_type: &str,
-    schema: &Schema,
-    prefix: &str,
-    suffix: &str,
-    containing_type_name: &str,
-) -> String {
-    // Check if it's a named type (struct, discriminated union, or direct type reference)
-    if let Some(type_def) = schema.types.get(field_type) {
-        match type_def {
-            TypeDef::Sequence { .. } => {
-                return format_nested_struct_with_suffix(value, field_type, schema, prefix, suffix);
-            }
-            TypeDef::DiscriminatedUnion { .. } => {
-                return format_discriminated_union_value(value, field_type, schema, prefix);
-            }
-            TypeDef::BackReference { .. } => {
-                return format_value_as_newtype(value, field_type, prefix, schema);
-            }
-            TypeDef::Array { .. } => {
-                if let serde_json::Value::Array(arr) = value {
-                    let items: Vec<String> = arr.iter().map(|v| format_value_simple(v)).collect();
-                    return format!("vec![{}]", items.join(", "));
-                }
-                return "vec![]".to_string();
-            }
-            TypeDef::Direct { .. } => {
-                return format_value_as_newtype(value, field_type, prefix, schema);
-            }
-            TypeDef::Enum { repr, .. } => {
-                let rust_repr = match repr.as_str() {
-                    "uint8" => "u8",
-                    "uint16" => "u16",
-                    "uint32" => "u32",
-                    _ => "u8",
-                };
-                let prefixed_type = format!("{}_{}", prefix, to_pascal_case(field_type));
-                if let serde_json::Value::Number(n) = value {
-                    let val = n.as_u64().unwrap_or(0);
-                    return format!("{}::from_value({} as {}).unwrap()", prefixed_type, val, rust_repr);
-                }
-                return format!("{}::from_value(0).unwrap()", prefixed_type);
-            }
-        }
-    }
-
-    // Handle array types
-    if field_type == "array" {
-        if let serde_json::Value::Array(arr) = value {
-            let items: Vec<String> = arr.iter().map(|v| format_value_simple(v)).collect();
-            return format!("vec![{}]", items.join(", "));
-        }
-        return "vec![]".to_string();
     }
 
     // Primitive or string

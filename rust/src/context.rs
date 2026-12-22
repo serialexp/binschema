@@ -1,15 +1,14 @@
-// ABOUTME: Encoding context for parent field references in computed fields
-// ABOUTME: Enables nested structs to access parent fields via ../field syntax
-// ABOUTME: Supports compression dictionary for back_reference encoding (DNS-style)
+// ABOUTME: Encoding context for computed fields that refer to enclosing structs
+// ABOUTME: Holds their fields (`../field`), item positions, the current array item and the
+// ABOUTME: compression dictionary for back references (DNS-style)
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::cell::RefCell;
 
 use crate::{BinSchemaError, Result};
 
-/// Dynamic field value for parent context.
-/// Used to pass parent field values down to nested struct encoders.
+/// What an enclosing struct tells the types nested in it about one of its fields.
 #[derive(Debug, Clone)]
 pub enum FieldValue {
     U8(u8),
@@ -22,137 +21,18 @@ pub enum FieldValue {
     I64(i64),
     F32(f32),
     F64(f64),
-    Bool(bool),
-    String(String),
+    /// The encoded content, of a field that something checksums.
     Bytes(Vec<u8>),
-    /// Array of (type_name, encoded_byte_size) pairs.
-    /// Used by sum_of_type_sizes to compute total encoded size of elements by type.
-    TypeSizes(Vec<(std::string::String, usize)>),
-    /// Array of items with their type names and sub-field values.
-    /// Used by corresponding<Type> selectors to access sub-fields of correlated items.
-    /// Each item is (type_name, field_name_to_value_map).
-    Items(Vec<(std::string::String, HashMap<std::string::String, FieldValue>)>),
-    /// Number of elements of an array that nested types only count.
+    /// The length, of a field that is only measured.
     Count(usize),
+    /// The items of an array that something selects from, or adds up the sizes of.
+    Items(ByType<Item>),
 }
 
 impl FieldValue {
-    /// Get the value as a byte slice (for Bytes variant)
-    pub fn as_bytes(&self) -> Option<&[u8]> {
-        match self {
-            FieldValue::Bytes(b) => Some(b),
-            _ => None,
-        }
-    }
-
-    /// Get the value as a string slice (for String variant)
-    pub fn as_string(&self) -> Option<&str> {
-        match self {
-            FieldValue::String(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    /// Get the length of the value (for Bytes, String, TypeSizes, Items, or Count)
-    pub fn len(&self) -> usize {
-        match self {
-            FieldValue::Bytes(b) => b.len(),
-            FieldValue::String(s) => s.len(), // UTF-8 byte length
-            FieldValue::TypeSizes(entries) => entries.len(), // Number of array items
-            FieldValue::Items(items) => items.len(), // Number of array items
-            FieldValue::Count(count) => *count,
-            _ => 0,
-        }
-    }
-
-    /// Sum the encoded sizes of elements matching a given type name.
-    /// Valid for TypeSizes and Items variants. Returns 0 for other variants.
-    pub fn sum_type_sizes(&self, element_type: &str) -> usize {
-        match self {
-            FieldValue::TypeSizes(entries) => {
-                entries.iter()
-                    .filter(|(type_name, _)| type_name == element_type)
-                    .map(|(_, size)| size)
-                    .sum()
-            }
-            FieldValue::Items(items) => {
-                // Sum encoded sizes from Items — look for "_encoded_size" field
-                items.iter()
-                    .filter(|(type_name, _)| type_name == element_type)
-                    .map(|(_, fields)| {
-                        fields.get("_encoded_size")
-                            .map(|v| v.length_of_value())
-                            .unwrap_or(0)
-                    })
-                    .sum()
-            }
-            _ => 0,
-        }
-    }
-
-    /// Sum all encoded sizes regardless of type.
-    /// Valid for TypeSizes and Items variants. Returns 0 for other variants.
-    pub fn sum_all_sizes(&self) -> usize {
-        match self {
-            FieldValue::TypeSizes(entries) => entries.iter().map(|(_, size)| size).sum(),
-            FieldValue::Items(items) => {
-                items.iter()
-                    .map(|(_, fields)| {
-                        fields.get("_encoded_size")
-                            .map(|v| v.length_of_value())
-                            .unwrap_or(0)
-                    })
-                    .sum()
-            }
-            _ => 0,
-        }
-    }
-
-    /// Find the Nth occurrence of a type in an Items list and return a reference to its fields.
-    /// Used by corresponding<Type> selectors to access sub-fields of correlated items.
-    pub fn get_nth_item_of_type(&self, type_name: &str, n: usize) -> Option<&HashMap<std::string::String, FieldValue>> {
-        match self {
-            FieldValue::Items(items) => {
-                let mut count = 0;
-                for (item_type, fields) in items {
-                    if item_type == type_name {
-                        if count == n {
-                            return Some(fields);
-                        }
-                        count += 1;
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
-
-    /// Count the occurrences of a type in an Items list. Used by `last<Type>`
-    /// selectors to compute the index of the final matching item.
-    pub fn count_items_of_type(&self, type_name: &str) -> usize {
-        match self {
-            FieldValue::Items(items) => items.iter().filter(|(t, _)| t == type_name).count(),
-            _ => 0,
-        }
-    }
-
-    /// Convenience accessor for `first<Type>` selectors.
-    pub fn first_item_of_type(&self, type_name: &str) -> Option<&HashMap<std::string::String, FieldValue>> {
-        self.get_nth_item_of_type(type_name, 0)
-    }
-
-    /// Convenience accessor for `last<Type>` selectors.
-    pub fn last_item_of_type(&self, type_name: &str) -> Option<&HashMap<std::string::String, FieldValue>> {
-        let count = self.count_items_of_type(type_name);
-        if count == 0 { None } else { self.get_nth_item_of_type(type_name, count - 1) }
-    }
-
-    /// Get the "length_of" value for this field.
-    /// For scalar types, returns the value itself (like TypeScript's `typeof x === 'number' ? x : x.length`).
-    /// For Bytes/String, returns the byte length.
-    /// For TypeSizes, returns the number of array items.
-    pub fn length_of_value(&self) -> usize {
+    /// What a `length_of` or `count_of` this field gives. For a number that is the
+    /// number itself, as in the TypeScript generator.
+    pub fn length(&self) -> usize {
         match self {
             FieldValue::U8(v) => *v as usize,
             FieldValue::U16(v) => *v as usize,
@@ -164,138 +44,172 @@ impl FieldValue {
             FieldValue::I64(v) => *v as usize,
             FieldValue::F32(v) => *v as usize,
             FieldValue::F64(v) => *v as usize,
-            FieldValue::Bool(v) => if *v { 1 } else { 0 },
-            FieldValue::Bytes(b) => b.len(),
-            FieldValue::String(s) => s.len(), // UTF-8 byte length
-            FieldValue::TypeSizes(entries) => entries.len(),
-            FieldValue::Items(items) => items.len(),
+            FieldValue::Bytes(bytes) => bytes.len(),
             FieldValue::Count(count) => *count,
+            FieldValue::Items(items) => items.len(),
         }
     }
 
-    /// Check if the value is empty (for Bytes or String)
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// The CRC-32 of this field. Numbers count as little-endian bytes. Fails for
+    /// a field of which only the length or the items are known.
+    pub fn crc32(&self) -> Result<u32> {
+        Ok(match self {
+            FieldValue::U8(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::U16(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::U32(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::U64(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::I8(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::I16(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::I32(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::I64(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::F32(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::F64(v) => crate::crc32(&v.to_le_bytes()),
+            FieldValue::Bytes(bytes) => crate::crc32(bytes),
+            FieldValue::Count(_) | FieldValue::Items(_) => {
+                return Err(BinSchemaError::ContextMissing(
+                    "crc32_of a field whose content is not known".to_string(),
+                ))
+            }
+        })
     }
 
-    /// Get the raw bytes of the value (for CRC32 calculation)
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// The items of type `type_name`, if this is an array.
+    pub fn items_of_type(&self, type_name: &str) -> &[Item] {
         match self {
-            FieldValue::U8(v) => vec![*v],
-            FieldValue::U16(v) => v.to_le_bytes().to_vec(),
-            FieldValue::U32(v) => v.to_le_bytes().to_vec(),
-            FieldValue::U64(v) => v.to_le_bytes().to_vec(),
-            FieldValue::I8(v) => vec![*v as u8],
-            FieldValue::I16(v) => v.to_le_bytes().to_vec(),
-            FieldValue::I32(v) => v.to_le_bytes().to_vec(),
-            FieldValue::I64(v) => v.to_le_bytes().to_vec(),
-            FieldValue::F32(v) => v.to_le_bytes().to_vec(),
-            FieldValue::F64(v) => v.to_le_bytes().to_vec(),
-            FieldValue::Bool(v) => vec![if *v { 1 } else { 0 }],
-            FieldValue::String(s) => s.as_bytes().to_vec(),
-            FieldValue::Bytes(b) => b.clone(),
-            FieldValue::TypeSizes(_) => Vec::new(), // Not applicable
-            FieldValue::Items(_) => Vec::new(), // Not applicable
-            FieldValue::Count(_) => Vec::new(), // Not applicable
+            FieldValue::Items(items) => items.of_type(type_name),
+            _ => &[],
+        }
+    }
+
+    /// The encoded sizes of the items of type `type_name`, added up.
+    pub fn size_of_type(&self, type_name: &str) -> usize {
+        self.items_of_type(type_name).iter().map(Item::encoded_size).sum()
+    }
+}
+
+/// Values that belong to the items of an array, grouped by the type of the item.
+#[derive(Debug, Clone)]
+pub struct ByType<T> {
+    /// An array holds few types, so a list is searched faster than a map.
+    groups: Vec<(&'static str, Vec<T>)>,
+    len: usize,
+}
+
+impl<T> Default for ByType<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ByType<T> {
+    pub fn new() -> Self {
+        Self { groups: Vec::new(), len: 0 }
+    }
+
+    pub fn push(&mut self, type_name: &'static str, value: T) {
+        self.len += 1;
+        match self.groups.iter_mut().find(|(name, _)| *name == type_name) {
+            Some((_, group)) => group.push(value),
+            None => self.groups.push((type_name, vec![value])),
+        }
+    }
+
+    /// The values for the items of type `type_name`, in the order of the array.
+    pub fn of_type(&self, type_name: &str) -> &[T] {
+        self.groups.iter().find(|(name, _)| *name == type_name).map_or(&[], |(_, group)| group)
+    }
+
+    /// The number of items of all types.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl ByType<usize> {
+    /// Move all offsets by `distance`, for what turns out to precede them.
+    pub fn shift(&mut self, distance: usize) {
+        for (_, group) in &mut self.groups {
+            for offset in group {
+                *offset += distance;
+            }
         }
     }
 }
 
-/// Helper trait for converting types to FieldValue
-pub trait IntoFieldValue {
-    fn into_field_value(self) -> FieldValue;
+/// An array item, as far as a selector such as `../items[first<T>].payload` reads it.
+#[derive(Debug, Clone)]
+pub struct Item {
+    encoded_size: usize,
+    fields: Vec<(&'static str, FieldValue)>,
 }
 
-impl IntoFieldValue for u8 {
-    fn into_field_value(self) -> FieldValue { FieldValue::U8(self) }
-}
-impl IntoFieldValue for u16 {
-    fn into_field_value(self) -> FieldValue { FieldValue::U16(self) }
-}
-impl IntoFieldValue for u32 {
-    fn into_field_value(self) -> FieldValue { FieldValue::U32(self) }
-}
-impl IntoFieldValue for u64 {
-    fn into_field_value(self) -> FieldValue { FieldValue::U64(self) }
-}
-impl IntoFieldValue for i8 {
-    fn into_field_value(self) -> FieldValue { FieldValue::I8(self) }
-}
-impl IntoFieldValue for i16 {
-    fn into_field_value(self) -> FieldValue { FieldValue::I16(self) }
-}
-impl IntoFieldValue for i32 {
-    fn into_field_value(self) -> FieldValue { FieldValue::I32(self) }
-}
-impl IntoFieldValue for i64 {
-    fn into_field_value(self) -> FieldValue { FieldValue::I64(self) }
-}
-impl IntoFieldValue for f32 {
-    fn into_field_value(self) -> FieldValue { FieldValue::F32(self) }
-}
-impl IntoFieldValue for f64 {
-    fn into_field_value(self) -> FieldValue { FieldValue::F64(self) }
-}
-impl IntoFieldValue for bool {
-    fn into_field_value(self) -> FieldValue { FieldValue::Bool(self) }
-}
-impl IntoFieldValue for String {
-    fn into_field_value(self) -> FieldValue { FieldValue::String(self) }
-}
-impl IntoFieldValue for &str {
-    fn into_field_value(self) -> FieldValue { FieldValue::String(self.to_string()) }
-}
-impl IntoFieldValue for Vec<u8> {
-    fn into_field_value(self) -> FieldValue { FieldValue::Bytes(self) }
-}
-impl IntoFieldValue for &[u8] {
-    fn into_field_value(self) -> FieldValue { FieldValue::Bytes(self.to_vec()) }
+impl Item {
+    pub fn new(encoded_size: usize, fields: Vec<(&'static str, FieldValue)>) -> Self {
+        Self { encoded_size, fields }
+    }
+
+    pub fn encoded_size(&self) -> usize {
+        self.encoded_size
+    }
+
+    pub fn field(&self, name: &str) -> Option<&FieldValue> {
+        self.fields.iter().find(|(field, _)| *field == name).map(|(_, value)| value)
+    }
 }
 
-/// Shared compression dictionary for back_reference encoding: encoded target
-/// bytes -> absolute byte offset. Aliased because the bare
-/// `Rc<RefCell<HashMap<Vec<u8>, usize>>>` trips `clippy::type_complexity` at
-/// every use site, and consumers vendor this file verbatim.
-type CompressionDictionary = Rc<RefCell<HashMap<Vec<u8>, usize>>>;
+/// The fields of an enclosing struct. The structs around that one follow in `outer`.
+#[derive(Debug)]
+struct ParentFrame {
+    fields: Vec<(&'static str, FieldValue)>,
+    outer: Option<Rc<ParentFrame>>,
+}
 
-/// Encoding context for parent field references.
-/// Enables nested structs to access parent fields via ../field syntax.
-///
-/// When encoding a struct that contains nested structs with computed fields
-/// that reference parent fields (e.g., `length_of("../data")`), the parent
-/// struct builds a context with its field values and passes it to the nested
-/// struct's encoder.
+/// Where the items of an array of an enclosing struct start.
+#[derive(Debug)]
+struct ArrayPositions {
+    array: &'static str,
+    positions: ByType<usize>,
+    outer: Option<Rc<ArrayPositions>>,
+}
+
+/// Encoded values and the offsets they were first written at.
+#[derive(Debug, Default)]
+struct CompressionDictionary {
+    offsets: RefCell<HashMap<Vec<u8>, usize>>,
+    /// The dictionary of the real encode, for one that only measures: what
+    /// measuring adds would be wrong there, since its bytes are discarded.
+    measured_from: Option<Rc<CompressionDictionary>>,
+}
+
+impl CompressionDictionary {
+    fn get(&self, encoded: &[u8]) -> Option<usize> {
+        let own = self.offsets.borrow().get(encoded).copied();
+        own.or_else(|| self.measured_from.as_ref()?.get(encoded))
+    }
+}
+
+/// The array item being encoded.
+#[derive(Debug, Clone, Copy)]
+struct CurrentItem {
+    array: &'static str,
+    index: usize,
+    /// How many items of the same type come before it.
+    occurrence: usize,
+}
+
+/// What encoding a value takes from the values around it. A struct passes its
+/// nested types a context extended with its own fields. Cloning is cheap: the
+/// parts that can be large are shared.
 #[derive(Debug, Clone, Default)]
 pub struct EncodeContext {
-    /// Stack of parent field maps. Last element is immediate parent.
-    /// Each map contains field name -> field value mappings.
-    parents: Vec<HashMap<String, FieldValue>>,
-
-    /// Position tracking for first/last/corresponding selectors.
-    /// Key format: "{array_name}_{type_name}" -> Vec of byte positions
-    positions: HashMap<String, Vec<usize>>,
-
-    /// Array iteration context for corresponding<Type> correlation.
-    /// Key: array field name -> current iteration index
-    array_iterations: HashMap<String, usize>,
-
-    /// Type occurrence counters for corresponding<Type> correlation.
-    /// Key: "{array_name}_{type_name}" -> count of occurrences seen so far
-    type_indices: HashMap<String, usize>,
-
-    /// The most recently set array iteration name, for cross-array correlation.
-    current_array: Option<String>,
-
-    /// Shared compression dictionary for back_reference encoding (DNS-style compression).
-    /// Maps encoded target bytes to their absolute byte offset in the output stream.
-    /// Uses Rc<RefCell> for shared mutable access across nested encoders.
-    compression_dict: Option<CompressionDictionary>,
-
-    /// Base byte offset from the start of the message/output.
-    /// Used to compute absolute offsets for compression dictionary entries.
-    /// Each nested encoder accumulates the parent's base_offset + the parent's current position.
-    base_offset: usize,
-
+    parents: Option<Rc<ParentFrame>>,
+    positions: Option<Rc<ArrayPositions>>,
+    current_item: Option<CurrentItem>,
+    dictionary: Option<Rc<CompressionDictionary>>,
     /// True when the encode only measures the value (its size, or the offsets of what
     /// precedes it) and its bytes are discarded. Selector lookups that cannot resolve yet
     /// then yield a placeholder instead of an error; see `corresponding_position`.
@@ -305,33 +219,31 @@ pub struct EncodeContext {
 impl EncodeContext {
     /// Create a new empty context
     pub fn new() -> Self {
-        Self {
-            parents: Vec::new(),
-            positions: HashMap::new(),
-            array_iterations: HashMap::new(),
-            type_indices: HashMap::new(),
-            current_array: None,
-            compression_dict: None,
-            base_offset: 0,
-            measuring: false,
-        }
+        Self::default()
     }
 
-    /// Create an empty context for a measuring encode (see `measuring`).
+    /// Create an empty context for a measuring encode (see the `measuring` field).
     pub fn measuring() -> Self {
-        Self {
-            measuring: true,
-            ..Self::new()
-        }
+        Self { measuring: true, ..Self::default() }
     }
 
-    /// A copy of this context for a measuring encode. Parents, positions and the
-    /// compression dictionary are kept, so the measured size matches the real encode.
+    /// This context with an empty compression dictionary, for a value that may hold
+    /// back references.
+    pub fn with_compression(self) -> Self {
+        Self { dictionary: Some(Rc::default()), ..self }
+    }
+
+    /// This context for a measuring encode. It knows all that this one does, so the
+    /// measured size matches the real encode, but leaves the compression dictionary
+    /// of this one alone.
     pub fn as_measuring(&self) -> Self {
-        Self {
-            measuring: true,
-            ..self.clone()
-        }
+        let dictionary = self.dictionary.as_ref().map(|dictionary| {
+            Rc::new(CompressionDictionary {
+                measured_from: Some(Rc::clone(dictionary)),
+                ..CompressionDictionary::default()
+            })
+        });
+        Self { measuring: true, dictionary, ..self.clone() }
     }
 
     /// Whether this encode only measures; see the `measuring` field.
@@ -339,189 +251,143 @@ impl EncodeContext {
         self.measuring
     }
 
-    /// Create a new context with an additional parent added.
-    /// The new parent becomes the immediate parent (innermost).
-    /// Position tracking data is preserved and carried forward.
-    pub fn extend_with_parent(&self, parent: HashMap<String, FieldValue>) -> Self {
-        let mut new_parents = self.parents.clone();
-        new_parents.push(parent);
+    // === Fields of enclosing structs ===
+
+    /// The context for the types nested in a struct with these fields.
+    pub fn extend_with_parent(&self, fields: Vec<(&'static str, FieldValue)>) -> Self {
         Self {
-            parents: new_parents,
-            positions: self.positions.clone(),
-            array_iterations: self.array_iterations.clone(),
-            type_indices: self.type_indices.clone(),
-            current_array: self.current_array.clone(),
-            compression_dict: self.compression_dict.clone(),
-            base_offset: self.base_offset,
-            measuring: self.measuring,
+            parents: Some(Rc::new(ParentFrame { fields, outer: self.parents.clone() })),
+            ..self.clone()
         }
     }
 
-    /// Get a parent field value at N levels up.
-    /// - levels_up=1 means immediate parent
-    /// - levels_up=2 means grandparent
-    /// - etc.
-    ///
-    /// Returns None if the level is out of bounds or the field doesn't exist.
+    /// A field of the struct `levels_up` levels up, where 1 is the one directly
+    /// around the value. None if there is no such struct, or it has no such field.
     pub fn get_parent_field(&self, levels_up: usize, field_name: &str) -> Option<&FieldValue> {
-        if levels_up == 0 || levels_up > self.parents.len() {
-            return None;
+        let mut frame = self.parents.as_ref()?;
+        for _ in 1..levels_up {
+            frame = frame.outer.as_ref()?;
         }
-        let idx = self.parents.len() - levels_up;
-        self.parents.get(idx)?.get(field_name)
+        frame.fields.iter().find(|(name, _)| *name == field_name).map(|(_, value)| value)
     }
 
-    /// Search through all parents to find a field by name.
-    /// Searches from outermost (root) to innermost (immediate parent), matching Go's FindParentField.
-    pub fn find_parent_field(&self, field_name: &str) -> Option<&FieldValue> {
-        for parent in &self.parents {
-            if let Some(val) = parent.get(field_name) {
-                return Some(val);
+    // === Positions for first/last/corresponding selectors ===
+
+    /// This context with the offsets that the items of the array `array` start at.
+    pub fn with_positions(self, array: &'static str, positions: ByType<usize>) -> Self {
+        let outer = self.positions.clone();
+        Self { positions: Some(Rc::new(ArrayPositions { array, positions, outer })), ..self }
+    }
+
+    /// The offsets of the items of type `type_name` in the closest array `array`, or
+    /// None if no such array is around this value.
+    fn positions_of(&self, array: &str, type_name: &str) -> Option<&[usize]> {
+        let mut tracked = self.positions.as_ref();
+        while let Some(entry) = tracked {
+            if entry.array == array {
+                return Some(entry.positions.of_type(type_name));
             }
+            tracked = entry.outer.as_ref();
         }
         None
     }
 
-    /// Check if the context has any parents
-    pub fn has_parents(&self) -> bool {
-        !self.parents.is_empty()
+    /// The offset of the first item of type `type_name`
+    pub fn first_position(&self, array: &str, type_name: &str) -> Option<usize> {
+        self.positions_of(array, type_name)?.first().copied()
     }
 
-    /// Get the number of parent levels
-    pub fn parent_count(&self) -> usize {
-        self.parents.len()
+    /// The offset of the last item of type `type_name`
+    pub fn last_position(&self, array: &str, type_name: &str) -> Option<usize> {
+        self.positions_of(array, type_name)?.last().copied()
     }
 
-    // === Position tracking for first/last/corresponding selectors ===
-
-    /// Record a position for a given key (format: "{array_name}_{type_name}")
-    pub fn track_position(&mut self, key: &str, position: usize) {
-        self.positions.entry(key.to_string()).or_default().push(position);
-    }
-
-    /// Get the first tracked position for a key
-    pub fn get_first_position(&self, key: &str) -> Option<usize> {
-        self.positions.get(key).and_then(|v| v.first().copied())
-    }
-
-    /// Get the last tracked position for a key
-    pub fn get_last_position(&self, key: &str) -> Option<usize> {
-        self.positions.get(key).and_then(|v| v.last().copied())
-    }
-
-    /// Get the Nth tracked position for a key
-    pub fn get_position(&self, key: &str, index: usize) -> Option<usize> {
-        self.positions.get(key).and_then(|v| v.get(index).copied())
-    }
-
-    /// Placeholder offset written while a position is not known yet.
-    pub const UNRESOLVED_POSITION: usize = 0xFFFF_FFFF;
-
-    /// Position of the `index`th occurrence for a corresponding<Type> selector.
+    /// The offset of the item that corresponding<Type> picks for the current item.
     ///
-    /// Errors when no such occurrence was tracked: the value is encoded outside an array
-    /// holding that type, or `index` is past the last occurrence. While measuring, positions
-    /// are not tracked yet, so an unresolved lookup yields `UNRESOLVED_POSITION`; the offset
-    /// has a fixed width, so the measured size does not depend on it.
-    pub fn corresponding_position(&self, key: &str, index: usize) -> Result<usize> {
-        if let Some(position) = self.get_position(key, index) {
-            return Ok(position);
-        }
-        if self.measuring {
-            return Ok(Self::UNRESOLVED_POSITION);
-        }
-        match self.positions.get(key) {
-            None => Err(BinSchemaError::ContextMissing(format!(
-                "corresponding<T> selector '{}' found no occurrence: encoded outside an array context, or the array has none of that type",
-                key
-            ))),
-            Some(tracked) => Err(BinSchemaError::InvalidValue(format!(
-                "corresponding<T> selector '{}': index {} out of bounds (only {} occurrences)",
-                key,
+    /// Errors when there is none: the value is encoded outside an array holding that
+    /// type, or there are fewer such items. While measuring, positions are not tracked
+    /// yet, so an unresolved lookup yields 0, which fits every field type; the offset has
+    /// a fixed width, so the measured size does not depend on it.
+    pub fn corresponding_position(&self, array: &str, type_name: &str) -> Result<usize> {
+        let index = self.correlation_index(array)?;
+        let positions = self.positions_of(array, type_name).unwrap_or(&[]);
+        match positions.get(index) {
+            Some(position) => Ok(*position),
+            None if self.measuring => Ok(0),
+            None => Err(BinSchemaError::InvalidValue(format!(
+                "corresponding<{}> selector: index {} out of bounds ('{}' has {} of them)",
+                type_name,
                 index,
-                tracked.len()
+                array,
+                positions.len()
             ))),
         }
     }
 
-    // === Array iteration tracking for corresponding<Type> ===
+    // === The current array item, for corresponding<Type> ===
 
-    /// Set the current array iteration index
-    pub fn set_array_iteration(&mut self, array_name: &str, index: usize) {
-        self.array_iterations.insert(array_name.to_string(), index);
-        self.current_array = Some(array_name.to_string());
+    /// Start encoding the items of the array `array`.
+    pub fn iterate(&self, array: &'static str) -> ArrayContext {
+        ArrayContext { context: self.clone(), array, index: 0, seen: Vec::new() }
     }
 
-    /// Get the current array iteration index
-    pub fn get_array_iteration(&self, array_name: &str) -> Option<usize> {
-        self.array_iterations.get(array_name).copied()
-    }
-
-    /// Check if we are currently iterating a specific array.
-    /// Returns true only if the given array is the CURRENT array being iterated,
-    /// not just any array that was previously iterated.
-    pub fn is_current_array(&self, array_name: &str) -> bool {
-        self.current_array.as_deref() == Some(array_name)
-    }
-
-    /// Get the current (most recently set) array iteration for cross-array correlation.
-    /// Used when a type in one array references items in a sibling array.
-    pub fn get_any_array_iteration(&self) -> Option<(&str, usize)> {
-        // Prefer the most recently set array (current_array)
-        if let Some(ref current) = self.current_array {
-            if let Some(idx) = self.array_iterations.get(current) {
-                return Some((current.as_str(), *idx));
-            }
+    /// Which item of its type a corresponding<Type> selector on `array` picks. Within
+    /// one array the nth item of a type goes with the nth item of another; between
+    /// arrays, items with the same index go together.
+    pub fn correlation_index(&self, array: &str) -> Result<usize> {
+        match self.current_item {
+            Some(item) if item.array == array => Ok(item.occurrence),
+            Some(item) => Ok(item.index),
+            None if self.measuring => Ok(0),
+            None => Err(BinSchemaError::ContextMissing(format!(
+                "corresponding selector on '{}' used outside of an array",
+                array
+            ))),
         }
-        // Fallback to any entry
-        self.array_iterations.iter().next().map(|(k, v)| (k.as_str(), *v))
-    }
-
-    /// Increment the type occurrence counter and return the new count
-    pub fn increment_type_index(&mut self, key: &str) -> usize {
-        let counter = self.type_indices.entry(key.to_string()).or_insert(0);
-        *counter += 1;
-        *counter
-    }
-
-    /// Get the current type occurrence count
-    pub fn get_type_index(&self, key: &str) -> usize {
-        self.type_indices.get(key).copied().unwrap_or(0)
     }
 
     // === Compression dictionary for back_reference encoding ===
 
-    /// Ensure the compression dictionary exists (creates if None).
-    pub fn ensure_compression_dict(&mut self) {
-        if self.compression_dict.is_none() {
-            self.compression_dict = Some(Rc::new(RefCell::new(HashMap::new())));
+    /// The offset at which the same bytes were written before.
+    pub fn compression_offset(&self, encoded: &[u8]) -> Option<usize> {
+        self.dictionary.as_ref()?.get(encoded)
+    }
+
+    /// Remember that these bytes are written at `offset`, unless they were before.
+    pub fn record_compression(&self, encoded: &[u8], offset: usize) {
+        if let Some(dictionary) = &self.dictionary {
+            if dictionary.get(encoded).is_none() {
+                dictionary.offsets.borrow_mut().insert(encoded.to_vec(), offset);
+            }
         }
     }
+}
 
-    /// Get a reference to the compression dictionary (if it exists).
-    pub fn compression_dict(&self) -> Option<&CompressionDictionary> {
-        self.compression_dict.as_ref()
-    }
+/// The context for one array item after another; see [`EncodeContext::iterate`].
+#[derive(Debug)]
+pub struct ArrayContext {
+    context: EncodeContext,
+    array: &'static str,
+    index: usize,
+    /// The number of items of each type so far.
+    seen: Vec<(&'static str, usize)>,
+}
 
-    /// Get the base byte offset for absolute position calculation.
-    pub fn base_offset(&self) -> usize {
-        self.base_offset
-    }
-
-    /// Create a new context with an updated base_offset.
-    /// The compression dictionary is shared (Rc clone is cheap).
-    /// All other fields are preserved.
-    pub fn with_base_offset(&self, offset: usize) -> Self {
-        Self {
-            parents: self.parents.clone(),
-            positions: self.positions.clone(),
-            array_iterations: self.array_iterations.clone(),
-            type_indices: self.type_indices.clone(),
-            current_array: self.current_array.clone(),
-            compression_dict: self.compression_dict.clone(),
-            base_offset: offset,
-            measuring: self.measuring,
-        }
+impl ArrayContext {
+    /// The context for the next item, which is of type `type_name`.
+    pub fn next_item(&mut self, type_name: &'static str) -> &EncodeContext {
+        let group = match self.seen.iter().position(|(name, _)| *name == type_name) {
+            Some(group) => group,
+            None => {
+                self.seen.push((type_name, 0));
+                self.seen.len() - 1
+            }
+        };
+        let occurrence = self.seen[group].1;
+        self.context.current_item = Some(CurrentItem { array: self.array, index: self.index, occurrence });
+        self.seen[group].1 += 1;
+        self.index += 1;
+        &self.context
     }
 }
 
@@ -529,138 +395,131 @@ impl EncodeContext {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_encode_context_basic() {
-        let ctx = EncodeContext::new();
-        assert!(!ctx.has_parents());
-        assert_eq!(ctx.parent_count(), 0);
-        assert!(ctx.get_parent_field(1, "foo").is_none());
-    }
-
-    #[test]
-    fn test_encode_context_single_parent() {
-        let ctx = EncodeContext::new();
-
-        let mut parent_fields = HashMap::new();
-        parent_fields.insert("data".to_string(), FieldValue::Bytes(vec![1, 2, 3, 4]));
-        parent_fields.insert("name".to_string(), FieldValue::String("test".to_string()));
-
-        let child_ctx = ctx.extend_with_parent(parent_fields);
-
-        assert!(child_ctx.has_parents());
-        assert_eq!(child_ctx.parent_count(), 1);
-
-        // Access parent field
-        let data = child_ctx.get_parent_field(1, "data").unwrap();
-        assert_eq!(data.len(), 4);
-        assert_eq!(data.as_bytes().unwrap(), &[1, 2, 3, 4]);
-
-        let name = child_ctx.get_parent_field(1, "name").unwrap();
-        assert_eq!(name.as_string().unwrap(), "test");
-
-        // Non-existent field
-        assert!(child_ctx.get_parent_field(1, "nonexistent").is_none());
-
-        // Out of bounds level
-        assert!(child_ctx.get_parent_field(2, "data").is_none());
-    }
-
-    #[test]
-    fn test_encode_context_grandparent() {
-        let ctx = EncodeContext::new();
-
-        // Grandparent (root) context
-        let mut grandparent_fields = HashMap::new();
-        grandparent_fields.insert("payload".to_string(), FieldValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
-        let parent_ctx = ctx.extend_with_parent(grandparent_fields);
-
-        // Parent context
-        let mut parent_fields = HashMap::new();
-        parent_fields.insert("header_value".to_string(), FieldValue::U32(42));
-        let child_ctx = parent_ctx.extend_with_parent(parent_fields);
-
-        assert_eq!(child_ctx.parent_count(), 2);
-
-        // Access immediate parent (1 level up)
-        let header = child_ctx.get_parent_field(1, "header_value").unwrap();
-        match header {
-            FieldValue::U32(v) => assert_eq!(*v, 42),
-            _ => panic!("Expected U32"),
+    fn positions(entries: &[(&'static str, usize)]) -> ByType<usize> {
+        let mut positions = ByType::new();
+        for (type_name, position) in entries {
+            positions.push(type_name, *position);
         }
-
-        // Access grandparent (2 levels up)
-        let payload = child_ctx.get_parent_field(2, "payload").unwrap();
-        assert_eq!(payload.len(), 4);
+        positions
     }
 
     #[test]
-    fn test_field_value_len() {
-        assert_eq!(FieldValue::Bytes(vec![1, 2, 3]).len(), 3);
-        assert_eq!(FieldValue::String("hello".to_string()).len(), 5);
-        assert_eq!(FieldValue::String("📄".to_string()).len(), 4); // UTF-8 bytes
-        assert_eq!(FieldValue::U32(42).len(), 0); // Non-sequence types return 0
+    fn parent_fields_are_found_by_level() {
+        let outer = EncodeContext::new().extend_with_parent(vec![("payload", FieldValue::Count(4))]);
+        let inner = outer.extend_with_parent(vec![("header", FieldValue::U32(42))]);
+
+        assert_eq!(inner.get_parent_field(1, "header").unwrap().length(), 42);
+        assert_eq!(inner.get_parent_field(2, "payload").unwrap().length(), 4);
+        assert!(inner.get_parent_field(1, "payload").is_none());
+        assert!(inner.get_parent_field(3, "payload").is_none());
+        assert!(outer.get_parent_field(1, "header").is_none());
+        assert!(EncodeContext::new().get_parent_field(1, "header").is_none());
     }
 
     #[test]
-    fn test_field_value_to_bytes() {
-        assert_eq!(FieldValue::U8(0x42).to_bytes(), vec![0x42]);
-        assert_eq!(FieldValue::U16(0x1234).to_bytes(), vec![0x34, 0x12]); // Little-endian
-        assert_eq!(FieldValue::Bytes(vec![1, 2, 3]).to_bytes(), vec![1, 2, 3]);
-        assert_eq!(FieldValue::String("AB".to_string()).to_bytes(), vec![0x41, 0x42]);
+    fn checksums_need_the_content() {
+        assert_eq!(FieldValue::Bytes(b"123456789".to_vec()).crc32().unwrap(), 0xCBF4_3926);
+        assert_eq!(FieldValue::U16(0x3231).crc32().unwrap(), crate::crc32(b"12"));
+        assert!(FieldValue::Count(9).crc32().is_err());
     }
 
     #[test]
-    fn test_corresponding_position_resolves_tracked_occurrence() {
-        let mut ctx = EncodeContext::new();
-        ctx.track_position("blocks_Data", 7);
-        ctx.track_position("blocks_Data", 19);
-        assert_eq!(ctx.corresponding_position("blocks_Data", 0).unwrap(), 7);
-        assert_eq!(ctx.corresponding_position("blocks_Data", 1).unwrap(), 19);
+    fn items_are_grouped_by_type() {
+        let mut items = ByType::new();
+        items.push("A", Item::new(3, vec![("payload", FieldValue::Count(1))]));
+        items.push("B", Item::new(5, vec![]));
+        items.push("A", Item::new(4, vec![("payload", FieldValue::Count(2))]));
+        let value = FieldValue::Items(items);
+
+        assert_eq!(value.length(), 3);
+        assert_eq!(value.size_of_type("A"), 7);
+        assert_eq!(value.size_of_type("C"), 0);
+        assert_eq!(value.items_of_type("A").last().unwrap().field("payload").unwrap().length(), 2);
+        assert!(value.items_of_type("B")[0].field("payload").is_none());
     }
 
     #[test]
-    fn test_corresponding_position_errors_without_array_context() {
-        let ctx = EncodeContext::new();
-        match ctx.corresponding_position("blocks_Data", 0) {
-            Err(BinSchemaError::ContextMissing(_)) => {}
-            other => panic!("expected ContextMissing, got {:?}", other),
-        }
+    fn offsets_can_be_shifted() {
+        let mut offsets = positions(&[("Data", 7), ("Index", 9), ("Data", 19)]);
+        offsets.shift(3);
+        assert_eq!(offsets.of_type("Data"), [10, 22]);
+        assert_eq!(offsets.of_type("Index"), [12]);
     }
 
     #[test]
-    fn test_corresponding_position_errors_past_last_occurrence() {
-        let mut ctx = EncodeContext::new();
-        ctx.track_position("blocks_Data", 7);
-        match ctx.corresponding_position("blocks_Data", 1) {
-            Err(BinSchemaError::InvalidValue(msg)) => assert!(msg.contains("out of bounds")),
-            other => panic!("expected InvalidValue out of bounds, got {:?}", other),
-        }
+    fn positions_come_from_the_closest_array_of_that_name() {
+        let outer = EncodeContext::new().with_positions("blocks", positions(&[("Data", 7), ("Data", 19)]));
+        assert_eq!(outer.first_position("blocks", "Data"), Some(7));
+        assert_eq!(outer.last_position("blocks", "Data"), Some(19));
+        assert_eq!(outer.first_position("blocks", "Index"), None);
+
+        let inner = outer.clone().with_positions("blocks", positions(&[("Index", 2)]));
+        assert_eq!(inner.first_position("blocks", "Index"), Some(2));
+        assert_eq!(inner.first_position("blocks", "Data"), None);
+        assert_eq!(outer.first_position("blocks", "Data"), Some(7));
     }
 
     #[test]
-    fn test_corresponding_position_measuring_yields_placeholder() {
+    fn corresponding_goes_by_occurrence_within_an_array_and_by_index_between_arrays() {
+        let ctx = EncodeContext::new()
+            .with_positions("blocks", positions(&[("Data", 7), ("Data", 19), ("Data", 30)]));
+
+        let mut blocks = ctx.iterate("blocks");
+        blocks.next_item("Data");
+        blocks.next_item("Index");
+        assert_eq!(blocks.next_item("Index").corresponding_position("blocks", "Data").unwrap(), 19);
+
+        let mut other = ctx.iterate("other");
+        other.next_item("Data");
+        other.next_item("Index");
+        assert_eq!(other.next_item("Index").corresponding_position("blocks", "Data").unwrap(), 30);
+        assert!(matches!(
+            other.next_item("Index").corresponding_position("blocks", "Data"),
+            Err(BinSchemaError::InvalidValue(_))
+        ));
+    }
+
+    #[test]
+    fn corresponding_fails_outside_an_array() {
+        assert!(matches!(
+            EncodeContext::new().corresponding_position("blocks", "Data"),
+            Err(BinSchemaError::ContextMissing(_))
+        ));
+    }
+
+    #[test]
+    fn measuring_yields_placeholders_and_survives_derived_contexts() {
         let ctx = EncodeContext::measuring();
-        assert!(ctx.is_measuring());
-        assert_eq!(
-            ctx.corresponding_position("blocks_Data", 0).unwrap(),
-            EncodeContext::UNRESOLVED_POSITION
-        );
-    }
-
-    #[test]
-    fn test_measuring_flag_survives_derived_contexts() {
-        let ctx = EncodeContext::measuring();
-        assert!(ctx.extend_with_parent(HashMap::new()).is_measuring());
-        assert!(ctx.with_base_offset(4).is_measuring());
-        assert!(EncodeContext::new().as_measuring().is_measuring());
+        assert_eq!(ctx.corresponding_position("blocks", "Data").unwrap(), 0);
+        assert!(ctx.extend_with_parent(vec![]).is_measuring());
+        assert!(ctx.iterate("blocks").next_item("Data").is_measuring());
         assert!(!EncodeContext::new().is_measuring());
+
+        let tracked = EncodeContext::new().with_positions("blocks", positions(&[("Data", 7)]));
+        assert_eq!(tracked.as_measuring().corresponding_position("blocks", "Data").unwrap(), 7);
     }
 
     #[test]
-    fn test_as_measuring_keeps_tracked_positions() {
-        let mut ctx = EncodeContext::new();
-        ctx.track_position("blocks_Data", 7);
+    fn compression_keeps_the_first_offset() {
+        let ctx = EncodeContext::new().with_compression();
+        ctx.record_compression(b"name", 12);
+        ctx.record_compression(b"name", 40);
+        assert_eq!(ctx.compression_offset(b"name"), Some(12));
+        assert_eq!(ctx.compression_offset(b"other"), None);
+
+        let without = EncodeContext::new();
+        without.record_compression(b"name", 12);
+        assert_eq!(without.compression_offset(b"name"), None);
+    }
+
+    #[test]
+    fn measuring_reads_the_dictionary_but_does_not_add_to_it() {
+        let ctx = EncodeContext::new().with_compression();
+        ctx.record_compression(b"name", 12);
         let measuring = ctx.as_measuring();
-        assert_eq!(measuring.corresponding_position("blocks_Data", 0).unwrap(), 7);
+        measuring.record_compression(b"other", 3);
+        assert_eq!(measuring.compression_offset(b"name"), Some(12));
+        assert_eq!(measuring.compression_offset(b"other"), Some(3));
+        assert_eq!(ctx.compression_offset(b"other"), None);
     }
 }

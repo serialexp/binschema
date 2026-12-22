@@ -6,7 +6,7 @@ import {
   comparesStrings, fitsFieldType, resolveCondition, resolveCount, resolvePath, resolveWhen,
   type ComparisonOperator, type Condition, type Operand, type ResolvedPath, type ScalarType,
 } from "../schema/expression.js";
-import { toRustFieldName, toRustLocalName } from "./rust.js";
+import { toRustFieldName, toRustLocalName } from "./rust-names.js";
 
 const EXPR = "binschema_runtime::expr";
 

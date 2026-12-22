@@ -162,10 +162,10 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "MagicHeader");
 
     const hasVecType = result.code.includes("pub magic: Vec<u8>");
-    const hasLoopEncode = result.code.includes("for item in self.magic.iter()");
+    const hasBulkEncode = result.code.includes("encoder.write_slice(&self.magic);");
     const hasBulkDecode = result.code.includes("let magic_ = decoder.read_bytes_vec(4)?;");
 
-    if (hasVecType && hasLoopEncode && hasBulkDecode) {
+    if (hasVecType && hasBulkEncode && hasBulkDecode) {
       passed++;
       checks.push({ description: "Fixed array generation", passed: true });
     } else {
@@ -173,7 +173,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
       checks.push({
         description: "Fixed array generation",
         passed: false,
-        message: `Missing array handling: vec=${hasVecType}, loop=${hasLoopEncode}, bulkDecode=${hasBulkDecode}`
+        message: `Missing array handling: vec=${hasVecType}, bulkEncode=${hasBulkEncode}, bulkDecode=${hasBulkDecode}`
       });
     }
   } catch (error: any) {

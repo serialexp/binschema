@@ -64,11 +64,11 @@ export const nestedArraysTestSuite = defineTestSuite({
  * Test: Inner array element referencing outer array
  *
  * Element in inner array needs to reference the outer array iteration context.
- * Uses ../../outerArray[corresponding<Type>] pattern.
+ * Uses ../outerArray[corresponding<Type>]: an array is not a level of its own.
  */
 export const innerReferencesOuterArrayTestSuite = defineTestSuite({
   name: "context_inner_references_outer_array",
-  description: "Inner array element references outer array via ../../",
+  description: "Inner array element references outer array via ../",
   schema: {
     config: { endianness: "little_endian" },
     types: {
@@ -86,7 +86,7 @@ export const innerReferencesOuterArrayTestSuite = defineTestSuite({
             type: "uint8",
             computed: {
               type: "length_of",
-              target: "../../outer_items[corresponding<OuterData>].value"
+              target: "../outer_items[corresponding<OuterData>].value"
             }
           }
         ]
@@ -120,7 +120,7 @@ export const innerReferencesOuterArrayTestSuite = defineTestSuite({
   test_type: "Container",
   test_cases: [
     {
-      description: "Inner array elements reference outer array via ../../",
+      description: "Inner array elements reference outer array via ../",
       value: {
         outer_items: [
           { type: "OuterData", value: 100 },
