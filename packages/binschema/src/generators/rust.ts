@@ -3214,9 +3214,9 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
 
     case "fixed": {
       const length = field.length || 0;
-      // Bulk read, then filter null bytes
-      lines.push(`${indent}let raw_bytes = decoder.read_bytes_vec(${length})?;`);
-      lines.push(`${indent}let bytes: Vec<u8> = raw_bytes.into_iter().filter(|&b| b != 0).collect();`);
+      // Bulk read; the text ends at the first zero
+      lines.push(`${indent}let mut bytes = decoder.read_bytes_vec(${length})?;`);
+      lines.push(`${indent}bytes.truncate(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));`);
       lines.push(generateBytesToString(varName, "bytes", encoding, indent));
       break;
     }

@@ -34,7 +34,7 @@ export class SeekableBitStreamDecoder extends BitStreamDecoder {
         // This is a limitation - seeking requires bytes in memory
         const buffer = reader.slice(0);
         super(buffer, bitOrder);
-        this.reader = new BufferReader(buffer);
+        this.reader = reader;
       }
     } else {
       // Legacy mode: wrap array/Uint8Array in BufferReader

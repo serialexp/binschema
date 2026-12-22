@@ -4590,18 +4590,12 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
 
     case "fixed": {
       const length = field.length || 0;
-      // Read fixed number of bytes (bulk read), then trim trailing nulls
-      lines.push(`${indent}${bytesVar}Raw, err := decoder.ReadBytesSlice(${length})`);
+      // Read fixed number of bytes (bulk read); the text ends at the first zero
+      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(${length})`);
       lines.push(`${indent}if err != nil {`);
       lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
       lines.push(`${indent}}`);
-      // Trim null bytes (fixed strings pad with nulls)
-      lines.push(`${indent}${bytesVar} := make([]byte, 0, len(${bytesVar}Raw))`);
-      lines.push(`${indent}for _, b := range ${bytesVar}Raw {`);
-      lines.push(`${indent}\tif b != 0 {`);
-      lines.push(`${indent}\t\t${bytesVar} = append(${bytesVar}, b)`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}}`);
+      lines.push(`${indent}${bytesVar} = runtime.UntilZero(${bytesVar})`);
       break;
     }
 

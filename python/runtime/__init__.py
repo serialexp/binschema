@@ -5,6 +5,7 @@ from .bitstream import (
     compute_crc32,
     _decode_text,
     _resolve_deferred_patches,
+    _until_zero,
     set_max_nesting_depth,
 )
 from . import expr
@@ -18,6 +19,7 @@ __all__ = [
     "compute_crc32",
     "_decode_text",
     "_resolve_deferred_patches",
+    "_until_zero",
     "BinSchemaError",
     "ErrorCode",
     "Codec",

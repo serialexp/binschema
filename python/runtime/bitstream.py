@@ -26,6 +26,17 @@ def compute_crc32(data: bytes | bytearray) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+def _until_zero(data: bytes | bytearray, unit: int) -> bytes | bytearray:
+    """What precedes the first code unit of `unit` bytes that is zero. A
+    fixed-length string ends there; the rest is padding, or left over."""
+    if unit == 1:
+        return data.partition(b"\0")[0]
+    for offset in range(0, len(data) - 1, 2):
+        if data[offset] == 0 and data[offset + 1] == 0:
+            return data[:offset]
+    return data
+
+
 def _decode_text(data: bytes | bytearray, encoding: str) -> str:
     """Decode bytes to a string, converting Python's UnicodeDecodeError into
     a BinSchemaError tagged with ErrorCode.INVALID_UTF8. Codegen calls this
@@ -967,14 +978,12 @@ class BitStreamDecoder:
     def push_position(self) -> None:
         if len(self._saved_positions) >= self.MAX_POSITION_STACK_DEPTH:
             raise BinSchemaError(ErrorCode.STACK_OVERFLOW, f"Position stack overflow: maximum depth of {self.MAX_POSITION_STACK_DEPTH} exceeded")
-        self._saved_positions.append(self._byte_offset)
+        self._saved_positions.append((self._byte_offset, self._bit_offset))
 
     def pop_position(self) -> None:
         if not self._saved_positions:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, "Position stack underflow: attempted to pop from empty stack")
-        saved = self._saved_positions.pop()
-        self._byte_offset = saved
-        self._bit_offset = 0
+        self._byte_offset, self._bit_offset = self._saved_positions.pop()
 
     def peek_uint8(self) -> int:
         if self._bit_offset != 0:

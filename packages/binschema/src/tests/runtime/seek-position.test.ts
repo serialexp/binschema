@@ -201,6 +201,22 @@ function testPushPopPositionSingle() {
 }
 
 /**
+ * Test that a position in the middle of a byte is restored to the bit
+ */
+function testPushPopPositionMidByte() {
+  const decoder = new BitStreamDecoder(new Uint8Array([0b10110100, 0xFF]));
+  decoder.readBits(3);
+  decoder.pushPosition();
+  decoder.seek(1);
+  decoder.readUint8();
+  decoder.popPosition();
+  const rest = decoder.readBits(5);
+  if (Number(rest) !== 0b10100) {
+    throw new Error(`After popPosition: read ${rest}, expected ${0b10100}`);
+  }
+}
+
+/**
  * Test nested push/pop position (multiple levels)
  */
 function testPushPopPositionNested() {
@@ -580,6 +596,7 @@ export function runSeekPositionTests(): { passed: number; failed: number; checks
     { name: "Seek out of bounds throws appropriate error", fn: testSeekOutOfBounds },
     { name: "Seek resets bit offset correctly", fn: testSeekResetsBitOffset },
     { name: "Push/pop position (single level) works correctly", fn: testPushPopPositionSingle },
+    { name: "Push/pop position keeps the bit offset", fn: testPushPopPositionMidByte },
     { name: "Push/pop position (nested) works correctly", fn: testPushPopPositionNested },
     { name: "Pop position on empty stack throws appropriate error", fn: testPopPositionUnderflow },
     { name: "Realistic pointer following scenario works correctly", fn: testRealisticPointerFollowing },

@@ -269,7 +269,8 @@ function emitStringDecode(field: any, ctx: EmitCtx, lhs: string, structVar: stri
   if ((kind === "fixed" || (kind === undefined && field.length !== undefined)) && field.length !== undefined) {
     const s = uniqueVar("_s");
     lines.push(`${indent}const ${s} = try ${DEC}.readBytesSlice(${field.length});`);
-    lines.push(`${indent}${lhs} = std.mem.trimEnd(u8, ${s}, &[_]u8{0});`);
+    // The text ends at the first zero; the rest is padding, or left over.
+    lines.push(`${indent}${lhs} = std.mem.sliceTo(${s}, 0);`);
     return lines;
   }
   if (kind === "null_terminated" || field.terminator !== undefined) {

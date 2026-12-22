@@ -13,6 +13,8 @@ export type BitOrder = "msb_first" | "lsb_first";
 /** Fixed-width integer types that can carry a length, count, size or position. */
 export type LengthType = "uint8" | "uint16" | "uint32" | "uint64";
 
+export type TextEncoding = "utf8" | "ascii" | "latin1" | "utf16";
+
 const MAX_LENGTH: Record<LengthType, number | bigint> = {
   uint8: 0xff,
   uint16: 0xffff,
@@ -45,6 +47,27 @@ function checkedInteger(value: number | bigint, min: bigint, max: bigint, encodi
 /** Decoded varlengths are numbers where a number can hold them exactly, and bigints beyond. */
 function numberIfSafe(value: bigint): number | bigint {
   return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+}
+
+/** The bytes of a float on their way in or out; nothing holds on to them. */
+const floatScratch = new DataView(new ArrayBuffer(8));
+
+// A byte order mark at the start is part of the text: it is what was encoded.
+const utf8Decoder = new globalThis.TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** How many code units one call converts: each is an argument, and those go on the stack. */
+const CODE_UNITS_PER_CALL = 8192;
+
+/** The string with these UTF-16 code units, however many there are. */
+function stringFromCodeUnits(units: Uint8Array | Uint16Array): string {
+  if (units.length <= CODE_UNITS_PER_CALL) {
+    return String.fromCharCode(...units);
+  }
+  let text = "";
+  for (let start = 0; start < units.length; start += CODE_UNITS_PER_CALL) {
+    text += String.fromCharCode(...units.subarray(start, start + CODE_UNITS_PER_CALL));
+  }
+  return text;
 }
 
 /**
@@ -257,12 +280,10 @@ export class BitStreamEncoder {
    * Write float32 (IEEE 754)
    */
   writeFloat32(value: number, endianness: Endianness): void {
-    const buffer = new ArrayBuffer(4);
-    const view = new DataView(buffer);
-    view.setFloat32(0, value, endianness === "little_endian");
+    floatScratch.setFloat32(0, value, endianness === "little_endian");
 
     for (let i = 0; i < 4; i++) {
-      this.writeUint8(view.getUint8(i));
+      this.writeUint8(floatScratch.getUint8(i));
     }
   }
 
@@ -270,12 +291,10 @@ export class BitStreamEncoder {
    * Write float64 (IEEE 754)
    */
   writeFloat64(value: number, endianness: Endianness): void {
-    const buffer = new ArrayBuffer(8);
-    const view = new DataView(buffer);
-    view.setFloat64(0, value, endianness === "little_endian");
+    floatScratch.setFloat64(0, value, endianness === "little_endian");
 
     for (let i = 0; i < 8; i++) {
-      this.writeUint8(view.getUint8(i));
+      this.writeUint8(floatScratch.getUint8(i));
     }
   }
 
@@ -617,7 +636,8 @@ export class BitStreamDecoder {
   public byteOffset: number = 0;
   private bitOffset: number = 0; // Bits read from current byte (0-7)
   private bitOrder: BitOrder;
-  private savedPositions: number[] = []; // Stack for push/popPosition
+  /** Stack for push/popPosition: a byte offset and a bit offset for each saved position. */
+  private savedPositions: number[] = [];
   /** Offsets of the back references being followed, to detect cycles. */
   protected visitedOffsets?: Set<number>;
 
@@ -1132,12 +1152,10 @@ export class BitStreamDecoder {
       return v;
     }
     // Not byte-aligned: fallback
-    const buffer = new ArrayBuffer(4);
-    const view = new DataView(buffer);
     for (let i = 0; i < 4; i++) {
-      view.setUint8(i, this.readUint8());
+      floatScratch.setUint8(i, this.readUint8());
     }
-    return view.getFloat32(0, endianness === "little_endian");
+    return floatScratch.getFloat32(0, endianness === "little_endian");
   }
 
   /**
@@ -1153,12 +1171,59 @@ export class BitStreamDecoder {
       return v;
     }
     // Not byte-aligned: fallback
-    const buffer = new ArrayBuffer(8);
-    const view = new DataView(buffer);
     for (let i = 0; i < 8; i++) {
-      view.setUint8(i, this.readUint8());
+      floatScratch.setUint8(i, this.readUint8());
     }
-    return view.getFloat64(0, endianness === "little_endian");
+    return floatScratch.getFloat64(0, endianness === "little_endian");
+  }
+
+  /** The text in `bytes`. The endianness matters for UTF-16 only. */
+  protected decodeText(bytes: Uint8Array, encoding: TextEncoding, endianness: Endianness): string {
+    if (encoding === "utf8") {
+      try {
+        return utf8Decoder.decode(bytes);
+      } catch (cause) {
+        throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: cause as Error });
+      }
+    }
+    if (encoding !== "utf16") {
+      return stringFromCodeUnits(bytes);
+    }
+    const units = new Uint16Array(bytes.length >> 1);
+    const high = endianness === "big_endian" ? 0 : 1;
+    for (let i = 0; i < units.length; i++) {
+      units[i] = (bytes[2 * i + high] << 8) | bytes[2 * i + 1 - high];
+    }
+    return stringFromCodeUnits(units);
+  }
+
+  /** Read up to the first code unit that is zero, and skip that. */
+  protected readTerminatedText(encoding: TextEncoding, endianness: Endianness): string {
+    const bytes: number[] = [];
+    while (true) {
+      const first = this.readUint8();
+      if (encoding !== "utf16") {
+        if (first === 0) break;
+        bytes.push(first);
+        continue;
+      }
+      const second = this.readUint8();
+      if (first === 0 && second === 0) break;
+      bytes.push(first, second);
+    }
+    return this.decodeText(new Uint8Array(bytes), encoding, endianness);
+  }
+
+  /** Read text that takes `byteLength` bytes and ends at the first code unit that is zero, if any. */
+  protected readPaddedText(byteLength: number, encoding: TextEncoding, endianness: Endianness): string {
+    const bytes = this.readBytesSlice(byteLength);
+    let end = 0;
+    if (encoding === "utf16") {
+      while (end + 1 < bytes.length && (bytes[end] !== 0 || bytes[end + 1] !== 0)) end += 2;
+    } else {
+      while (end < bytes.length && bytes[end] !== 0) end++;
+    }
+    return this.decodeText(bytes.subarray(0, end), encoding, endianness);
   }
 
   /** The logical value of a 64-bit running sum: a number where that is exact. */
@@ -1426,26 +1491,24 @@ export class BitStreamDecoder {
    * Save current position to stack (for pointer following)
    */
   pushPosition(): void {
-    if (this.savedPositions.length >= BitStreamDecoder.MAX_POSITION_STACK_DEPTH) {
+    if (this.savedPositions.length >= 2 * BitStreamDecoder.MAX_POSITION_STACK_DEPTH) {
       throw new BinSchemaError(
         ErrorCode.STACK_OVERFLOW,
         `Position stack overflow: maximum depth of ${BitStreamDecoder.MAX_POSITION_STACK_DEPTH} exceeded`
       );
     }
-    this.savedPositions.push(this.byteOffset);
+    this.savedPositions.push(this.byteOffset, this.bitOffset);
   }
 
   /**
-   * Restore position from stack
-   * Resets bit offset to 0 (byte-aligned)
+   * Go back to the last saved position, up to the bit
    */
   popPosition(): void {
     if (this.savedPositions.length === 0) {
       throw new BinSchemaError(ErrorCode.STACK_OVERFLOW, "Position stack underflow: attempted to pop from empty stack");
     }
-    const saved = this.savedPositions.pop()!;
-    this.byteOffset = saved;
-    this.bitOffset = 0;
+    this.bitOffset = this.savedPositions.pop()!;
+    this.byteOffset = this.savedPositions.pop()!;
   }
 
   /**

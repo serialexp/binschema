@@ -730,7 +730,15 @@ function main() {
         block.push(...checkDecoded);
         block.push(`    const rebytes = try ${reencodeCall};`);
         block.push(`    defer a.free(rebytes);`);
-        block.push(`    try std.testing.expectEqualSlices(u8, &expected, rebytes);`);
+        if (tc.decoded_value === undefined || expectedDecodedExpr === undefined) {
+          block.push(`    try std.testing.expectEqualSlices(u8, &expected, rebytes);`);
+        } else {
+          // Decoding may drop what does not count, such as what follows the zero
+          // in a fixed-length string, so only the value has to stay the same.
+          block.push(`    const again = try ${decodeCall.replace(/\bbytes\)$/, "rebytes)")};`);
+          block.push(`    defer again.deinit();`);
+          block.push(`    try expectSame(@TypeOf(decoded), expectedDecoded, again.value);`);
+        }
       }
       block.push(`}`);
       testBlocks.push(block.join("\n"));

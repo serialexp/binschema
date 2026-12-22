@@ -91,7 +91,9 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
           return value.toString() + 'n';
         }
         return Object.is(value, -0) ? NEGATIVE_ZERO : value;
-      }, 2).replaceAll(`'${NEGATIVE_ZERO}'`, '-0.0');
+      }, 2).replaceAll(`'${NEGATIVE_ZERO}'`, '-0.0')
+        // Not every JSON5 parser knows the escape \0.
+        .replace(/\\(.)/g, (escape, character) => (character === "0" ? "\\u0000" : escape));
 
       writeFileSync(outputPath, json, 'utf-8');
       totalSuites++;

@@ -1984,11 +1984,7 @@ function generateStringDecode(field: any, fieldAssign: string, resultPath: strin
 
   if (kind === "fixed" && field.length !== undefined) {
     code += `${indent}_str_bytes = decoder.read_bytes_slice(${field.length})\n`;
-    if (isUtf16) {
-      code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}").rstrip("\\x00")\n`;
-    } else {
-      code += `${indent}${fieldAssign} = _decode_text(_str_bytes.rstrip(b'\\x00'), "${pyEncoding}")\n`;
-    }
+    code += `${indent}${fieldAssign} = _decode_text(_until_zero(_str_bytes, ${isUtf16 ? 2 : 1}), "${pyEncoding}")\n`;
   } else if (kind === "null_terminated" || field.terminator !== undefined) {
     const terminator = field.terminator !== undefined ? field.terminator : 0;
     if (isUtf16) {
@@ -2023,11 +2019,7 @@ function generateStringDecode(field: any, fieldAssign: string, resultPath: strin
   } else if (field.length !== undefined) {
     // Fallback fixed-length
     code += `${indent}_str_bytes = decoder.read_bytes_slice(${field.length})\n`;
-    if (isUtf16) {
-      code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}").rstrip("\\x00")\n`;
-    } else {
-      code += `${indent}${fieldAssign} = _decode_text(_str_bytes.rstrip(b'\\x00'), "${pyEncoding}")\n`;
-    }
+    code += `${indent}${fieldAssign} = _decode_text(_until_zero(_str_bytes, ${isUtf16 ? 2 : 1}), "${pyEncoding}")\n`;
   } else if (field.length_field) {
     code += `${indent}_str_len = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
     code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
@@ -2567,7 +2559,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, _resolve_deferred_patches, BinSchemaError, ErrorCode, _decode_text${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, _resolve_deferred_patches, BinSchemaError, ErrorCode, _decode_text, _until_zero${codecImport}`);
   lines.push(``);
   lines.push(``);
 

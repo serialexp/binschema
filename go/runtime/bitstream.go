@@ -6,6 +6,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"math"
@@ -1438,4 +1439,13 @@ func UTF16Size(s string) int {
 		}
 	}
 	return size
+}
+
+// UntilZero returns what precedes the first zero byte of a fixed-length string.
+// The rest is padding, or left over.
+func UntilZero(data []byte) []byte {
+	if end := bytes.IndexByte(data, 0); end >= 0 {
+		return data[:end]
+	}
+	return data
 }

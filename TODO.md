@@ -413,9 +413,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   and conditional consts behind a TS `from_after_field` length.
   Suites: `tests/composite/const-verification.test.ts`,
   `tests/schema/const-validation.test.ts`.
-  - [ ] A fixed-length string ends at its first zero byte in TS, but only loses its
-    trailing zeros in Python and Zig (Go and Rust not checked). `41 00 42` decodes
-    differently; pick one rule and add a suite.
+  - [x] A fixed-length string ends at its first zero in every target, as in C and as
+    TypeScript did. Python and Zig dropped only the trailing zeros, and Go and Rust
+    dropped every zero (`41 00 42` was "AB"). Suites `fixed_string_zero_*`.
 - [x] **C12 Cross-target expression & conditional semantics divergence.**
   `schema/expression.ts` parses and type-checks `conditional`, `when` and
   `count_expr` once; the five generators lower its tree. Integers are exact up to
@@ -511,7 +511,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   array from index 0 on every lookup (quadratic on correlated arrays). Scope
   context requirements per type/call-site and index Python positions by variant
   and occurrence.
-- [ ] **C17 Small runtime bugs & hot-loop allocations.**
+- [x] **C17 Small runtime bugs & hot-loop allocations.** All fixed. Also found on the
+  way: TypeScript dropped a byte order mark at the start of UTF-8 text, `openFile`
+  returned a reader that could not read, and `seekableDecoderFromFile` never closed
+  its file.
   - Node file helpers can leak an FD if `fstatSync` throws before reader
     ownership (`packages/binschema/src/runtime/node-file.ts:20-21`, `:55-56`).
   - TypeScript allocates an `ArrayBuffer` + `DataView` on every float write and

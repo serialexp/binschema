@@ -154,90 +154,11 @@ export function generateDecodeString(
     const lengthVarName = fieldName.replace(/\./g, "_") + "_length";
     code += `${indent}const ${lengthVarName} = ${lengthRead};\n`;
 
-    // Read bytes (bulk read)
-    const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-    code += `${indent}const ${bytesVarName} = this.readBytesSlice(Number(${lengthVarName}));\n`;
-
-    // Convert bytes to string
-    code += generateBytesToString(encoding, endianness, bytesVarName, target, indent);
+    code += `${indent}${target} = this.decodeText(this.readBytesSlice(${lengthVarName}), "${encoding}", "${endianness}");\n`;
   } else if (kind === "null_terminated") {
-    if (encoding === "utf16") {
-      // UTF-16 null terminator is two zero bytes (0x0000 code unit)
-      const unitsVarName = fieldName.replace(/\./g, "_") + "_units";
-      code += `${indent}const ${unitsVarName}: number[] = [];\n`;
-      code += `${indent}while (true) {\n`;
-      if (endianness === "big_endian") {
-        code += `${indent}  const hi = this.readUint8();\n`;
-        code += `${indent}  const lo = this.readUint8();\n`;
-        code += `${indent}  const codeUnit = (hi << 8) | lo;\n`;
-      } else {
-        code += `${indent}  const lo = this.readUint8();\n`;
-        code += `${indent}  const hi = this.readUint8();\n`;
-        code += `${indent}  const codeUnit = (hi << 8) | lo;\n`;
-      }
-      code += `${indent}  if (codeUnit === 0) break;\n`;
-      code += `${indent}  ${unitsVarName}.push(codeUnit);\n`;
-      code += `${indent}}\n`;
-      code += `${indent}${target} = String.fromCharCode(...${unitsVarName});\n`;
-    } else {
-      // Single-byte null terminator
-      const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-      code += `${indent}const ${bytesVarName}: number[] = [];\n`;
-      code += `${indent}while (true) {\n`;
-      code += `${indent}  const byte = this.readUint8();\n`;
-      code += `${indent}  if (byte === 0) break;\n`;
-      code += `${indent}  ${bytesVarName}.push(byte);\n`;
-      code += `${indent}}\n`;
-
-      // Convert bytes to string
-      if (encoding === "utf8") {
-        code += `${indent}try {\n`;
-        code += `${indent}  ${target} = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(${bytesVarName}));\n`;
-        code += `${indent}} catch (e) {\n`;
-        code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });\n`;
-        code += `${indent}}\n`;
-      } else if (encoding === "ascii" || encoding === "latin1") {
-        code += `${indent}${target} = String.fromCharCode(...${bytesVarName});\n`;
-      }
-    }
+    code += `${indent}${target} = this.readTerminatedText("${encoding}", "${endianness}");\n`;
   } else if (kind === "fixed") {
-    const fixedLength = field.length || 0;
-
-    // Read fixed number of bytes (bulk read)
-    const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-    code += `${indent}const ${bytesVarName} = this.readBytesSlice(${fixedLength});\n`;
-
-    if (encoding === "utf16") {
-      // UTF-16: find actual string length by looking for null code unit (two zero bytes)
-      const unitsVarName = fieldName.replace(/\./g, "_") + "_units";
-      code += `${indent}const ${unitsVarName}: number[] = [];\n`;
-      code += `${indent}for (let i = 0; i + 1 < ${bytesVarName}.length; i += 2) {\n`;
-      if (endianness === "big_endian") {
-        code += `${indent}  const codeUnit = (${bytesVarName}[i] << 8) | ${bytesVarName}[i + 1];\n`;
-      } else {
-        code += `${indent}  const codeUnit = (${bytesVarName}[i + 1] << 8) | ${bytesVarName}[i];\n`;
-      }
-      code += `${indent}  if (codeUnit === 0) break;\n`;
-      code += `${indent}  ${unitsVarName}.push(codeUnit);\n`;
-      code += `${indent}}\n`;
-      code += `${indent}${target} = String.fromCharCode(...${unitsVarName});\n`;
-    } else {
-      // Find actual string length (before first null byte)
-      const endVarName = fieldName.replace(/\./g, "_") + "_end";
-      code += `${indent}let ${endVarName} = ${bytesVarName}.indexOf(0);\n`;
-      code += `${indent}if (${endVarName} === -1) ${endVarName} = ${bytesVarName}.length;\n`;
-
-      // Convert bytes to string (only up to first null)
-      if (encoding === "utf8") {
-        code += `${indent}try {\n`;
-        code += `${indent}  ${target} = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(${bytesVarName}.subarray(0, ${endVarName}));\n`;
-        code += `${indent}} catch (e) {\n`;
-        code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });\n`;
-        code += `${indent}}\n`;
-      } else if (encoding === "ascii" || encoding === "latin1") {
-        code += `${indent}${target} = String.fromCharCode(...${bytesVarName}.subarray(0, ${endVarName}));\n`;
-      }
-    }
+    code += `${indent}${target} = this.readPaddedText(${field.length || 0}, "${encoding}", "${endianness}");\n`;
   } else if (kind === "field_referenced") {
     // Length comes from a previously-decoded field
     const lengthField = field.length_field;
@@ -271,48 +192,8 @@ export function generateDecodeString(
       code += `${indent}}\n`;
     }
 
-    // Read bytes (bulk read)
-    const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-    code += `${indent}const ${bytesVarName} = this.readBytesSlice(Number(${lengthVarName}));\n`;
-
-    // Convert bytes to string
-    code += generateBytesToString(encoding, endianness, bytesVarName, target, indent);
+    code += `${indent}${target} = this.decodeText(this.readBytesSlice(Number(${lengthVarName})), "${encoding}", "${endianness}");\n`;
   }
 
-  return code;
-}
-
-/**
- * Helper: generate code to convert a byte array variable to a string,
- * handling all encoding types including UTF-16.
- */
-function generateBytesToString(
-  encoding: string,
-  endianness: Endianness,
-  bytesVarName: string,
-  target: string,
-  indent: string
-): string {
-  let code = "";
-  if (encoding === "utf16") {
-    const unitsVarName = bytesVarName.replace(/_bytes$/, "_units");
-    code += `${indent}const ${unitsVarName}: number[] = [];\n`;
-    code += `${indent}for (let i = 0; i + 1 < ${bytesVarName}.length; i += 2) {\n`;
-    if (endianness === "big_endian") {
-      code += `${indent}  ${unitsVarName}.push((${bytesVarName}[i] << 8) | ${bytesVarName}[i + 1]);\n`;
-    } else {
-      code += `${indent}  ${unitsVarName}.push((${bytesVarName}[i + 1] << 8) | ${bytesVarName}[i]);\n`;
-    }
-    code += `${indent}}\n`;
-    code += `${indent}${target} = String.fromCharCode(...${unitsVarName});\n`;
-  } else if (encoding === "utf8") {
-    code += `${indent}try {\n`;
-    code += `${indent}  ${target} = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(${bytesVarName});\n`;
-    code += `${indent}} catch (e) {\n`;
-    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });\n`;
-    code += `${indent}}\n`;
-  } else if (encoding === "ascii" || encoding === "latin1") {
-    code += `${indent}${target} = String.fromCharCode(...${bytesVarName});\n`;
-  }
   return code;
 }

@@ -8,79 +8,61 @@
 // directly from a file path import these helpers explicitly.
 
 import * as fs from "node:fs";
-import { FileHandleReader, BinaryReader } from "./binary-reader.js";
+import { FileHandleReader } from "./binary-reader.js";
 import { SeekableBitStreamDecoder } from "./seekable-bit-stream.js";
 import { BitOrder } from "./bit-stream.js";
 import { BinSchemaError, ErrorCode } from "./errors.js";
+
+/** A reader that owns `fd`, which is closed again if there is no reader after all. */
+function readerForDescriptor(fd: number): FileHandleReader {
+  try {
+    return new FileHandleReader(
+      {
+        readSync: (buffer: Uint8Array, offset: number, length: number, position: number) => ({
+          bytesRead: fs.readSync(fd, buffer, offset, length, position),
+        }),
+        closeSync: () => fs.closeSync(fd),
+      },
+      fs.fstatSync(fd).size
+    );
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
 
 /**
  * Synchronously open a file path as a seekable {@link FileHandleReader} (Node only).
  */
 export function openFileSync(path: string): FileHandleReader {
-  const fileDescriptor = fs.openSync(path, "r");
-  const stats = fs.fstatSync(fileDescriptor);
-  return new FileHandleReader(
-    {
-      readSync: (buffer: Uint8Array, offset: number, length: number, position: number) => {
-        const bytesRead = fs.readSync(fileDescriptor, buffer, offset, length, position);
-        return { bytesRead };
-      },
-      closeSync: () => fs.closeSync(fileDescriptor),
-    },
-    stats.size
-  );
+  return readerForDescriptor(fs.openSync(path, "r"));
 }
 
 /**
- * Asynchronously open a file path as a seekable {@link FileHandleReader} (Node only).
+ * Asynchronously open a file path as a seekable {@link FileHandleReader} (Node
+ * only). Its reads are synchronous, like those of any reader.
  */
 export async function openFile(path: string): Promise<FileHandleReader> {
-  const handle = await fs.promises.open(path, "r");
-  const stats = await handle.stat();
-  return new FileHandleReader(handle, stats.size);
+  const fd = await new Promise<number>((resolve, reject) => {
+    fs.open(path, "r", (error, descriptor) => (error ? reject(error) : resolve(descriptor)));
+  });
+  return readerForDescriptor(fd);
 }
 
 /**
- * Create a {@link SeekableBitStreamDecoder} backed by a file path (Node only).
+ * Create a {@link SeekableBitStreamDecoder} for the contents of a file (Node
+ * only). Reads the whole file: a decoder needs its input in memory.
  *
- * Uses positional reads so large files are not loaded into memory up front.
  * Throws {@link BinSchemaError} with {@link ErrorCode.INVALID_VALUE} if the file
- * cannot be opened.
+ * cannot be read.
  */
 export function seekableDecoderFromFile(
   path: string,
   bitOrder: BitOrder = "msb_first"
 ): SeekableBitStreamDecoder {
+  let contents: Uint8Array;
   try {
-    const fd = fs.openSync(path, "r");
-    const stats = fs.fstatSync(fd);
-
-    const reader: BinaryReader = {
-      size: stats.size,
-      seekable: true,
-      readAt: (position: number, length: number): Uint8Array => {
-        const buffer = new Uint8Array(length);
-        const actualPos = position < 0 ? stats.size + position : position;
-        fs.readSync(fd, buffer, 0, length, actualPos);
-        return buffer;
-      },
-      readByteAt: (position: number): number => {
-        const buffer = new Uint8Array(1);
-        const actualPos = position < 0 ? stats.size + position : position;
-        fs.readSync(fd, buffer, 0, 1, actualPos);
-        return buffer[0];
-      },
-      slice: (start: number, end?: number): Uint8Array => {
-        const actualEnd = end ?? stats.size;
-        const length = actualEnd - start;
-        const buffer = new Uint8Array(length);
-        fs.readSync(fd, buffer, 0, length, start);
-        return buffer;
-      },
-      close: () => fs.closeSync(fd),
-    };
-
-    return new SeekableBitStreamDecoder(reader, bitOrder);
+    contents = fs.readFileSync(path);
   } catch (e: any) {
     throw new BinSchemaError(
       ErrorCode.INVALID_VALUE,
@@ -88,4 +70,5 @@ export function seekableDecoderFromFile(
       { cause: e }
     );
   }
+  return new SeekableBitStreamDecoder(contents, bitOrder);
 }
