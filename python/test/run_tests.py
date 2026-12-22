@@ -2,20 +2,17 @@
 """
 BinSchema Python Test Harness
 
-Loads JSON test suites from tests-json/, generates Python code via the CLI,
-and runs encode/decode tests against the expected bytes.
+Loads the test suites with their generated code from prepare_suites.ts, and runs encode/decode tests against the expected bytes.
 
 This is the Python equivalent of go/test/compile_batch.go.
 """
 
 import json
-import json5
 import os
 import re
 import struct
 import subprocess
 import sys
-import tempfile
 import math
 from contextlib import contextmanager
 from pathlib import Path
@@ -38,9 +35,9 @@ RUNTIME_DIR = PROJECT_ROOT / "python" / "runtime"
 
 @contextmanager
 def deep_recursion():
-    """Let the json5 parser, which recurses many frames per level, read values of
-    recursive types. Only while parsing: generated code runs with Python's
-    default limit, as it does for its users."""
+    """Let the JSON parser, which recurses per level, read values of recursive
+    types. Only while parsing: generated code runs with Python's default limit,
+    as it does for its users."""
     limit = sys.getrecursionlimit()
     sys.setrecursionlimit(100_000)
     try:
@@ -50,34 +47,26 @@ def deep_recursion():
 
 
 def load_test_suites(tests_dir: Path, filter_pattern: str = "") -> list[dict]:
-    """Load all .test.json files recursively."""
-    suites = []
-    for path in sorted(tests_dir.rglob("*.test.json")):
-        with open(path) as f:
-            content = f.read()
-            with deep_recursion():
-                suite = json5.loads(content)
+    """Load the matching suites, each with its generated `code` (or `code_error`)."""
+    script = PROJECT_ROOT / "python" / "test" / "prepare_suites.ts"
+    result = subprocess.run(
+        ["bun", "run", str(script), str(tests_dir), filter_pattern],
+        stdout=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    with deep_recursion():
+        suites = json.loads(result.stdout)
 
+    for suite in suites:
         # Normalize test_cases field
-        test_cases = suite.get("test_cases", suite.get("tests", []))
-        suite["test_cases"] = process_bigint_values(test_cases)
-        suite["_path"] = str(path)
+        suite["test_cases"] = process_bigint_values(suite.get("test_cases", suite.get("tests", [])))
 
         # Convert bits to bytes if needed
-        bit_order = "msb_first"
-        config = suite.get("schema", {}).get("config", {})
-        if isinstance(config, dict):
-            bit_order = config.get("bit_order", "msb_first")
-        convert_bits_to_bytes(suite["test_cases"], bit_order)
-
-        if filter_pattern:
-            if not re.search(filter_pattern, suite.get("name", ""), re.IGNORECASE):
-                continue
-
-        suites.append(suite)
+        config = suite.get("schema", {}).get("config") or {}
+        convert_bits_to_bytes(suite["test_cases"], config.get("bit_order", "msb_first"))
 
     return suites
-
 
 
 def process_bigint_values(test_cases: list) -> list:
@@ -129,40 +118,6 @@ def bits_to_bytes(bits: list[int], bit_order: str) -> list[int]:
     return result
 
 
-def generate_python_source(schema: dict, test_type: str) -> str:
-    """Generate Python code from a schema by calling the CLI."""
-    with tempfile.TemporaryDirectory(prefix="binschema-py-gen-") as tmpdir:
-        schema_file = os.path.join(tmpdir, "schema.json")
-        with open(schema_file, 'w') as f:
-            json.dump(schema, f, indent=2)
-
-        output_dir = os.path.join(tmpdir, "out")
-        os.makedirs(output_dir)
-
-        cmd = [
-            "bun", "run",
-            str(PROJECT_ROOT / "packages" / "binschema" / "src" / "cli" / "index.ts"),
-            "generate",
-            "--language", "python",
-            "--schema", schema_file,
-            "--out", output_dir,
-        ]
-
-        result = subprocess.run(
-            cmd,
-            cwd=str(PROJECT_ROOT),
-            capture_output=True,
-            text=True,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"Code generation failed:\n{result.stderr}\n{result.stdout}")
-
-        code_path = os.path.join(output_dir, "generated.py")
-        with open(code_path) as f:
-            return f.read()
-
-
 def run_test_suite(suite: dict) -> list[dict]:
     """Run all test cases in a suite and return results."""
     results = []
@@ -177,17 +132,15 @@ def run_test_suite(suite: dict) -> list[dict]:
     if suite.get("schema_validation_error"):
         return results
 
-    # Generate code
-    try:
-        code = generate_python_source(schema, test_type)
-    except RuntimeError as e:
+    if "code_error" in suite:
         for tc in test_cases:
             results.append({
                 "description": tc["description"],
                 "pass": False,
-                "error": f"Code generation failed: {e}",
+                "error": f"Code generation failed: {suite['code_error']}",
             })
         return results
+    code = suite["code"]
 
     # Prepare the execution namespace with the runtime
     namespace: dict = {}

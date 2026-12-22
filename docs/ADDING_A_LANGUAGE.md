@@ -642,3 +642,10 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     look at what the harness's JSON5 parser does to the special values: Rust's
     `serde_json::Value` turns NaN and both infinities into null, and several
     parsers read `-0` as the integer 0, which is why the corpus writes `-0.0`.
+16. **Generate the whole corpus in one process.** The Python and Rust harnesses
+    started the CLI once per suite, and Python parsed the corpus with a
+    pure-Python JSON5 library, before the filter applied. Rust also built code that
+    runs once with `--release`, dependencies included, in a fresh directory. A
+    harness that is not written in TypeScript calls `generateCorpus`
+    (`test-runner/generate-corpus.ts`) through one small script and builds
+    unoptimised into a target directory it keeps: 203 s became 39 s for Rust.

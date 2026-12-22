@@ -91,7 +91,7 @@ just test-go-debug uint8                      # Debug mode (saves generated code
 **⚠️ Important**: Always use `just test-go` commands instead of raw `go test` commands. The just recipes handle the working directory and environment variables correctly. If you need a new report format, add it to `go/test/test_summary.go` and document it here.
 
 ```bash
-# Rust test suite - batched compilation (slower, ~60s compile time)
+# Rust test suite - batched compilation (~30s for the full corpus)
 just test-rust                        # Run all Rust tests (saves output to rust/test-output.txt)
 just test-rust primitives             # Filter tests by suite name
 just test-rust-debug                  # Debug mode (saves generated code to rust/tmp-rust-debug/)
@@ -102,7 +102,7 @@ just test-rust-errors                 # Show errors from last run (instant, no r
 
 **⚠️ Important**: Always use `just test-rust` commands instead of raw `cargo test` commands. The just recipes handle temporary directory cleanup (`rm -rf tmp-rust`) and environment variables correctly. NEVER use raw shell commands with `rm -rf` for running tests - always use the just commands.
 
-**Note**: Rust tests require compilation of all generated code together, which takes minutes for the full corpus; a filter brings that down to seconds. The filter matches parts of suite names, ignoring case, and `|` separates alternatives (`just test-rust 'dns|zip'`). It is not a regex.
+**Note**: Rust tests require compilation of all generated code together, which takes about half a minute for the full corpus; a filter brings that down to seconds. The filter matches parts of suite names, ignoring case, and `|` separates alternatives (`just test-rust 'dns|zip'`). It is not a regex.
 
 ### TypeScript Test Flags
 

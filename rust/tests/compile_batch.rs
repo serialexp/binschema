@@ -67,20 +67,9 @@ struct TestResult {
     error: Option<String>,
 }
 
-/// Load test suite from JSON file, returning both the typed struct and raw schema JSON.
-/// The raw schema JSON is preserved to avoid data loss during serde round-tripping
-/// (the typed Schema struct doesn't capture all fields, e.g. `presence_type`, `instances`).
-fn load_test_suite(path: &Path) -> Result<(TestSuite, String), Box<dyn std::error::Error>> {
-    let content = fs::read_to_string(path)?;
-    let suite: TestSuite = json5::from_str(&content)?;
-
-    // Extract the raw schema JSON from the file to pass to the CLI unchanged
-    let raw_value: serde_json::Value = json5::from_str(&content)?;
-    let raw_schema = raw_value.get("schema")
-        .ok_or("Missing 'schema' field in test file")?;
-    let raw_schema_json = serde_json::to_string(raw_schema)?;
-
-    Ok((suite, raw_schema_json))
+/// Load a test suite from its JSON5 file
+fn load_test_suite(path: &Path) -> Result<TestSuite, Box<dyn std::error::Error>> {
+    Ok(json5::from_str(&fs::read_to_string(path)?)?)
 }
 
 /// True for suites whose `schema_validation_error` flag is set.
@@ -117,47 +106,28 @@ fn find_test_files(dir: &str) -> Vec<PathBuf> {
     files
 }
 
-/// Generate Rust code for a schema using the TypeScript CLI
-fn generate_rust_code(schema_json: &str, type_name: &str) -> Result<String, Box<dyn std::error::Error>> {
-    // Create temp directory for schema file
-    let temp_dir = tempfile::tempdir()?;
-    let schema_path = temp_dir.path().join("schema.json");
-    fs::write(&schema_path, schema_json)?;
+#[derive(serde::Deserialize)]
+struct GeneratedSuite {
+    name: String,
+    code: Option<String>,
+    code_error: Option<String>,
+}
 
-    let out_dir = temp_dir.path().join("out");
-    fs::create_dir_all(&out_dir)?;
-
-    // Find the packages/binschema directory
-    let binschema_dir = PathBuf::from("../packages/binschema");
-
-    // Run the TypeScript CLI
+/// The generated Rust code, or the generation error, of every suite by name
+fn generate_rust_code(tests_dir: &str) -> HashMap<String, Result<String, String>> {
     let output = Command::new("bun")
-        .args([
-            "run",
-            "src/cli/index.ts",
-            "generate",
-            "--language",
-            "rust",
-            "--schema",
-            schema_path.to_str().unwrap(),
-            "--out",
-            out_dir.to_str().unwrap(),
-        ])
-        .current_dir(&binschema_dir)
-        .output()?;
-
-    if !output.status.success() {
-        return Err(format!(
-            "CLI failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .into());
-    }
-
-    // Read generated code (CLI now emits a crate layout; source lives at src/generated.rs)
-    let code_path = out_dir.join("src").join("generated.rs");
-    let code = fs::read_to_string(&code_path)?;
-    Ok(code)
+        .args(["run", "tests/generate_suites.ts", tests_dir])
+        .output()
+        .expect("Run bun");
+    assert!(output.status.success(), "Code generation failed: {}", String::from_utf8_lossy(&output.stderr));
+    let suites: Vec<GeneratedSuite> = serde_json::from_slice(&output.stdout).expect("Parse generated suites");
+    suites
+        .into_iter()
+        .filter_map(|suite| {
+            let result = suite.code.map(Ok).or(suite.code_error.map(Err))?;
+            Some((suite.name, result))
+        })
+        .collect()
 }
 
 /// Prefix all type names in generated code to avoid conflicts
@@ -2386,23 +2356,7 @@ fn test_compile_and_run_all() {
     // Alternatives separated by `|`, each a part of a suite name in any case
     let filter = std::env::var("RUST_TEST_FILTER").unwrap_or_default().to_lowercase();
 
-    // Check for duplicate test names (would cause ambiguous type definitions)
-    let mut seen_names: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
-    for path in &test_files {
-        if let Ok((suite, _)) = load_test_suite(path) {
-            let prefix = suite.name.replace("-", "_").replace(".", "_");
-            if let Some(existing_path) = seen_names.get(&prefix) {
-                panic!(
-                    "Duplicate test name '{}' found in:\n  - {}\n  - {}\n\
-                    Test names must be unique across all directories to avoid type name collisions.",
-                    suite.name,
-                    existing_path.display(),
-                    path.display()
-                );
-            }
-            seen_names.insert(prefix, path.clone());
-        }
-    }
+    let mut generated = generate_rust_code(tests_dir);
 
     // Track results per suite
     let mut suite_results: Vec<(String, SuiteResult)> = Vec::new();
@@ -2419,7 +2373,7 @@ fn test_compile_and_run_all() {
             validation_skipped += 1;
             continue;
         }
-        let (suite, raw_schema_json) = match load_test_suite(path) {
+        let suite = match load_test_suite(path) {
             Ok(s) => s,
             Err(e) => {
                 let name = path.file_name().unwrap().to_str().unwrap().to_string();
@@ -2433,15 +2387,20 @@ fn test_compile_and_run_all() {
             continue;
         }
 
-        match generate_rust_code(&raw_schema_json, &suite.test_type) {
+        // Suite names prefix the type names, so they must be unique: a second suite
+        // of the same name finds its code already taken.
+        let result = generated
+            .remove(&suite.name)
+            .unwrap_or_else(|| panic!("No generated code for '{}' ({}): is the name used twice?", suite.name, path.display()));
+        match result {
             Ok(code) => {
                 let prefix = suite.name.replace("-", "_").replace(".", "_");
                 let prefixed_code = prefix_type_names(&code, &prefix);
                 codegen_success.push((prefix, suite, prefixed_code));
             }
             Err(e) => {
-                codegen_failures.push((suite.name.clone(), e.to_string()));
-                suite_results.push((suite.name.clone(), SuiteResult::CodeGenError(e.to_string())));
+                codegen_failures.push((suite.name.clone(), e.clone()));
+                suite_results.push((suite.name.clone(), SuiteResult::CodeGenError(e)));
             }
         }
     }
@@ -2505,6 +2464,9 @@ binschema-runtime = {{ path = "{}/rust" }}
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
 regex = "1.10"
+
+[profile.dev]
+debug = "line-tables-only"
 "#,
         runtime_path.display()
     );
@@ -2534,9 +2496,12 @@ regex = "1.10"
     println!("Temp dir: {:?}", temp_dir.path());
     println!("\n=== Compilation ===");
 
-    // Compile
+    // Compile without optimising code that runs once, which also turns on the
+    // overflow checks. The dependencies stay built between runs.
+    let target_dir = fs::canonicalize(".").expect("Get crate path").join("target").join("generated-tests");
     let output = Command::new("cargo")
-        .args(["build", "--release"])
+        .args(["build"])
+        .env("CARGO_TARGET_DIR", &target_dir)
         .current_dir(temp_dir.path())
         .output()
         .expect("Run cargo build");
@@ -2563,11 +2528,10 @@ regex = "1.10"
 
     // Run
     println!("\n=== Running Tests ===");
-    let output = Command::new("cargo")
-        .args(["run", "--release"])
+    let output = Command::new(target_dir.join("debug").join("binschema-test"))
         .current_dir(temp_dir.path())
         .output()
-        .expect("Run cargo run");
+        .expect("Run the generated tests");
 
     if !output.status.success() {
         println!("Test execution FAILED:");
