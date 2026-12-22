@@ -5,7 +5,7 @@
  */
 
 import { runTestSuite, printTestResults, TestResult } from "./test-runner/runner.js";
-import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, rmSync } from "fs";
+import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, rmSync, existsSync, renameSync } from "fs";
 import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
 import { TestSuite } from "./schema/test-schema.js";
@@ -40,11 +40,14 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
   console.log('Generating test scenarios, writing from src/tests/ to .generated/tests-json/');
 
   const testsDir = join(__dirname, 'tests');
-  const outputDir = join(__dirname, '../.generated/tests-json');
+  const corpusDir = join(__dirname, '../.generated/tests-json');
 
   // Start from an empty corpus: every suite is exported on every run (the filter
   // only affects what runs here), so anything left over belongs to a suite that
   // was renamed or deleted and must not reach the other language harnesses.
+  // It takes the place of the old one when it is complete: a harness that reads
+  // while this writes would otherwise pass on whatever part is there.
+  const outputDir = `${corpusDir}.${process.pid}`;
   rmSync(outputDir, { recursive: true, force: true });
   mkdirSync(outputDir, { recursive: true });
 
@@ -106,6 +109,11 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
 
     functionTestResults.push(...functionResults);
   }
+
+  const replacedDir = `${outputDir}.old`;
+  if (existsSync(corpusDir)) renameSync(corpusDir, replacedDir);
+  renameSync(outputDir, corpusDir);
+  rmSync(replacedDir, { recursive: true, force: true });
 
   return {
     filtered: functionTestResults,
