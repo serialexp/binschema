@@ -231,6 +231,11 @@ binschema_runtime::register_codec("zstd", std::sync::Arc::new(MyZstdCodec));
 try binschema.registerCodec("zstd", my_zstd_codec);
 ```
 
+In Go, Rust and Zig a codec can be registered while other threads encode and
+decode, and they may call it at the same time. In Zig, `registerCodec` (when it
+replaces a codec) and `unregisterCodec` wait for calls into the old codec to
+return; its `ctx` can be freed after that.
+
 #### Decompressing untrusted input
 
 `uncompressed_size` comes from the input, so a decoder treats it as a claim:

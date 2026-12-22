@@ -84,7 +84,7 @@ export function emitCompressedEncode(field: any, value: string, ctx: EmitCtx, in
     `${indent}// compressed region: encode inner, compress, frame`,
     `${indent}const ${inner} = try ${value}.encode(${ENC}.allocator);`,
     `${indent}defer ${ENC}.allocator.free(${inner});`,
-    `${indent}const ${comp} = try (try ${RT}.resolveCodec("${codec}")).compress(${ENC}.allocator, ${inner});`,
+    `${indent}const ${comp} = try ${RT}.compressWith(${ENC}.allocator, "${codec}", ${inner});`,
     `${indent}defer ${ENC}.allocator.free(${comp});`,
     ...emitIntWrite(sizeType, `${inner}.len`, e, indent),
     ...emitIntWrite(lengthType, `${comp}.len`, e, indent),

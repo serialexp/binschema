@@ -112,7 +112,7 @@ test-rust-runtime:
     cd rust && cargo test --lib
 
 test-go-runtime:
-    cd go && go test ./runtime
+    cd go && go test -race ./runtime
 
 test-python-runtime:
     cd python && uv run python -m unittest discover -s test -p 'test_*.py' -t .

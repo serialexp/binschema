@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"errors"
+	"sync"
 	"testing"
 )
 
@@ -100,6 +101,29 @@ func TestReadCompressedCustomCodec(t *testing.T) {
 	if _, err := d.ReadCompressed("counting-test", 1, 1); err == nil || codeOf(t, err) != ErrorInvalidEncoding {
 		t.Fatalf("expected INVALID_ENCODING, got %v", err)
 	}
+}
+
+// Run with -race (just test-go-runtime): the registry is shared by all goroutines.
+func TestRegisterCodecWhileResolving(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 1000; n++ {
+				RegisterCodec("concurrent-test", storeCodec{})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 1000; n++ {
+				if _, err := ResolveCodec("store"); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // countingReader records how much of a stream was consumed.

@@ -314,16 +314,13 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     says so on purpose.
   - [ ] `Optional<T>`-style templates cannot use `T` (or a generic) as the
     `value_type` of an `optional`: the validator rejects it.
-- [ ] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**
-  - Zig (`zig/runtime/codecs.zig:23`, `:168`, `:183`): `resolveCodec` returns a
-    copied raw `ctx` pointer after unlocking; unregister/replace + freeing old
-    state can cause UAF. Return a retained/scoped handle or enforce lifetime
-    synchronization until released.
-  - Go (`go/runtime/codecs.go:98`): concurrent registration and lookup touch an
-    unsynchronized plain map (process crash). Guard with a `sync.RWMutex`.
-  - Rust (`rust/src/codecs.rs:101`): replacing a codec drops the old `Arc` while
-    holding the registry mutex (deadlock if a custom `Drop` re-enters). Drop the
-    replaced `Arc` after releasing the guard.
+- [x] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**
+  - Zig: replacing or unregistering a codec waits for the calls that use it, so
+    its `ctx` can be freed afterwards. `resolveCodec`, which handed out the raw
+    pointer, is replaced by `compressWith`.
+  - Go: the registry is guarded by a `sync.RWMutex`; `just test-go-runtime` runs
+    with `-race`.
+  - Rust: a replaced codec is dropped after the registry lock is released.
 
 ### Medium severity
 

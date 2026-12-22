@@ -130,7 +130,9 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<dyn Codec>>> {
 /// Register (or override) a codec by name. Use for codecs that aren't built in
 /// (e.g. zstd/lz4/snappy) by wrapping the library of your choice.
 pub fn register_codec(name: &str, codec: Arc<dyn Codec>) {
-    registry().lock().unwrap().insert(name.to_string(), codec);
+    let replaced = registry().lock().unwrap().insert(name.to_string(), codec);
+    // Dropped after the lock is released: a codec's `Drop` may use the registry.
+    drop(replaced);
 }
 
 /// Resolve a codec by name. Returns an error if the name isn't a built-in and
@@ -237,6 +239,31 @@ mod tests {
     #[test]
     fn stops_reading_after_the_declared_size() {
         assert!(matches!(read_exact_size(Endless { left: 1001 }, 1000, 1000), Err(BinSchemaError::InvalidEncoding(_))));
+    }
+
+    /// A codec that uses the registry when it is dropped.
+    struct RegistersOnDrop;
+
+    impl Codec for RegistersOnDrop {
+        fn compress(&self, data: &[u8]) -> Result<Vec<u8>> {
+            Ok(data.to_vec())
+        }
+        fn decompress(&self, data: &[u8], _expected_size: usize) -> Result<Vec<u8>> {
+            Ok(data.to_vec())
+        }
+    }
+
+    impl Drop for RegistersOnDrop {
+        fn drop(&mut self) {
+            register_codec("dropped-test", Arc::new(StoreCodec));
+        }
+    }
+
+    #[test]
+    fn replaced_codec_may_use_the_registry_when_dropped() {
+        register_codec("replaced-test", Arc::new(RegistersOnDrop));
+        register_codec("replaced-test", Arc::new(StoreCodec));
+        assert!(resolve_codec("dropped-test").is_ok());
     }
 
     #[test]

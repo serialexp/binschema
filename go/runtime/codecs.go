@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"sync"
 	"sync/atomic"
 )
 
@@ -132,6 +133,8 @@ func (gzipCodec) Decompress(data []byte, expectedSize int) ([]byte, error) {
 	return out, nil
 }
 
+var codecRegistryMu sync.RWMutex
+
 var codecRegistry = map[string]Codec{
 	"store":   storeCodec{},
 	"deflate": deflateCodec{},
@@ -140,14 +143,20 @@ var codecRegistry = map[string]Codec{
 
 // RegisterCodec registers (or overrides) a codec by name. Use for codecs that
 // aren't built in (e.g. zstd/lz4/snappy) by wrapping the library of your choice.
+// It is safe to call while other goroutines encode and decode, which may then
+// call the codec concurrently.
 func RegisterCodec(name string, codec Codec) {
+	codecRegistryMu.Lock()
+	defer codecRegistryMu.Unlock()
 	codecRegistry[name] = codec
 }
 
 // ResolveCodec resolves a codec by name. Returns an error if the name isn't a
 // built-in and hasn't been registered.
 func ResolveCodec(name string) (Codec, error) {
+	codecRegistryMu.RLock()
 	codec, ok := codecRegistry[name]
+	codecRegistryMu.RUnlock()
 	if !ok {
 		return nil, NewErrorf(ErrorInvalidEncoding, "no codec registered for '%s' (built-in: store, deflate, gzip)", name)
 	}

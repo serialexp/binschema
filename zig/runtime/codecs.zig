@@ -140,8 +140,12 @@ pub const gzip_codec: Codec = .{
 const MAX_CUSTOM_CODECS = 64;
 const MAX_CODEC_NAME_LEN = 64;
 
+/// A registration. A codec that was replaced or unregistered keeps its slot until
+/// the calls that are using it have returned.
 const CustomEntry = struct {
-    used: bool = false,
+    state: enum { free, registered, retired } = .free,
+    /// Calls into the codec that have not returned.
+    users: usize = 0,
     name_len: usize = 0,
     name_buf: [MAX_CODEC_NAME_LEN]u8 = undefined,
     codec: Codec = store_codec,
@@ -152,7 +156,9 @@ const CustomEntry = struct {
 };
 
 var registry_lock: std.atomic.Value(bool) = .init(false);
-var custom_entries: [MAX_CUSTOM_CODECS]CustomEntry = @splat(.{});
+/// Twice as many slots as names, so that codecs can be replaced when all names
+/// are taken.
+var custom_entries: [2 * MAX_CUSTOM_CODECS]CustomEntry = @splat(.{});
 
 fn acquireLock() void {
     while (registry_lock.swap(true, .acquire)) {
@@ -164,64 +170,110 @@ fn releaseLock() void {
     registry_lock.store(false, .release);
 }
 
+/// Let other threads use the registry before looking at it again. The lock is
+/// held before and after.
+fn yieldLock() void {
+    releaseLock();
+    std.Thread.yield() catch std.atomic.spinLoopHint();
+    acquireLock();
+}
+
+fn findRegistered(name: []const u8) ?*CustomEntry {
+    for (&custom_entries) |*entry| {
+        if (entry.state == .registered and std.mem.eql(u8, entry.name(), name)) return entry;
+    }
+    return null;
+}
+
+/// Wait until no call uses a retired codec, then free its slot.
+fn drain(entry: *CustomEntry) void {
+    while (entry.users > 0) yieldLock();
+    entry.state = .free;
+}
+
 /// Register (or replace) a named codec in the global registry.
 /// Custom entries take precedence over built-in codecs (`store`/`deflate`/`gzip`).
 /// Returns `error.InvalidValue` if `name` is empty or longer than 64 bytes,
-/// or `error.OutOfMemory` if all 64 custom codec slots are full.
+/// or `error.OutOfMemory` if 64 other custom codecs are registered.
+///
+/// Encoders and decoders on other threads may call the codec at the same time.
+/// Its `ctx` has to stay valid until the codec is replaced or unregistered. Both
+/// wait for the calls that are still using the old codec, so its `ctx` can be
+/// freed when they return, and neither may be called from within that codec.
 pub fn registerCodec(name: []const u8, codec: Codec) Error!void {
     if (name.len == 0 or name.len > MAX_CODEC_NAME_LEN) return error.InvalidValue;
     acquireLock();
     defer releaseLock();
 
-    var free_slot: ?usize = null;
-    for (&custom_entries, 0..) |*entry, idx| {
-        if (entry.used) {
-            if (std.mem.eql(u8, entry.name(), name)) {
-                entry.codec = codec;
-                return;
-            }
-        } else if (free_slot == null) {
-            free_slot = idx;
-        }
-    }
-    const idx = free_slot orelse return error.OutOfMemory;
-    custom_entries[idx].used = true;
-    custom_entries[idx].name_len = name.len;
-    @memcpy(custom_entries[idx].name_buf[0..name.len], name);
-    custom_entries[idx].codec = codec;
+    const entry = while (true) {
+        // Looked up again after every wait: another thread may have been here.
+        var names: usize = 0;
+        var free: ?*CustomEntry = null;
+        for (&custom_entries) |*candidate| switch (candidate.state) {
+            .registered => names += 1,
+            .retired => {},
+            .free => free = free orelse candidate,
+        };
+        if (names >= MAX_CUSTOM_CODECS and findRegistered(name) == null) return error.OutOfMemory;
+        if (free) |found| break found;
+        yieldLock();
+    };
+    const replaced = findRegistered(name);
+    if (replaced) |old| old.state = .retired;
+    entry.state = .registered;
+    entry.name_len = name.len;
+    @memcpy(entry.name_buf[0..name.len], name);
+    entry.codec = codec;
+    if (replaced) |old| drain(old);
 }
 
 /// Remove a previously registered custom codec by name. Built-in codecs are
-/// unaffected (unregistering an override restores the built-in).
+/// unaffected (unregistering an override restores the built-in). Waits for the
+/// calls that are still using the codec, see `registerCodec`.
 pub fn unregisterCodec(name: []const u8) void {
     acquireLock();
     defer releaseLock();
-    for (&custom_entries) |*entry| {
-        if (entry.used and std.mem.eql(u8, entry.name(), name)) {
-            entry.used = false;
-            entry.name_len = 0;
-            return;
-        }
-    }
+    const entry = findRegistered(name) orelse return;
+    entry.state = .retired;
+    drain(entry);
 }
 
-/// Resolve a codec by name. Checks custom codecs registered via `registerCodec`
-/// first, then falls back to built-ins (`store`, `deflate`, `gzip`).
-/// Returns `error.InvalidEncoding` if the name is unknown.
-pub fn resolveCodec(name: []const u8) Error!Codec {
+/// A codec in use. Until `release` it cannot be unregistered.
+const UsedCodec = struct {
+    codec: Codec,
+    entry: ?*CustomEntry = null,
+
+    fn release(self: UsedCodec) void {
+        const entry = self.entry orelse return;
+        acquireLock();
+        defer releaseLock();
+        entry.users -= 1;
+    }
+};
+
+/// Find a codec by name: custom codecs first, then the built-ins (`store`,
+/// `deflate`, `gzip`). Returns `error.InvalidEncoding` if the name is unknown.
+fn useCodec(name: []const u8) Error!UsedCodec {
     {
         acquireLock();
         defer releaseLock();
-        for (&custom_entries) |*entry| {
-            if (entry.used and std.mem.eql(u8, entry.name(), name)) {
-                return entry.codec;
-            }
+        if (findRegistered(name)) |entry| {
+            entry.users += 1;
+            return .{ .codec = entry.codec, .entry = entry };
         }
     }
-    if (std.mem.eql(u8, name, "store")) return store_codec;
-    if (std.mem.eql(u8, name, "deflate")) return deflate_codec;
-    if (std.mem.eql(u8, name, "gzip")) return gzip_codec;
+    if (std.mem.eql(u8, name, "store")) return .{ .codec = store_codec };
+    if (std.mem.eql(u8, name, "deflate")) return .{ .codec = deflate_codec };
+    if (std.mem.eql(u8, name, "gzip")) return .{ .codec = gzip_codec };
     return error.InvalidEncoding;
+}
+
+/// Compress `data` with the named codec. Caller owns the returned slice.
+/// Returns `error.InvalidEncoding` if the name is unknown.
+pub fn compressWith(allocator: std.mem.Allocator, codec_name: []const u8, data: []const u8) Error![]u8 {
+    const used = try useCodec(codec_name);
+    defer used.release();
+    return used.codec.compress(allocator, data);
 }
 
 /// The limit that applies until `setMaxDecompressedSize` is called: 256 MiB.
@@ -261,8 +313,11 @@ fn readCompressedWithin(
     try dec.chargeDecompressed(uncompressed_size, limit);
     const expected_size = std.math.cast(usize, uncompressed_size) orelse return error.InvalidValue;
     const compressed = try dec.readBytesSlice(std.math.cast(usize, compressed_length) orelse std.math.maxInt(usize));
-    const codec = try resolveCodec(codec_name);
-    const out = try codec.decompress(allocator, compressed, expected_size);
+    const out = out: {
+        const used = try useCodec(codec_name);
+        defer used.release();
+        break :out try used.codec.decompress(allocator, compressed, expected_size);
+    };
     if (out.len != expected_size) {
         allocator.free(out);
         return error.InvalidEncoding;
@@ -278,7 +333,7 @@ test "declared size must match" {
     const words: [1000][10]u8 = @splat("binschema ".*);
     const data: []const u8 = std.mem.sliceAsBytes(&words);
     for ([_][]const u8{ "store", "deflate", "gzip" }) |name| {
-        const wire = try (try resolveCodec(name)).compress(a, data);
+        const wire = try compressWith(a, name, data);
         defer a.free(wire);
         {
             var dec = BitStreamDecoder.init(wire, .msb_first);
@@ -327,7 +382,7 @@ test "gzip region is one complete member with a correct trailer" {
 
 test "store codec round-trips" {
     const a = std.testing.allocator;
-    const codec = try resolveCodec("store");
+    const codec = store_codec;
     const data = [_]u8{ 1, 2, 3, 4 };
     const c = try codec.compress(a, &data);
     defer a.free(c);
@@ -338,12 +393,12 @@ test "store codec round-trips" {
 }
 
 test "unknown codec is loud" {
-    try std.testing.expectError(error.InvalidEncoding, resolveCodec("zstd"));
+    try std.testing.expectError(error.InvalidEncoding, compressWith(std.testing.allocator, "zstd", ""));
 }
 
 test "deflate codec round-trips" {
     const a = std.testing.allocator;
-    const codec = try resolveCodec("deflate");
+    const codec = deflate_codec;
     const data = "Hello, deflate! Hello, deflate! Hello, deflate!";
     const c = try codec.compress(a, data);
     defer a.free(c);
@@ -354,7 +409,7 @@ test "deflate codec round-trips" {
 
 test "gzip codec round-trips" {
     const a = std.testing.allocator;
-    const codec = try resolveCodec("gzip");
+    const codec = gzip_codec;
     const data = "gzip container round-trip payload payload payload";
     const c = try codec.compress(a, data);
     defer a.free(c);
@@ -389,12 +444,12 @@ test "registerCodec supports custom stateless and stateful codecs and overrides"
     try registerCodec("xor-test", custom);
     defer unregisterCodec("xor-test");
 
-    const resolved = try resolveCodec("xor-test");
     const input = "pluggable codec!";
-    const encoded = try resolved.compress(a, input);
+    const encoded = try compressWith(a, "xor-test", input);
     defer a.free(encoded);
     try std.testing.expect(!std.mem.eql(u8, input, encoded));
-    const decoded = try resolved.decompress(a, encoded, input.len);
+    var dec = BitStreamDecoder.init(encoded, .msb_first);
+    const decoded = try readCompressed(&dec, a, "xor-test", input.len, encoded.len);
     defer a.free(decoded);
     try std.testing.expectEqualSlices(u8, input, decoded);
 
@@ -402,16 +457,81 @@ test "registerCodec supports custom stateless and stateful codecs and overrides"
     try registerCodec("store", custom);
     {
         defer unregisterCodec("store");
-        const overridden = try resolveCodec("store");
-        const enc2 = try overridden.compress(a, input);
+        const enc2 = try compressWith(a, "store", input);
         defer a.free(enc2);
         try std.testing.expectEqualSlices(u8, encoded, enc2);
     }
-    const restored = try resolveCodec("store");
-    const enc3 = try restored.compress(a, input);
+    const enc3 = try compressWith(a, "store", input);
     defer a.free(enc3);
     try std.testing.expectEqualSlices(u8, input, enc3);
 
     // Reject empty codec names.
     try std.testing.expectError(error.InvalidValue, registerCodec("", custom));
+}
+
+test "a codec's state is unused once it is replaced or unregistered" {
+    const State = struct {
+        /// Cleared where an application would free the state.
+        alive: std.atomic.Value(bool) = .init(true),
+
+        fn compress(ctx: ?*anyopaque, alloc: std.mem.Allocator, data: []const u8) Error![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            for (0..50) |_| {
+                if (!self.alive.load(.seq_cst)) return error.InvalidValue;
+                std.Thread.yield() catch {};
+            }
+            return alloc.dupe(u8, data);
+        }
+        fn codec(self: *@This()) Codec {
+            return .{ .ctx = self, .compress_fn = compress, .decompress_fn = storeDecompress };
+        }
+    };
+    const User = struct {
+        fn run(stop: *std.atomic.Value(bool), failures: *std.atomic.Value(usize)) void {
+            while (!stop.load(.seq_cst)) {
+                const out = compressWith(std.heap.page_allocator, "lifetime-test", "x") catch |e| {
+                    // Unknown while unregistered; any other error is a dead state.
+                    if (e != error.InvalidEncoding) _ = failures.fetchAdd(1, .seq_cst);
+                    continue;
+                };
+                std.heap.page_allocator.free(out);
+            }
+        }
+    };
+
+    var stop: std.atomic.Value(bool) = .init(false);
+    var failures: std.atomic.Value(usize) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, User.run, .{ &stop, &failures });
+
+    var states: [200]State = @splat(.{});
+    for (&states, 0..) |*state, i| {
+        try registerCodec("lifetime-test", state.codec());
+        if (i > 0) states[i - 1].alive.store(false, .seq_cst);
+        std.Thread.yield() catch {};
+        if (i % 10 == 9) {
+            unregisterCodec("lifetime-test");
+            state.alive.store(false, .seq_cst);
+        }
+    }
+    stop.store(true, .seq_cst);
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(0, failures.load(.seq_cst));
+}
+
+test "a full registry still replaces codecs" {
+    var names: [MAX_CUSTOM_CODECS][8]u8 = undefined;
+    var count: usize = 0;
+    defer for (names[0..count]) |*name| unregisterCodec(name);
+    for (&names, 0..) |*name, i| {
+        _ = std.fmt.bufPrint(name, "full-{d:0>3}", .{i}) catch unreachable;
+        // Another test may hold a few slots.
+        registerCodec(name, store_codec) catch break;
+        count += 1;
+    }
+    try registerCodec(&names[0], gzip_codec);
+    const out = try compressWith(std.testing.allocator, &names[0], "x");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqual(0x1f, out[0]);
+    if (count == MAX_CUSTOM_CODECS) try std.testing.expectError(error.OutOfMemory, registerCodec("one-more", store_codec));
 }
