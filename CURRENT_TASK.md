@@ -4,16 +4,9 @@ Bart asked to work through the open items of `TODO.md`, one commit per item. C1â
 and T7â€“T19 are done except T8 and T15, which need a decision by Bart, and T4/T5, which
 are for Bart to close. The follow-ups below the items are next. Nothing is pushed.
 
-**Uncommitted: the Go harness** (`go/test/`) generates all code in one run of bun, and no
-longer starts one per suite. It needs one `just test-go`; the run took 267 s before.
-
-**Next:** `from_after_field` in TypeScript and Python. Each field it covers is encoded in
-an encoder of its own, so bit fields next to each other come out wrong. In TypeScript the
-code for that (`computed-fields.ts`, `generateFieldEncodingToBytes` and what it calls) is a
-partial copy of the field encoder. Encode all of the content with the normal field encoder
-into one encoder, then write the length and the bytes, like `contentIndices` in
-`rust-encode.ts`. First add a suite with bit fields after `from_after_field`, and one with
-bit fields in `length_prefixed_items` with big_endian and lsb_first.
+**Uncommitted: `from_after_field` in all generators** (suites in
+`tests/computed/from-after-field-content.test.ts`). TypeScript, Python and Zig pass; Go and
+Rust still need a run on the new suites.
 
 ---
 

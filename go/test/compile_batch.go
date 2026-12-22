@@ -17,6 +17,9 @@ import (
 	"github.com/aeolun/json5"
 )
 
+// testsDir holds the exported test corpus
+var testsDir = filepath.Join("..", "..", "packages", "binschema", ".generated", "tests-json")
+
 // TestResult represents the result of a single test case
 type TestResult struct {
 	Description  string      `json:"description"`
@@ -51,7 +54,12 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 	var successfulSuites []*TestSuite
 	var typeNamePrefixes []string
 
-	// Generate code for all suites - write each to its own file in main package
+	generated, err := generateGoSources()
+	if err != nil {
+		return nil, err
+	}
+
+	// Write the code of each suite to its own file in main package
 	for i, suite := range suites {
 		// Skip suites with no test cases - these are schema validation error tests
 		// that intentionally test invalid schemas (e.g., duplicate discriminator values)
@@ -67,15 +75,18 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 			continue
 		}
 
-		code, err := generateGoSource(suite.Schema, suite.TestType)
-		if err != nil {
+		code, codeError := generated[suite.Name].Code, generated[suite.Name].CodeError
+		if code == "" && codeError == "" {
+			codeError = "the corpus has no such suite"
+		}
+		if codeError != "" {
 			// Mark all test cases in this suite as failed due to code generation error
 			var failedResults []TestResult
 			for _, tc := range suite.TestCases {
 				failedResults = append(failedResults, TestResult{
 					Description: tc.Description,
 					Pass:        false,
-					Error:       fmt.Sprintf("code generation failed: %v", err),
+					Error:       fmt.Sprintf("code generation failed: %s", codeError),
 				})
 			}
 			results[suite.Name] = failedResults
@@ -291,18 +302,7 @@ func prefixTypeNames(code string, typeName string, prefix string) string {
 	code = regexp.MustCompile(`\*([A-Z][a-zA-Z0-9_]*)([,\)])`).ReplaceAllString(code, fmt.Sprintf("*%s_$1$2", prefix))
 
 	// Handle *Type at end of line (struct field declarations like "Name *String")
-	code = regexp.MustCompile(`\*([A-Z][a-zA-Z0-9_]*)(\s*)$`).ReplaceAllStringFunc(code, func(match string) string {
-		// Process each line separately to match end of line
-		return regexp.MustCompile(`\*([A-Z][a-zA-Z0-9_]*)(\s*)$`).ReplaceAllString(match, fmt.Sprintf("*%s_$1$2", prefix))
-	})
-	// Actually need to do per-line replacement for end-of-line patterns
-	lines := strings.Split(code, "\n")
-	for i, line := range lines {
-		if regexp.MustCompile(`\s+\*([A-Z][a-zA-Z0-9_]*)$`).MatchString(line) {
-			lines[i] = regexp.MustCompile(`(\s+)\*([A-Z][a-zA-Z0-9_]*)$`).ReplaceAllString(line, fmt.Sprintf("$1*%s_$2", prefix))
-		}
-	}
-	code = strings.Join(lines, "\n")
+	code = regexp.MustCompile(`(?m)([ \t]+)\*([A-Z][a-zA-Z0-9_]*)$`).ReplaceAllString(code, fmt.Sprintf("${1}*%s_${2}", prefix))
 
 	// Handle type assertions in case statements: "case *Type:" -> "case *prefix_Type:"
 	code = regexp.MustCompile(`case\s+\*([A-Z][a-zA-Z0-9_]*):`).ReplaceAllString(code, fmt.Sprintf("case *%s_$1:", prefix))
@@ -334,7 +334,7 @@ func prefixTypeNames(code string, typeName string, prefix string) string {
 	// Match patterns like "Value Discriminated_union" or "Cname CompressedDomain"
 	// Be careful to match full lines to avoid false matches
 	fieldTypeRegex := regexp.MustCompile(`(\s+\w+\s+)([A-Z][a-zA-Z0-9_]*)(\s*)$`)
-	lines = strings.Split(code, "\n")
+	lines := strings.Split(code, "\n")
 	for i, line := range lines {
 		// Only process lines that look like field declarations (indent + word + Type)
 		if fieldTypeRegex.MatchString(line) {
@@ -1769,51 +1769,32 @@ func generateValueConstructionSimple(typeName string, value interface{}, varName
 	return result
 }
 
-// generateGoSource generates Go code from a schema by calling the CLI
-func generateGoSource(schema map[string]interface{}, typeName string) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "binschema-go-gen-*")
+// generatedSuite is the generated code of a suite, or the reason that there is none.
+type generatedSuite struct {
+	Name      string `json:"name"`
+	Code      string `json:"code"`
+	CodeError string `json:"code_error"`
+}
+
+// generateGoSources generates the Go code of every suite in the corpus, by name,
+// in one run of the generator.
+func generateGoSources() (map[string]generatedSuite, error) {
+	cmd := exec.Command("bun", "run", "generate_suites.ts", testsDir)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("failed to generate Go code: %w\nOutput: %s", err, stderr.String())
 	}
-	defer os.RemoveAll(tmpDir)
-
-	schemaFile := filepath.Join(tmpDir, "schema.json")
-	schemaBytes, err := json.MarshalIndent(schema, "", "  ")
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal schema: %w", err)
+	var suites []generatedSuite
+	if err := json.Unmarshal(output, &suites); err != nil {
+		return nil, fmt.Errorf("failed to parse the generated suites: %w", err)
 	}
-	if err := os.WriteFile(schemaFile, schemaBytes, 0644); err != nil {
-		return "", fmt.Errorf("failed to write schema file: %w", err)
+	byName := make(map[string]generatedSuite, len(suites))
+	for _, suite := range suites {
+		byName[suite.Name] = suite
 	}
-
-	outputDir := filepath.Join(tmpDir, "out")
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
-		return "", fmt.Errorf("failed to create output dir: %w", err)
-	}
-
-	toolsRoot, err := filepath.Abs(filepath.Join(".", "..", ".."))
-	if err != nil {
-		return "", fmt.Errorf("failed to resolve tools root: %w", err)
-	}
-
-	cmd := exec.Command(
-		"bun", "run", "packages/binschema/src/cli/index.ts", "generate",
-		"--language", "go",
-		"--schema", schemaFile,
-		"--out", outputDir,
-	)
-	cmd.Dir = toolsRoot
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("failed to run Go generator CLI: %w\nOutput: %s", err, output)
-	}
-
-	codePath := filepath.Join(outputDir, "generated.go")
-	codeBytes, err := os.ReadFile(codePath)
-	if err != nil {
-		return "", fmt.Errorf("failed to read generated code: %w", err)
-	}
-
-	return string(codeBytes), nil
+	return byName, nil
 }
 
 // formatValueWithType formats a value for Go code generation with explicit type information

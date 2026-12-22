@@ -71,7 +71,7 @@ npm test -- --failures                         # Only show test suites with fail
 DEBUG_TEST=1 npm test -- --filter=zip          # Debug zip tests with verbose output
 
 # Go test suite - USE JUST COMMANDS (not raw go test)
-# Uses batched compilation for efficiency (single compilation, ~5-10s vs one-by-one, ~60s)
+# Uses batched compilation for efficiency (single compilation; the full corpus takes a few minutes, a filter seconds)
 just test-go                                  # Run all Go tests
 just test-go primitives                       # Run only tests matching 'primitives' (regex)
 just test-go '^uint8$'                        # Exact match using regex anchors
@@ -540,7 +540,7 @@ just test-rust-debug  # Recipe handles cleanup internally
 - `src/run-tests.ts` - Main test runner with auto-discovery
 - `src/test-runner/runner.ts` - Test execution engine
 - `src/run-tests.ts` - Exports TypeScript tests to JSON5 (the corpus writer)
-- `go/test/compile_batch.go` - Batched compilation system for Go tests (5-10s vs 60s)
+- `go/test/compile_batch.go` - Batched compilation system for Go tests (all suites in one program)
 - `go/test/test_summary.go` - Test result reporting with environment variable flags
 
 ## Architecture

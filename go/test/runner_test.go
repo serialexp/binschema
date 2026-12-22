@@ -4,18 +4,16 @@ package test
 
 import (
 	"fmt"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
 // Note: TestBinSchema is now in runner_batch_test.go and uses batched compilation for efficiency.
-// Batched compilation compiles all test suites together (~5-10s) instead of one-by-one (~60s).
+// Batched compilation compiles all test suites together, as one program.
 
 // TestLoadTestSuites verifies that test suites can be loaded correctly
 func TestLoadTestSuites(t *testing.T) {
-	testsDir := filepath.Join("..", "..", "packages", "binschema", ".generated", "tests-json")
 	suites, err := LoadAllTestSuites(testsDir)
 	require.NoError(t, err)
 	require.NotEmpty(t, suites)
