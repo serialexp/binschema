@@ -1067,10 +1067,15 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     return code;
   } else if (computed.type === "count_of") {
     const target = computed.target;
-    const targetAccess = resolveComputedTarget(target, valuePath);
-    const lengthExpr = `len(${targetAccess})`;
-
-    code += generateComputedWrite(field, lengthExpr, indent, e);
+    const counted = parentFields?.find((f: any) => f.name === target);
+    let countExpr = `len(${resolveComputedTarget(target, valuePath)})`;
+    if (counted?.conditional) {
+      // Nothing is written for a conditional target whose condition fails
+      const written = convertConditionalToPython(counted.conditional, valuePath, { fields: parentFields!, schema });
+      countExpr = `(${countExpr} if ${written} and ${valuePath}.get("${target}") is not None else 0)`;
+    }
+    code += `${indent}# Computed: count_of ${target}\n`;
+    code += generateComputedWrite(field, countExpr, indent, e);
   } else if (computed.type === "length_of") {
     const target = computed.target;
 

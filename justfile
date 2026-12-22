@@ -28,6 +28,11 @@ test-ts-tsc verbose="":
 test-ts-tsc-update:
     cd packages/binschema && bun src/test-runner/typecheck-output.ts --update
 
+# Write binschema.schema.json, which editors check schema files with. Run after a
+# change to the Zod schema: a test compares the file with it.
+json-schema:
+    cd packages/binschema && bun src/generate-json-schema.ts
+
 # Run Go tests with batched compilation
 # Examples:
 #   just test-go

@@ -63,14 +63,14 @@ export function walkUnion(schema: z.ZodType): Map<string, ExtractedMetadata> {
  * Test extraction with our BinarySchema types
  */
 export async function testMetadataExtraction() {
-  // Import the FieldSchema which is a union of all field types
+  // Import the DocumentedFieldSchema which is a union of all field types
   const binarySchema = await import("./binary-schema.js");
-  const FieldSchema = binarySchema.FieldSchema;
+  const DocumentedFieldSchema = binarySchema.DocumentedFieldSchema;
 
-  console.log("Testing metadata extraction from FieldSchema union...\n");
+  console.log("Testing metadata extraction from DocumentedFieldSchema union...\n");
 
   // Walk the union and extract metadata from each field type
-  const allMetadata = walkUnion(FieldSchema);
+  const allMetadata = walkUnion(DocumentedFieldSchema);
 
   console.log(`Found metadata for ${allMetadata.size} types:\n`);
 

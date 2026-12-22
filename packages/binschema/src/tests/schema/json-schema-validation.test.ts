@@ -1,11 +1,14 @@
-// ABOUTME: Tests for JSON Schema validation of BinSchema files
-// ABOUTME: Ensures binschema.schema.json correctly validates example schemas
+// ABOUTME: Tests what a schema file may contain, for the Zod schema and for binschema.schema.json
+// ABOUTME: The JSON Schema is generated from the Zod schema, so both must accept and reject the same
 
 import Ajv from "ajv";
-import addFormats from "ajv-formats";
+import { existsSync, readFileSync, readdirSync } from "fs";
 import JSON5 from "json5";
-import { readFileSync, readdirSync } from "fs";
-import { resolve, join } from "path";
+import { dirname, join, resolve } from "path";
+import { fileURLToPath } from "url";
+import { BinarySchemaSchema } from "../../schema/binary-schema.js";
+import { binarySchemaToJsonSchema } from "../../schema/json-schema.js";
+import { describeSchemaIssues } from "../../schema/schema-issues.js";
 
 interface TestCheck {
   description: string;
@@ -13,226 +16,133 @@ interface TestCheck {
   message?: string;
 }
 
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../../../..");
+
+const withTypes = (types: Record<string, unknown>) => ({ config: { endianness: "big_endian" }, types });
+const withField = (field: Record<string, unknown>) => withTypes({ "Test": { sequence: [{ name: "field", ...field }] } });
+
+const accepted: Record<string, unknown> = {
+  "no config": { types: { "Test": { sequence: [] } } },
+  "a $schema property": { $schema: "./binschema.schema.json", ...withField({ type: "uint8" }) },
+  "uint16 with endianness": withField({ type: "uint16", endianness: "little_endian" }),
+  "uint64": withField({ type: "uint64" }),
+  "int8": withField({ type: "int8" }),
+  "float64": withField({ type: "float64" }),
+  "bool": withField({ type: "bool" }),
+  "bit": withField({ type: "bit", size: 4 }),
+  "conditional bit": withField({ type: "bit", size: 4, conditional: "flags == 1" }),
+  "string": withField({ type: "string", kind: "null_terminated" }),
+  "conditional string": withField({ type: "string", kind: "null_terminated", conditional: "flags == 1" }),
+  "bytes": withField({ type: "bytes", kind: "length_prefixed", length_type: "varlength", length_encoding: "leb128_canonical" }),
+  "fixed array": withField({ type: "array", items: { type: "uint8" }, kind: "fixed", length: 10 }),
+  "packed array": withField({
+    type: "array", items: { type: "varlength", encoding: "zigzag" }, kind: "packed_count", element_type_tag: 5, transform: "delta",
+  }),
+  "varlength": withField({ type: "varlength", encoding: "leb128_signed" }),
+  "optional": withField({ type: "optional", value_type: "uint8" }),
+  "padding": withField({ type: "padding", align_to: 4 }),
+  "compressed": withField({ type: "compressed", codec: "deflate", size_type: "uint32", length_type: "uint32", value_type: "Payload" }),
+  "choice": withField({ type: "choice", choices: [{ type: "A" }, { type: "B" }], conditional: "flags == 1" }),
+  "count_of": withField({ type: "uint8", computed: { type: "count_of", target: "items" } }),
+  "field_id_delta": withField({ type: "uint8", computed: { type: "field_id_delta", id: 3 } }),
+  "type reference with documentation": withField({ type: "Other", variants: ["A", "B"], notes: ["One of two"], description: "x" }),
+  "generic type": withTypes({ "Optional<T>": { sequence: [{ name: "value", type: "T" }] } }),
+  "notes on every kind of type": withTypes({
+    "Struct": { notes: "one", sequence: [] },
+    "Alias": { type: "uint8", notes: ["one", "two"] },
+    "Color": { type: "enum", repr: "uint8", variants: { red: 0 }, notes: "one" },
+  }),
+};
+
+/** Each with what the author is told. */
+const rejected: Record<string, { schema: unknown; issues: string[] }> = {
+  "no types": {
+    schema: { config: { endianness: "big_endian" } },
+    issues: ["types: Invalid input: expected record, received undefined"],
+  },
+  "unknown endianness": {
+    schema: { config: { endianness: "invalid" }, types: {} },
+    issues: ['config.endianness: Invalid option: expected one of "big_endian"|"little_endian"'],
+  },
+  "type name in lowercase": {
+    schema: withTypes({ "test": { sequence: [] } }),
+    issues: [
+      "types.test: User-defined types must start with an uppercase letter (e.g., 'String', 'MyType'). "
+        + "This prevents conflicts with built-in types like 'string', 'uint8', 'array', etc.",
+    ],
+  },
+  "misspelled conditional": {
+    schema: withField({ type: "uint8", conditonal: "flags == 1" }),
+    issues: ['types.Test.sequence.0: Unrecognized key: "conditonal"'],
+  },
+  "missing size, next to a conditional": {
+    schema: withField({ type: "bit", conditional: "flags == 1" }),
+    issues: ["types.Test.sequence.0.size: Invalid input: expected number, received undefined"],
+  },
+  "impossible size, next to a conditional": {
+    schema: withField({ type: "bit", size: 65, conditional: "flags == 1" }),
+    issues: ["types.Test.sequence.0.size: Too big: expected number to be <=64"],
+  },
+  "endianness on a type without one": {
+    schema: withField({ type: "uint8", endianness: "big_endian" }),
+    issues: ['types.Test.sequence.0: Unrecognized key: "endianness"'],
+  },
+  "property of a computed field that is not there": {
+    schema: withField({ type: "uint8", computed: { type: "count_of", taget: "items" } }),
+    issues: ['types.Test.sequence.0.computed: Unrecognized key: "taget"'],
+  },
+  "unknown top level property": {
+    schema: { ...withTypes({}), typs: {} },
+    issues: ['(root): Unrecognized key: "typs"'],
+  },
+};
+
+/** Told less precisely, since there is no telling which type was meant. */
+const rejectedOnly: Record<string, unknown> = {
+  "unknown field type": withField({ type: "invalid_type_xyz" }),
+  "array of a bare name": withField({ type: "array", items: "uint8", kind: "fixed", length: 10 }),
+  "optional without value_type": withField({ type: "optional", inner_type: "uint8" }),
+};
+
 export function runJsonSchemaValidationTests(): { passed: number; failed: number; checks: TestCheck[] } {
-  let passed = 0;
-  let failed = 0;
   const checks: TestCheck[] = [];
+  const check = (description: string, passed: boolean, message?: () => string) =>
+    checks.push(passed ? { description, passed } : { description, passed, message: message?.() });
 
-  // Load the JSON Schema
-  const schemaPath = resolve(__dirname, "../../../../../binschema.schema.json");
-  let schema: any;
-  try {
-    schema = JSON.parse(readFileSync(schemaPath, "utf-8"));
-  } catch (error: any) {
-    failed++;
-    checks.push({
-      description: "Load binschema.schema.json",
-      passed: false,
-      message: `Failed to load schema: ${error.message}`
-    });
-    return { passed, failed, checks };
-  }
-  passed++;
-  checks.push({ description: "Load binschema.schema.json", passed: true });
-
-  // Initialize AJV
-  const ajv = new Ajv({ allErrors: true, strict: false });
-  addFormats(ajv);
-  
-  let validate: any;
-  try {
-    validate = ajv.compile(schema);
-  } catch (error: any) {
-    failed++;
-    checks.push({
-      description: "Compile JSON Schema",
-      passed: false,
-      message: `Schema compilation failed: ${error.message}`
-    });
-    return { passed, failed, checks };
-  }
-  passed++;
-  checks.push({ description: "Compile JSON Schema", passed: true });
-
-  // Test example schemas (supports both .schema.json and .bschema.json)
-  const examplesDir = resolve(__dirname, "../../../../../examples");
-  const exampleFiles = readdirSync(examplesDir).filter(f =>
-    f.endsWith(".schema.json") || f.endsWith(".bschema.json")
+  const generated = binarySchemaToJsonSchema();
+  const path = join(root, "binschema.schema.json");
+  check(
+    "binschema.schema.json is what the Zod schema generates",
+    existsSync(path) && readFileSync(path, "utf-8") === `${JSON.stringify(generated, null, 2)}\n`,
+    () => "It is out of date: run `just json-schema`",
   );
 
-  for (const file of exampleFiles) {
-    const filePath = join(examplesDir, file);
-    try {
-      // Use JSON5 to parse files that may have comments
-      const content = JSON5.parse(readFileSync(filePath, "utf-8"));
-      const valid = validate(content);
-      
-      if (valid) {
-        passed++;
-        checks.push({
-          description: `Validate examples/${file}`,
-          passed: true
-        });
-      } else {
-        failed++;
-        const errors = validate.errors?.slice(0, 3).map((e: any) => 
-          `${e.instancePath}: ${e.message}`
-        ).join("; ");
-        checks.push({
-          description: `Validate examples/${file}`,
-          passed: false,
-          message: errors || "Unknown validation error"
-        });
-      }
-    } catch (error: any) {
-      failed++;
-      checks.push({
-        description: `Validate examples/${file}`,
-        passed: false,
-        message: `Parse error: ${error.message}`
-      });
-    }
-  }
+  const ajv = new Ajv({ strict: false });
+  const matchesJsonSchema = ajv.compile(generated);
 
-  // Test valid minimal schema
-  const minimalSchema = {
-    config: { endianness: "big_endian" },
-    types: {
-      "SimpleMessage": {
-        sequence: [
-          { name: "id", type: "uint8" },
-          { name: "value", type: "uint16" }
-        ]
-      }
-    }
+  const accept = (name: string, schema: unknown) => {
+    const parsed = BinarySchemaSchema.safeParse(schema);
+    check(`Zod accepts ${name}`, parsed.success, () => describeSchemaIssues(parsed.error!).join("; "));
+    check(`JSON Schema accepts ${name}`, matchesJsonSchema(schema), () => ajv.errorsText(matchesJsonSchema.errors));
+  };
+  const reject = (name: string, schema: unknown, issues?: string[]) => {
+    const parsed = BinarySchemaSchema.safeParse(schema);
+    const actual = parsed.success ? [] : describeSchemaIssues(parsed.error);
+    check(
+      `Zod rejects ${name}`,
+      !parsed.success && (issues === undefined || JSON.stringify(actual) === JSON.stringify(issues)),
+      () => `Expected ${JSON.stringify(issues ?? "any issue")}, got ${JSON.stringify(actual)}`,
+    );
+    check(`JSON Schema rejects ${name}`, !matchesJsonSchema(schema), () => "It accepts it");
   };
 
-  if (validate(minimalSchema)) {
-    passed++;
-    checks.push({ description: "Validate minimal valid schema", passed: true });
-  } else {
-    failed++;
-    const errors = validate.errors?.slice(0, 3).map((e: any) => 
-      `${e.instancePath}: ${e.message}`
-    ).join("; ");
-    checks.push({
-      description: "Validate minimal valid schema",
-      passed: false,
-      message: errors
-    });
+  for (const file of readdirSync(join(root, "examples")).filter((f) => /\.b?schema\.json$/.test(f))) {
+    accept(`examples/${file}`, JSON5.parse(readFileSync(join(root, "examples", file), "utf-8")));
   }
+  for (const [name, schema] of Object.entries(accepted)) accept(name, schema);
+  for (const [name, { schema, issues }] of Object.entries(rejected)) reject(name, schema, issues);
+  for (const [name, schema] of Object.entries(rejectedOnly)) reject(name, schema);
 
-  // Test invalid schemas are rejected
-  const invalidSchemas = [
-    {
-      name: "missing config",
-      schema: { types: { "Test": { sequence: [] } } },
-      expectedError: "config"
-    },
-    {
-      name: "missing types",
-      schema: { config: { endianness: "big_endian" } },
-      expectedError: "types"
-    },
-    {
-      name: "invalid endianness value",
-      schema: { 
-        config: { endianness: "invalid" }, 
-        types: { "Test": { sequence: [] } } 
-      },
-      expectedError: "endianness"
-    },
-    {
-      name: "invalid field type",
-      schema: {
-        config: { endianness: "big_endian" },
-        types: {
-          "Test": {
-            sequence: [
-              { name: "x", type: "invalid_type_xyz" }
-            ]
-          }
-        }
-      },
-      expectedError: "type"
-    }
-  ];
-
-  for (const { name, schema: testSchema, expectedError } of invalidSchemas) {
-    const valid = validate(testSchema);
-    if (!valid) {
-      passed++;
-      checks.push({
-        description: `Reject invalid schema: ${name}`,
-        passed: true
-      });
-    } else {
-      failed++;
-      checks.push({
-        description: `Reject invalid schema: ${name}`,
-        passed: false,
-        message: `Schema should have been rejected (expected error about: ${expectedError})`
-      });
-    }
-  }
-
-  // Test various field types
-  const fieldTypeTests = [
-    { type: "uint8", extra: {} },
-    { type: "uint16", extra: { endianness: "little_endian" } },
-    { type: "uint32", extra: {} },
-    { type: "uint64", extra: {} },
-    { type: "int8", extra: {} },
-    { type: "int16", extra: {} },
-    { type: "int32", extra: {} },
-    { type: "int64", extra: {} },
-    { type: "float32", extra: {} },
-    { type: "float64", extra: {} },
-    { type: "bit", extra: { size: 4 } },
-    { type: "string", extra: { kind: "null_terminated" } },
-    { type: "bool", extra: {} },
-    { type: "bytes", extra: { kind: "length_prefixed", length_type: "varlength", length_encoding: "leb128_canonical" } },
-    { type: "array", extra: { items: "uint8", kind: "fixed", count: 10 } },
-    { type: "array", extra: { items: { type: "varlength", encoding: "zigzag" }, kind: "packed_count", element_type_tag: 5, transform: "delta" } },
-    { type: "varlength", extra: { encoding: "leb128" } },
-    { type: "varlength", extra: { encoding: "leb128_signed" } },
-    { type: "optional", extra: { inner_type: "uint8" } },
-    { type: "padding", extra: { align_to: 4 } },
-    { type: "compressed", extra: { codec: "deflate", size_type: "uint32", length_type: "uint32", value_type: "Payload" } },
-    { type: "uint8", extra: { computed: { type: "field_id_delta", id: 3 } } },
-  ];
-
-  for (const { type, extra } of fieldTypeTests) {
-    const testSchema = {
-      config: { endianness: "big_endian" },
-      types: {
-        "Test": {
-          sequence: [
-            { name: "field", type, ...extra }
-          ]
-        }
-      }
-    };
-
-    const valid = validate(testSchema);
-    if (valid) {
-      passed++;
-      checks.push({
-        description: `Accept field type: ${type}`,
-        passed: true
-      });
-    } else {
-      failed++;
-      const errors = validate.errors?.slice(0, 2).map((e: any) => 
-        `${e.instancePath}: ${e.message}`
-      ).join("; ");
-      checks.push({
-        description: `Accept field type: ${type}`,
-        passed: false,
-        message: errors
-      });
-    }
-  }
-
-  return { passed, failed, checks };
+  const failed = checks.filter((c) => !c.passed).length;
+  return { passed: checks.length - failed, failed, checks };
 }

@@ -1067,6 +1067,9 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 				innerValue := formatStructValue(valMap, aliasedTypeDef, types, typePrefix, typeDefType)
 				return fmt.Sprintf("%s{Value: %s}", goTypeName, innerValue)
 			}
+			if aliased, _ := aliasedTypeDef["type"].(string); aliased == "array" {
+				return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithSchema(val, map[string]interface{}{"type": typeDefType}, types, typePrefix, fieldType, fieldName))
+			}
 		}
 
 		// Handle type reference to struct type

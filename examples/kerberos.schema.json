@@ -312,7 +312,6 @@
           "length_encoding": "der",
           "items": {
             "type": "choice",
-            "discriminator": { "peek": "uint8" },
             "choices": [
               { "type": "KDC_REQ_BODY_Field_KdcOptions" },
               { "type": "KDC_REQ_BODY_Field_Cname" },
@@ -347,7 +346,6 @@
           "length_encoding": "der",
           "items": {
             "type": "choice",
-            "discriminator": { "peek": "uint8" },
             "choices": [
               { "type": "EncryptedData_Field_Etype" },
               { "type": "EncryptedData_Field_Kvno" },
@@ -423,7 +421,6 @@
           "length_encoding": "der",
           "items": {
             "type": "choice",
-            "discriminator": { "peek": "uint8" },
             "choices": [
               { "type": "AS_REQ_Field_Pvno" },
               { "type": "AS_REQ_Field_MsgType" },
@@ -509,7 +506,6 @@
           "length_encoding": "der",
           "items": {
             "type": "choice",
-            "discriminator": { "peek": "uint8" },
             "choices": [
               { "type": "AS_REP_Field_Pvno" },
               { "type": "AS_REP_Field_MsgType" },

@@ -65,7 +65,7 @@ export type BitOrder = z.infer<typeof BitOrderSchema>;
 /**
  * Global configuration options
  */
-export const ConfigSchema = z.object({
+export const ConfigSchema = z.strictObject({
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
@@ -89,20 +89,21 @@ export type StringEncoding = z.infer<typeof StringEncodingSchema>;
  *
  * Computed fields are automatically calculated by the encoder and cannot be set by users.
  * Phase 1: length_of - compute byte length of target field
+ *          count_of - count the elements of a target array
  * Phase 2: crc32_of - compute CRC32 checksum of target field
  * Phase 3: position_of - compute byte position of target type
  * Phase 4: sum_of_sizes - sum the encoded sizes of multiple fields
  * Phase 5: sum_of_type_sizes - sum the encoded sizes of array elements of a specific type
  */
-const ComputedFieldSchema = z.object({
-  type: z.enum(["length_of", "crc32_of", "position_of", "sum_of_sizes", "sum_of_type_sizes", "field_id_delta"]).meta({
+const ComputedFieldSchema = z.strictObject({
+  type: z.enum(["length_of", "count_of", "crc32_of", "position_of", "sum_of_sizes", "sum_of_type_sizes", "field_id_delta"]).meta({
     description: "Type of computation to perform"
   }),
   id: z.number().int().optional().meta({
     description: "For field_id_delta: this field's absolute id. The encoded value is (id - last_emitted_id) where last_emitted_id is a struct-scoped accumulator that advances only for emitted fields. Used to model Thrift compact field headers."
   }),
   target: z.string().optional().meta({
-    description: "Name of the field or type to compute from (supports dot notation like 'header.data'). Used by length_of, crc32_of, position_of, sum_of_type_sizes"
+    description: "Name of the field or type to compute from (supports dot notation like 'header.data'). Used by length_of, count_of, crc32_of, position_of, sum_of_type_sizes"
   }),
   from_after_field: z.string().optional().meta({
     description: "For length_of: compute byte length of all fields after the specified field. Used in ASN.1/DER for SEQUENCE/APPLICATION tag lengths. Mutually exclusive with 'target'."
@@ -126,17 +127,36 @@ export type ComputedField = z.infer<typeof ComputedFieldSchema>;
 // Field Types
 // ============================================================================
 
+/** The `conditional` that a field of any type can have. */
+const ConditionSchema = z.string().optional().meta({
+  description: "Expression over earlier fields, like \"flags.present == 1\". The field is only there if it is true."
+});
+
+/** Remarks for the generated documentation, on any type definition, field or element. */
+const NotesSchema = z.union([z.string(), z.array(z.string())]).optional().meta({
+  description: "Remarks for the documentation, one string or a list"
+});
+
+/** The name of a user-defined type, or a generic like "Optional<uint64>". */
+const TypeReferenceSchema = z.string().regex(/^[A-Z]/, {
+  // Otherwise a union takes this arm for the only one that nearly fits, and hides what is wrong with a built-in type
+  abort: true,
+  message: "Type references must start with uppercase letter (built-in types use specific field schemas)"
+});
+
 /**
  * Bit field (1-64 bits, unsigned integer)
  */
-const BitFieldSchema = z.object({
+const BitFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("bit").meta({
     description: "Field type (always 'bit')"  
   }),
   size: z.number().int().min(1).max(64),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -145,15 +165,17 @@ const BitFieldSchema = z.object({
 /**
  * Signed integer field (1-64 bits)
  */
-const SignedIntFieldSchema = z.object({
+const SignedIntFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("int").meta({
     description: "Field type (always 'int')"  
   }),
   size: z.number().int().min(1).max(64),
   signed: z.literal(true),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -162,10 +184,11 @@ const SignedIntFieldSchema = z.object({
 /**
  * Fixed-width unsigned integers (syntactic sugar for bit fields)
  */
-const Uint8FieldSchema = z.object({
+const Uint8FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("uint8").meta({
     description: "Field type (always 'uint8')"
   }),
@@ -175,6 +198,7 @@ const Uint8FieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of). Mutually exclusive with 'const'."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -225,13 +249,15 @@ const Uint8FieldSchema = z.object({
 /**
  * Boolean field (1 byte: 0x00 = false, 0x01 = true)
  */
-const BoolFieldSchema = z.object({
+const BoolFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("bool").meta({
     description: "Field type (always 'bool')"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -275,10 +301,11 @@ const BoolFieldSchema = z.object({
   }
 });
 
-const Uint16FieldSchema = z.object({
+const Uint16FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("uint16").meta({
     description: "Field type (always 'uint16')"
   }),
@@ -291,6 +318,7 @@ const Uint16FieldSchema = z.object({
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -326,10 +354,11 @@ const Uint16FieldSchema = z.object({
   ]
 });
 
-const Uint32FieldSchema = z.object({
+const Uint32FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("uint32").meta({
     description: "Field type (always 'uint32')"
   }),
@@ -342,6 +371,7 @@ const Uint32FieldSchema = z.object({
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -393,10 +423,11 @@ const Uint32FieldSchema = z.object({
   }
 });
 
-const Uint64FieldSchema = z.object({
+const Uint64FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("uint64").meta({
     description: "Field type (always 'uint64')"
   }),
@@ -406,6 +437,7 @@ const Uint64FieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -463,16 +495,18 @@ const Uint64FieldSchema = z.object({
 /**
  * Fixed-width signed integers
  */
-const Int8FieldSchema = z.object({
+const Int8FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("int8").meta({
     description: "Field type (always 'int8')"
   }),
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -501,10 +535,11 @@ const Int8FieldSchema = z.object({
   ]
 });
 
-const Int16FieldSchema = z.object({
+const Int16FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("int16").meta({
     description: "Field type (always 'int16')"
   }),
@@ -514,6 +549,7 @@ const Int16FieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -542,10 +578,11 @@ const Int16FieldSchema = z.object({
   ]
 });
 
-const Int32FieldSchema = z.object({
+const Int32FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("int32").meta({
     description: "Field type (always 'int32')"
   }),
@@ -555,6 +592,7 @@ const Int32FieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -583,10 +621,11 @@ const Int32FieldSchema = z.object({
   ]
 });
 
-const Int64FieldSchema = z.object({
+const Int64FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("int64").meta({
     description: "Field type (always 'int64')"
   }),
@@ -596,6 +635,7 @@ const Int64FieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of, crc32_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -666,10 +706,11 @@ export function isSignedVarlengthEncoding(encoding: string | undefined): boolean
  * - "zigzag": zigzag transform then unsigned LEB128, signed (protobuf sint, Thrift compact)
  * - "leb128_signed": signed LEB128 / SLEB128 (DWARF, WebAssembly)
  */
-const VarlengthFieldSchema = z.object({
+const VarlengthFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("varlength").meta({
     description: "Field type (always 'varlength')"
   }),
@@ -682,6 +723,7 @@ const VarlengthFieldSchema = z.object({
   computed: ComputedFieldSchema.optional().meta({
     description: "Marks this field as automatically computed (e.g., length_of)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -752,16 +794,18 @@ const VarlengthFieldSchema = z.object({
 /**
  * Floating point types
  */
-const Float32FieldSchema = z.object({
+const Float32FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("float32").meta({
     description: "Field type (always 'float32')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -798,16 +842,18 @@ const Float32FieldSchema = z.object({
   ]
 });
 
-const Float64FieldSchema = z.object({
+const Float64FieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("float64").meta({
     description: "Field type (always 'float64')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -870,145 +916,158 @@ export type ArrayKind = z.infer<typeof ArrayKindSchema>;
  * Used for array items where elements don't have individual names.
  */
 
-const BitElementSchema = z.object({
+const BitElementSchema = z.strictObject({
   type: z.literal("bit").meta({
     description: "Field type (always 'bit')"  
   }),
   size: z.number().int().min(1).max(64),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const SignedIntElementSchema = z.object({
+const SignedIntElementSchema = z.strictObject({
   type: z.literal("int").meta({
     description: "Field type (always 'int')"  
   }),
   size: z.number().int().min(1).max(64),
   signed: z.literal(true),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Uint8ElementSchema = z.object({
+const Uint8ElementSchema = z.strictObject({
   type: z.literal("uint8").meta({
     description: "Field type (always 'uint8')"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const BoolElementSchema = z.object({
+const BoolElementSchema = z.strictObject({
   type: z.literal("bool").meta({
     description: "Field type (always 'bool')"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Uint16ElementSchema = z.object({
+const Uint16ElementSchema = z.strictObject({
   type: z.literal("uint16").meta({
     description: "Field type (always 'uint16')"
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Uint32ElementSchema = z.object({
+const Uint32ElementSchema = z.strictObject({
   type: z.literal("uint32").meta({
     description: "Field type (always 'uint32')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Uint64ElementSchema = z.object({
+const Uint64ElementSchema = z.strictObject({
   type: z.literal("uint64").meta({
     description: "Field type (always 'uint64')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Int8ElementSchema = z.object({
+const Int8ElementSchema = z.strictObject({
   type: z.literal("int8").meta({
     description: "Field type (always 'int8')"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Int16ElementSchema = z.object({
+const Int16ElementSchema = z.strictObject({
   type: z.literal("int16").meta({
     description: "Field type (always 'int16')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Int32ElementSchema = z.object({
+const Int32ElementSchema = z.strictObject({
   type: z.literal("int32").meta({
     description: "Field type (always 'int32')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Int64ElementSchema = z.object({
+const Int64ElementSchema = z.strictObject({
   type: z.literal("int64").meta({
     description: "Field type (always 'int64')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Float32ElementSchema = z.object({
+const Float32ElementSchema = z.strictObject({
   type: z.literal("float32").meta({
     description: "Field type (always 'float32')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
-const Float64ElementSchema = z.object({
+const Float64ElementSchema = z.strictObject({
   type: z.literal("float64").meta({
     description: "Field type (always 'float64')"  
   }),
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1017,7 +1076,7 @@ const Float64ElementSchema = z.object({
 /**
  * Optional element schema (optional without name - for array items)
  */
-const OptionalElementSchema = z.object({
+const OptionalElementSchema = z.strictObject({
   type: z.literal("optional").meta({
     description: "Field type (always 'optional')"
   }),
@@ -1025,6 +1084,7 @@ const OptionalElementSchema = z.object({
     return z.union([z.string(), ElementTypeSchema]); // String type ref or inline type object
   },
   presence_type: z.enum(["uint8", "bit"]).optional().default("uint8"), // Type of presence indicator (uint8 = 1 byte, bit = 1 bit)
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1033,10 +1093,11 @@ const OptionalElementSchema = z.object({
 /**
  * Optional field schema (optional with name - for struct fields)
  */
-const OptionalFieldSchema = z.object({
+const OptionalFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("optional").meta({
     description: "Field type (always 'optional')"
   }),
@@ -1044,6 +1105,7 @@ const OptionalFieldSchema = z.object({
     return z.union([z.string(), ElementTypeSchema]); // String type ref or inline type object
   },
   presence_type: z.enum(["uint8", "bit"]).optional().default("uint8"), // Type of presence indicator (uint8 = 1 byte, bit = 1 bit)
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1091,10 +1153,11 @@ const OptionalFieldSchema = z.object({
  * v1: `value_type` is a named type reference; `store`/`deflate`/`gzip` are
  * built-in codecs, any other name resolves to a runtime-injected codec.
  */
-const CompressedFieldSchema = z.object({
+const CompressedFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("compressed").meta({
     description: "Field type (always 'compressed')"
   }),
@@ -1110,6 +1173,7 @@ const CompressedFieldSchema = z.object({
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional().meta({
     description: "Width of the compressed-length prefix (default uint32)."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1150,16 +1214,9 @@ const CompressedFieldSchema = z.object({
  * Without this check, a malformed built-in type silently falls through to this
  * catch-all schema, stripping all required fields and producing broken code.
  */
-const TypeRefElementSchema = z.object({
-  type: z.string().refine(
-    (t) => {
-      const baseName = t.split('<')[0];
-      return /^[A-Z]/.test(baseName);
-    },
-    {
-      message: "Type references must start with uppercase letter (built-in types like 'discriminated_union', 'array', 'string', 'back_reference' use specific schemas with required fields)"
-    }
-  ),
+const TypeRefElementSchema = z.strictObject({
+  type: TypeReferenceSchema,
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1168,9 +1225,10 @@ const TypeRefElementSchema = z.object({
 /**
  * Discriminated union variant (define before use)
  */
-const DiscriminatedUnionVariantSchema = z.object({
+const DiscriminatedUnionVariantSchema = z.strictObject({
   when: z.string().optional(), // Condition expression (e.g., "value >= 0xC0"), optional for fallback
   type: z.string(), // Type name to parse if condition matches
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1181,7 +1239,7 @@ const DiscriminatedUnionVariantSchema = z.object({
  */
 const DiscriminatorSchema = z.union([
   // Peek-based: Read discriminator value at current position without consuming
-  z.object({
+  z.strictObject({
     peek: z.enum(["uint8", "uint16", "uint32"]).meta({
       description: "Type of integer to peek (read without consuming bytes)"
     }),
@@ -1190,7 +1248,7 @@ const DiscriminatorSchema = z.union([
     }),
   }),
   // Field-based: Reference an earlier field's value
-  z.object({
+  z.strictObject({
     field: z.string().meta({
       description: "Name of earlier field to use as discriminator (supports dot notation like 'flags.type')"
     }),
@@ -1200,17 +1258,18 @@ const DiscriminatorSchema = z.union([
 /**
  * Discriminated union element (without name - for type aliases)
  */
-const DiscriminatedUnionElementSchema = z.object({
+const DiscriminatedUnionElementSchema = z.strictObject({
   type: z.literal("discriminated_union").meta({
     description: "Field type (always 'discriminated_union')"
   }),
   discriminator: DiscriminatorSchema,
   variants: z.array(DiscriminatedUnionVariantSchema).min(1),
-  byte_budget: z.object({
+  byte_budget: z.strictObject({
     field: z.string()
   }).optional().meta({
     description: "Byte budget: limits variant decoding to the number of bytes specified by referenced field"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1220,17 +1279,18 @@ const DiscriminatedUnionElementSchema = z.object({
  * Choice element (without name - for array items)
  * Flat discriminated union where discriminator is a field within each variant type
  */
-const ChoiceElementSchema = z.object({
+const ChoiceElementSchema = z.strictObject({
   type: z.literal("choice").meta({
     description: "Element type (always 'choice')"
   }),
-  choices: z.array(z.object({
+  choices: z.array(z.strictObject({
     type: z.string().meta({
       description: "Name of the variant type"
     })
   })).min(2).meta({
     description: "List of possible types (must be at least 2)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this choice"
   }),
@@ -1244,6 +1304,7 @@ const ChoiceFieldSchema = ChoiceElementSchema.extend({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
 }).meta({
   title: "Choice",
   description: "Flat discriminated union where the first field of each variant type serves as the discriminator. Each variant must have a const value on its first field for auto-detection during decoding.",
@@ -1271,7 +1332,7 @@ const ChoiceFieldSchema = ChoiceElementSchema.extend({
  * Back reference element (without name - for type aliases)
  * Used for compression via backwards references (like DNS name compression)
  */
-const BackReferenceElementSchema = z.object({
+const BackReferenceElementSchema = z.strictObject({
   type: z.literal("back_reference").meta({
     description: "Type identifier (always 'back_reference')"
   }),
@@ -1290,6 +1351,7 @@ const BackReferenceElementSchema = z.object({
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte storage types (required for uint16/uint32, meaningless for uint8)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this back reference field"
   }),
@@ -1303,6 +1365,7 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
 }).meta({
   title: "Back Reference",
   description: "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression). Offset is always from message start.",
@@ -1346,16 +1409,18 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
  * Alignment padding field
  * Inserts zero bytes to align the current position to a byte boundary
  */
-const PaddingFieldSchema = z.object({
+const PaddingFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("padding").meta({
     description: "Field type (always 'padding')"
   }),
   align_to: z.number().int().min(1).meta({
     description: "Byte boundary to align to (must be power of 2: 2, 4, 8, etc.)"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1402,7 +1467,7 @@ const PaddingFieldSchema = z.object({
 /**
  * Array element schema (array without name - for nested arrays)
  */
-const ArrayElementSchema = z.object({
+const ArrayElementSchema = z.strictObject({
   type: z.literal("array").meta({
     description: "Field type (always 'array')"
   }),
@@ -1421,11 +1486,11 @@ const ArrayElementSchema = z.object({
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For signature_terminated: type to peek for terminator
   terminator_endianness: EndiannessSchema.optional(), // For signature_terminated: endianness of terminator (required for uint16/uint32/uint64)
   variants: z.array(z.string()).optional(), // Optional: possible type names this could contain
-  notes: z.array(z.string()).optional(), // Optional: notes about variants or usage
   terminal_variants: z.array(z.string()).optional(), // Optional: variant types that terminate the array (no null terminator after)
   transform: z.enum(["delta"]).optional().meta({
     description: "Optional stateful wire transform applied to array elements. 'delta' stores value[i]-value[i-1] (accumulator starts at 0); logical values are absolute on both sides. The delta uses the item's own encoding (e.g. zigzag varlength handles negative deltas)."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1449,7 +1514,7 @@ const ArrayElementSchema = z.object({
 /**
  * String element schema (string without name - for array items)
  */
-const StringElementSchema = z.object({
+const StringElementSchema = z.strictObject({
   type: z.literal("string").meta({
     description: "Field type (always 'string')"
   }),
@@ -1461,6 +1526,7 @@ const StringElementSchema = z.object({
   length: z.number().int().min(1).optional(), // For fixed length
   length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]).optional(), // For length_prefixed
   length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1479,7 +1545,7 @@ const StringElementSchema = z.object({
  * Bytes element schema (raw byte array without name - for array items)
  * Sugar over array<uint8> without needing items: { type: "uint8" }
  */
-const BytesElementSchema = z.object({
+const BytesElementSchema = z.strictObject({
   type: z.literal("bytes").meta({
     description: "Field type (always 'bytes')"
   }),
@@ -1493,6 +1559,7 @@ const BytesElementSchema = z.object({
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(),
   terminator_endianness: EndiannessSchema.optional(),
   terminal_variants: z.array(z.string()).optional(),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1517,7 +1584,7 @@ const BytesElementSchema = z.object({
  */
 // Variable-length integer element (name-less form for use as an array item).
 // Mirrors VarlengthFieldSchema without the required `name`.
-const VarlengthElementSchema = z.object({
+const VarlengthElementSchema = z.strictObject({
   type: z.literal("varlength").meta({
     description: "Element type (always 'varlength')"
   }),
@@ -1527,6 +1594,7 @@ const VarlengthElementSchema = z.object({
   max_bytes: z.number().int().min(1).max(10).optional().meta({
     description: "Maximum number of bytes for the encoded value"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this element"
   }),
@@ -1565,10 +1633,11 @@ const ElementTypeSchema: z.ZodType<any> = z.union([
  * Array field (variable or fixed length)
  * Note: Uses getter for recursive 'items' reference (Zod 4 pattern)
  */
-const ArrayFieldSchema = z.object({
+const ArrayFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("array").meta({
     description: "Field type (always 'array')"
   }),
@@ -1590,11 +1659,11 @@ const ArrayFieldSchema = z.object({
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For signature_terminated: type to peek for terminator
   terminator_endianness: EndiannessSchema.optional(), // For signature_terminated: endianness of terminator (required for uint16/uint32/uint64)
   variants: z.array(z.string()).optional(), // Optional: possible type names this could contain
-  notes: z.array(z.string()).optional(), // Optional: notes about variants or usage
   terminal_variants: z.array(z.string()).optional(), // Optional: variant types that terminate the array (no null terminator after)
   transform: z.enum(["delta"]).optional().meta({
     description: "Optional stateful wire transform applied to array elements. 'delta' stores value[i]-value[i-1] (accumulator starts at 0); logical values are absolute on both sides. The delta uses the item's own encoding (e.g. zigzag varlength handles negative deltas)."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1651,10 +1720,11 @@ const ArrayFieldSchema = z.object({
  * Bytes field (raw byte array - sugar for array<uint8>)
  * Same kind options as arrays, but items are implicitly uint8.
  */
-const BytesFieldSchema = z.object({
+const BytesFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("bytes").meta({
     description: "Field type (always 'bytes')"
   }),
@@ -1668,6 +1738,7 @@ const BytesFieldSchema = z.object({
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(),
   terminator_endianness: EndiannessSchema.optional(),
   terminal_variants: z.array(z.string()).optional(),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1715,10 +1786,11 @@ const BytesFieldSchema = z.object({
  * String field (variable or fixed length)
  */
 // Base string field properties shared by all kinds
-const StringFieldBaseSchema = z.object({
+const StringFieldBaseSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("string").meta({
     description: "Field type (always 'string')"
   }),
@@ -1726,6 +1798,7 @@ const StringFieldBaseSchema = z.object({
   endianness: EndiannessSchema.optional().meta({
     description: "Byte order for multi-byte encodings (utf16). Overrides global config if specified."
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1738,25 +1811,25 @@ const StringFieldSchema = z.discriminatedUnion("kind", [
     kind: z.literal("fixed"),
     length: z.number().int().min(1),
     const: z.string().optional(),
-  }).strict(),
+  }),
 
   // Length-prefixed string (encoder writes length automatically)
   StringFieldBaseSchema.extend({
     kind: z.literal("length_prefixed"),
     length_type: z.enum(["uint8", "uint16", "uint32", "uint64", "varlength"]),
     length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(), // For varlength length_type: encoding format
-  }).strict(),
+  }),
 
   // Field-referenced string (length comes from another field)
   StringFieldBaseSchema.extend({
     kind: z.literal("field_referenced"),
     length_field: z.string(),
-  }).strict(),
+  }),
 
   // Null-terminated string
   StringFieldBaseSchema.extend({
     kind: z.literal("null_terminated"),
-  }).strict(),
+  }),
 ]).meta({
   title: "String",
   description: "Variable or fixed-length text field with UTF-8 or ASCII encoding. Can be length-prefixed, fixed-length, or null-terminated.",
@@ -1795,20 +1868,22 @@ const StringFieldSchema = z.discriminatedUnion("kind", [
  * Discriminated union field
  * Choose type variant based on discriminator value (peek or field-based)
  */
-const DiscriminatedUnionFieldSchema = z.object({
+const DiscriminatedUnionFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("discriminated_union").meta({
     description: "Field type (always 'discriminated_union')"
   }),
   discriminator: DiscriminatorSchema,
   variants: z.array(DiscriminatedUnionVariantSchema).min(1),
-  byte_budget: z.object({
+  byte_budget: z.strictObject({
     field: z.string()
   }).optional().meta({
     description: "Byte budget: limits variant decoding to the number of bytes specified by referenced field"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1867,16 +1942,17 @@ const DiscriminatedUnionFieldSchema = z.object({
 /**
  * Bitfield container (pack multiple bit-level fields)
  */
-const BitfieldFieldSchema = z.object({
+const BitfieldFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
+  conditional: ConditionSchema,
   type: z.literal("bitfield").meta({
     description: "Field type (always 'bitfield')"  
   }),
   size: z.number().int().min(1), // Total bits
   bit_order: BitOrderSchema.optional(), // Override global
-  fields: z.array(z.object({
+  fields: z.array(z.strictObject({
     name: z.string().meta({
       description: "Field name"
     }),
@@ -1886,6 +1962,7 @@ const BitfieldFieldSchema = z.object({
       description: "Human-readable description of this field"
     }),
   })),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -1926,44 +2003,38 @@ const BitfieldFieldSchema = z.object({
 
 /**
  * Reference to another type (for composition)
- * Note: This MUST be last in the FieldTypeRefSchema union to avoid matching built-in types
+ * Note: This MUST be last in the FieldSchema union to avoid matching built-in types
  */
-const TypeRefFieldSchema = z.object({
+const TypeRefFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
-  type: z.string().refine(
-    (t) => {
-      // Extract base type name (before any generic brackets)
-      const baseName = t.split('<')[0];
-      // User-defined types must start with uppercase letter
-      return /^[A-Z]/.test(baseName);
-    },
-    {
-      message: "Type references must start with uppercase letter (built-in types use specific field schemas)"
-    }
-  ), // Name of another type or generic like "Optional<uint64>"
+  conditional: ConditionSchema,
+  type: TypeReferenceSchema,
+  variants: z.array(z.string()).optional().meta({
+    description: "For the documentation: names of the types that can be found here"
+  }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
 });
 
 /**
- * Conditional field (only present if condition is true)
+ * The entry of the type reference about `conditional`, which every field schema has
+ * as `ConditionSchema`.
  */
-const ConditionalFieldSchema = z.object({
+const ConditionalFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
   type: z.string(),
-  conditional: z.string(), // Expression like "flags.present == 1"
-  computed: ComputedFieldSchema.optional().meta({
-    description: "Optional computed metadata when a field is both conditional and computed (e.g., field_id_delta)"
-  }),
+  conditional: ConditionSchema.unwrap(),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
-}).passthrough().meta({
+}).meta({
   title: "Conditional Field",
   description: "Field that is only present on the wire if a condition evaluates to true. Condition references earlier fields.",
   use_for: "Protocol extensions, optional sections, feature-flagged data",
@@ -2003,17 +2074,9 @@ const ConditionalFieldSchema = z.object({
 });
 
 /**
- * All possible field types as a discriminated union
- *
- * Order matters: most specific schemas first, then fallback to type reference.
- * - Primitives and special types use discriminated union on 'type' field
- * - Conditionals are detected by presence of 'conditional' property
- * - Type references are the fallback for user-defined types
- */
-/**
  * Every built-in field type, as a zod union.
  *
- * Named (rather than inlined into `FieldTypeRefSchema`) so the
+ * Named (rather than inlined into `FieldSchema`) so the
  * `BUILTIN_FIELD_TYPES` list in `field-types.js` can be checked against it.
  * The generators dispatch on that list, and a keyword present here but missing
  * there falls into a generator's type-reference path, where it is silently
@@ -2046,22 +2109,14 @@ export const BuiltinFieldSchema = z.union([
   CompressedFieldSchema,
 ]);
 
-const FieldTypeRefSchema: z.ZodType<any> = z.union([
-  // First: Check for conditional fields (has 'conditional' property - unique identifier)
-  ConditionalFieldSchema,
-
-  // Second: Union of all built-in types (some are themselves unions for const/computed/plain variants)
-  BuiltinFieldSchema,
-
-  // Third: Fallback to type reference for user-defined types
-  TypeRefFieldSchema,
-]);
-
 /**
- * All possible field types
+ * A field of any type: a built-in one, or else a reference to a user-defined one.
  */
-export const FieldSchema = FieldTypeRefSchema;
+export const FieldSchema: z.ZodType<any> = z.union([BuiltinFieldSchema, TypeRefFieldSchema]);
 export type Field = z.infer<typeof FieldSchema>;
+
+/** The kinds of field that have metadata, for the type reference. */
+export const DocumentedFieldSchema = z.union([ConditionalFieldSchema, BuiltinFieldSchema]);
 
 // ============================================================================
 // Built-in field type list ↔ schema consistency
@@ -2070,7 +2125,7 @@ export type Field = z.infer<typeof FieldSchema>;
 /**
  * The `type` literals actually accepted by the built-in field schemas above.
  *
- * Note this cannot be read off `Field`: its last arm is `TypeRefFieldSchema`,
+ * Note this cannot be read off `Field`: one arm is `TypeRefFieldSchema`,
  * whose `type` is `z.string()` (the uppercase-initial rule is a runtime
  * `refine`, invisible to the type system). That `string` swallows every literal
  * when unioned, which is exactly why generators cannot switch exhaustively on a
@@ -2109,14 +2164,14 @@ void _assertSchemaCoversList;
  * Allows instances to have their type determined by a discriminator
  * (useful when type info is in the header, but data is at an offset)
  */
-const InlineDiscriminatedUnionSchema = z.object({
+const InlineDiscriminatedUnionSchema = z.strictObject({
   discriminator: DiscriminatorSchema.meta({
     description: "How to determine which variant to use (peek at data or reference earlier field)"
   }),
   variants: z.array(DiscriminatedUnionVariantSchema).min(1).meta({
     description: "List of possible types with conditions"
   }),
-  byte_budget: z.object({
+  byte_budget: z.strictObject({
     field: z.string()
   }).optional().meta({
     description: "Byte budget: limits variant decoding to the number of bytes specified by referenced field"
@@ -2127,7 +2182,7 @@ const InlineDiscriminatedUnionSchema = z.object({
  * Position field (lazy-evaluated, accessed via getter)
  * Used for random-access/seekable parsing (ZIP, ELF, databases, etc.)
  */
-const PositionFieldSchema = z.object({
+const PositionFieldSchema = z.strictObject({
   name: z.string().meta({
     description: "Field name"
   }),
@@ -2152,6 +2207,7 @@ const PositionFieldSchema = z.object({
   alignment: z.number().int().positive().optional().meta({
     description: "Required alignment in bytes (must be power of 2). Position will be validated: position % alignment == 0"
   }),
+  notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
   }),
@@ -2220,11 +2276,12 @@ const PositionFieldSchema = z.object({
  *
  * A composite type represents an ordered sequence of types on the wire.
  */
-const CompositeTypeSchema = z.object({
+const CompositeTypeSchema = z.strictObject({
   sequence: z.array(FieldSchema),
   instances: z.array(PositionFieldSchema).optional().meta({
     description: "Position-based fields (lazy-evaluated when accessed). Requires seekable input."
   }),
+  notes: NotesSchema,
   description: z.string().optional(),
 });
 
@@ -2238,10 +2295,11 @@ const CompositeTypeSchema = z.object({
  * This is different from the `choice` type (tagged unions for polymorphic structs with payloads).
  * Enums are simple named integer values with no payload.
  */
-const EnumTypeSchema = z.object({
+const EnumTypeSchema = z.strictObject({
   type: z.literal("enum"),
   repr: z.enum(["uint8", "uint16", "uint32"]),
   variants: z.record(z.string(), z.number().int().min(0)),
+  notes: NotesSchema,
   description: z.string().optional(),
 });
 
@@ -2271,10 +2329,8 @@ export function isEnumType(typeDef: any): boolean {
 export const TypeDefSchema = z.union([
   CompositeTypeSchema,
   EnumTypeSchema,
-  // Type alias - any element type (primitive, array, etc) with optional description
-  ElementTypeSchema.and(z.object({
-    description: z.string().optional()
-  }))
+  // Type alias - any element type (primitive, array, etc)
+  ElementTypeSchema,
 ]);
 export type TypeDef = z.infer<typeof TypeDefSchema>;
 
@@ -2285,7 +2341,7 @@ export type TypeDef = z.infer<typeof TypeDefSchema>;
 /**
  * Protocol message group (for documentation)
  */
-const MessageGroupSchema = z.object({
+const MessageGroupSchema = z.strictObject({
   name: z.string(), // Group name (e.g., "Authentication", "Messaging")
   messages: z.array(z.union([z.string(), z.number()])).transform((values, ctx) => {
     const normalized: string[] = [];
@@ -2311,7 +2367,7 @@ export type MessageGroup = z.infer<typeof MessageGroupSchema>;
 /**
  * Protocol constant definition
  */
-const ProtocolConstantSchema = z.object({
+const ProtocolConstantSchema = z.strictObject({
   value: z.union([z.number(), z.string()]), // Constant value
   description: z.string(), // Description
   type: z.string().optional(), // Optional: Associated type
@@ -2321,7 +2377,7 @@ export type ProtocolConstant = z.infer<typeof ProtocolConstantSchema>;
 /**
  * Protocol message definition
  */
-const ProtocolMessageSchema = z.object({
+const ProtocolMessageSchema = z.strictObject({
   code: z.union([z.string(), z.number()]).transform((value, ctx) => {
     try {
       return normalizeMessageCode(value as string | number);
@@ -2338,7 +2394,7 @@ const ProtocolMessageSchema = z.object({
   payload_type: z.string(), // Type name from schema.types
   description: z.string().optional(), // Short description
   notes: z.union([z.string(), z.array(z.string())]).optional(), // Longer notes about usage
-  example: z.object({
+  example: z.strictObject({
     description: z.string(),
     bytes: z.array(z.number()),
     decoded: z.any().optional(), // The decoded value
@@ -2351,13 +2407,13 @@ export type ProtocolMessage = z.infer<typeof ProtocolMessageSchema>;
 /**
  * Protocol definition (optional field for schemas representing protocols with headers)
  */
-const ProtocolDefinitionSchema = z.object({
+const ProtocolDefinitionSchema = z.strictObject({
   name: z.string(), // Protocol name (e.g., "DNS", "SuperChat")
   version: z.string(), // Protocol version (e.g., "1.0", "2.1")
   description: z.string().optional(), // Overview/description
   header: z.string(), // Type name of the header (e.g., "DnsHeader")
   header_size_field: z.string().optional(), // Name of header field containing payload size
-  header_example: z.object({
+  header_example: z.strictObject({
     decoded: z.any(), // Decoded header values
   }).optional(), // Example header values for docs
   discriminator: z.string(), // Field in header that determines message type (supports dot notation for bitfields)
@@ -2483,7 +2539,7 @@ function validateTerminalVariants(schema: any): { valid: boolean; error?: string
 /**
  * Schema metadata - title, description, version for documentation
  */
-export const MetaSchema = z.object({
+export const MetaSchema = z.strictObject({
   title: z.string().optional().meta({
     description: "Human-readable title for the schema (e.g., 'PNG Image Format')"
   }),
@@ -2507,25 +2563,15 @@ export type Meta = z.infer<typeof MetaSchema>;
  * - Without 'protocol': Validate field references within each type only
  * - With 'protocol': Allow field references to header fields from payload types
  */
-export const BinarySchemaSchema = z.object({
+export const BinarySchemaSchema = z.strictObject({
+  $schema: z.string().optional().meta({ description: "JSON Schema that editors check this file with" }),
   meta: MetaSchema.optional(), // Optional: schema metadata for documentation
   config: ConfigSchema,
-  types: z.record(z.string(), TypeDefSchema), // Map of type name → definition
+  types: z.record(z.string().regex(/^[A-Z]/, {
+    message: "User-defined types must start with an uppercase letter (e.g., 'String', 'MyType'). This prevents conflicts with built-in types like 'string', 'uint8', 'array', etc.",
+  }), TypeDefSchema), // Map of type name → definition
   protocol: ProtocolDefinitionSchema.optional(), // Optional: protocol header and messages
 }).refine(
-  (schema) => {
-    // Validate all user-defined type names start with uppercase letter
-    for (const typeName of Object.keys(schema.types)) {
-      if (!/^[A-Z]/.test(typeName)) {
-        return false;
-      }
-    }
-    return true;
-  },
-  {
-    message: "User-defined types must start with an uppercase letter (e.g., 'String', 'MyType'). This prevents conflicts with built-in types like 'string', 'uint8', 'array', etc.",
-  }
-).refine(
   (schema) => {
     // Validate terminal_variants references
     const result = validateTerminalVariants(schema);

@@ -12,6 +12,7 @@
 import { BinarySchema, Field, TypeDef, isEnumType } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
+import { resolveAlias } from "./type-alias.js";
 import { type ScalarType, discriminatorType, peekedType, resolveCondition, resolveCount, resolvePath, resolveWhen } from "./expression.js";
 
 export interface ValidationError {
@@ -267,6 +268,38 @@ function isUnsignedIntType(fieldType: string): boolean {
   return unsignedTypes.includes(fieldType);
 }
 
+/** Validate a `count_of` field: it counts an array of the same type, or with `../` one of an enclosing type. */
+function validateCountOf(field: any, path: string, schema: BinarySchema, errors: ValidationError[], typeName: string, siblings: Field[]): void {
+  const report = (message: string) => errors.push({ path, message });
+  const { target, offset, encoding } = field.computed;
+
+  if (!isUnsignedIntType(field.type)) {
+    report(`Computed field with type 'count_of' must have unsigned integer or varlength type (uint8, uint16, uint32, uint64, varlength), got '${field.type}'`);
+  }
+  if (offset !== undefined || encoding !== undefined) {
+    report("Computed field 'count_of' cannot have 'offset' or 'encoding', they belong to 'length_of'");
+  }
+  if (!target) {
+    report("Computed field missing 'target' property");
+    return;
+  }
+  if (!/^(\.\.\/)*\w+$/.test(target)) {
+    report(`Computed field 'count_of' target '${target}' must be the name of an array field, or '../name' for one of an enclosing type`);
+    return;
+  }
+  // The type that '../' leads to depends on where this one is used.
+  if (target.startsWith("../")) return;
+
+  const targetField: any = siblings.find((f: any) => f.name === target);
+  if (!targetField) {
+    report(`Computed field target '${target}' not found in type '${typeName}' (available fields: ${siblings.map((f: any) => f.name).join(", ")})`);
+    return;
+  }
+  if (resolveAlias(targetField, schema).type !== "array") {
+    report(`Computed field 'count_of' target '${target}' must be an array, got '${targetField.type}'`);
+  }
+}
+
 /**
  * Validate a computed field
  */
@@ -289,6 +322,9 @@ function validateComputedField(
         message: `Computed field with type 'length_of' must have unsigned integer or varlength type (uint8, uint16, uint32, uint64, varlength), got '${field.type}'`
       });
     }
+  } else if (computed.type === "count_of") {
+    validateCountOf(field, `${path} (${field.name})`, schema, errors, typeName, parentFields);
+    return;
   } else if (computed.type === "crc32_of") {
     // crc32_of requires uint32 type
     if (field.type !== "uint32") {

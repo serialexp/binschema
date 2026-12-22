@@ -1,7 +1,7 @@
 // ABOUTME: Generate HTML type reference documentation from BinSchema's Zod schemas
 // ABOUTME: Extracts metadata from primitive type definitions and produces beautiful HTML docs
 
-import { FieldSchema } from "./schema/binary-schema.js";
+import { DocumentedFieldSchema } from "./schema/binary-schema.js";
 import { walkUnion, type ExtractedMetadata } from "./schema/extract-metadata.js";
 import { generateTypeReferenceHTML } from "./generators/type-reference-html.js";
 import { writeFileSync } from "fs";
@@ -13,8 +13,8 @@ import { resolve } from "path";
 function main() {
   console.log("Extracting metadata from BinSchema type definitions...\n");
 
-  // Extract metadata from FieldSchema union
-  const metadata = walkUnion(FieldSchema);
+  // Extract metadata from DocumentedFieldSchema union
+  const metadata = walkUnion(DocumentedFieldSchema);
 
   console.log(`Found metadata for ${metadata.size} types\n`);
 

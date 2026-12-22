@@ -85,35 +85,7 @@ async function handleValidate(command: ValidateCommand): Promise<void> {
   console.log(`Validating schema: ${command.schemaPath}`);
 
   try {
-    // Step 1: Parse with Zod (structural validation)
-    const { BinarySchemaSchema } = await import("../schema/binary-schema.js");
-    const absolute = resolve(process.cwd(), command.schemaPath);
-    const raw = readFileSync(absolute, "utf-8");
-    let parsed: BinarySchema;
-    try {
-      const json = JSON5.parse(raw);
-      parsed = BinarySchemaSchema.parse(json);
-    } catch (error) {
-      console.error("Schema parse error:");
-      if (error instanceof Error) {
-        console.error(error.message);
-      } else {
-        console.error(String(error));
-      }
-      process.exitCode = 1;
-      return;
-    }
-
-    // Step 2: Semantic validation
-    const { validateSchema, formatValidationErrors } = await import("../schema/validator.js");
-    const validation = validateSchema(parsed);
-    if (!validation.valid) {
-      console.error("Schema validation failed:");
-      console.error(formatValidationErrors(validation));
-      process.exitCode = 1;
-      return;
-    }
-
+    if (!(await loadValidSchema(command.schemaPath))) return;
     console.log("✓ Schema is valid");
   } catch (error) {
     console.error("Failed to validate schema:");
@@ -131,7 +103,8 @@ async function handleDocsBuild(command: DocsBuildCommand): Promise<void> {
   console.log(`→ Output: ${command.outputPath}`);
 
   try {
-    const schema = loadSchema(command.schemaPath);
+    const schema = await loadValidSchema(command.schemaPath);
+    if (!schema) return;
 
     // Extract binary schema (always present)
     const binarySchema = {
@@ -139,16 +112,6 @@ async function handleDocsBuild(command: DocsBuildCommand): Promise<void> {
       config: schema.config,
       types: schema.types,
     };
-
-    // Validate schema before generating docs
-    const { validateSchema, formatValidationErrors } = await import("../schema/validator.js");
-    const validation = validateSchema(binarySchema);
-    if (!validation.valid) {
-      console.error("Schema validation failed:");
-      console.error(formatValidationErrors(validation));
-      process.exitCode = 1;
-      return;
-    }
 
     const { generateHTML } = await import("../generators/html.js");
 
@@ -195,31 +158,8 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
     console.warn("Watch mode for code generation is not implemented yet; proceeding with a single build.");
   }
 
-  const rawSchema = loadSchema(command.schemaPath);
-
-  // Validate schema structurally (Zod) and semantically before code generation
-  const { BinarySchemaSchema } = await import("../schema/binary-schema.js");
-  const parsedResult = BinarySchemaSchema.safeParse(rawSchema);
-  if (!parsedResult.success) {
-    console.error("Schema parse error:");
-    for (const issue of parsedResult.error.issues) {
-      const path = issue.path.length > 0 ? issue.path.join(".") : "(root)";
-      console.error(`  ${path}: ${issue.message}`);
-    }
-    process.exitCode = 1;
-    return;
-  }
-
-  let schema: BinarySchema = parsedResult.data;
-
-  const { validateSchema, formatValidationErrors } = await import("../schema/validator.js");
-  const validation = validateSchema(schema);
-  if (!validation.valid) {
-    console.error("Schema validation failed:");
-    console.error(formatValidationErrors(validation));
-    process.exitCode = 1;
-    return;
-  }
+  let schema = await loadValidSchema(command.schemaPath);
+  if (!schema) return;
 
   // If schema has a protocol section, transform it into binary types (Frame + MessageCode)
   if (schema.protocol) {
@@ -356,6 +296,45 @@ function loadSchema(schemaPath: string): BinarySchema {
   const absolute = resolve(process.cwd(), schemaPath);
   const raw = readFileSync(absolute, "utf-8");
   return JSON5.parse(raw) as BinarySchema;
+}
+
+/**
+ * Load a schema and check its structure (Zod) and its meaning (validator).
+ * Reports what is wrong, sets the exit code and returns undefined if it cannot be used.
+ */
+async function loadValidSchema(schemaPath: string): Promise<BinarySchema | undefined> {
+  const { BinarySchemaSchema } = await import("../schema/binary-schema.js");
+  const { describeSchemaIssues } = await import("../schema/schema-issues.js");
+  const { validateSchema, formatValidationErrors } = await import("../schema/validator.js");
+
+  let raw: BinarySchema;
+  try {
+    raw = loadSchema(schemaPath);
+  } catch (error) {
+    console.error("Schema parse error:");
+    console.error(`  ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+    return undefined;
+  }
+
+  const parsed = BinarySchemaSchema.safeParse(raw);
+  if (!parsed.success) {
+    console.error("Schema parse error:");
+    for (const line of describeSchemaIssues(parsed.error)) {
+      console.error(`  ${line}`);
+    }
+    process.exitCode = 1;
+    return undefined;
+  }
+
+  const validation = validateSchema(parsed.data);
+  if (!validation.valid) {
+    console.error("Schema validation failed:");
+    console.error(formatValidationErrors(validation));
+    process.exitCode = 1;
+    return undefined;
+  }
+  return parsed.data;
 }
 
 function resolveTypeName(schema: BinarySchema): string | undefined {

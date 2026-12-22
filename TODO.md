@@ -23,8 +23,7 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **Doc-only paths don't read `varlength` length prefixes.**
   `schema/encoder.ts` (HTML doc example encoder) and
   `schema/annotate-wire-format.ts` still assume fixed-width
-  `length_type`s for `length_prefixed` fields, and `binschema.schema.json`
-  is stale (it has no `length_encoding` at all). Generators are correct.
+  `length_type`s for `length_prefixed` fields. Generators are correct.
   Found 2026-10-26.
 
 - **Go test harness can't drive bare string-type-alias roots.** `dns_label_*`
@@ -145,9 +144,8 @@ cases). Work through in order; each item is one commit.
   left framing out of `position_of`.
   Follow-ups:
   - [ ] `field_id_delta` in a `bit` field masks a delta that does not fit.
-  - [ ] TS emits nothing for a `count_of` computed field; the other four
-    implement it. The Zod `ComputedFieldSchema` enum leaves it out, so only a
-    conditional field (see C13) can carry it. Add it to both.
+  - [x] TS emitted nothing for a `count_of` computed field; the other four
+    implement it. Done with C13.
   - [ ] Python leaves a deferred patch that never resolves as a zero.
   - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
     marker, so it is an encode error there.
@@ -442,16 +440,28 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] A `conditional` field whose condition holds but that has no value is
     left out silently by Rust (check the other targets): the bytes no longer
     decode.
-- [ ] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
-  - `packages/binschema/src/schema/binary-schema.ts:1954`, `:2049`: the first
-    union arm accepts any `type` string with `.passthrough()`, letting invalid
-    built-in field properties clear validation. Validate the underlying field
-    with its real schema while preserving `conditional`.
-  - `binschema.schema.json:133`, `:203` vs `binary-schema.ts:2354`: JSON Schema
-    accepts sequence fields without `type` and advertises `protocol.header_type`
-    while Zod requires `protocol.header`, `discriminator`, and non-empty
-    `messages`. Align both and run shared positive/negative fixtures through AJV
-    and Zod.
+- [x] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
+  Every object in the Zod schema is strict: a property that a type does not have
+  is an error, and `conditional` is a property of every field schema instead of a
+  union arm that accepts anything. The CLI names what is wrong instead of printing
+  "Invalid input" (`schema/schema-issues.ts`). `binschema.schema.json` is generated
+  (`just json-schema`); a test compares it, and shared fixtures go through both.
+  `notes` is allowed on every type, field and element, and shows up in the docs.
+  `count_of` works in TypeScript and is validated; suites `count_of_*`. Fixed on
+  the way: `count_of` of an array alias (Go, Rust), of a conditional array that is
+  not written (Python), and of a parent's array of numbers or strings (Rust).
+  Follow-ups:
+  - [ ] Rust encodes the fields of a union or choice variant with a second,
+    weaker set of emitters. A conditional field, a `bit`/`int`/`bitfield`, and
+    arrays that are byte-length-prefixed, null-terminated or have item lengths
+    do not compile, return `NotImplemented`, or lose their framing. Encode
+    a variant with the encoder of its type instead.
+  - [ ] A `../` target that is conditional: a nested `count_of`/`length_of`
+    does not know whether the parent writes it.
+  - [ ] The generated TypeScript of `count_of` with `../` does not pass strict
+    `tsc`, like the other parent references in `typecheck-baseline.json`.
+  - [ ] `makeUniqueComputedVar` puts the time and a random string into the
+    generated TypeScript, so its output differs on every run.
 - [ ] **C14 Clean `npm pack` tarball omits bundled runtimes.**
   `packages/binschema/package.json:17`, `:30`: runtime staging runs in
   `prepublishOnly` instead of `prepack`, so `npm pack` omits runtime

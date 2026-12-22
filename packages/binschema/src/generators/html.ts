@@ -1111,12 +1111,17 @@ function generateDataTypesSection(
           <summary><h3>${escapeHtml(typeName)}${isGeneric ? ' <span class="generic-badge">Generic</span>' : ""}</h3></summary>
 `;
 
+    if (description) {
+      html += `          <p class="type-description">${escapeHtml(description)}</p>\n`;
+    }
+    const notes = (typeDefObj as any).notes;
+    if (notes) {
+      html += renderNotes(notes);
+    }
+
     // Check if this is an enum, type alias, or composite type
     if (isEnumType(typeDefObj)) {
       // Enum type — show variant table
-      if (description) {
-        html += `          <p class="type-description">${escapeHtml(description)}</p>\n`;
-      }
       const enumDef = typeDefObj as any;
       const repr = enumDef.repr || "uint8";
       html += `          <p class="type-alias">Enum (${escapeHtml(repr)})</p>\n`;
@@ -1128,9 +1133,6 @@ function generateDataTypesSection(
       html += `          </tbody></table>\n`;
     } else if (isTypeAlias(typeDefObj)) {
       // Type alias - show visual diagram if it's an array, otherwise show text
-      if (description) {
-        html += `          <p class="type-description">${escapeHtml(description)}</p>\n`;
-      }
 
       const aliasedType = typeDefObj as any;
       if ("type" in aliasedType && (aliasedType.type === "array" || aliasedType.type === "string")) {
@@ -1146,9 +1148,6 @@ function generateDataTypesSection(
       }
     } else {
       // Composite type - show horizontal block diagram
-      if (description) {
-        html += `          <p class="type-description">${escapeHtml(description)}</p>\n`;
-      }
 
       html += `          <div class="wire-format">
             <div class="wire-diagram">
@@ -1179,6 +1178,9 @@ function generateDataTypesSection(
         const fieldDescription = resolveFieldDescription(field, typeName, fieldDescriptions);
         if (fieldDescription) {
           html += `            <div class="field-desc"><strong>${escapeHtml(field.name)}:</strong> ${escapeHtml(fieldDescription)}</div>\n`;
+        }
+        if ((field as any).notes) {
+          html += renderNotes((field as any).notes);
         }
       }
 

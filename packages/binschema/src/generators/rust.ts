@@ -20,6 +20,7 @@ function emitRustVarlengthRead(indent: string, varName: string, encoding: string
   return `${indent}let ${varName} = decoder.${method}("${encoding}")?;`;
 }
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { arrayAliasDepth } from "../schema/type-alias.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToRust, convertWhenToRust, rustCount, rustDiscriminator } from "./rust-expression.js";
@@ -1941,7 +1942,7 @@ function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDe
                 }
               } else {
                 // Array, string, or primitive - use .len()
-                lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
+                lines.push(`                let ${computedVarName} = ${callOnTarget(targetField, `v.${targetRust}`, "len()", "0", sequence, schema)};`);
               }
 
                 lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
@@ -1950,7 +1951,7 @@ function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDe
             } else if (computed.type === "count_of") {
               const targetRust = toRustFieldName(target);
               const computedVarName = `${fieldName}_computed`;
-              lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
+              lines.push(`                let ${computedVarName} = ${countOfTarget(sequence.find((f: any) => f.name === target), `v.${targetRust}`, sequence, schema)};`);
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
               continue;
             } else if (computed.type === "crc32_of") {
@@ -2568,7 +2569,7 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
                 }
               } else {
                 // Array, string, or primitive - use .len()
-                lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
+                lines.push(`                let ${computedVarName} = ${callOnTarget(targetField, `v.${targetRust}`, "len()", "0", sequence, schema)};`);
               }
 
                 lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
@@ -2577,7 +2578,7 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
             } else if (computed.type === "count_of") {
               const targetRust = toRustFieldName(target);
               const computedVarName = `${fieldName}_computed`;
-              lines.push(`                let ${computedVarName} = v.${targetRust}.len();`);
+              lines.push(`                let ${computedVarName} = ${countOfTarget(sequence.find((f: any) => f.name === target), `v.${targetRust}`, sequence, schema)};`);
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
               continue;
             } else if (computed.type === "crc32_of") {
@@ -3586,6 +3587,18 @@ function callOnTarget(target: Field | undefined, path: string, call: string, abs
   return `match &${path} { Some(target) if ${condition} => target.${call}, _ => ${absent} }`;
 }
 
+/** Whether some type has a `count_of` or `length_of` with `../` that may lead to a field of this name. */
+function isMeasuredFromNested(fieldName: string, schema: BinarySchema): boolean {
+  return Object.values(schema.types).some((typeDef: any) =>
+    typeDef.sequence?.some(({ computed }: any) =>
+      ["count_of", "length_of"].includes(computed?.type) && computed.target?.replace(/^(\.\.\/)+/, "") === fieldName && computed.target !== fieldName));
+}
+
+/** The number of elements of the array that a `count_of` field counts. An alias is a struct around what it stands for. */
+function countOfTarget(target: Field | undefined, path: string, allFields: Field[], schema: BinarySchema): string {
+  return callOnTarget(target, path, `${"value.".repeat(arrayAliasDepth((target as any)?.type, schema))}len()`, "0", allFields, schema);
+}
+
 /**
  * Generates pure-compute Rust code for a computed field's value, suitable
  * for use in both encode() (then followed by a write) and From<Input> for
@@ -3691,7 +3704,7 @@ function generateComputeComputedValue(
     if (!targetField) return null;
     const targetRust = toRustFieldName(target as string);
     return {
-      lines: [`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, `${selfRef}.${targetRust}`, "len()", "0", allFields, schema)};`],
+      lines: [`${indent}let ${computedVarName}: usize = ${countOfTarget(targetField, `${selfRef}.${targetRust}`, allFields, schema)};`],
       valueExpr: computedVarName,
     };
   }
@@ -4339,6 +4352,12 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
           lines.push(`            }`);
           lines.push(`            parent_fields.insert("${field.name}".to_string(), FieldValue::Items(items_data));`);
           lines.push(`        }`);
+        } else if (isMeasuredFromNested(field.name, schema)) {
+          lines.push(`        parent_fields.insert("${field.name}".to_string(), FieldValue::Count(self.${rustFieldName}.len()));`);
+        }
+      } else if (arrayAliasDepth(fieldType, schema) > 0) {
+        if (isMeasuredFromNested(field.name, schema)) {
+          lines.push(`        parent_fields.insert("${field.name}".to_string(), FieldValue::Count(${countOfTarget(field, `self.${rustFieldName}`, fields, schema)}));`);
         }
       } else if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32", "float64"].includes(fieldType)) {
         const conversion = getFieldValueConversion(field);
@@ -4922,7 +4941,7 @@ function generateEncodeComputedField(
     const targetPath = `self.${targetRust}`;
 
     lines.push(`${indent}// Computed field '${fieldName}': count_of '${target}'`);
-    lines.push(`${indent}let ${computedVarName} = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "len()", "0", allFields, schema!)};`);
+    lines.push(`${indent}let ${computedVarName} = ${countOfTarget(allFields.find(f => f.name === target), targetPath, allFields, schema!)};`);
 
     // Write the computed value
     lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));

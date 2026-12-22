@@ -322,6 +322,24 @@ limit needs a larger stack.
 { "name": "checksum", "type": "uint32", "computed": { "type": "crc32_of", "target": "data" } }
 ```
 
+`count_of` counts the elements of an array in the same type, or with `"../items"` in
+an enclosing one. For an array, `length_of` gives the number of elements too; it is
+the encoded size for a struct or union.
+
+### Editor Support
+
+`binschema.schema.json` is a JSON Schema for schema files. Point to it for completion
+and checks while typing:
+
+```json5
+{
+  "$schema": "./binschema.schema.json", // the path to your copy of the file
+  "types": { /* ... */ }
+}
+```
+
+A property that a type does not have is an error, in the editor and in the CLI.
+
 ### Discriminated Unions
 
 ```json5

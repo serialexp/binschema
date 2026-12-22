@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
@@ -497,8 +498,10 @@ function generateComputedValue(
 
       // Compute count of elements in target array
       // Similar to length_of but conceptually for count
-      const goFieldName = toGoFieldName(target);
-      return `len(m.${goFieldName})`;
+      const targetType = (containingFields?.find(f => f.name === target) as any)?.type;
+      // An alias is a struct around what it stands for
+      const elements = schema ? ".Value".repeat(arrayAliasDepth(targetType, schema)) : "";
+      return `len(m.${toGoFieldName(target)}${elements})`;
     }
 
     case "position_of": {
@@ -1123,6 +1126,9 @@ function generateComputedFieldEncoding(
       lines.push(`${indent}default:`);
       lines.push(`${indent}\t// For slice types, use reflection to get length`);
       lines.push(`${indent}\trv := reflect.ValueOf(v)`);
+      lines.push(`${indent}\tfor rv.Kind() == reflect.Struct && rv.FieldByName("Value").IsValid() {`);
+      lines.push(`${indent}\t\trv = rv.FieldByName("Value") // an alias is a struct around what it stands for`);
+      lines.push(`${indent}\t}`);
       lines.push(`${indent}\tif rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {`);
       lines.push(`${indent}\t\t${computedVarName} = ${goType}(rv.Len())`);
       lines.push(`${indent}\t} else {`);

@@ -1306,15 +1306,7 @@ fn format_unboxed_value(
                 return format_value_as_newtype(value, field_type, prefix, schema);
             }
             TypeDef::Array { items: item_def, .. } => {
-                // Array type alias - format as struct with `value` field
-                let rust_type_name = format!("{}_{}", prefix, to_pascal_case(field_type));
-                if let serde_json::Value::Array(arr) = value {
-                    let items: Vec<String> = arr.iter()
-                        .map(|v| format_unboxed_value(v, item_def, schema, prefix, field_type, suffix))
-                        .collect();
-                    return format!("{} {{ value: vec![{}] }}", rust_type_name, items.join(", "));
-                }
-                return format!("{} {{ value: Default::default() }}", rust_type_name);
+                return format_array_alias(value, field_type, item_def, schema, prefix, suffix);
             }
             TypeDef::Direct { .. } => {
                 // Direct type reference (newtype wrapper like String, InlineString)
@@ -1404,6 +1396,27 @@ fn format_conditional_inner_value(
     format_value_typed(value, field_type)
 }
 
+/// Format the value of an alias of an array: a struct with a `value` field
+fn format_array_alias(
+    value: &serde_json::Value,
+    type_name: &str,
+    items: &Field,
+    schema: &Schema,
+    prefix: &str,
+    suffix: &str,
+) -> String {
+    let rust_type = format!("{}_{}", prefix, to_pascal_case(type_name));
+    match value {
+        serde_json::Value::Array(elements) => {
+            let elements: Vec<String> = elements.iter()
+                .map(|v| format_unboxed_value(v, items, schema, prefix, type_name, suffix))
+                .collect();
+            format!("{} {{ value: vec![{}] }}", rust_type, elements.join(", "))
+        }
+        _ => format!("{} {{ value: Default::default() }}", rust_type),
+    }
+}
+
 /// Format a value as a newtype wrapper
 /// For string type aliases: TypeName("value") - tuple constructor
 /// For composite type aliases: TypeNameOutput { value: ... } - struct literal
@@ -1454,6 +1467,9 @@ fn format_value_as_newtype(
                 // The target type is what the back_reference points to (e.g., Label for LabelPointer)
                 let inner = format_value_as_newtype(value, target_type, prefix, schema);
                 return format!("{}({})", rust_type, inner);
+            }
+            TypeDef::Array { items, .. } => {
+                return format_array_alias(value, type_name, items, schema, prefix, "Output");
             }
             _ => {}
         }

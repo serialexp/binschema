@@ -89,7 +89,9 @@ function generateUnconditionalFieldSize(
     const targetExpr = `${objectPath}.${field.computed.target}`;
     // The number the encoder writes, see generateEncodeComputedField.
     let length: string;
-    if (field.computed.encoding) {
+    if (field.computed.type === "count_of") {
+      length = `${targetExpr}.length`;
+    } else if (field.computed.encoding) {
       length = `new globalThis.TextEncoder().encode(${targetExpr}).length`;
     } else if (schema.types[sibling.type]) {
       length = `new ${encoderClassName(sibling.type)}().calculateSize(${targetExpr})`;
@@ -102,7 +104,7 @@ function generateUnconditionalFieldSize(
       length = `(${convertConditionalToTypeScript(sibling.conditional, objectPath, { fields: containingFields, schema })} && ${targetExpr} !== undefined ? ${length} : 0)`;
     }
     if (field.computed.offset) length += ` + ${field.computed.offset}`;
-    return `${indent}size += ${generateVarlengthSizeExpr(field.encoding || "der", length)}; // ${name} (computed length_of ${field.computed.target})\n`;
+    return `${indent}size += ${generateVarlengthSizeExpr(field.encoding || "der", length)}; // ${name} (computed ${field.computed.type} ${field.computed.target})\n`;
   }
 
   if (field.const !== undefined) {

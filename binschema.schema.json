@@ -2,236 +2,2957 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://binschema.net/schema.json",
   "title": "BinSchema",
-  "description": "Binary protocol schema definition for BinSchema. Define binary formats with bit-level precision and generate parsers for TypeScript, Python, Go, Rust, and Zig.",
+  "description": "Definition of a binary format, from which BinSchema generates encoders and decoders for TypeScript, Go, Rust, Python and Zig.",
   "type": "object",
-  "required": ["config", "types"],
   "properties": {
     "$schema": {
-      "type": "string",
-      "description": "JSON Schema reference for IDE autocomplete"
+      "description": "JSON Schema that editors check this file with",
+      "type": "string"
     },
-    "meta": { "$ref": "#/definitions/Meta" },
-    "config": { "$ref": "#/definitions/Config" },
+    "meta": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "description": "Human-readable title for the schema (e.g., 'PNG Image Format')",
+          "type": "string"
+        },
+        "description": {
+          "description": "Brief description of what this schema defines",
+          "type": "string"
+        },
+        "version": {
+          "description": "Version string (e.g., '1.0', 'RFC 2083')",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "config": {
+      "type": "object",
+      "properties": {
+        "endianness": {
+          "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema0"
+            }
+          ]
+        },
+        "bit_order": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema1"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "types": {
       "type": "object",
-      "description": "Map of type name to type definition. Type names must start with uppercase letter.",
-      "additionalProperties": { "$ref": "#/definitions/TypeDef" }
-    },
-    "protocol": { "$ref": "#/definitions/ProtocolDefinition" }
-  },
-  "definitions": {
-    "Meta": {
-      "type": "object",
-      "description": "Schema metadata for documentation",
-      "properties": {
-        "title": { "type": "string", "description": "Human-readable title (e.g., 'PNG Image Format')" },
-        "description": { "type": "string", "description": "Brief description of what this schema defines" },
-        "version": { "type": "string", "description": "Version string (e.g., '1.0', 'RFC 2083')" }
-      }
-    },
-    "Config": {
-      "type": "object",
-      "description": "Global configuration for the schema",
-      "properties": {
-        "endianness": { "type": "string", "enum": ["big_endian", "little_endian"] },
-        "bit_order": { "type": "string", "enum": ["msb_first", "lsb_first"] }
-      }
-    },
-    "TypeDef": {
-      "oneOf": [
-        { "$ref": "#/definitions/SequenceType" },
-        { "$ref": "#/definitions/ChoiceType" },
-        { "$ref": "#/definitions/EnumType" },
-        { "$ref": "#/definitions/WrapperType" }
-      ]
-    },
-    "SequenceType": {
-      "type": "object",
-      "required": ["sequence"],
-      "properties": {
-        "sequence": { "type": "array", "items": { "$ref": "#/definitions/Field" } },
-        "instances": { "type": "array" },
-        "description": { "type": "string" }
-      }
-    },
-    "ChoiceType": {
-      "type": "object",
-      "required": ["choice"],
-      "properties": {
-        "choice": {
-          "type": "object",
-          "required": ["discriminator", "variants"],
-          "properties": {
-            "discriminator": { "type": "string" },
-            "variants": { "type": "object", "additionalProperties": { "type": "string" } },
-            "terminal_variants": { "type": "array", "items": { "type": "string" } }
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Z]"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "object",
+            "properties": {
+              "sequence": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "anyOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'bit')",
+                              "type": "string",
+                              "const": "bit"
+                            },
+                            "size": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 64
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "size"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'int')",
+                              "type": "string",
+                              "const": "int"
+                            },
+                            "size": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 64
+                            },
+                            "signed": {
+                              "type": "boolean",
+                              "const": true
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "size",
+                            "signed"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 8-bit unsigned integer (0-255). Single byte, no endianness concerns.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'uint8')",
+                              "type": "string",
+                              "const": "uint8"
+                            },
+                            "const": {
+                              "description": "Constant value for this field (used as discriminator in choice types). Mutually exclusive with 'computed'.",
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 255
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of). Mutually exclusive with 'const'.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Boolean value encoded as a single byte. 0x00 = false, 0x01 = true.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'bool')",
+                              "type": "string",
+                              "const": "bool"
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 16-bit unsigned integer (0-65535). Respects endianness configuration (big-endian or little-endian).",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'uint16')",
+                              "type": "string",
+                              "const": "uint16"
+                            },
+                            "const": {
+                              "description": "Constant value for this field (used as discriminator in choice types). Mutually exclusive with 'computed'.",
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 65535
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of). Mutually exclusive with 'const'.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 32-bit unsigned integer (0-4294967295). Respects endianness configuration.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'uint32')",
+                              "type": "string",
+                              "const": "uint32"
+                            },
+                            "const": {
+                              "description": "Constant value for this field (used as discriminator in choice types). Mutually exclusive with 'computed'.",
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 4294967295
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of). Mutually exclusive with 'const'.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 64-bit unsigned integer (0-18446744073709551615). Respects endianness configuration.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'uint64')",
+                              "type": "string",
+                              "const": "uint64"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 8-bit signed integer (-128 to 127). Single byte, no endianness concerns.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'int8')",
+                              "type": "string",
+                              "const": "int8"
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 16-bit signed integer (-32768 to 32767). Respects endianness configuration.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'int16')",
+                              "type": "string",
+                              "const": "int16"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 32-bit signed integer (-2147483648 to 2147483647). Respects endianness configuration.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'int32')",
+                              "type": "string",
+                              "const": "int32"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Fixed-width 64-bit signed integer (-9223372036854775808 to 9223372036854775807). Respects endianness configuration.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'int64')",
+                              "type": "string",
+                              "const": "int64"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of, crc32_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Variable-length integer encoding that uses 1-N bytes depending on the value magnitude. Supports three encoding schemes: DER (ASN.1), LEB128 (protobuf), and EBML (Matroska/WebM).",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'varlength')",
+                              "type": "string",
+                              "const": "varlength"
+                            },
+                            "encoding": {
+                              "description": "Variable-length encoding scheme: 'der' (ASN.1 length), 'leb128' (protobuf-style), 'leb128_canonical' (LEB128 that rejects over-long forms), 'ebml' (Matroska-style), 'vlq', 'zigzag' or 'leb128_signed'",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema6"
+                                }
+                              ]
+                            },
+                            "max_bytes": {
+                              "description": "Maximum number of bytes for the encoded value (default: 4 for der, 5 for leb128, 8 for ebml; up to 10 for full 64-bit leb128/zigzag)",
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 10
+                            },
+                            "computed": {
+                              "description": "Marks this field as automatically computed (e.g., length_of)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema4"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "encoding"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "IEEE 754 single-precision floating point (32-bit). Provides ~7 decimal digits of precision.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'float32')",
+                              "type": "string",
+                              "const": "float32"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "IEEE 754 double-precision floating point (64-bit). Provides ~15 decimal digits of precision.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'float64')",
+                              "type": "string",
+                              "const": "float64"
+                            },
+                            "endianness": {
+                              "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Field that may or may not be present. Uses a presence indicator (byte or bit) followed by the value if present.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'optional')",
+                              "type": "string",
+                              "const": "optional"
+                            },
+                            "value_type": {
+                              "anyOf": [
+                                {
+                                  "type": "string"
+                                },
+                                {
+                                  "$ref": "#/definitions/__schema7"
+                                }
+                              ]
+                            },
+                            "presence_type": {
+                              "default": "uint8",
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "bit"
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "value_type"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Collection of elements of the same type. Supports fixed-length, length-prefixed, byte-length-prefixed, field-referenced, and null-terminated arrays.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'array')",
+                              "type": "string",
+                              "const": "array"
+                            },
+                            "kind": {
+                              "$ref": "#/definitions/__schema8"
+                            },
+                            "items": {
+                              "$ref": "#/definitions/__schema7"
+                            },
+                            "length": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "const": {
+                              "description": "Constant array value for fixed arrays (e.g., magic byte signatures). Automatically written on encode and decoded into output.",
+                              "type": "array",
+                              "items": {
+                                "type": "number"
+                              }
+                            },
+                            "length_type": {
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64",
+                                "varlength"
+                              ]
+                            },
+                            "length_encoding": {
+                              "type": "string",
+                              "enum": [
+                                "der",
+                                "leb128",
+                                "leb128_canonical",
+                                "ebml",
+                                "vlq"
+                              ]
+                            },
+                            "item_length_type": {
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64"
+                              ]
+                            },
+                            "length_field": {
+                              "type": "string"
+                            },
+                            "count_expr": {
+                              "type": "string"
+                            },
+                            "element_type_tag": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 15
+                            },
+                            "terminator_value": {
+                              "type": "number"
+                            },
+                            "terminator_type": {
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64"
+                              ]
+                            },
+                            "terminator_endianness": {
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "variants": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "terminal_variants": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "transform": {
+                              "description": "Optional stateful wire transform applied to array elements. 'delta' stores value[i]-value[i-1] (accumulator starts at 0); logical values are absolute on both sides. The delta uses the item's own encoding (e.g. zigzag varlength handles negative deltas).",
+                              "type": "string",
+                              "enum": [
+                                "delta"
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "kind",
+                            "items"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Raw byte array. Sugar for array of uint8 — same wire format, simpler schema definition.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'bytes')",
+                              "type": "string",
+                              "const": "bytes"
+                            },
+                            "kind": {
+                              "$ref": "#/definitions/__schema8"
+                            },
+                            "length": {
+                              "type": "integer",
+                              "minimum": 0,
+                              "maximum": 9007199254740991
+                            },
+                            "length_type": {
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64",
+                                "varlength"
+                              ]
+                            },
+                            "length_encoding": {
+                              "type": "string",
+                              "enum": [
+                                "der",
+                                "leb128",
+                                "leb128_canonical",
+                                "ebml",
+                                "vlq"
+                              ]
+                            },
+                            "length_field": {
+                              "type": "string"
+                            },
+                            "count_expr": {
+                              "type": "string"
+                            },
+                            "terminator_value": {
+                              "type": "number"
+                            },
+                            "terminator_type": {
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64"
+                              ]
+                            },
+                            "terminator_endianness": {
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema0"
+                                }
+                              ]
+                            },
+                            "terminal_variants": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "kind"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Variable or fixed-length text field with UTF-8 or ASCII encoding. Can be length-prefixed, fixed-length, or null-terminated.",
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "$ref": "#/definitions/__schema22"
+                                },
+                                "conditional": {
+                                  "$ref": "#/definitions/__schema2"
+                                },
+                                "type": {
+                                  "$ref": "#/definitions/__schema23"
+                                },
+                                "encoding": {
+                                  "$ref": "#/definitions/__schema24"
+                                },
+                                "endianness": {
+                                  "$ref": "#/definitions/__schema25"
+                                },
+                                "notes": {
+                                  "$ref": "#/definitions/__schema3"
+                                },
+                                "description": {
+                                  "$ref": "#/definitions/__schema26"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "const": "fixed"
+                                },
+                                "length": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 9007199254740991
+                                },
+                                "const": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "type",
+                                "kind",
+                                "length"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "$ref": "#/definitions/__schema22"
+                                },
+                                "conditional": {
+                                  "$ref": "#/definitions/__schema2"
+                                },
+                                "type": {
+                                  "$ref": "#/definitions/__schema23"
+                                },
+                                "encoding": {
+                                  "$ref": "#/definitions/__schema24"
+                                },
+                                "endianness": {
+                                  "$ref": "#/definitions/__schema25"
+                                },
+                                "notes": {
+                                  "$ref": "#/definitions/__schema3"
+                                },
+                                "description": {
+                                  "$ref": "#/definitions/__schema26"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "const": "length_prefixed"
+                                },
+                                "length_type": {
+                                  "type": "string",
+                                  "enum": [
+                                    "uint8",
+                                    "uint16",
+                                    "uint32",
+                                    "uint64",
+                                    "varlength"
+                                  ]
+                                },
+                                "length_encoding": {
+                                  "type": "string",
+                                  "enum": [
+                                    "der",
+                                    "leb128",
+                                    "leb128_canonical",
+                                    "ebml",
+                                    "vlq"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "type",
+                                "kind",
+                                "length_type"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "$ref": "#/definitions/__schema22"
+                                },
+                                "conditional": {
+                                  "$ref": "#/definitions/__schema2"
+                                },
+                                "type": {
+                                  "$ref": "#/definitions/__schema23"
+                                },
+                                "encoding": {
+                                  "$ref": "#/definitions/__schema24"
+                                },
+                                "endianness": {
+                                  "$ref": "#/definitions/__schema25"
+                                },
+                                "notes": {
+                                  "$ref": "#/definitions/__schema3"
+                                },
+                                "description": {
+                                  "$ref": "#/definitions/__schema26"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "const": "field_referenced"
+                                },
+                                "length_field": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "type",
+                                "kind",
+                                "length_field"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "name": {
+                                  "$ref": "#/definitions/__schema22"
+                                },
+                                "conditional": {
+                                  "$ref": "#/definitions/__schema2"
+                                },
+                                "type": {
+                                  "$ref": "#/definitions/__schema23"
+                                },
+                                "encoding": {
+                                  "$ref": "#/definitions/__schema24"
+                                },
+                                "endianness": {
+                                  "$ref": "#/definitions/__schema25"
+                                },
+                                "notes": {
+                                  "$ref": "#/definitions/__schema3"
+                                },
+                                "description": {
+                                  "$ref": "#/definitions/__schema26"
+                                },
+                                "kind": {
+                                  "type": "string",
+                                  "const": "null_terminated"
+                                }
+                              },
+                              "required": [
+                                "name",
+                                "type",
+                                "kind"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
+                        },
+                        {
+                          "description": "Container for packing multiple bit-level fields into a compact byte-aligned structure. Allows precise bit-level control.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'bitfield')",
+                              "type": "string",
+                              "const": "bitfield"
+                            },
+                            "size": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
+                            "bit_order": {
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema1"
+                                }
+                              ]
+                            },
+                            "fields": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "name": {
+                                    "description": "Field name",
+                                    "type": "string"
+                                  },
+                                  "offset": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "size": {
+                                    "type": "integer",
+                                    "minimum": 1,
+                                    "maximum": 9007199254740991
+                                  },
+                                  "description": {
+                                    "description": "Human-readable description of this field",
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "name",
+                                  "offset",
+                                  "size"
+                                ],
+                                "additionalProperties": false
+                              }
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "size",
+                            "fields"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Type that can be one of several variants, chosen based on a discriminator value. Supports peek-based (read ahead) or field-based (reference earlier field) discrimination.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'discriminated_union')",
+                              "type": "string",
+                              "const": "discriminated_union"
+                            },
+                            "discriminator": {
+                              "$ref": "#/definitions/__schema9"
+                            },
+                            "variants": {
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/definitions/__schema10"
+                              }
+                            },
+                            "byte_budget": {
+                              "description": "Byte budget: limits variant decoding to the number of bytes specified by referenced field",
+                              "type": "object",
+                              "properties": {
+                                "field": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "field"
+                              ],
+                              "additionalProperties": false
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "discriminator",
+                            "variants"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Flat discriminated union where the first field of each variant type serves as the discriminator. Each variant must have a const value on its first field for auto-detection during decoding.",
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "$ref": "#/definitions/__schema11"
+                            },
+                            "choices": {
+                              "$ref": "#/definitions/__schema12"
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "$ref": "#/definitions/__schema13"
+                            },
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "choices",
+                            "name"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression). Offset is always from message start.",
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "$ref": "#/definitions/__schema14"
+                            },
+                            "storage": {
+                              "$ref": "#/definitions/__schema15"
+                            },
+                            "offset_mask": {
+                              "$ref": "#/definitions/__schema16"
+                            },
+                            "offset_from": {
+                              "$ref": "#/definitions/__schema17"
+                            },
+                            "target_type": {
+                              "$ref": "#/definitions/__schema18"
+                            },
+                            "endianness": {
+                              "$ref": "#/definitions/__schema19"
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "$ref": "#/definitions/__schema20"
+                            },
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "storage",
+                            "offset_mask",
+                            "offset_from",
+                            "target_type",
+                            "name"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "Inserts zero bytes to align the current stream position to a byte boundary. Commonly used in binary formats like ELF, PE, PCF fonts, etc.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'padding')",
+                              "type": "string",
+                              "const": "padding"
+                            },
+                            "align_to": {
+                              "description": "Byte boundary to align to (must be power of 2: 2, 4, 8, etc.)",
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 9007199254740991
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "align_to"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "description": "A byte region whose contents are compressed on the wire. The inner type is encoded, compressed with the named codec, and written as [uncompressed_size][compressed_length][compressed_bytes]. Decodes back to the inner type.",
+                          "type": "object",
+                          "properties": {
+                            "name": {
+                              "description": "Field name",
+                              "type": "string"
+                            },
+                            "conditional": {
+                              "$ref": "#/definitions/__schema2"
+                            },
+                            "type": {
+                              "description": "Field type (always 'compressed')",
+                              "type": "string",
+                              "const": "compressed"
+                            },
+                            "codec": {
+                              "description": "Codec name. Built-in: 'store' (identity passthrough), 'deflate', 'gzip'. Any other name resolves to a user-supplied (de)compress function injected via the encoding context — pluggable, with no forced dependency.",
+                              "type": "string"
+                            },
+                            "value_type": {
+                              "description": "Name of the inner type that is encoded, compressed, then framed. Decodes back to this type; the size fields and compressed bytes are consumed framing, not part of the decoded value.",
+                              "type": "string"
+                            },
+                            "size_type": {
+                              "description": "Width of the uncompressed-size field (default uint32). Lets the decoder pre-allocate the exact output buffer before decompressing.",
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64"
+                              ]
+                            },
+                            "length_type": {
+                              "description": "Width of the compressed-length prefix (default uint32).",
+                              "type": "string",
+                              "enum": [
+                                "uint8",
+                                "uint16",
+                                "uint32",
+                                "uint64"
+                              ]
+                            },
+                            "notes": {
+                              "$ref": "#/definitions/__schema3"
+                            },
+                            "description": {
+                              "description": "Human-readable description of this field",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "type",
+                            "codec",
+                            "value_type"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "name": {
+                          "description": "Field name",
+                          "type": "string"
+                        },
+                        "conditional": {
+                          "$ref": "#/definitions/__schema2"
+                        },
+                        "type": {
+                          "$ref": "#/definitions/__schema21"
+                        },
+                        "variants": {
+                          "description": "For the documentation: names of the types that can be found here",
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "notes": {
+                          "$ref": "#/definitions/__schema3"
+                        },
+                        "description": {
+                          "description": "Human-readable description of this field",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "name",
+                        "type"
+                      ],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "instances": {
+                "description": "Position-based fields (lazy-evaluated when accessed). Requires seekable input.",
+                "type": "array",
+                "items": {
+                  "description": "Lazy-evaluated field at an absolute or relative position in the file. Used for random-access formats like ZIP, ELF, databases. Only evaluated when accessed.",
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "description": "Field name",
+                      "type": "string"
+                    },
+                    "type": {
+                      "description": "Type to decode at position. Can be a type name (string) or an inline discriminated union with discriminator and variants.",
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "discriminator": {
+                              "description": "How to determine which variant to use (peek at data or reference earlier field)",
+                              "allOf": [
+                                {
+                                  "$ref": "#/definitions/__schema9"
+                                }
+                              ]
+                            },
+                            "variants": {
+                              "description": "List of possible types with conditions",
+                              "minItems": 1,
+                              "type": "array",
+                              "items": {
+                                "$ref": "#/definitions/__schema10"
+                              }
+                            },
+                            "byte_budget": {
+                              "description": "Byte budget: limits variant decoding to the number of bytes specified by referenced field",
+                              "type": "object",
+                              "properties": {
+                                "field": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "field"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "required": [
+                            "discriminator",
+                            "variants"
+                          ],
+                          "additionalProperties": false
+                        }
+                      ]
+                    },
+                    "position": {
+                      "description": "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference (e.g., 'header.data_offset')",
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "size": {
+                      "description": "Optional size hint for the data at this position",
+                      "anyOf": [
+                        {
+                          "type": "number"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    "alignment": {
+                      "description": "Required alignment in bytes (must be power of 2). Position will be validated: position % alignment == 0",
+                      "type": "integer",
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    "notes": {
+                      "$ref": "#/definitions/__schema3"
+                    },
+                    "description": {
+                      "description": "Human-readable description of this field",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "type",
+                    "position"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "notes": {
+                "$ref": "#/definitions/__schema3"
+              },
+              "description": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "sequence"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "enum"
+              },
+              "repr": {
+                "type": "string",
+                "enum": [
+                  "uint8",
+                  "uint16",
+                  "uint32"
+                ]
+              },
+              "variants": {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              },
+              "notes": {
+                "$ref": "#/definitions/__schema3"
+              },
+              "description": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "repr",
+              "variants"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "$ref": "#/definitions/__schema7"
           }
-        }
+        ]
       }
     },
-    "EnumType": {
+    "protocol": {
       "type": "object",
-      "required": ["enum"],
       "properties": {
-        "enum": {
-          "type": "object",
-          "properties": {
-            "underlying_type": { "type": "string", "enum": ["uint8", "uint16", "uint32"] },
-            "values": { "type": "object", "additionalProperties": { "type": "integer" } }
-          }
-        }
-      }
-    },
-    "WrapperType": {
-      "type": "object",
-      "required": ["type"],
-      "properties": {
-        "type": { "type": "string" },
-        "kind": { "type": "string" },
-        "items": { "$ref": "#/definitions/ElementType" },
-        "length": { "type": "integer" },
-        "length_type": { "type": "string" },
-        "length_encoding": { "type": "string" },
-        "count": { "type": "integer" },
-        "count_type": { "type": "string" },
-        "element_type_tag": { "type": "integer" },
-        "transform": { "type": "string" },
-        "encoding": { "type": "string" },
-        "terminator": { "type": "integer" },
-        "endianness": { "type": "string", "enum": ["big_endian", "little_endian"] },
-        "repr": { "type": "string", "enum": ["uint8", "uint16", "uint32"] },
-        "variants": { "oneOf": [{ "type": "object" }, { "type": "array" }] },
-        "discriminator": { "type": "object" },
-        "choices": { "type": "array" },
-        "value_type": { "oneOf": [{ "type": "string" }, { "type": "object" }] },
-        "presence_type": { "type": "string" },
-        "codec": { "type": "string" },
-        "size_type": { "type": "string" },
-        "max_bytes": { "type": "integer" },
-        "notes": { "type": "array", "items": { "type": "string" } },
-        "description": { "type": "string" }
-      }
-    },
-    "ElementType": {
-      "oneOf": [
-        { "type": "string" },
-        { "$ref": "#/definitions/InlineElementType" }
-      ]
-    },
-    "InlineElementType": {
-      "type": "object",
-      "required": ["type"],
-      "properties": {
-        "type": { "type": "string" },
-        "kind": { "type": "string" },
-        "length": { "type": "integer" },
-        "length_type": { "type": "string" },
-        "encoding": { "type": "string" },
-        "items": { "$ref": "#/definitions/ElementType" }
-      }
-    },
-    "Field": {
-      "type": "object",
-      "required": ["name"],
-      "properties": {
-        "name": { "type": "string" },
-        "type": {
-          "oneOf": [
-            { "enum": ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32", "float64", "bool", "bit", "int", "string", "bytes", "array", "varlength", "optional", "bitfield", "discriminated_union", "choice", "back_reference", "padding", "compressed"] },
-            { "type": "string", "pattern": "^[A-Z]" }
-          ],
-          "description": "Field type: either a built-in type or a user-defined type (must start with uppercase)"
+        "name": {
+          "type": "string"
         },
-        "size": { "type": "integer" },
-        "signed": { "type": "boolean" },
-        "const": { "oneOf": [{ "type": "integer" }, { "type": "string" }, { "type": "boolean" }, { "type": "array", "items": { "type": "integer" } }] },
-        "computed": { "$ref": "#/definitions/ComputedField" },
-        "kind": { "type": "string" },
-        "items": { "$ref": "#/definitions/ElementType" },
-        "length": { "type": "integer" },
-        "length_type": { "type": "string" },
-        "length_encoding": { "type": "string" },
-        "length_field": { "type": "string" },
-        "item_length_type": { "type": "string" },
-        "count": { "type": "integer" },
-        "count_type": { "type": "string" },
-        "count_field": { "type": "string" },
-        "count_expr": { "type": "string" },
-        "element_type_tag": { "type": "integer" },
-        "transform": { "type": "string" },
-        "encoding": { "type": "string" },
-        "endianness": { "type": "string", "enum": ["big_endian", "little_endian"] },
-        "max_bytes": { "type": "integer" },
-        "terminator": { "type": "integer" },
-        "terminator_value": { "type": "integer" },
-        "terminator_type": { "type": "string" },
-        "terminator_endianness": { "type": "string", "enum": ["big_endian", "little_endian"] },
-        "terminal_variants": { "type": "array", "items": { "type": "string" } },
-        "inner_type": { "type": "string" },
-        "value_type": { "oneOf": [{ "type": "string" }, { "type": "object" }] },
-        "presence_type": { "type": "string" },
-        "fields": { "type": "array" },
-        "discriminator": { "type": "object" },
-        "discriminator_field": { "type": "string" },
-        "byte_budget": { "type": "object" },
-        "variants": { "oneOf": [{ "type": "object" }, { "type": "array" }] },
-        "choices": { "type": "array" },
-        "target_type": { "type": "string" },
-        "storage": { "type": "string" },
-        "offset_mask": { "type": "string" },
-        "align_to": { "type": "integer" },
-        "codec": { "type": "string" },
-        "size_type": { "type": "string" },
-        "conditional": { "oneOf": [{ "type": "string" }, { "type": "object" }] },
-        "notes": { "type": "array", "items": { "type": "string" } },
-        "description": { "type": "string" }
-      }
+        "version": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "header": {
+          "type": "string"
+        },
+        "header_size_field": {
+          "type": "string"
+        },
+        "header_example": {
+          "type": "object",
+          "properties": {
+            "decoded": {}
+          },
+          "required": [
+            "decoded"
+          ],
+          "additionalProperties": false
+        },
+        "discriminator": {
+          "type": "string"
+        },
+        "field_descriptions": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "messages": {
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "direction": {
+                "type": "string",
+                "enum": [
+                  "client_to_server",
+                  "server_to_client",
+                  "bidirectional"
+                ]
+              },
+              "payload_type": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "notes": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                ]
+              },
+              "example": {
+                "type": "object",
+                "properties": {
+                  "description": {
+                    "type": "string"
+                  },
+                  "bytes": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "decoded": {}
+                },
+                "required": [
+                  "description",
+                  "bytes"
+                ],
+                "additionalProperties": false
+              },
+              "since": {
+                "type": "string"
+              },
+              "deprecated": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "name",
+              "payload_type"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "message_groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    }
+                  ]
+                }
+              },
+              "description": {
+                "description": "Human-readable description of this field",
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "messages"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "constants": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "description": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "description"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "frame_type_name": {
+          "type": "string"
+        },
+        "message_code_type_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "header",
+        "discriminator",
+        "messages"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "types"
+  ],
+  "additionalProperties": false,
+  "definitions": {
+    "__schema0": {
+      "type": "string",
+      "enum": [
+        "big_endian",
+        "little_endian"
+      ]
     },
-    "ComputedField": {
+    "__schema1": {
+      "type": "string",
+      "enum": [
+        "msb_first",
+        "lsb_first"
+      ]
+    },
+    "__schema2": {
+      "description": "Expression over earlier fields, like \"flags.present == 1\". The field is only there if it is true.",
+      "type": "string"
+    },
+    "__schema3": {
+      "description": "Remarks for the documentation, one string or a list",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "__schema4": {
       "type": "object",
       "properties": {
-        "type": { "type": "string", "enum": ["length_of", "crc32_of", "position_of", "count_of", "sum_of_sizes", "sum_of_type_sizes", "field_id_delta"] },
-        "target": { "type": "string" },
-        "targets": { "type": "array", "items": { "type": "string" } },
-        "element_type": { "type": "string" },
-        "from_after_field": { "type": "string" },
-        "encoding": { "type": "string" },
-        "offset": { "type": "integer" },
-        "id": { "type": "integer" }
-      }
+        "type": {
+          "description": "Type of computation to perform",
+          "type": "string",
+          "enum": [
+            "length_of",
+            "count_of",
+            "crc32_of",
+            "position_of",
+            "sum_of_sizes",
+            "sum_of_type_sizes",
+            "field_id_delta"
+          ]
+        },
+        "id": {
+          "description": "For field_id_delta: this field's absolute id. The encoded value is (id - last_emitted_id) where last_emitted_id is a struct-scoped accumulator that advances only for emitted fields. Used to model Thrift compact field headers.",
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "target": {
+          "description": "Name of the field or type to compute from (supports dot notation like 'header.data'). Used by length_of, count_of, crc32_of, position_of, sum_of_type_sizes",
+          "type": "string"
+        },
+        "from_after_field": {
+          "description": "For length_of: compute byte length of all fields after the specified field. Used in ASN.1/DER for SEQUENCE/APPLICATION tag lengths. Mutually exclusive with 'target'.",
+          "type": "string"
+        },
+        "targets": {
+          "description": "Array of field paths to sum sizes of. Used by sum_of_sizes",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "element_type": {
+          "description": "Type name of array elements to sum sizes of. Used by sum_of_type_sizes",
+          "type": "string"
+        },
+        "encoding": {
+          "description": "For length_of with string targets: encoding to use for byte length calculation (defaults to field's encoding)",
+          "allOf": [
+            {
+              "$ref": "#/definitions/__schema5"
+            }
+          ]
+        },
+        "offset": {
+          "description": "For length_of: add this value to the computed length. Used for ASN.1 BIT STRING where length includes unused_bits byte (offset: 1)",
+          "type": "number"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
     },
-    "ProtocolDefinition": {
+    "__schema5": {
+      "type": "string",
+      "enum": [
+        "ascii",
+        "utf8",
+        "latin1",
+        "utf16"
+      ]
+    },
+    "__schema6": {
+      "type": "string",
+      "enum": [
+        "der",
+        "leb128",
+        "leb128_canonical",
+        "ebml",
+        "vlq",
+        "zigzag",
+        "leb128_signed"
+      ]
+    },
+    "__schema7": {
+      "anyOf": [
+        {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'bit')",
+                  "type": "string",
+                  "const": "bit"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 64
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "size"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'int')",
+                  "type": "string",
+                  "const": "int"
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 64
+                },
+                "signed": {
+                  "type": "boolean",
+                  "const": true
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "size",
+                "signed"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'uint8')",
+                  "type": "string",
+                  "const": "uint8"
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'bool')",
+                  "type": "string",
+                  "const": "bool"
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'uint16')",
+                  "type": "string",
+                  "const": "uint16"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'uint32')",
+                  "type": "string",
+                  "const": "uint32"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'uint64')",
+                  "type": "string",
+                  "const": "uint64"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'int8')",
+                  "type": "string",
+                  "const": "int8"
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'int16')",
+                  "type": "string",
+                  "const": "int16"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'int32')",
+                  "type": "string",
+                  "const": "int32"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'int64')",
+                  "type": "string",
+                  "const": "int64"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'float32')",
+                  "type": "string",
+                  "const": "float32"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'float64')",
+                  "type": "string",
+                  "const": "float64"
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte values (big_endian or little_endian). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Element type (always 'varlength')",
+                  "type": "string",
+                  "const": "varlength"
+                },
+                "encoding": {
+                  "description": "Variable-length encoding scheme (der, leb128, leb128_canonical, ebml, vlq, zigzag, leb128_signed)",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema6"
+                    }
+                  ]
+                },
+                "max_bytes": {
+                  "description": "Maximum number of bytes for the encoded value",
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this element",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "encoding"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'optional')",
+                  "type": "string",
+                  "const": "optional"
+                },
+                "value_type": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "$ref": "#/definitions/__schema7"
+                    }
+                  ]
+                },
+                "presence_type": {
+                  "default": "uint8",
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "bit"
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value_type"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'array')",
+                  "type": "string",
+                  "const": "array"
+                },
+                "kind": {
+                  "$ref": "#/definitions/__schema8"
+                },
+                "items": {
+                  "$ref": "#/definitions/__schema7"
+                },
+                "length": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "length_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64",
+                    "varlength"
+                  ]
+                },
+                "length_encoding": {
+                  "type": "string",
+                  "enum": [
+                    "der",
+                    "leb128",
+                    "leb128_canonical",
+                    "ebml",
+                    "vlq"
+                  ]
+                },
+                "item_length_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64"
+                  ]
+                },
+                "length_field": {
+                  "type": "string"
+                },
+                "count_expr": {
+                  "type": "string"
+                },
+                "element_type_tag": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "terminator_value": {
+                  "type": "number"
+                },
+                "terminator_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64"
+                  ]
+                },
+                "terminator_endianness": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "variants": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "terminal_variants": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "transform": {
+                  "description": "Optional stateful wire transform applied to array elements. 'delta' stores value[i]-value[i-1] (accumulator starts at 0); logical values are absolute on both sides. The delta uses the item's own encoding (e.g. zigzag varlength handles negative deltas).",
+                  "type": "string",
+                  "enum": [
+                    "delta"
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "kind",
+                "items"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'bytes')",
+                  "type": "string",
+                  "const": "bytes"
+                },
+                "kind": {
+                  "$ref": "#/definitions/__schema8"
+                },
+                "length": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "length_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64",
+                    "varlength"
+                  ]
+                },
+                "length_encoding": {
+                  "type": "string",
+                  "enum": [
+                    "der",
+                    "leb128",
+                    "leb128_canonical",
+                    "ebml",
+                    "vlq"
+                  ]
+                },
+                "length_field": {
+                  "type": "string"
+                },
+                "count_expr": {
+                  "type": "string"
+                },
+                "terminator_value": {
+                  "type": "number"
+                },
+                "terminator_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64"
+                  ]
+                },
+                "terminator_endianness": {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "terminal_variants": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'string')",
+                  "type": "string",
+                  "const": "string"
+                },
+                "kind": {
+                  "$ref": "#/definitions/__schema8"
+                },
+                "encoding": {
+                  "default": "utf8",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema5"
+                    }
+                  ]
+                },
+                "endianness": {
+                  "description": "Byte order for multi-byte encodings (utf16). Overrides global config if specified.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/__schema0"
+                    }
+                  ]
+                },
+                "length": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "length_type": {
+                  "type": "string",
+                  "enum": [
+                    "uint8",
+                    "uint16",
+                    "uint32",
+                    "uint64",
+                    "varlength"
+                  ]
+                },
+                "length_encoding": {
+                  "type": "string",
+                  "enum": [
+                    "der",
+                    "leb128",
+                    "leb128_canonical",
+                    "ebml",
+                    "vlq"
+                  ]
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "kind"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "description": "Field type (always 'discriminated_union')",
+                  "type": "string",
+                  "const": "discriminated_union"
+                },
+                "discriminator": {
+                  "$ref": "#/definitions/__schema9"
+                },
+                "variants": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/__schema10"
+                  }
+                },
+                "byte_budget": {
+                  "description": "Byte budget: limits variant decoding to the number of bytes specified by referenced field",
+                  "type": "object",
+                  "properties": {
+                    "field": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "field"
+                  ],
+                  "additionalProperties": false
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "description": "Human-readable description of this field",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "discriminator",
+                "variants"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "$ref": "#/definitions/__schema11"
+                },
+                "choices": {
+                  "$ref": "#/definitions/__schema12"
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "$ref": "#/definitions/__schema13"
+                }
+              },
+              "required": [
+                "type",
+                "choices"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "$ref": "#/definitions/__schema14"
+                },
+                "storage": {
+                  "$ref": "#/definitions/__schema15"
+                },
+                "offset_mask": {
+                  "$ref": "#/definitions/__schema16"
+                },
+                "offset_from": {
+                  "$ref": "#/definitions/__schema17"
+                },
+                "target_type": {
+                  "$ref": "#/definitions/__schema18"
+                },
+                "endianness": {
+                  "$ref": "#/definitions/__schema19"
+                },
+                "notes": {
+                  "$ref": "#/definitions/__schema3"
+                },
+                "description": {
+                  "$ref": "#/definitions/__schema20"
+                }
+              },
+              "required": [
+                "type",
+                "storage",
+                "offset_mask",
+                "offset_from",
+                "target_type"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "$ref": "#/definitions/__schema21"
+            },
+            "notes": {
+              "$ref": "#/definitions/__schema3"
+            },
+            "description": {
+              "description": "Human-readable description of this field",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "__schema8": {
+      "type": "string",
+      "enum": [
+        "fixed",
+        "length_prefixed",
+        "length_prefixed_items",
+        "byte_length_prefixed",
+        "null_terminated",
+        "signature_terminated",
+        "eof_terminated",
+        "field_referenced",
+        "variant_terminated",
+        "computed_count",
+        "packed_count"
+      ]
+    },
+    "__schema9": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "peek": {
+              "description": "Type of integer to peek (read without consuming bytes)",
+              "type": "string",
+              "enum": [
+                "uint8",
+                "uint16",
+                "uint32"
+              ]
+            },
+            "endianness": {
+              "description": "Byte order for uint16/uint32 (required for multi-byte types)",
+              "allOf": [
+                {
+                  "$ref": "#/definitions/__schema0"
+                }
+              ]
+            }
+          },
+          "required": [
+            "peek"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "description": "Name of earlier field to use as discriminator (supports dot notation like 'flags.type')",
+              "type": "string"
+            }
+          },
+          "required": [
+            "field"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "__schema10": {
       "type": "object",
       "properties": {
-        "name": { "type": "string" },
-        "version": { "type": "string" },
-        "description": { "type": "string" },
-        "header_type": { "type": "string" },
-        "messages": { "type": "array", "items": { "$ref": "#/definitions/ProtocolMessage" } },
-        "constants": { "oneOf": [{ "type": "array", "items": { "$ref": "#/definitions/ProtocolConstant" } }, { "type": "object" }] }
+        "when": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "notes": {
+          "$ref": "#/definitions/__schema3"
+        },
+        "description": {
+          "description": "Human-readable description of this field",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "additionalProperties": false
+    },
+    "__schema11": {
+      "description": "Element type (always 'choice')",
+      "type": "string",
+      "const": "choice"
+    },
+    "__schema12": {
+      "description": "List of possible types (must be at least 2)",
+      "minItems": 2,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "description": "Name of the variant type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type"
+        ],
+        "additionalProperties": false
       }
     },
-    "ProtocolMessage": {
-      "type": "object",
-      "required": ["name", "code", "payload_type"],
-      "properties": {
-        "name": { "type": "string" },
-        "code": { "oneOf": [{ "type": "integer" }, { "type": "string" }] },
-        "direction": { "type": "string", "enum": ["client_to_server", "server_to_client", "bidirectional"] },
-        "payload_type": { "type": "string" },
-        "description": { "type": "string" },
-        "notes": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
-        "example": { "type": "object" }
-      }
+    "__schema13": {
+      "description": "Human-readable description of this choice",
+      "type": "string"
     },
-    "ProtocolConstant": {
-      "type": "object",
-      "required": ["name", "value"],
-      "properties": {
-        "name": { "type": "string" },
-        "value": {},
-        "description": { "type": "string" }
-      }
+    "__schema14": {
+      "description": "Type identifier (always 'back_reference')",
+      "type": "string",
+      "const": "back_reference"
+    },
+    "__schema15": {
+      "description": "Integer type used to store the offset on the wire (uint8 = 1 byte, uint16 = 2 bytes, uint32 = 4 bytes)",
+      "type": "string",
+      "enum": [
+        "uint8",
+        "uint16",
+        "uint32"
+      ]
+    },
+    "__schema16": {
+      "description": "Hex bitmask to extract offset bits from the storage integer (e.g., '0x3FFF' extracts lower 14 bits). Allows packing flags or type tags in unused bits.",
+      "type": "string",
+      "pattern": "^0x[0-9A-Fa-f]+$"
+    },
+    "__schema17": {
+      "description": "Reference point for offset calculation. 'message_start' = offset from beginning of message (byte 0), 'current_position' = relative offset from current read position",
+      "type": "string",
+      "enum": [
+        "message_start",
+        "current_position"
+      ]
+    },
+    "__schema18": {
+      "description": "Name of the type to parse at the referenced offset location. When decoder jumps to the offset, it will decode this type.",
+      "type": "string"
+    },
+    "__schema19": {
+      "description": "Byte order for multi-byte storage types (required for uint16/uint32, meaningless for uint8)",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema0"
+        }
+      ]
+    },
+    "__schema20": {
+      "description": "Human-readable description of this back reference field",
+      "type": "string"
+    },
+    "__schema21": {
+      "type": "string",
+      "pattern": "^[A-Z]"
+    },
+    "__schema22": {
+      "description": "Field name",
+      "type": "string"
+    },
+    "__schema23": {
+      "description": "Field type (always 'string')",
+      "type": "string",
+      "const": "string"
+    },
+    "__schema24": {
+      "default": "utf8",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema5"
+        }
+      ]
+    },
+    "__schema25": {
+      "description": "Byte order for multi-byte encodings (utf16). Overrides global config if specified.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/__schema0"
+        }
+      ]
+    },
+    "__schema26": {
+      "description": "Human-readable description of this field",
+      "type": "string"
     }
   }
 }

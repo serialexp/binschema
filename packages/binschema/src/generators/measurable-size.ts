@@ -39,7 +39,7 @@ export function bitWidthOf(field: any): number {
 /** The sibling a computed varlength field measures, when that needs nothing but the sibling. */
 export function measuredSibling(field: any, containingFields: Field[] | undefined): any {
   const { type, target, from_after_field } = field.computed;
-  if (type !== "length_of" || from_after_field || typeof target !== "string") return undefined;
+  if (!["length_of", "count_of"].includes(type) || from_after_field || typeof target !== "string") return undefined;
   const sibling = containingFields?.find((f) => (f as any).name === target) as any;
   if (!sibling || ["choice", "discriminated_union"].includes(sibling.type)) return undefined;
   return sibling;

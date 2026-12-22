@@ -32,6 +32,8 @@ pub enum FieldValue {
     /// Used by corresponding<Type> selectors to access sub-fields of correlated items.
     /// Each item is (type_name, field_name_to_value_map).
     Items(Vec<(std::string::String, HashMap<std::string::String, FieldValue>)>),
+    /// Number of elements of an array that nested types only count.
+    Count(usize),
 }
 
 impl FieldValue {
@@ -51,13 +53,14 @@ impl FieldValue {
         }
     }
 
-    /// Get the length of the value (for Bytes, String, TypeSizes, or Items)
+    /// Get the length of the value (for Bytes, String, TypeSizes, Items, or Count)
     pub fn len(&self) -> usize {
         match self {
             FieldValue::Bytes(b) => b.len(),
             FieldValue::String(s) => s.len(), // UTF-8 byte length
             FieldValue::TypeSizes(entries) => entries.len(), // Number of array items
             FieldValue::Items(items) => items.len(), // Number of array items
+            FieldValue::Count(count) => *count,
             _ => 0,
         }
     }
@@ -166,6 +169,7 @@ impl FieldValue {
             FieldValue::String(s) => s.len(), // UTF-8 byte length
             FieldValue::TypeSizes(entries) => entries.len(),
             FieldValue::Items(items) => items.len(),
+            FieldValue::Count(count) => *count,
         }
     }
 
@@ -192,6 +196,7 @@ impl FieldValue {
             FieldValue::Bytes(b) => b.clone(),
             FieldValue::TypeSizes(_) => Vec::new(), // Not applicable
             FieldValue::Items(_) => Vec::new(), // Not applicable
+            FieldValue::Count(_) => Vec::new(), // Not applicable
         }
     }
 }

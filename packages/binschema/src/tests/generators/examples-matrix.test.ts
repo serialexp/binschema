@@ -14,6 +14,7 @@ import { spawnSync } from "child_process";
 import JSON5 from "json5";
 import ts from "typescript";
 import { BinarySchemaSchema, type BinarySchema } from "../../schema/binary-schema.js";
+import { describeSchemaIssues } from "../../schema/schema-issues.js";
 import { validateSchema } from "../../schema/validator.js";
 import { transformProtocolToBinary } from "../../schema/protocol-to-binary.js";
 import { generateTypeScript } from "../../generators/typescript.js";
@@ -163,7 +164,7 @@ export function runExamplesMatrixTests(): {
       passed: parsed.success,
       message: parsed.success
         ? undefined
-        : parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+        : describeSchemaIssues(parsed.error).join("; "),
     });
 
     const baseSchema: BinarySchema = parsed.success ? parsed.data : raw;

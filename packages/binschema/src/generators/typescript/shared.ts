@@ -1,7 +1,7 @@
 // ABOUTME: Shared constants and types used across TypeScript generator modules
 // ABOUTME: Contains reserved keywords, type names, and common interfaces
 
-import { FieldSchema } from "../../schema/binary-schema.js";
+import { DocumentedFieldSchema } from "../../schema/binary-schema.js";
 import { walkUnion, type ExtractedMetadata } from "../../schema/extract-metadata.js";
 
 /**
@@ -58,11 +58,11 @@ export const BACK_REFERENCE_TYPE_NAMES = new Set(["back_reference"]);
 export const ARRAY_ITER_SUFFIX = "__iter";
 
 /**
- * Field type metadata extracted from FieldSchema
+ * Field type metadata extracted from DocumentedFieldSchema
  */
 export const FIELD_TYPE_METADATA: Map<string, ExtractedMetadata> = (() => {
   try {
-    return walkUnion(FieldSchema);
+    return walkUnion(DocumentedFieldSchema);
   } catch {
     return new Map<string, ExtractedMetadata>();
   }

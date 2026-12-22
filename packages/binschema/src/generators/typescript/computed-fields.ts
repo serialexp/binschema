@@ -1,6 +1,6 @@
 /**
  * Computed field encoding support.
- * Handles auto-computation of length_of, crc32_of, and position_of fields.
+ * Handles auto-computation of length_of, count_of, crc32_of, position_of and the size sums.
  */
 
 import { BinarySchema, Field, Endianness } from "../../schema/binary-schema.js";
@@ -59,6 +59,19 @@ function writtenCondition(target: string, targetPath: string, basePath: string, 
   return sibling && isFieldConditional(sibling)
     ? `${convertConditionalToTypeScript((sibling as any).conditional, basePath, { fields: containingFields!, schema })} && ${targetPath} !== undefined`
     : undefined;
+}
+
+/** Code that throws when the parent that `targetPath` goes through is not there. Empty for a path within the value itself. */
+function parentAccessCheck(targetPath: string, indent: string): string {
+  const parentAccess = targetPath.match(/context\.parents\[context\.parents\.length - (\d+)\]\.(\w+)/);
+  if (!parentAccess) return "";
+  const [, levelsUp, parentFieldName] = parentAccess;
+  return `${indent}if (context.parents.length < ${levelsUp}) {\n`
+    + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent navigation exceeds available levels (need ${levelsUp}, have \${context.parents.length})\`);\n`
+    + `${indent}}\n`
+    + `${indent}if (!${targetPath.split('.').slice(0, -1).join('.')}) {\n`
+    + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent not found in context\`);\n`
+    + `${indent}}\n`;
 }
 
 /**
@@ -754,6 +767,17 @@ export function generateEncodeComputedField(
 
     // Write the computed sum
     code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
+  } else if (computed.type === "count_of") {
+    const target: string = computed.target;
+    const targetPath = resolveComputedFieldPath(target, baseObjectPath);
+    const written = writtenCondition(target, targetPath, baseObjectPath, containingFields, schema);
+    const count = written ? `(${written}) ? ${targetPath}.length : 0` : `${targetPath}.length`;
+    const computedVar = makeUniqueComputedVar(fieldName);
+
+    code += `${indent}// Computed field '${fieldName}': auto-compute count_of '${target}'\n`;
+    code += parentAccessCheck(targetPath, indent);
+    code += `${indent}const ${computedVar} = ${count};\n`;
+    code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   } else if (computed.type === "length_of") {
     const fromAfterField = (computed as any).from_after_field;
     const computedVar = makeUniqueComputedVar(fieldName);
@@ -1049,20 +1073,7 @@ export function generateEncodeComputedField(
       // Regular path resolution
       const targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
 
-      // Add validation if accessing parent fields
-      if (targetPath.includes('context.parents')) {
-        const parentAccessMatch = targetPath.match(/context\.parents\[context\.parents\.length - (\d+)\]\.(\w+)/);
-        if (parentAccessMatch) {
-          const levelsUp = parentAccessMatch[1];
-          const parentFieldName = parentAccessMatch[2];
-          code += `${indent}if (context.parents.length < ${levelsUp}) {\n`;
-          code += `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent navigation exceeds available levels (need ${levelsUp}, have \${context.parents.length})\`);\n`;
-          code += `${indent}}\n`;
-          code += `${indent}if (!${targetPath.split('.').slice(0, -1).join('.')}) {\n`;
-          code += `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent not found in context\`);\n`;
-          code += `${indent}}\n`;
-        }
-      }
+      code += parentAccessCheck(targetPath, indent);
 
       const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields, schema);
       if (written) {
