@@ -230,3 +230,58 @@ export const deltaArrayVarlength64TestSuite = defineTestSuite({
     },
   ],
 });
+
+// --- Suites 6 and on: every way to end an array -----------------------------
+// uint16 items: 258, 770, 515 are written as 0x0102, 0x0200 and -255 = 0xff01
+
+const VALUES = [258, 770, 515];
+const DIFFERENCES = [0x01, 0x02, 0x02, 0x00, 0xff, 0x01];
+
+/** A delta array of this kind, between the fields that say where it ends. */
+function deltaSuite(
+  name: string,
+  array: Record<string, unknown>,
+  [before, after]: [before: any[], after: any[]],
+  value: Record<string, unknown>,
+  bytes: number[],
+) {
+  return defineTestSuite({
+    name: `delta_array_${name}`,
+    description: `transform=delta in a ${array.kind} array of ${(array.items as any)?.type ?? "uint16"}`,
+    schema: {
+      config: { endianness: "big_endian" },
+      types: {
+        "Deltas": {
+          sequence: [...before, { name: "values", type: "array", transform: "delta", items: { type: "uint16" }, ...array } as any, ...after],
+        },
+      },
+    },
+    test_type: "Deltas",
+    test_cases: [{ description: "Up and down", value: { values: VALUES, ...value }, bytes }],
+  });
+}
+
+const COUNT = { name: "count", type: "uint8" };
+
+export const deltaArrayPackedCountTestSuite = deltaSuite("packed_count",
+  { kind: "packed_count", element_type_tag: 5 }, [[], []], {}, [0x35, ...DIFFERENCES]);
+
+export const deltaArrayEofTestSuite = deltaSuite("eof_terminated",
+  { kind: "eof_terminated" }, [[], []], {}, DIFFERENCES);
+
+export const deltaArrayNullTerminatedTestSuite = deltaSuite("null_terminated",
+  { kind: "null_terminated" }, [[], []], {}, [...DIFFERENCES, 0]);
+
+// 5, 7, 4 are written as 5, 2 and -3 = 0xfd
+export const deltaArrayNullTerminatedBytesTestSuite = deltaSuite("null_terminated_uint8",
+  { kind: "null_terminated", items: { type: "uint8" } }, [[], []], { values: [5, 7, 4] }, [5, 2, 0xfd, 0]);
+
+export const deltaArraySignatureTerminatedTestSuite = deltaSuite("signature_terminated",
+  { kind: "signature_terminated", terminator_type: "uint16", terminator_value: 0xeeee, terminator_endianness: "big_endian" },
+  [[], [{ name: "end", type: "uint16" }]], { end: 0xeeee }, [...DIFFERENCES, 0xee, 0xee]);
+
+export const deltaArrayFieldReferencedTestSuite = deltaSuite("field_referenced",
+  { kind: "field_referenced", length_field: "count" }, [[COUNT], []], { count: 3 }, [3, ...DIFFERENCES]);
+
+export const deltaArrayComputedCountTestSuite = deltaSuite("computed_count",
+  { kind: "computed_count", count_expr: "count + 1" }, [[COUNT], []], { count: 2 }, [2, ...DIFFERENCES]);

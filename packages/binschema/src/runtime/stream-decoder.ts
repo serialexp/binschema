@@ -419,8 +419,11 @@ export async function* decodeArrayStream<T>(
     const d = new BitStreamDecoder(itemSlice);
     let item: T;
     try {
+      const frame = d.enterFrame(itemLen);
       item = opts.decodeItem(d);
-    } catch (e) {
+      d.leaveFrame(frame);
+    } catch (error) {
+      const e = d.frameError(error);
       // Annotate the item index for caller diagnostics.
       if (e instanceof BinSchemaError) {
         throw new BinSchemaError(

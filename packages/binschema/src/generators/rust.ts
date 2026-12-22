@@ -3375,7 +3375,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     // For null-terminated arrays, we need to check for null terminator BEFORE pushing
     const itemType2 = items.type;
 
-    if (itemType2 === "uint8") {
+    if (itemType2 === "uint8" && !isDeltaTransform) {
       // Optimized path for byte arrays (like c_string)
       // Read byte, check if 0, break if so, push if not
       const readByteExpr = aligned ? "decoder.read_byte()?" : "decoder.read_uint8()?";
@@ -3471,10 +3471,10 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     throw new Error(`Unknown array kind: ${kind}`);
   }
 
-  // For length_prefixed_items, read item length prefix before decoding each item
-  if (kind === "length_prefixed_items" && field.item_length_type) {
-    const itemLengthType = field.item_length_type;
-    lines.push(`${indent}    let _item_length = ${emitDecoderRead(itemLengthType, rustEndianness, aligned)} as usize;`);
+  // An item of length_prefixed_items has to take exactly the bytes its prefix says
+  if (kind === "length_prefixed_items") {
+    lines.push(`${indent}    let item_length = ${emitDecoderRead(field.item_length_type, rustEndianness, aligned)} as usize;`);
+    lines.push(`${indent}    let ${varName}item_frame = decoder.enter_frame(item_length)?;`);
   }
 
   if (guardsProgress) {
@@ -3484,6 +3484,9 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   // Decode item
   const itemLines = generateDecodeArrayItem(itemField(field), endianness, `${indent}    `, schema, containingTypeName, aligned && itemsAligned(field, schema));
   lines.push(...itemLines);
+  if (kind === "length_prefixed_items") {
+    lines.push(`${indent}    decoder.leave_frame(${varName}item_frame)?;`);
+  }
   if (isDeltaTransform) {
     // The decoded value is a delta; reconstruct the absolute via a running i64
     // sum, then cast back to the item's Rust type.

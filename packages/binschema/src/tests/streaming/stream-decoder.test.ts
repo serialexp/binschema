@@ -293,6 +293,30 @@ async function testStreamLengthPrefixedItemsOneByteChunks() {
   ], "length_prefixed_items, 1-byte chunks");
 }
 
+async function testStreamWrongItemLength() {
+  const item = [0x00, 0x00, 0x00, 0x01, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f];
+  for (const [declared, extra] of [[9, 0], [11, 1]]) {
+    const stream = createChunkedStream([0x00, 0x01, 0x00, declared, ...item, ...Array(extra).fill(0)], [3]);
+    let caught: unknown;
+    try {
+      await collect(
+        decodeArrayStream(stream.getReader(), {
+          arrayLengthType: "uint16",
+          itemLengthType: "uint16",
+          endianness: "big_endian",
+          decodeItem: decodeMessage,
+        })
+      );
+    } catch (error) {
+      caught = error;
+    }
+    // Not INCOMPLETE_DATA: more input would not help.
+    if (!(caught instanceof BinSchemaError) || caught.code !== ErrorCode.INVALID_VALUE) {
+      throw new Error(`expected INVALID_VALUE for an item of 10 bytes with length ${declared}, got ${caught}`);
+    }
+  }
+}
+
 async function testStreamEmptyArray() {
   const stream = createChunkedStream([0x00, 0x00], [2]);
   const items = await collect(
@@ -770,6 +794,7 @@ export async function runStreamDecoderTests(): Promise<{ passed: number; failed:
     // Stream (length_prefixed_items)
     { name: "Stream: length_prefixed_items with chunked delivery", fn: testStreamLengthPrefixedItemsChunked },
     { name: "Stream: length_prefixed_items, 1-byte chunks", fn: testStreamLengthPrefixedItemsOneByteChunks },
+    { name: "Stream: length_prefixed_items, wrong item length", fn: testStreamWrongItemLength },
     { name: "Stream: length_prefixed_items, empty array", fn: testStreamEmptyArray },
     // readExactly primitive
     { name: "readExactly: accumulates bytes across chunks", fn: testReadExactlyAcrossChunks },

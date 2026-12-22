@@ -3065,6 +3065,40 @@ function goItemVar(fieldName: string): string {
   return `${localNameOf(fieldName.replace(/\W/g, "_").replace(/^m_/, ""))}_item`;
 }
 
+/**
+ * Declares `bodyVar`: the bytes that `encode`, indented one deeper, writes to an encoder
+ * of its own. They go behind their size, which is a `lengthType`.
+ */
+function goFramedContent(
+  content: { definition: unknown; name: string; lengthType: string },
+  bodyVar: string,
+  encode: string[],
+  indent: string,
+  schema?: BinarySchema,
+): string[] {
+  const lines = [`${indent}${bodyVar}, err := func() ([]byte, error) {`];
+  if (schema && definitionContextNeeds(content.definition, schema).offsets) {
+    const prefixWidth = fixedWidthOf(content.lengthType);
+    if (prefixWidth === undefined) {
+      throw new Error(`Go generator: cannot tell where the items of '${content.name}' are: the width of their size prefix depends on them`);
+    }
+    lines.push(`${indent}\tchildCtx := childCtx.WithByteOffset(childCtx.ByteOffset + encoder.Position() + ${prefixWidth})`);
+  }
+  lines.push(
+    `${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`,
+    ...encode,
+    `${indent}\tif _, err := encoder.WholeByteLength(); err != nil {`,
+    `${indent}\t\treturn nil, err`,
+    `${indent}\t}`,
+    `${indent}\treturn encoder.Finish(), nil`,
+    `${indent}}()`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, err`,
+    `${indent}}`,
+  );
+  return lines;
+}
+
 /** The array, with the lines `nextItem` at the start of the loop over its items. */
 function generateEncodeArrayItems(
   field: any,
@@ -3112,25 +3146,8 @@ function generateEncodeArrayItems(
     } else {
       // Encode the items once, into a body of their own; its size is the prefix.
       const bodyVar = `${fieldName.replace(/\W/g, "_")}_body`;
-      const bitOrder = mapBitOrder(schema?.config?.bit_order || "msb_first");
-      lines.push(`${indent}${bodyVar}, err := func() ([]byte, error) {`);
-      if (schema && definitionContextNeeds(items, schema).offsets) {
-        const prefixWidth = fixedWidthOf(field.length_type || "uint8");
-        if (prefixWidth === undefined) {
-          throw new Error(`Go generator: cannot tell where the items of '${field.name}' are: the width of its size prefix depends on its items`);
-        }
-        lines.push(`${indent}\tchildCtx := childCtx.WithByteOffset(childCtx.ByteOffset + encoder.Position() + ${prefixWidth})`);
-      }
-      lines.push(`${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${bitOrder})`);
-      lines.push(...generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, runtimeEndianness, indent + "\t", schema));
-      lines.push(`${indent}\tif _, err := encoder.WholeByteLength(); err != nil {`);
-      lines.push(`${indent}\t\treturn nil, err`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\treturn encoder.Finish(), nil`);
-      lines.push(`${indent}}()`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, err`);
-      lines.push(`${indent}}`);
+      const encodeItems = generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, runtimeEndianness, indent + "\t", schema);
+      lines.push(...goFramedContent({ definition: items, name: field.name, lengthType: field.length_type || "uint8" }, bodyVar, encodeItems, indent, schema));
       lines.push(goLengthPrefixWrite(field, `len(${bodyVar})`, runtimeEndianness, indent));
       lines.push(`${indent}encoder.WriteBytes(${bodyVar})`);
       return lines;
@@ -3150,65 +3167,46 @@ function generateEncodeArrayItems(
     // Just encode items - no prefix, no terminator
   }
 
+  // For string type aliases, inline the encoding config
+  const itemField: Field = schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema)
+    ? { name: "", ...(schema.types[items.type] as any) }
+    : { name: "", type: items.type, ...(items as any) };
+
+  // Delta transform: loop-local i64 accumulator holding the previous absolute
+  // value. Each element is written as value[i] - prev using the item's own
+  // encoding; the logical array is absolutes on both sides.
+  const isDeltaTransform = (field as any).transform === "delta";
+  const deltaPrevVar = `${itemVar}_deltaPrev`;
+  const encodeItemVar = isDeltaTransform ? `${itemVar}_delta` : itemVar;
+  const declareDelta = `${indent}var ${deltaPrevVar} int64 = 0`;
+  const computeDelta = isDeltaTransform ? [
+    `${indent}\t${encodeItemVar} := ${mapFieldToGoType(items, undefined, schema)}(int64(${itemVar}) - ${deltaPrevVar})`,
+    `${indent}\t${deltaPrevVar} = int64(${itemVar})`,
+  ] : [];
+
+  const encodeItem = (itemIndent: string): string[] => items.type === "optional"
+    ? generateEncodeOptional(itemField, encodeItemVar, endianness, runtimeEndianness, itemIndent, schema)
+    : generateEncodeFieldImpl(itemField, encodeItemVar, endianness, runtimeEndianness, itemIndent, schema);
+
   // For length_prefixed_items, encode each item separately with a length prefix
   if (kind === "length_prefixed_items") {
     const itemLengthType = field.item_length_type || "uint32";
-    const itemType = items.type;
+    const inner = indent + "\t";
 
+    if (isDeltaTransform) lines.push(declareDelta);
     lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
-    lines.push(...nextItem.map((line) => `${indent}\t${line}`));
+    lines.push(...nextItem.map((line) => `${inner}${line}`));
+    if (isDeltaTransform) lines.push(...computeDelta);
 
-    // Check if item type is a string type alias — treat as primitive (inline encoding)
-    const isItemStringAlias = schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema);
-
-    // For primitive types (and string aliases), write fixed-size length prefix and encode inline
-    if (isPrimitiveType(itemType) || isItemStringAlias) {
-      if (isPrimitiveType(itemType) && !isItemStringAlias) {
-        const primitiveSize = getPrimitiveSize(itemType);
-        // Write item length
-        switch (itemLengthType) {
-          case "uint8":
-            lines.push(`${indent}\tencoder.WriteUint8(${primitiveSize})`);
-            break;
-          case "uint16":
-            lines.push(`${indent}\tencoder.WriteUint16(${primitiveSize}, runtime.${runtimeEndianness})`);
-            break;
-          case "uint32":
-            lines.push(`${indent}\tencoder.WriteUint32(${primitiveSize}, runtime.${runtimeEndianness})`);
-            break;
-          case "uint64":
-            lines.push(`${indent}\tencoder.WriteUint64(${primitiveSize}, runtime.${runtimeEndianness})`);
-            break;
-        }
-      }
-
-      // Encode primitive/string alias inline
-      let itemField: Field;
-      if (isItemStringAlias) {
-        const typeDef = schema!.types[itemType] as any;
-        itemField = { name: "", ...typeDef };
-      } else {
-        itemField = { name: "", type: itemType, ...(items as any) };
-      }
-      const innerLines = generateEncodeFieldImpl(itemField, itemVar, endianness, runtimeEndianness, indent + "\t", schema);
-      lines.push(...innerLines);
+    const itemSize = isPrimitiveType(items.type) ? getPrimitiveSize(items.type) : 0;
+    if (itemSize > 0) {
+      lines.push(goLengthWrite(itemLengthType, undefined, `${itemSize}`, runtimeEndianness, inner));
+      lines.push(...encodeItem(inner));
     } else {
-      // For struct types, encode to bytes first
-      // Update context with current absolute position for compression dictionary support
-      const itemBytesVar = `${itemVar}_bytes`;
-      const itemStart = `encoder.Position() + ${fixedWidthOf(itemLengthType)}`;
-      lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(${goNestedContext(items, itemStart, schema)})`);
-      lines.push(`${indent}\tif err != nil {`);
-      lines.push(`${indent}\t\treturn nil, err`);
-      lines.push(`${indent}\t}`);
-
-      // Write item length
-      lines.push(goLengthWrite(itemLengthType, undefined, `len(${itemBytesVar})`, runtimeEndianness, `${indent}\t`));
-
-      // Write item bytes
-      lines.push(`${indent}\tfor _, b := range ${itemBytesVar} {`);
-      lines.push(`${indent}\t\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}\t}`);
+      // The size goes in front of the item, so that is encoded first
+      lines.push(...goFramedContent({ definition: items, name: field.name, lengthType: itemLengthType }, `${itemVar}_content`, encodeItem(inner + "\t"), inner, schema));
+      lines.push(goLengthWrite(itemLengthType, undefined, `len(${itemVar}_content)`, runtimeEndianness, inner));
+      lines.push(`${inner}encoder.WriteBytes(${itemVar}_content)`);
     }
 
     lines.push(`${indent}}`);
@@ -3217,14 +3215,7 @@ function generateEncodeArrayItems(
     const terminalVariants = (field as any).terminal_variants;
     const hasTerminalVariants = terminalVariants && Array.isArray(terminalVariants) && terminalVariants.length > 0;
 
-    // Delta transform: loop-local i64 accumulator holding the previous absolute
-    // value. Each element is written as value[i] - prev using the item's own
-    // encoding; the logical array is absolutes on both sides.
-    const isDeltaTransform = (field as any).transform === "delta";
-    const deltaPrevVar = `${itemVar}_deltaPrev`;
-    if (isDeltaTransform) {
-      lines.push(`${indent}var ${deltaPrevVar} int64 = 0`);
-    }
+    if (isDeltaTransform) lines.push(declareDelta);
 
     // Track if we hit a terminal variant (for null_terminated with terminal_variants)
     const terminatedVarName = `${itemVar}_terminated`;
@@ -3242,25 +3233,7 @@ function generateEncodeArrayItems(
     }
     lines.push(...nextItem.map((line) => `${indent}\t${line}`));
 
-    // For string type aliases, inline the encoding config
-    let itemField: Field;
-    if (schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema)) {
-      const typeDef = schema.types[items.type] as any;
-      itemField = { name: "", ...typeDef };
-    } else {
-      itemField = { name: "", type: items.type, ...(items as any) };
-    }
-    let encodeItemVar = itemVar;
-    if (isDeltaTransform) {
-      // Compute the delta (cast to the item's Go type) and advance the accumulator.
-      const itemGoType = mapFieldToGoType(items, undefined, schema);
-      encodeItemVar = `${itemVar}_delta`;
-      lines.push(`${indent}\t${encodeItemVar} := ${itemGoType}(int64(${itemVar}) - ${deltaPrevVar})`);
-      lines.push(`${indent}\t${deltaPrevVar} = int64(${itemVar})`);
-    }
-    lines.push(...(items.type === "optional"
-      ? generateEncodeOptional(itemField, encodeItemVar, endianness, runtimeEndianness, indent + "\t", schema)
-      : generateEncodeFieldImpl(itemField, encodeItemVar, endianness, runtimeEndianness, indent + "\t", schema)));
+    lines.push(...computeDelta, ...encodeItem(indent + "\t"));
 
     // Check for terminal variants and break if encountered
     if ((kind === "null_terminated" || kind === "variant_terminated") && hasTerminalVariants) {
@@ -4195,11 +4168,17 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   const checkProgress = guardsProgress ? goNextItem(cursorVar, field.name, indent + "\t") : [];
 
   const frameVar = `${varName}Frame`;
-  const leaveFrame = kind === "byte_length_prefixed" ? [
-    `${indent}if err := decoder.LeaveFrame(&${frameVar}); err != nil {`,
-    `${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`,
+  const leaveFrameAt = (at: string): string[] => [
+    `${at}if err := decoder.LeaveFrame(&${frameVar}); err != nil {`,
+    `${at}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`,
+    `${at}}`,
+  ];
+  // The end of the loop over the items, and of the frame around one or all of them.
+  const endLoop = [
+    ...(kind === "length_prefixed_items" ? leaveFrameAt(indent + "\t") : []),
     `${indent}}`,
-  ] : [];
+    ...(kind === "byte_length_prefixed" ? leaveFrameAt(indent) : []),
+  ];
 
   // Read length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
@@ -4213,9 +4192,16 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}}`);
     lines.push(...countedLoop(lengthVar));
 
-    // For length_prefixed_items, handle per-item lengths
+    // An item of length_prefixed_items has to take exactly the bytes its prefix says.
     if (kind === "length_prefixed_items") {
-      return [...lines, ...generateDecodeLengthPrefixedItems(field, fieldName, runtimeEndianness, indent, schema)];
+      lines.push(`${indent}\t${varName}FramedLength, err := ${goLengthPrefixReadCall({ length_type: field.item_length_type }, runtimeEndianness)}`);
+      lines.push(`${indent}\tif err != nil {`);
+      lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item length of ${field.name}: %w", err)`);
+      lines.push(`${indent}\t}`);
+      lines.push(`${indent}\t${frameVar}, err := decoder.EnterFrame(uint64(${varName}FramedLength))`);
+      lines.push(`${indent}\tif err != nil {`);
+      lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item of ${field.name}: %w", err)`);
+      lines.push(`${indent}\t}`);
     }
   } else if (kind === "field_referenced") {
     // Length is stored in another field - may be local or in context
@@ -4419,8 +4405,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(assignsByIndex
       ? `${indent}\tresult.${fieldName}[i] = ${rowVar}`
       : `${indent}\tresult.${fieldName} = append(result.${fieldName}, ${rowVar})`);
-    lines.push(`${indent}}`);
-    lines.push(...leaveFrame);
+    lines.push(...endLoop);
     lines.push(``);
     return lines;
   }
@@ -4499,12 +4484,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     // Assign to array (interface returned directly, no dereference needed)
     if (assignsByIndex) {
       lines.push(`${indent}\tresult.${fieldName}[i] = ${itemVar}`);
-      lines.push(`${indent}}`);
     } else {
       lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemVar})`);
-      lines.push(`${indent}}`);
-      lines.push(...leaveFrame);
     }
+    lines.push(...endLoop);
 
     lines.push(``);
     return lines;
@@ -4540,7 +4523,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   // Assign to array
   if (assignsByIndex) {
     lines.push(`${indent}\tresult.${fieldName}[i] = ${itemValue}`);
-    lines.push(`${indent}}`);
+    lines.push(...endLoop);
   } else if (kind === "null_terminated" || kind === "variant_terminated") {
     lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemValue})`);
 
@@ -4560,111 +4543,9 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}}`);
   } else {
     lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${itemValue})`);
-    lines.push(`${indent}}`);
-    lines.push(...leaveFrame);
+    lines.push(...endLoop);
   }
 
-  lines.push(``);
-
-  return lines;
-}
-
-/**
- * Generates the loop body of a length_prefixed_items array; the caller opened the
- * loop. Every item has a length prefix, so the slice always has its final size.
- */
-function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
-  const lines: string[] = [];
-  const itemLengthType = field.item_length_type || "uint32";
-  const items = field.items;
-  const itemType = items.type;
-
-  // Read item length
-  switch (itemLengthType) {
-    case "uint8":
-      lines.push(`${indent}\titemLength, err := decoder.ReadUint8()`);
-      break;
-    case "uint16":
-      lines.push(`${indent}\titemLength, err := decoder.ReadUint16(runtime.${runtimeEndianness})`);
-      break;
-    case "uint32":
-      lines.push(`${indent}\titemLength, err := decoder.ReadUint32(runtime.${runtimeEndianness})`);
-      break;
-    case "uint64":
-      lines.push(`${indent}\titemLength, err := decoder.ReadUint64(runtime.${runtimeEndianness})`);
-      break;
-  }
-  lines.push(`${indent}\tif err != nil {`);
-  lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item length: %w", err)`);
-  lines.push(`${indent}\t}`);
-  lines.push(`${indent}\t_ = itemLength // Length used for validation`);
-
-  // For primitive types, decode directly
-  if (isPrimitiveType(itemType)) {
-    switch (itemType) {
-      case "uint8":
-        lines.push(`${indent}\titem, err := decoder.ReadUint8()`);
-        break;
-      case "uint16":
-        lines.push(`${indent}\titem, err := decoder.ReadUint16(runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}\titem, err := decoder.ReadUint32(runtime.${runtimeEndianness})`);
-        break;
-      case "uint64":
-        lines.push(`${indent}\titem, err := decoder.ReadUint64(runtime.${runtimeEndianness})`);
-        break;
-      case "int8":
-        lines.push(`${indent}\titem, err := decoder.ReadInt8()`);
-        break;
-      case "int16":
-        lines.push(`${indent}\titem, err := decoder.ReadInt16(runtime.${runtimeEndianness})`);
-        break;
-      case "int32":
-        lines.push(`${indent}\titem, err := decoder.ReadInt32(runtime.${runtimeEndianness})`);
-        break;
-      case "int64":
-        lines.push(`${indent}\titem, err := decoder.ReadInt64(runtime.${runtimeEndianness})`);
-        break;
-      case "float32":
-        lines.push(`${indent}\titem, err := decoder.ReadFloat32(runtime.${runtimeEndianness})`);
-        break;
-      case "float64":
-        lines.push(`${indent}\titem, err := decoder.ReadFloat64(runtime.${runtimeEndianness})`);
-        break;
-      case "bool":
-        lines.push(`${indent}\titemRaw, err := decoder.ReadUint8()`);
-        lines.push(`${indent}\tif err != nil {`);
-        lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item: %w", err)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\titem := itemRaw != 0`);
-        break;
-      default:
-        throw new Error(`Go generator: array '${fieldName}' has items of unsupported type '${itemType}'`);
-    }
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item: %w", err)`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\tresult.${fieldName}[i] = item`);
-  } else {
-    // For struct types, read item bytes and decode (bulk read)
-    lines.push(`${indent}\titemBytes, err := decoder.ReadBytesSlice(int(itemLength))`);
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item bytes: %w", err)`);
-    lines.push(`${indent}\t}`);
-
-    // Decode item from bytes
-    const typeName = toGoTypeName(itemType);
-    lines.push(`${indent}\titemDecoder := decoder.EnterRegion(itemBytes, runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`);
-    lines.push(`${indent}\titem, err := decode${typeName}WithDecoder(itemDecoder)`);
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item: %w", err)`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\tdecoder.LeaveRegion(itemDecoder)`);
-    lines.push(`${indent}\tresult.${fieldName}[i] = *item`);
-  }
-
-  lines.push(`${indent}}`);
   lines.push(``);
 
   return lines;

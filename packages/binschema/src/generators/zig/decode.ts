@@ -443,10 +443,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   const i = uniqueVar("_i");
   const item = uniqueVar("_it");
 
-  // length_prefixed_items: read the outer count, then for each element consume
-  // its per-item byte-length prefix and decode the (self-describing) item. The
-  // per-item length is informational here — the item's own decode consumes the
-  // exact bytes — so we read and discard it, matching the TS/Python reference.
   const minItemBits = minArrayItemBits(field, ctx.schema);
 
   // Items that may take no input: no count or terminator bounds how many follow.
@@ -455,6 +451,13 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   const cursor = uniqueVar("_cursor");
   if (guardsProgress) lines.push(`${indent}var ${cursor}: ?usize = null;`);
   const nextItem = guardsProgress ? [`${indent}    try ${DEC}.nextItem(&${cursor});`] : [];
+
+  // Delta transform: what is on the wire is what each item adds to the one before it
+  const isDelta = field.transform === "delta";
+  const run = isDelta ? uniqueVar("_delta_run") : "";
+  const declareRun = isDelta ? [`${indent}var ${run}: ${itemType} = 0;`] : [];
+  const advanceRun = isDelta ? [`${indent}    ${run} +%= ${item};`] : [];
+  const decoded = isDelta ? run : item;
 
   if (kind === "length_prefixed_items") {
     const lenVar = uniqueVar("_len");
@@ -465,10 +468,21 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     const buf = uniqueVar("_buf");
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
     const ilen = uniqueVar("_ilen");
+    lines.push(...declareRun);
     lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
     lines.push(...emitLengthPrefixDecode(field.item_length_type || "uint32", ilen, ctx, indent + "    "));
-    lines.push(`${indent}    _ = ${ilen};`);
-    lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
+    // The item has to take exactly the bytes its prefix says.
+    const frame = uniqueVar("_frame");
+    lines.push(`${indent}    const ${frame} = try ${DEC}.enterFrame(try ${RT}.checkedUsize(${ilen}));`);
+    if (isDelta) {
+      lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
+      lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
+      lines.push(...advanceRun);
+      lines.push(`${indent}    ${buf}[${i}] = ${run};`);
+    } else {
+      lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
+    }
+    lines.push(`${indent}    try ${DEC}.leaveFrame(${frame});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}${lhs} = ${buf};`);
     return lines;
@@ -477,11 +491,13 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   if (kind === "eof_terminated") {
     // Unknown count: accumulate until the buffer is exhausted.
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(...declareRun);
     lines.push(`${indent}while (${DEC}.hasMore()) {`);
     lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
+    lines.push(...advanceRun);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${decoded});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
@@ -522,6 +538,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     const term = field.terminator !== undefined ? field.terminator : 0;
     const terminals: string[] = field.terminal_variants || [];
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(...declareRun);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${DEC}.peekUint8()) == ${term}) {`);
@@ -531,7 +548,8 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
+    lines.push(...advanceRun);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${decoded});`);
     if (terminals.length > 0) {
       lines.push(`${indent}    switch (${item}) {`);
       for (const t of terminals) lines.push(`${indent}        .${zigTypeName(t)} => break,`);
@@ -560,13 +578,15 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
       null;
     if (peek === null) throw new ZigNotImplemented(`signature terminator type '${tt}'`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
+    lines.push(...declareRun);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${peek}) == ${tv}) break;`);
     lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
+    lines.push(...advanceRun);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${decoded});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
@@ -578,18 +598,16 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     const lenVar = uniqueVar("_blen");
     const lenUsize = uniqueVar("_blen_u");
     const frame = uniqueVar("_frame");
-    const isDelta = field.transform === "delta";
-    const runVar = isDelta ? uniqueVar("_delta_run") : "";
     lines.push(...emitLengthPrefixDecode(field.length_type || "uint8", lenVar, ctx, indent, field.length_encoding));
     lines.push(`${indent}const ${lenUsize}: usize = try ${RT}.checkedUsize(${lenVar});`);
     lines.push(`${indent}var ${frame} = try ${DEC}.enterFrame(${lenUsize});`);
-    if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
+    lines.push(...declareRun);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
     lines.push(`${indent}while (try ${DEC}.nextInFrame(&${frame})) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    if (isDelta) lines.push(`${indent}    ${runVar} +%= ${item};`);
-    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${isDelta ? runVar : item});`);
+    lines.push(...advanceRun);
+    lines.push(`${indent}    try ${list}.append(${ALLOC}, ${decoded});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}try ${DEC}.leaveFrame(${frame});`);
     lines.push(`${indent}${lhs} = ${list}.items;`);
@@ -604,7 +622,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}const ${hdr} = try ${DEC}.readUint8();`);
     lines.push(`${indent}var ${cnt}: usize = (@as(usize, ${hdr}) >> 4) & 0x0F;`);
     lines.push(`${indent}if (${cnt} == 0x0F) ${cnt} = try ${RT}.checkedUsize(try ${DEC}.readVarlengthLeb128());`);
-    lines.push(...emitCountedArrayLoop(cnt, itemField, itemType, minItemBits, nextItem, false, ctx, lhs, structVar, indent));
+    lines.push(...emitCountedArrayLoop(cnt, itemField, itemType, minItemBits, nextItem, isDelta, ctx, lhs, structVar, indent));
     return lines;
   }
 
@@ -626,7 +644,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
 
   const cntVar = uniqueVar("_cnt");
   lines.push(`${indent}const ${cntVar}: usize = ${countExpr};`);
-  lines.push(...emitCountedArrayLoop(cntVar, itemField, itemType, minItemBits, nextItem, field.transform === "delta", ctx, lhs, structVar, indent));
+  lines.push(...emitCountedArrayLoop(cntVar, itemField, itemType, minItemBits, nextItem, isDelta, ctx, lhs, structVar, indent));
   return lines;
 }
 

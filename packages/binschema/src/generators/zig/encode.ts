@@ -429,8 +429,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   // length_prefixed_items: an outer count prefix, then EACH element is framed by
   // its own byte-length prefix. We reserve a placeholder for the per-item length,
   // encode the item directly into the same encoder, then back-patch the
-  // placeholder with the encoded span (byteOffset delta) — the load-bearing
-  // two-pass primitive. The length is known immediately after the item, so this
+  // placeholder with the bytes it took — the load-bearing two-pass primitive. The length is known immediately after the item, so this
   // is a synchronous patch, not a deferred one.
   if (kind === "length_prefixed_items") {
     return emitLengthPrefixedItemsEncode(field, value, ctx, indent);
@@ -498,28 +497,14 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   const itemField = typeof items === "string" ? { type: items } : { ...items };
   delete (itemField as any).name;
 
-  // Delta transform: a pure wire transform on array elements. The logical array
-  // is absolutes on both sides; on the wire we write value[i] - prev using the
-  // item's own encoding (a loop-local accumulator starting at 0). Negative deltas
-  // wrap around in an unsigned item, and wrap back on decode.
-  if (field.transform === "delta") {
-    const itemType = zigDeclaredType(itemField, ctx.schema);
-    const prevVar = uniqueVar("_delta_prev");
-    const deltaVar = uniqueVar("_delta");
-    lines.push(`${indent}var ${prevVar}: ${itemType} = 0;`);
-    lines.push(
-      ...emitArrayLoop(field, value, itemVar, {
-        before: [
-          `${indent}    const ${deltaVar}: ${itemType} = ${itemVar} -% ${prevVar};`,
-          `${indent}    ${prevVar} = ${itemVar};`,
-        ],
-        encode: emitEncodeValue(itemField, deltaVar, ctx, indent + "    "),
-      }, ctx, indent),
-    );
-    return lines;
-  }
-
-  const itemLoop = emitArrayLoop(field, value, itemVar, { encode: emitEncodeValue(itemField, itemVar, ctx, indent + "    ") }, ctx, indent);
+  const delta = field.transform === "delta" ? emitDelta(itemField, itemVar, ctx, indent) : undefined;
+  const itemLoop = [
+    ...(delta ? [delta.declare] : []),
+    ...emitArrayLoop(field, value, itemVar, {
+      before: delta?.before,
+      encode: emitEncodeValue(itemField, delta?.value ?? itemVar, ctx, indent + "    "),
+    }, ctx, indent),
+  ];
 
   // null_terminated: write every item, then a terminator byte. With
   // `terminal_variants` (DNS label pointers), the chain may instead end
@@ -560,6 +545,29 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   return lines;
 }
 
+/**
+ * Delta transform: a pure wire transform on array elements. The logical array
+ * is absolutes on both sides; on the wire we write value[i] - prev using the
+ * item's own encoding (a loop-local accumulator starting at 0). Negative deltas
+ * wrap around in an unsigned item, and wrap back on decode.
+ *
+ * `declare` goes before the loop, `before` at the start of its body, and `value`
+ * is what to write.
+ */
+function emitDelta(itemField: any, itemVar: string, ctx: EmitCtx, indent: string): { declare: string; before: string[]; value: string } {
+  const itemType = zigDeclaredType(itemField, ctx.schema);
+  const previous = uniqueVar("_delta_prev");
+  const value = uniqueVar("_delta");
+  return {
+    declare: `${indent}var ${previous}: ${itemType} = 0;`,
+    before: [
+      `${indent}    const ${value}: ${itemType} = ${itemVar} -% ${previous};`,
+      `${indent}    ${previous} = ${itemVar};`,
+    ],
+    value,
+  };
+}
+
 function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const itemLengthType = field.item_length_type || "uint32";
   const suffix = PLACEHOLDER_SUFFIX[itemLengthType];
@@ -575,14 +583,19 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
   delete (itemField as any).name;
   const ph = uniqueVar("_iph");
   const start = uniqueVar("_istart");
+  const startBit = uniqueVar("_istart_bit");
+  const delta = field.transform === "delta" ? emitDelta(itemField, itemVar, ctx, indent) : undefined;
+  if (delta) lines.push(delta.declare);
   lines.push(
     ...emitArrayLoop(field, value, itemVar, {
       before: [
+        ...(delta?.before ?? []),
         `${indent}    const ${ph} = try ${ENC}.placeholder${suffix}();`,
         `${indent}    const ${start} = ${ENC}.byteOffset();`,
+        `${indent}    const ${startBit} = ${ENC}.bit_offset;`,
       ],
-      encode: emitEncodeValue(itemField, itemVar, ctx, indent + "    "),
-      after: [`${indent}    try ${ENC}.patch(${ph}, ${ENC}.byteOffset() - ${start}, ${e});`],
+      encode: emitEncodeValue(itemField, delta?.value ?? itemVar, ctx, indent + "    "),
+      after: [`${indent}    try ${ENC}.patch(${ph}, try ${ENC}.wholeBytesSince(${start}, ${startBit}), ${e});`],
     }, ctx, indent),
   );
   return lines;

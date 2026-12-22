@@ -23,9 +23,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **The Parquet example cannot be decoded as a whole**: the footer of
   `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.
 
-- **Go skips the `item_length` of `length_prefixed_items` with primitive items**:
-  it reads the length and does not compare it with the size of the item.
-
 - **`length_of ../field` of a named string or array type** counts the text or the
   items in some generators, and next to the field it is the encoded size of the
   type. Needs a suite, and one rule for both.

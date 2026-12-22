@@ -681,7 +681,12 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     const inner = indent + '    ';
     const tracking = arrayTracking(field, item, index, uid, schema, itemEncoder);
     const patches = framedContent(field, itemLengthType, uid, schema);
+    const isDelta = field.transform === "delta";
+    const previous = `_framed_prev_${uid}`;
     code += indentLines(tracking.enter, indent);
+    if (isDelta) {
+      code += `${indent}${previous} = 0\n`;
+    }
     code += tracking.item
       ? `${indent}for ${index}, ${item} in enumerate(${fieldAccess}):\n`
       : `${indent}for ${item} in ${fieldAccess}:\n`;
@@ -689,7 +694,12 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     code += indentLines(patches.before, inner);
     code += `${inner}${itemEncoder} = BitStreamEncoder("${bitOrder}")\n`;
     code += indentLines(tracking.item, inner);
-    code += generateArrayItemEncode(items, item, inner, endianness, schema, bitOrder).replace(/\bencoder\b/g, itemEncoder);
+    const itemValue = isDelta ? `(${wrapToItem(items, `${item} - ${previous}`)})` : item;
+    code += generateArrayItemEncode(items, itemValue, inner, endianness, schema, bitOrder).replace(/\bencoder\b/g, itemEncoder);
+    if (isDelta) {
+      code += `${inner}${previous} = ${item}\n`;
+    }
+    code += `${inner}${itemEncoder}.whole_byte_length()\n`;
     code += `${inner}${itemBytes} = ${itemEncoder}.finish()\n`;
     code += generateLengthPrefixEncode(itemLengthType, `len(${itemBytes})`, inner, endianness);
     code += indentLines(patches.after, inner);
@@ -710,15 +720,29 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     ? `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`
     : `${indent}for ${encItemVar} in ${fieldAccess}:\n`;
 
-  // Variant- and signature-terminated arrays: whatever ends them is an item, or written by another field
-  if (kind === "variant_terminated" || kind === "signature_terminated") {
-    return code + enter + loop + trackItem + generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder) + leave;
+  // Delta transform: loop-local accumulator holding the previous absolute value.
+  // Each element is written as value[i] - prev using the item's own encoding; the
+  // logical array is absolutes on both sides.
+  const isDeltaTransform = field.transform === "delta";
+  const deltaPrevVar = `_delta_prev_${encUid}`;
+
+  // Variant- and signature-terminated arrays need nothing more: whatever ends them is an item, or written by another field
+  code += enter;
+  if (isDeltaTransform) {
+    code += `${indent}${deltaPrevVar} = 0\n`;
   }
+  code += loop + trackItem;
+  let encItemForItem = encItemVar;
+  if (isDeltaTransform) {
+    const deltaVar = `_delta_${encUid}`;
+    code += `${indent}    ${deltaVar} = ${wrapToItem(items, `${encItemVar} - ${deltaPrevVar}`)}\n`;
+    code += `${indent}    ${deltaPrevVar} = ${encItemVar}\n`;
+    encItemForItem = deltaVar;
+  }
+  code += generateArrayItemEncode(items, encItemForItem, indent + '    ', endianness, schema, bitOrder);
 
   // Null-terminated arrays write a terminator after all items
   if (kind === "null_terminated") {
-    code += enter + loop + trackItem;
-    code += generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder);
     const terminator = field.terminator !== undefined ? field.terminator : 0;
     // `terminal_variants`: when the LAST element of the array has a variant type
     // that is itself terminal (e.g. DNS LabelPointer ends the chain implicitly),
@@ -734,29 +758,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     } else {
       code += `${indent}encoder.write_uint8(${terminator})\n`;
     }
-    return code + leave;
   }
-
-  // Delta transform: loop-local accumulator holding the previous absolute value.
-  // Each element is written as value[i] - prev using the item's own encoding; the
-  // logical array is absolutes on both sides.
-  const isDeltaTransform = field.transform === "delta";
-  const deltaPrevVar = `_delta_prev_${encUid}`;
-
-  // Iterate over elements
-  code += enter;
-  if (isDeltaTransform) {
-    code += `${indent}${deltaPrevVar} = 0\n`;
-  }
-  code += loop + trackItem;
-  let encItemForItem = encItemVar;
-  if (isDeltaTransform) {
-    const deltaVar = `_delta_${encUid}`;
-    code += `${indent}    ${deltaVar} = ${wrapToItem(items, `${encItemVar} - ${deltaPrevVar}`)}\n`;
-    code += `${indent}    ${deltaPrevVar} = ${encItemVar}\n`;
-    encItemForItem = deltaVar;
-  }
-  code += generateArrayItemEncode(items, encItemForItem, indent + '    ', endianness, schema, bitOrder);
 
   return code + leave;
 }
@@ -1904,8 +1906,11 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     code += `${indent}${fieldAssign} = []\n`;
     code += `${indent}for ${iVar} in range(decoder.check_item_count(${lenVar}, ${minItemBits})):\n`;
     const itemByteLenVar = `_item_byte_len_${uid}`;
+    const itemFrameVar = `_item_frame_${uid}`;
     code += generateLengthPrefixDecode(itemLengthType, itemByteLenVar, indent + '    ', endianness);
+    code += `${indent}    ${itemFrameVar} = decoder.enter_frame(${itemByteLenVar})\n`;
     code += itemCode;
+    code += `${indent}    decoder.leave_frame(${itemFrameVar})\n`;
   } else if (kind === "byte_length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
     const byteLenVar = `_arr_byte_len_${uid}`;

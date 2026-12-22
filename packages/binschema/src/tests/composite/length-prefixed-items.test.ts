@@ -627,3 +627,186 @@ export const lengthPrefixedItemsOptionalTestSuite = defineTestSuite({
     },
   ]
 });
+
+/** An array of `items`, each with its size in a uint8 in front; `options` go on the array. */
+function sizedItems(items: any, types: any = {}, options: any = {}): any {
+  return {
+    config: { endianness: "big_endian" },
+    types: {
+      ...types,
+      "Message": {
+        sequence: [
+          { name: "values", type: "array", kind: "length_prefixed_items", length_type: "uint8", item_length_type: "uint8", items, ...options },
+          { name: "after", type: "uint8" },
+        ],
+      },
+    },
+  };
+}
+
+export const lengthPrefixedItemsWrongNumberSizeTestSuite = defineTestSuite({
+  name: "length_prefixed_items_wrong_number_size",
+  description: "The size in front of a number has to be the size of that number",
+  schema: sizedItems({ type: "uint16" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Right sizes", value: { values: [0x0102, 0x0304], after: 9 }, bytes: [2, 2, 1, 2, 2, 3, 4, 9] },
+    { description: "One byte short", value: undefined, bytes: [1, 1, 1, 2, 9], should_error: true },
+    { description: "One byte over", value: undefined, bytes: [1, 3, 1, 2, 3, 9], should_error: true },
+    { description: "Zero", value: undefined, bytes: [1, 0, 1, 2, 9], should_error: true },
+    { description: "More than there is", value: undefined, bytes: [1, 200, 1, 2, 9], should_error: true },
+  ],
+});
+
+export const lengthPrefixedItemsWrongStructSizeTestSuite = defineTestSuite({
+  name: "length_prefixed_items_wrong_struct_size",
+  description: "A struct has to take exactly the bytes its size says",
+  schema: sizedItems({ type: "Named" }, {
+    "Named": {
+      sequence: [
+        { name: "id", type: "uint8" },
+        { name: "name", type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      ],
+    },
+  }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Right size", value: { values: [{ id: 1, name: "ab" }], after: 9 }, bytes: [1, 4, 1, 2, 0x61, 0x62, 9] },
+    { description: "The name runs past the item", value: undefined, bytes: [1, 3, 1, 2, 0x61, 0x62, 9], should_error: true },
+    { description: "A byte is left over", value: undefined, bytes: [1, 5, 1, 2, 0x61, 0x62, 0x63, 9], should_error: true },
+  ],
+});
+
+export const lengthPrefixedItemsInlineStringsTestSuite = defineTestSuite({
+  name: "length_prefixed_items_inline_strings",
+  description: "Items that are strings without a type of their own",
+  schema: sizedItems({ type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Two strings", value: { values: ["ab", ""], after: 9 }, bytes: [2, 3, 2, 0x61, 0x62, 1, 0, 9] },
+    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true },
+  ],
+});
+
+export const lengthPrefixedItemsInstanceTestSuite = defineTestSuite({
+  name: "length_prefixed_items_instance",
+  description: "A position in an item counts from the start of the message, and may lead outside the item",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Payload": { sequence: [{ name: "value", type: "uint16" }] },
+      "Pointer": {
+        sequence: [{ name: "offset", type: "uint8" }],
+        instances: [{ name: "payload", type: "Payload", position: "offset" }],
+      },
+      "Message": {
+        sequence: [
+          { name: "pointers", type: "array", kind: "length_prefixed_items", length_type: "uint8", item_length_type: "uint8", items: { type: "Pointer" } },
+          { name: "first", type: "uint16" },
+          { name: "second", type: "uint16" },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Both lead past the array",
+      value: {
+        pointers: [{ offset: 7, payload: { value: 0x0304 } }, { offset: 5, payload: { value: 0x0102 } }],
+        first: 0x0102,
+        second: 0x0304,
+      },
+      bytes: [2, 1, 7, 1, 5, 1, 2, 3, 4],
+    },
+  ],
+});
+
+export const lengthPrefixedItemsNamedStringsTestSuite = defineTestSuite({
+  name: "length_prefixed_items_named_strings",
+  description: "Items of a named string type have their size in front too",
+  schema: sizedItems({ type: "Name" }, {
+    "Name": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+  }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Two strings", value: { values: ["ab", ""], after: 9 }, bytes: [2, 3, 2, 0x61, 0x62, 1, 0, 9] },
+    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true },
+  ],
+});
+
+export const lengthPrefixedItemsVarlengthTestSuite = defineTestSuite({
+  name: "length_prefixed_items_varlength",
+  description: "Items whose size depends on their value",
+  schema: sizedItems({ type: "varlength", encoding: "leb128" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "One and two bytes", value: { values: [1, 300], after: 9 }, bytes: [2, 1, 1, 2, 0xAC, 2, 9] },
+    { description: "The number ends before the item", value: undefined, bytes: [1, 2, 1, 1, 9], should_error: true },
+    { description: "The number goes on past the item", value: undefined, bytes: [1, 1, 0xAC, 2, 9], should_error: true },
+  ],
+});
+
+export const lengthPrefixedItemsDeltaTestSuite = defineTestSuite({
+  name: "length_prefixed_items_delta",
+  description: "Each item is written as what it adds to the one before it",
+  schema: sizedItems({ type: "uint16" }, {}, { transform: "delta" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Up and down", value: { values: [100, 90, 300], after: 9 }, bytes: [3, 2, 0, 100, 2, 0xFF, 0xF6, 2, 0, 210, 9] },
+  ],
+});
+
+export const lengthPrefixedItemsVarlengthDeltaTestSuite = defineTestSuite({
+  name: "length_prefixed_items_varlength_delta",
+  description: "The size of an item is that of the difference, not that of the value",
+  schema: sizedItems({ type: "varlength", encoding: "leb128" }, {}, { transform: "delta" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Differences 1, 299 and 1", value: { values: [1, 300, 301], after: 9 }, bytes: [3, 1, 1, 2, 0xAB, 2, 1, 1, 9] },
+  ],
+});
+
+const FLAGS = { "Flags": { sequence: [{ name: "a", type: "bit", size: 3 }, { name: "b", type: "bit", size: 5 }] } };
+
+export const lengthPrefixedItemsBitOrderTestSuite = defineTestSuite({
+  name: "length_prefixed_items_bit_order",
+  description: "The bit order of the items does not follow from the endianness",
+  schema: { ...sizedItems({ type: "Flags" }, FLAGS), config: { endianness: "little_endian" } },
+  test_type: "Message",
+  test_cases: [
+    { description: "First field in the high bits", value: { values: [{ a: 5, b: 3 }], after: 9 }, bytes: [1, 1, 0xA3, 9] },
+  ],
+});
+
+export const lengthPrefixedItemsBitsTestSuite = defineTestSuite({
+  name: "length_prefixed_items_bits",
+  description: "Items that are bits without a type of their own",
+  schema: { ...sizedItems({ type: "bit", size: 16 }), config: { endianness: "little_endian" } },
+  test_type: "Message",
+  test_cases: [
+    { description: "High bits first", value: { values: [0x0102, 0x0304], after: 9 }, bytes: [2, 2, 1, 2, 2, 3, 4, 9] },
+  ],
+});
+
+export const lengthPrefixedItemsLsbFirstTestSuite = defineTestSuite({
+  name: "length_prefixed_items_lsb_first",
+  description: "The items have the bit order of the schema",
+  schema: { ...sizedItems({ type: "Flags" }, FLAGS), config: { endianness: "big_endian", bit_order: "lsb_first" } },
+  test_type: "Message",
+  test_cases: [
+    { description: "First field in the low bits", value: { values: [{ a: 5, b: 3 }], after: 9 }, bytes: [1, 1, 0x1D, 9] },
+  ],
+});
+
+export const lengthPrefixedItemsPartialByteTestSuite = defineTestSuite({
+  name: "length_prefixed_items_partial_byte",
+  description: "No size says how long an item is that ends in the middle of a byte",
+  schema: sizedItems({ type: "Nibble" }, { "Nibble": { sequence: [{ name: "low", type: "bit", size: 4 }] } }),
+  test_type: "Message",
+  test_cases: [
+    { description: "No items", value: { values: [], after: 9 }, bytes: [0, 9] },
+    { description: "An item of four bits", value: { values: [{ low: 5 }], after: 9 }, bytes: [], should_error_on_encode: true },
+    { description: "Four bits of a byte", value: undefined, bytes: [1, 1, 0x50, 9], should_error: true },
+  ],
+});

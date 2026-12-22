@@ -276,7 +276,7 @@ function generateRuntimeSizeComputation(
   // For simplicity, we'll encode the value to a temporary encoder and measure the size
   // This handles all types correctly (arrays, structs, strings, etc.)
   code += `${indent}// Compute encoded size of ${targetPath}\n`;
-  code += `${indent}const ${sizeVar}_temp = new BitStreamEncoder("${globalEndianness === 'big_endian' ? 'msb_first' : 'lsb_first'}");\n`;
+  code += `${indent}const ${sizeVar}_temp = new (this.constructor as any)() as BitStreamEncoder;\n`;
   code += `${indent}const ${sizeVar}_val = ${targetPath};\n`;
   code += `${indent}if (Array.isArray(${sizeVar}_val)) {\n`;
   code += `${indent}  // Encode array elements\n`;

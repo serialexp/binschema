@@ -1741,6 +1741,12 @@ fn format_array_with_field(
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
+            TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
+                let formatted: Vec<String> = arr.iter()
+                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
+                    .collect();
+                return format!("vec![{}]", formatted.join(", "));
+            }
             _ => {}
         }
     }
@@ -1827,6 +1833,12 @@ fn format_array_with_field_and_suffix(
             TypeDef::DiscriminatedUnion { .. } => {
                 let formatted: Vec<String> = arr.iter()
                     .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
+                    .collect();
+                return format!("vec![{}]", formatted.join(", "));
+            }
+            TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
+                let formatted: Vec<String> = arr.iter()
+                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }

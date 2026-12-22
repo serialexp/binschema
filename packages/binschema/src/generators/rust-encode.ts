@@ -777,8 +777,8 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
       `${inner}    let encoder = &mut item_encoder;`,
       ...encodeValue(items, itemPlace, itemScope, deeper(inner), true),
       `${inner}}`,
-      `${inner}item_encoder.pad_to_byte();`,
-      `${inner}${emitLengthWrite(itemLengthType, undefined, "item_encoder.buffer().len()", rustEndianness)}`,
+      `${inner}let item_length = item_encoder.whole_byte_length()?;`,
+      `${inner}${emitLengthWrite(itemLengthType, undefined, "item_length", rustEndianness)}`,
       `${inner}encoder.write_slice(item_encoder.buffer());`,
       `${indent}}`,
     ];

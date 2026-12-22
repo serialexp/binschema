@@ -625,6 +625,16 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
 22. **Decide per type what needs a context, not per schema.** One `../` anywhere used to
     switch tracking on for every type: maps and copies per array item, in types that
     nothing refers to. `generators/encode-context.ts` answers it for every language.
+23. **An option of an array has to hold for every array kind.** `transform: "delta"`
+    was tested with `length_prefixed`, `fixed` and `byte_length_prefixed`. In the other
+    kinds, an early return or a shortcut for bytes skipped it somewhere in every
+    generator: one side wrote differences that the other took for values, or the terminator
+    was missing. Give each option one suite per kind (see `delta-array.test.ts`), and
+    handle it before branching on the kind.
+24. **A length on the wire is a claim to check, not only a size to skip.** Decode what
+    it covers in a frame of that length, and fail unless the content fills it exactly.
+    On encode, content that ends in the middle of a byte has no byte length: an error,
+    never padding.
 
 ### Zig-specific
 

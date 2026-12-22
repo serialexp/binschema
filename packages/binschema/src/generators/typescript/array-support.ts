@@ -191,33 +191,33 @@ export function generateEncodeArray(
     code += `${indent}  ${iterationVar}.next(${unionItems(field.items, schema) ? `${itemVar}.type` : ""});\n`;
   }
 
+  // For delta arrays, write value[i] - prev using the item's own encoding;
+  // the value passed to the item encoder is the delta, not the absolute.
+  let encodeValueVar = itemVar;
+  if (isDeltaTransform) {
+    encodeValueVar = `${itemVar}_delta`;
+    code += `${indent}  const ${encodeValueVar} = ${deltaBetween(field.items, itemVar, `${itemVar}_delta_prev`)};\n`;
+    code += `${indent}  ${itemVar}_delta_prev = ${deltaOperand(field.items, itemVar)};\n`;
+  }
+
   const framesItems = field.kind === "length_prefixed_items" && field.item_length_type;
   if (framesItems && !FIXED_SIZE_PRIMITIVES.has(field.items.type)) {
     // The size goes in front of the item, so that is encoded first
-    const framedVar = `${itemVar}_temp`;
+    const framedVar = `${itemVar}_content`;
     let framedContext = itemContext;
     if (itemNeeds.offsets) {
       framedContext = `${itemVar}_framed`;
       code += `${indent}  const ${framedContext}: EncodingContext = { ...${itemContext}, byteOffset: ${itemContext}.byteOffset + this.byteOffset + ${fixedWidthOf(field.item_length_type)} };\n`;
     }
-    code += `${indent}  const ${framedVar} = new BitStreamEncoder("${globalEndianness === 'big_endian' ? 'msb_first' : 'lsb_first'}");\n`;
-    code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, itemVar, indent + "  ", framedContext)
+    code += `${indent}  const ${framedVar} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+    code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, encodeValueVar, indent + "  ", framedContext)
       .replace(/\bthis\./g, `${framedVar}.`);
-    code += `${indent}  const ${itemVar}_bytes = ${framedVar}.finish();\n`;
-    code += generateLengthWrite(field.item_length_type, `${itemVar}_bytes.length`, globalEndianness, indent + "  ");
-    code += `${indent}  this.writeBytes(${itemVar}_bytes);\n`;
+    code += generateLengthWrite(field.item_length_type, `${framedVar}.wholeByteLength()`, globalEndianness, indent + "  ");
+    code += `${indent}  this.writeBytes(${framedVar}.finish());\n`;
   } else {
     if (framesItems) {
       const itemSize = getItemSize(field.items, schema, globalEndianness);
       code += generateLengthWrite(field.item_length_type, `${itemSize}`, globalEndianness, indent + "  ");
-    }
-    // For delta arrays, write value[i] - prev using the item's own encoding;
-    // the value passed to the item encoder is the delta, not the absolute.
-    let encodeValueVar = itemVar;
-    if (isDeltaTransform) {
-      encodeValueVar = `${itemVar}_delta`;
-      code += `${indent}  const ${encodeValueVar} = ${deltaBetween(field.items, itemVar, `${itemVar}_delta_prev`)};\n`;
-      code += `${indent}  ${itemVar}_delta_prev = ${deltaOperand(field.items, itemVar)};\n`;
     }
     code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, encodeValueVar, indent + "  ", itemContext);
   }
@@ -273,7 +273,7 @@ export function generateDecodeArray(
 
   code += `${indent}${target} = [];\n`;
 
-  // Bounds a byte_length_prefixed array to its declared length.
+  // Bounds a byte_length_prefixed array, or an item of length_prefixed_items, to its declared length.
   const frameVar = fieldName.replace(/[.\[\]]/g, "_") + "_frame";
 
   // Delta transform: loop-local running accumulator. Each wire value is a delta;
@@ -324,7 +324,7 @@ export function generateDecodeArray(
     code += countedLoop(lengthVarName);
 
     // Read item length prefix if length_prefixed_items
-    if (field.kind === "length_prefixed_items" && field.item_length_type) {
+    if (field.kind === "length_prefixed_items") {
       const itemLengthType = field.item_length_type;
       const itemLengthVarName = fieldName.replace(/\./g, "_") + "_item_length";
       let itemLengthRead = "";
@@ -343,8 +343,8 @@ export function generateDecodeArray(
           break;
       }
       code += `${indent}  const ${itemLengthVarName} = ${itemLengthRead};\n`;
-      // Note: We read the item length but don't use it for validation yet
-      // In a real implementation, you might validate that the item size matches expectations
+      code += `${indent}  const ${frameVar} = this.enterFrame(${itemLengthVarName});\n`;
+      code += `${indent}  try {\n`;
     }
   } else if (field.kind === "fixed") {
     code += `${indent}for (let i = 0; i < ${field.length}; i++) {\n`;
@@ -432,7 +432,7 @@ export function generateDecodeArray(
     // If item type is uint8, we can optimize by reading bytes directly
     const itemType = field.items?.type;
 
-    if (itemType === "uint8") {
+    if (itemType === "uint8" && !isDeltaTransform) {
       // Optimized path for byte arrays
       code += `${indent}while (true) {\n`;
       code += `${indent}  const byte = this.readUint8();\n`;
@@ -529,14 +529,14 @@ export function generateDecodeArray(
     }
   }
 
+  const leaveFrame = (at: string): string =>
+    `${at}} catch (error) {\n` +
+    `${at}  throw this.frameError(error);\n` +
+    `${at}}\n` +
+    `${at}this.leaveFrame(${frameVar});\n`;
+  if (field.kind === "length_prefixed_items") code += leaveFrame(indent + "  ");
   code += `${indent}}\n`;
-
-  if (field.kind === "byte_length_prefixed") {
-    code += `${indent}} catch (error) {\n`;
-    code += `${indent}  throw this.frameError(error);\n`;
-    code += `${indent}}\n`;
-    code += `${indent}this.leaveFrame(${frameVar});\n`;
-  }
+  if (field.kind === "byte_length_prefixed") code += leaveFrame(indent);
 
   return code;
 }
