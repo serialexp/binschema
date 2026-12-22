@@ -5,6 +5,8 @@
  * message exchange protocols (like SuperChat).
  */
 
+import type { BinarySchema } from "./binary-schema.js";
+
 export interface ProtocolSchema {
   protocol: {
     /** Protocol name (e.g., "SuperChat Protocol") */
@@ -351,4 +353,48 @@ export function validateProtocolSchemaWithTypes(
 function getFieldsFromType(typeDef: any): any[] {
   if (typeDef.sequence) return typeDef.sequence;
   return [];
+}
+
+/** The protocol of a schema that has types and protocol in one file, in the form of a separate protocol file. */
+export function protocolOfSchema(binarySchema: BinarySchema, fileName: string): ProtocolSchema {
+  const protocol = binarySchema.protocol;
+  if (!protocol) {
+    throw new Error('Protocol definition is required to generate documentation');
+  }
+
+  const messages = protocol.messages.map((msg) => ({
+    code: msg.code,
+    name: msg.name,
+    direction: msg.direction ?? 'bidirectional',
+    payload_type: msg.payload_type,
+    description: msg.description ?? '',
+    notes: msg.notes,
+    example: msg.example,
+    since: msg.since,
+    deprecated: msg.deprecated,
+  }));
+
+  const messageGroups = protocol.message_groups?.map((group) => ({
+    name: group.name,
+    messages: group.messages,
+    description: group.description,
+  }));
+
+  return {
+    protocol: {
+      name: protocol.name,
+      version: protocol.version,
+      types_schema: `<inline:${fileName}>`,
+      description: protocol.description,
+      header_format: protocol.header,
+      header_size_field: protocol.header_size_field,
+      header_example: protocol.header_example,
+      discriminator_field: protocol.discriminator,
+      field_descriptions: protocol.field_descriptions,
+      messages,
+      message_groups: messageGroups,
+      constants: protocol.constants,
+      notes: protocol.notes,
+    },
+  };
 }

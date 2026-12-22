@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
-import { resolve, join, dirname, relative } from "path";
+import { basename, resolve, join, dirname, relative } from "path";
 import { spawn } from "child_process";
 import JSON5 from "json5";
 import {
@@ -16,6 +16,7 @@ import {
 } from "./command-parser.js";
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { transformProtocolToBinary } from "../schema/protocol-to-binary.js";
+import { protocolOfSchema } from "../schema/protocol-schema.js";
 import { copyRuntimeFile, vendoredRuntimeBanner } from "./vendored-runtime.js";
 import { findRepoRoot, listRuntimeFiles, packageRoot, runtimeDir } from "./runtime-sources.js";
 
@@ -104,9 +105,7 @@ async function handleDocsBuild(command: DocsBuildCommand): Promise<void> {
     const { generateHTML } = await import("../generators/html.js");
 
     // Extract protocol schema if present
-    const protocolSchema = ("protocol" in schema && schema.protocol)
-      ? { protocol: schema.protocol } as any
-      : undefined;
+    const protocolSchema = schema.protocol ? protocolOfSchema(schema, basename(command.schemaPath)) : undefined;
 
     const html = generateHTML(binarySchema, protocolSchema);
 

@@ -159,12 +159,19 @@ async function loadTestSuitesFromTypeScript(filePath: string, filter?: string): 
       }
     }
 
+    // A file that offers nothing to run would pass without ever being tested.
+    const isTestFunction = ([key, value]: [string, unknown]): boolean =>
+      typeof value === 'function' && (key.startsWith('run') || key.endsWith('Tests'));
+    if (testSuites.length === 0 && !Object.entries(module).some(isTestFunction)) {
+      throw new Error(`it exports neither a '…TestSuite' nor a 'run…' function`);
+    }
+
     // Also look for exported test functions (for non-binary tests like documentation, CLI parser)
     const functionResults: FunctionTestResult[] = [];
     let totalFunctionTests = 0;
 
     for (const [key, value] of Object.entries(module)) {
-      if (typeof value === 'function' && (key.startsWith('run') || key.endsWith('Tests'))) {
+      if (isTestFunction([key, value])) {
         totalFunctionTests++; // Count all function tests
 
         // Skip running function tests that don't match the filter (support pipe-separated patterns)
@@ -177,7 +184,7 @@ async function loadTestSuitesFromTypeScript(filePath: string, filter?: string): 
         }
 
         try {
-          let result = value();
+          let result = (value as () => any)();
           // Support async function tests — await Promises before inspecting.
           if (result && typeof (result as any).then === "function") {
             result = await result;

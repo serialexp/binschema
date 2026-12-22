@@ -883,14 +883,16 @@ fn main() {
 /**
  * Calculate the size of all header fields except a specific field
  */
-function getHeaderSizeExcept(headerFields: Field[], excludeFieldName: string, binarySchema: BinarySchema): number {
-  let size = 0;
-  for (const field of headerFields) {
-    if (field.name === excludeFieldName) continue; // Skip the excluded field
-    const typeInfo = getFieldTypeInfo(field, binarySchema);
-    size += typeInfo.bytes;
-  }
-  return size;
+function getHeaderSizeExcept(
+  headerTypeName: string,
+  headerFields: Field[],
+  excludeFieldName: string,
+  headerDecoded: any,
+  binarySchema: BinarySchema
+): number {
+  const rest = { sequence: headerFields.filter(field => field.name !== excludeFieldName) } as TypeDef;
+  const schema = { ...binarySchema, types: { ...binarySchema.types, [headerTypeName]: rest } };
+  return encodeValue(schema, headerTypeName, headerDecoded).length;
 }
 
 /**
@@ -901,6 +903,53 @@ function resolveFieldDescription(field: Field, typeName: string, fieldDescriptio
   if ((field as any).description) return (field as any).description;
   const fieldKey = `${typeName}.${field.name}`;
   return fieldDescriptions[fieldKey] || "";
+}
+
+/**
+ * The bytes of a whole frame: the header example, followed by the first message that has one.
+ * Empty when there is none, or when it uses something that examples cannot show.
+ */
+function generateFrameExample(
+  headerTypeName: string,
+  headerFields: Field[],
+  binarySchema: BinarySchema,
+  protocolSchema: ProtocolSchema
+): string {
+  const { header_example: headerExample, header_size_field: sizeFieldName, messages } = protocolSchema.protocol;
+  const message = messages.find(msg => msg.example?.decoded);
+  if (!headerExample || !message?.example) return "";
+  const { bytes: payloadBytes, decoded: payloadDecoded, description } = message.example;
+
+  let hexView: string;
+  try {
+    const headerDecoded = { ...headerExample.decoded };
+    if (sizeFieldName && headerDecoded[sizeFieldName] === undefined) {
+      // Size/length is typically everything except the size field itself
+      const headerSize = getHeaderSizeExcept(headerTypeName, headerFields, sizeFieldName, headerDecoded, binarySchema);
+      headerDecoded[sizeFieldName] = headerSize + payloadBytes.length;
+    }
+
+    const headerBytes = encodeValue(binarySchema, headerTypeName, headerDecoded);
+    const payloadAnnotations = annotateWireFormat(payloadBytes, message.payload_type, binarySchema, payloadDecoded);
+    hexView = generateAnnotatedHexView([...headerBytes, ...payloadBytes], [
+      ...annotateWireFormat(headerBytes, headerTypeName, binarySchema, headerDecoded),
+      ...payloadAnnotations.map(annotation => ({ ...annotation, offset: annotation.offset + headerBytes.length })),
+    ], 'frame-example');
+  } catch (error) {
+    console.warn(`No example of a complete frame: ${error instanceof Error ? error.message : String(error)}`);
+    return "";
+  }
+
+  return `
+      <div class="example">
+        <details open>
+          <summary>Example: Complete frame with ${message.name} payload</summary>
+          <div class="example-content">
+            <p>${escapeHtml(description)}:</p>
+${hexView}          </div>
+        </details>
+      </div>
+`;
 }
 
 /**
@@ -963,96 +1012,7 @@ function generateFrameFormatSection(
   // Add payload description
   html += `        <div class="field-desc"><strong>payload:</strong> Message-specific data as defined by the message type. See individual message types below for payload structure.</div>\n`;
 
-  // Add example if we have header_example and a message with an example
-  const headerExample = protocolSchema.protocol.header_example;
-  const firstMessageWithExample = protocolSchema.protocol.messages.find(msg => msg.example);
-
-  if (headerExample && firstMessageWithExample?.example) {
-    const msg = firstMessageWithExample;
-    const example = msg.example!; // Safe because we check above
-    const payloadBytes = example.bytes;
-    const payloadDecoded = example.decoded;
-
-    html += `
-      <div class="example">
-        <details open>
-          <summary>Example: Complete frame with ${msg.name} payload</summary>
-          <div class="example-content">
-            <p>${escapeHtml(example.description)}:</p>
-`;
-
-    // First, encode just the payload to get its size
-    const payloadAnnotations = annotateWireFormat(
-      payloadBytes,
-      msg.payload_type,
-      binarySchema,
-      payloadDecoded
-    );
-
-    // Now encode the header with the complete frame using the annotate function
-    // to calculate the total size
-    const headerDecoded = { ...headerExample.decoded };
-
-    // Auto-calculate the header size field if specified and not provided
-    const headerFields = getTypeFields(headerType);
-    const sizeFieldName = protocolSchema.protocol.header_size_field;
-
-    if (sizeFieldName && headerDecoded[sizeFieldName] === undefined) {
-      // Calculate total payload size from annotations
-      const lastPayloadAnn = payloadAnnotations[payloadAnnotations.length - 1];
-      const payloadSize = lastPayloadAnn.offset + lastPayloadAnn.length;
-
-      // Size/length is typically everything except the size field itself
-      const headerSizeWithoutSizeField = getHeaderSizeExcept(headerFields, sizeFieldName, binarySchema);
-      headerDecoded[sizeFieldName] = headerSizeWithoutSizeField + payloadSize;
-    }
-
-    // Generate header annotations - this will encode the header for us
-    const headerAnnotations = annotateWireFormat(
-      [], // We'll build this
-      headerTypeName,
-      binarySchema,
-      headerDecoded
-    );
-
-    // Now build the complete frame by encoding header + payload
-    const completeFrame: number[] = [];
-
-    // Encode header using the encoder utility
-    const headerBytes = encodeValue(binarySchema, headerTypeName, headerDecoded);
-    completeFrame.push(...headerBytes);
-
-    // Add payload
-    completeFrame.push(...payloadBytes);
-
-    // Re-generate header annotations with actual complete frame
-    const finalHeaderAnnotations = annotateWireFormat(
-      completeFrame,
-      headerTypeName,
-      binarySchema,
-      headerDecoded
-    );
-
-    // Calculate where header ends
-    const lastHeaderAnnotation = finalHeaderAnnotations[finalHeaderAnnotations.length - 1];
-    const headerEndOffset = lastHeaderAnnotation.offset + lastHeaderAnnotation.length;
-
-    // Adjust payload annotation offsets to account for header
-    const adjustedPayloadAnnotations = payloadAnnotations.map(ann => ({
-      ...ann,
-      offset: ann.offset + headerEndOffset
-    }));
-
-    // Combine annotations
-    const allAnnotations = [...finalHeaderAnnotations, ...adjustedPayloadAnnotations];
-
-    html += generateAnnotatedHexView(completeFrame, allAnnotations, 'frame-example');
-
-    html += `          </div>
-        </details>
-      </div>
-`;
-  }
+  html += generateFrameExample(headerTypeName, getTypeFields(headerType), binarySchema, protocolSchema);
 
   html += `      </div>
     </section>\n\n`;

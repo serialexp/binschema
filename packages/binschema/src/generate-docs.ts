@@ -8,7 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import JSON5 from 'json5';
 import { generateHTML } from './generators/html.js';
-import { ProtocolSchema, validateProtocolSchema, normalizeProtocolSchemaInPlace } from './schema/protocol-schema.js';
+import { ProtocolSchema, validateProtocolSchema, normalizeProtocolSchemaInPlace, protocolOfSchema } from './schema/protocol-schema.js';
 import { BinarySchema, defineBinarySchema } from './schema/binary-schema.js';
 
 async function main() {
@@ -37,7 +37,7 @@ async function main() {
       process.exit(1);
     }
 
-    const legacyProtocol = convertCombinedProtocolToLegacy(protocolSchemaPath, binarySchema);
+    const legacyProtocol = protocolOfSchema(binarySchema, path.basename(protocolSchemaPath));
 
     try {
       normalizeProtocolSchemaInPlace(legacyProtocol);
@@ -99,45 +99,3 @@ function isCombinedSchema(value: unknown): value is BinarySchema {
   return 'types' in record && 'protocol' in record && typeof record.protocol === 'object' && record.protocol !== null && !('types_schema' in (record.protocol as Record<string, unknown>));
 }
 
-function convertCombinedProtocolToLegacy(schemaPath: string, binarySchema: BinarySchema): ProtocolSchema {
-  const protocol = binarySchema.protocol;
-  if (!protocol) {
-    throw new Error('Protocol definition is required to generate documentation');
-  }
-
-  const messages = protocol.messages.map((msg) => ({
-    code: msg.code,
-    name: msg.name,
-    direction: msg.direction ?? 'bidirectional',
-    payload_type: msg.payload_type,
-    description: msg.description ?? '',
-    notes: msg.notes,
-    example: msg.example,
-    since: msg.since,
-    deprecated: msg.deprecated,
-  }));
-
-  const messageGroups = protocol.message_groups?.map((group) => ({
-    name: group.name,
-    messages: group.messages,
-    description: group.description,
-  }));
-
-  return {
-    protocol: {
-      name: protocol.name,
-      version: protocol.version,
-      types_schema: `<inline:${path.basename(schemaPath)}>`,
-      description: protocol.description,
-      header_format: protocol.header,
-      header_size_field: protocol.header_size_field,
-      header_example: protocol.header_example,
-      discriminator_field: protocol.discriminator,
-      field_descriptions: protocol.field_descriptions,
-      messages,
-      message_groups: messageGroups,
-      constants: protocol.constants,
-      notes: protocol.notes,
-    },
-  };
-}

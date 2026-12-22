@@ -1,301 +1,219 @@
-/**
- * Binary encoder utility
- *
- * Encodes values according to a BinarySchema into byte arrays.
- * This is the inverse of the decoder/annotation system.
- */
+// ABOUTME: Encodes the example values of the documentation, without generating code first
+// ABOUTME: Covers plain layouts; anything it does not know is an error, never a guess
 
-import { BinarySchema } from './binary-schema.js';
+import type { BinarySchema, Endianness } from "./binary-schema.js";
+import { isEnumType } from "./binary-schema.js";
+import { BitStreamEncoder, type LengthType, type TextEncoding } from "../runtime/bit-stream.js";
+
+/** `T` of `Optional<T>`: a presence byte, then the value. */
+export const OPTIONAL_TEMPLATE = /^Optional<(.+)>$/;
+
+/** The bytes of `text`. The endianness matters for UTF-16 only. */
+export function textBytes(text: string, encoding: TextEncoding, endianness: Endianness): Uint8Array {
+  if (encoding === "utf8") return new TextEncoder().encode(text);
+  const out = new BitStreamEncoder();
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (encoding === "utf16") out.writeUint16(unit, endianness);
+    else out.writeUint8(unit & (encoding === "ascii" ? 0x7f : 0xff));
+  }
+  return out.finish();
+}
+
+export function schemaEndianness(schema: BinarySchema): Endianness {
+  return schema.config?.endianness ?? "big_endian";
+}
+
+export function fieldEndianness(field: any, schema: BinarySchema): Endianness {
+  return field.endianness ?? schemaEndianness(schema);
+}
+
+export function writeVarlength(out: BitStreamEncoder, value: number | bigint, encoding = "der"): void {
+  switch (encoding) {
+    case "der": return out.writeVarlengthDER(value);
+    case "leb128":
+    case "leb128_canonical": return out.writeVarlengthLEB128(value);
+    case "ebml": return out.writeVarlengthEBML(value);
+    case "vlq": return out.writeVarlengthVLQ(value);
+    case "zigzag": return out.writeVarlengthZigZag(value);
+    case "leb128_signed": return out.writeVarlengthSLEB128(value);
+    default: throw new Error(`Unknown varlength encoding "${encoding}"`);
+  }
+}
 
 /**
- * Encode a value according to its type in the schema
+ * Encode a value according to its type in the schema.
  *
- * @param schema - The binary schema
- * @param typeName - The type name to encode as
+ * Meant for the examples in generated documentation. A computed field is written
+ * with the value that the example gives it. Unions, compressed regions and the
+ * like are errors: use a generated encoder for those.
+ *
  * @param value - The value to encode (decoded representation)
- * @returns Byte array
  */
 export function encodeValue(schema: BinarySchema, typeName: string, value: any): number[] {
-  const bytes: number[] = [];
-  const typeDef = schema.types[typeName];
-
-  if (!typeDef) {
+  if (!schema.types[typeName]) {
     throw new Error(`Type "${typeName}" not found in schema`);
   }
+  const out = new BitStreamEncoder(schema.config?.bit_order ?? "msb_first");
+  encodeField({ type: typeName }, typeName, value, schema, out);
+  return Array.from(out.finish());
+}
 
-  // Check if it's a composite type (struct with sequence)
-  if ('sequence' in typeDef && Array.isArray(typeDef.sequence)) {
-    const fields = typeDef.sequence;
-    let i = 0;
+/** The fields of a struct. Fails when its bytes do not follow from the example's values. */
+export function plainFields(definition: any, path: string): any[] {
+  if (definition.instances?.length) {
+    throw new Error(`Cannot lay out "${path}": values at a position elsewhere are not supported in examples`);
+  }
+  const delta = definition.sequence.find((field: any) => field.computed?.type === "field_id_delta");
+  if (delta) throw new Error(`Cannot lay out "${path}.${delta.name}": field_id_delta is not supported in examples`);
+  return definition.sequence;
+}
 
-    while (i < fields.length) {
-      const field = fields[i];
+function encodeStruct(fields: any[], path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+  for (const field of fields) {
+    const fieldValue = field.const ?? value?.[field.name];
+    // The example shows whether the condition holds
+    if (field.conditional !== undefined && value?.[field.name] === undefined) continue;
+    encodeField(field, `${path}.${field.name}`, fieldValue, schema, out);
+  }
+}
 
-      // Check if this is the start of a bit field group
-      if (field.type === 'bit' && field.size !== undefined) {
-        // Collect consecutive bit fields
-        const bitFields = [];
-        let totalBits = 0;
-        let j = i;
+/** Encode `value` as `field`, which is a field, an array item or the definition of a type. */
+function encodeField(field: any, path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+  const type: string = field.type;
+  const endianness = fieldEndianness(field, schema);
 
-        while (j < fields.length &&
-               fields[j].type === 'bit' &&
-               fields[j].size !== undefined) {
-          bitFields.push(fields[j]);
-          totalBits += fields[j].size;
-          j++;
-        }
+  if (type === "padding") {
+    while (out.byteOffset % field.align_to !== 0) out.writeUint8(0);
+    return;
+  }
+  if (type === "optional") {
+    const present = value !== undefined && value !== null;
+    if (field.presence_type === "bit") out.writeBits(present ? 1 : 0, 1);
+    else out.writeUint8(present ? 1 : 0);
+    if (present) encodeField(asField(field.value_type), path, value, schema, out);
+    return;
+  }
+  const template = type.match(OPTIONAL_TEMPLATE);
+  if (template) {
+    encodeField({ type: "optional", value_type: template[1] }, path, value, schema, out);
+    return;
+  }
 
-        // Pack bit fields into bytes
-        const packedBytes = packBitFields(bitFields, value);
-        bytes.push(...packedBytes);
+  if (value === undefined || value === null) {
+    throw new Error(`No value for "${path}"`);
+  }
 
-        i = j; // Skip past all processed bit fields
-      } else {
-        // Regular field - encode it
-        const fieldValue = value[field.name];
-        const fieldBytes = encodeField(schema, field.type, fieldValue, field);
-        bytes.push(...fieldBytes);
-        i++;
+  switch (type) {
+    case "bit": return out.writeBits(numeric(value), field.size);
+    case "int": return out.writeBits(BigInt.asUintN(field.size, BigInt(value)), field.size);
+    case "bool": return out.writeUint8(value ? 1 : 0);
+    case "uint8": return out.writeUint8(Number(value));
+    case "uint16": return out.writeUint16(Number(value), endianness);
+    case "uint32": return out.writeUint32(Number(value), endianness);
+    case "uint64": return out.writeUint64(BigInt(value), endianness);
+    case "int8": return out.writeInt8(Number(value));
+    case "int16": return out.writeInt16(Number(value), endianness);
+    case "int32": return out.writeInt32(Number(value), endianness);
+    case "int64": return out.writeInt64(BigInt(value), endianness);
+    case "float32": return out.writeFloat32(value, endianness);
+    case "float64": return out.writeFloat64(value, endianness);
+    case "varlength": return writeVarlength(out, value, field.encoding);
+    case "bitfield":
+      for (const part of field.fields) {
+        if (value[part.name] === undefined) throw new Error(`No value for "${path}.${part.name}"`);
+        out.writeBits(numeric(value[part.name]), part.size);
       }
-    }
+      return;
+    case "string": return encodeString(field, path, value, schema, out);
+    case "bytes": return encodeArray({ ...field, items: { type: "uint8" } }, path, value, schema, out);
+    case "array": return encodeArray(field, path, value, schema, out);
+  }
+
+  const definition: any = schema.types[type];
+  if (!definition) throw new Error(`Cannot encode "${path}": type "${type}" is not supported in examples`);
+  if (isEnumType(definition)) return encodeField({ type: (definition as any).repr }, path, value, schema, out);
+  if (Array.isArray(definition.sequence)) return encodeStruct(plainFields(definition, path), path, value, schema, out);
+  encodeField(definition, path, value, schema, out);
+}
+
+/** `value_type` and the like name a type or describe a field. */
+export function asField(type: any): any {
+  return typeof type === "string" ? { type } : type;
+}
+
+function numeric(value: any): number | bigint {
+  return typeof value === "boolean" ? Number(value) : value;
+}
+
+function writeLength(field: any, length: number, schema: BinarySchema, out: BitStreamEncoder): void {
+  if (field.length_type === "varlength") {
+    writeVarlength(out, length, field.length_encoding);
   } else {
-    throw new Error(`Type "${typeName}" is not a composite type (encoding not supported for type aliases yet)`);
+    out.writeLength(length, (field.length_type ?? "uint8") as LengthType, schemaEndianness(schema));
   }
-
-  return bytes;
 }
 
-/**
- * Pack consecutive bit fields into bytes (MSB first)
- */
-function packBitFields(bitFields: any[], decodedValues: any): number[] {
-  let totalBits = 0;
-  for (const field of bitFields) {
-    totalBits += field.size;
-  }
+function encodeArray(field: any, path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+  // Examples may show bytes that are text as text
+  const items: ArrayLike<any> = typeof value === "string" && field.items?.type === "uint8"
+    ? new TextEncoder().encode(value)
+    : value;
+  if (typeof items?.length !== "number") throw new Error(`The value of "${path}" is not an array`);
 
-  const numBytes = Math.ceil(totalBits / 8);
-  const bytes = new Array(numBytes).fill(0);
+  const writeItems = (to: BitStreamEncoder) => {
+    for (let i = 0; i < items.length; i++) encodeField(field.items, `${path}[${i}]`, items[i], schema, to);
+  };
+  if (field.transform) throw new Error(`Cannot encode "${path}": array transforms are not supported in examples`);
 
-  let bitOffset = 0;
-  for (const field of bitFields) {
-    const value = decodedValues[field.name] || 0;
-    const fieldSize = field.size;
-
-    // Pack bits MSB first
-    for (let bit = 0; bit < fieldSize; bit++) {
-      const bitValue = (value >> (fieldSize - 1 - bit)) & 1;
-      const byteIndex = Math.floor(bitOffset / 8);
-      const bitIndex = 7 - (bitOffset % 8); // MSB first within byte
-
-      if (bitValue) {
-        bytes[byteIndex] |= (1 << bitIndex);
+  switch (field.kind) {
+    case "length_prefixed":
+      writeLength(field, items.length, schema, out);
+      return writeItems(out);
+    case "byte_length_prefixed": {
+      const content = new BitStreamEncoder(schema.config?.bit_order ?? "msb_first");
+      writeItems(content);
+      writeLength(field, content.wholeByteLength(), schema, out);
+      return out.writeBytes(content.finish());
+    }
+    case "null_terminated":
+      if (field.terminal_variants) break;
+      writeItems(out);
+      return out.writeUint8(0);
+    case "fixed":
+      if (items.length !== field.length) {
+        throw new Error(`"${path}" has ${items.length} items instead of ${field.length}`);
       }
-
-      bitOffset++;
-    }
+      return writeItems(out);
+    case "field_referenced":
+    case "computed_count":
+    case "eof_terminated":
+      return writeItems(out);
   }
-
-  return bytes;
+  throw new Error(`Cannot encode "${path}": arrays of kind "${field.kind}" are not supported in examples`);
 }
 
-/**
- * Encode a single field value
- */
-function encodeField(schema: BinarySchema, typeName: string, value: any, field?: any): number[] {
-  // Handle primitives
-  switch (typeName) {
-    case 'uint8':
-      return [value & 0xFF];
+function encodeString(field: any, path: string, value: string, schema: BinarySchema, out: BitStreamEncoder): void {
+  const encoding: TextEncoding = field.encoding ?? "utf8";
+  const bytes = textBytes(value, encoding, fieldEndianness(field, schema));
 
-    case 'uint16':
-      return [
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'uint32':
-      return [
-        (value >> 24) & 0xFF,
-        (value >> 16) & 0xFF,
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'uint64':
-      // JavaScript loses precision beyond 53 bits, but encode what we can
-      return [
-        (value >> 56) & 0xFF,
-        (value >> 48) & 0xFF,
-        (value >> 40) & 0xFF,
-        (value >> 32) & 0xFF,
-        (value >> 24) & 0xFF,
-        (value >> 16) & 0xFF,
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'int8':
-      return [value & 0xFF];
-
-    case 'int16':
-      return [
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'int32':
-      return [
-        (value >> 24) & 0xFF,
-        (value >> 16) & 0xFF,
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'int64':
-      return [
-        (value >> 56) & 0xFF,
-        (value >> 48) & 0xFF,
-        (value >> 40) & 0xFF,
-        (value >> 32) & 0xFF,
-        (value >> 24) & 0xFF,
-        (value >> 16) & 0xFF,
-        (value >> 8) & 0xFF,
-        value & 0xFF
-      ];
-
-    case 'bit':
-      // Single bit field (should be handled by packBitFields in practice)
-      throw new Error('Bit fields must be grouped and encoded together');
-
-    case 'array':
-      return encodeArray(schema, field, value);
-
-    case 'string':
-      return encodeString(field, value);
-
-    default:
-      // Custom type - recurse
-      return encodeValue(schema, typeName, value);
-  }
-}
-
-/**
- * Encode an array field
- */
-function encodeArray(schema: BinarySchema, arrayField: any, value: any): number[] {
-  const bytes: number[] = [];
-  const kind = arrayField.kind;
-
-  if (kind === 'length_prefixed') {
-    const lengthType = arrayField.length_type || 'uint8';
-    const length = Array.isArray(value) ? value.length : 0;
-
-    // Encode length prefix
-    bytes.push(...encodeField(schema, lengthType, length));
-
-    // Encode array elements
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const itemType = arrayField.items?.type;
-        bytes.push(...encodeField(schema, itemType, item));
+  switch (field.kind) {
+    case "length_prefixed":
+      writeLength(field, bytes.length, schema, out);
+      return out.writeBytes(bytes);
+    case "null_terminated":
+      out.writeBytes(bytes);
+      if (encoding === "utf16") out.writeUint8(0);
+      return out.writeUint8(0);
+    case "field_referenced":
+      return out.writeBytes(bytes);
+    case "fixed":
+      if (bytes.length > field.length) {
+        throw new Error(`"${path}" takes ${bytes.length} bytes, but has ${field.length}`);
       }
-    }
-
-    return bytes;
+      out.writeBytes(bytes);
+      for (let i = bytes.length; i < field.length; i++) out.writeUint8(0);
+      return;
   }
-
-  if (kind === 'null_terminated') {
-    // Encode elements
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        const itemType = arrayField.items?.type;
-        bytes.push(...encodeField(schema, itemType, item));
-      }
-    }
-
-    // Add null terminator
-    bytes.push(0);
-
-    return bytes;
-  }
-
-  if (kind === 'fixed') {
-    const length = arrayField.length || 0;
-
-    // Encode fixed number of elements
-    for (let i = 0; i < length; i++) {
-      const item = Array.isArray(value) && i < value.length ? value[i] : 0;
-      const itemType = arrayField.items?.type;
-      bytes.push(...encodeField(schema, itemType, item));
-    }
-
-    return bytes;
-  }
-
-  throw new Error(`Unknown array kind: ${kind}`);
-}
-
-/**
- * Encode a string field
- */
-function encodeString(stringField: any, value: string): number[] {
-  const bytes: number[] = [];
-  const kind = stringField.kind;
-  const encoding = stringField.encoding || 'utf8';
-
-  // Convert string to bytes based on encoding
-  let stringBytes: number[];
-  if (encoding === 'ascii') {
-    stringBytes = Array.from(value).map(c => c.charCodeAt(0) & 0x7F);
-  } else if (encoding === 'latin1') {
-    // Latin-1 is a 1:1 byte mapping (0x00-0xFF maps to U+0000-U+00FF)
-    stringBytes = Array.from(value).map(c => c.charCodeAt(0) & 0xFF);
-  } else {
-    // UTF-8 (default)
-    stringBytes = Array.from(new TextEncoder().encode(value));
-  }
-
-  if (kind === 'length_prefixed') {
-    const lengthType = stringField.length_type || 'uint8';
-
-    // Encode length prefix
-    if (lengthType === 'uint8') {
-      bytes.push(stringBytes.length & 0xFF);
-    } else if (lengthType === 'uint16') {
-      bytes.push((stringBytes.length >> 8) & 0xFF, stringBytes.length & 0xFF);
-    } else if (lengthType === 'uint32') {
-      bytes.push(
-        (stringBytes.length >> 24) & 0xFF,
-        (stringBytes.length >> 16) & 0xFF,
-        (stringBytes.length >> 8) & 0xFF,
-        stringBytes.length & 0xFF
-      );
-    }
-
-    // Encode string bytes
-    bytes.push(...stringBytes);
-
-    return bytes;
-  }
-
-  if (kind === 'null_terminated') {
-    bytes.push(...stringBytes);
-    bytes.push(0); // Null terminator
-    return bytes;
-  }
-
-  if (kind === 'fixed') {
-    const length = stringField.length || 0;
-
-    // Pad or truncate to fixed length
-    for (let i = 0; i < length; i++) {
-      bytes.push(i < stringBytes.length ? stringBytes[i] : 0);
-    }
-
-    return bytes;
-  }
-
-  throw new Error(`Unknown string kind: ${kind}`);
+  throw new Error(`Cannot encode "${path}": strings of kind "${field.kind}" are not supported in examples`);
 }
