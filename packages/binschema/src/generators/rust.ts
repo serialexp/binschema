@@ -20,6 +20,7 @@ function emitRustVarlengthRead(indent: string, varName: string, encoding: string
   return `${indent}let ${varName} = decoder.${method}("${encoding}")?;`;
 }
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { constMismatchMessage } from "./const-message.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 
@@ -3680,6 +3681,18 @@ function generateFromOutputToInput(name: string, schemaTypeName: string, fields:
   return lines;
 }
 
+/** A Rust string literal. JSON's \b, \f and \uXXXX escapes do not exist in Rust. */
+function rustStringLiteral(value: string): string {
+  return `"${value.replace(/["\\\u0000-\u001f\u007f]/g, (c) =>
+    c === '"' || c === "\\" ? `\\${c}` : `\\u{${c.charCodeAt(0).toString(16)}}`)}"`;
+}
+
+/** The items of a const array as a list of typed Rust literals. */
+function rustConstItems(field: any): string {
+  const itemType = mapPrimitiveToRustType(field.items.type);
+  return field.const.map((item: number) => `${item}${itemType}`).join(", ");
+}
+
 /**
  * Generates a Rust expression for a const field's compile-time value.
  * Const fields live on Output but not Input; the From<Input> for Output
@@ -3703,23 +3716,9 @@ function generateConstFieldExpression(field: Field, defaultEndianness: string): 
     case "bool": return value ? "true" : "false";
     case "string":
       // Const string materializes as an owned String for the Output struct.
-      return `std::string::String::from(${JSON.stringify(value)})`;
-    case "array": {
-      if (Array.isArray(value)) {
-        const itemType = fieldAny.items?.type as string | undefined;
-        const suffixMap: Record<string, string> = {
-          uint8: "u8", uint16: "u16", uint32: "u32", uint64: "u64",
-          int8: "i8", int16: "i16", int32: "i32", int64: "i64",
-          float32: "f32", float64: "f64",
-        };
-        const suffix = (itemType && suffixMap[itemType]) || "";
-        const elems = value.map((v: any) =>
-          itemType === "bool" ? (v ? "true" : "false") : `${v}${suffix}`
-        ).join(", ");
-        return `vec![${elems}]`;
-      }
-      return "Vec::new()";
-    }
+      return `std::string::String::from(${rustStringLiteral(value)})`;
+    case "array":
+      return `vec![${rustConstItems(field)}]`;
     default:
       // Fall back to Default::default() — encoder will write the schema-defined
       // bytes anyway; this value is only used to populate the Output struct.
@@ -5440,51 +5439,13 @@ function generateEncodeConstField(field: Field, constValue: any, defaultEndianne
     case "int64":
       lines.push(`${indent}${emitEncoderWrite(field.type, `${value}`, rustEndianness, aligned)}`);
       break;
-    case "string": {
-      // String const - write the const string value as fixed-length bytes
-      const fieldAny = field as any;
-      const kind = fieldAny.kind || "fixed";
-      const encoding = fieldAny.encoding || "utf8";
-      const constStr = JSON.stringify(value); // Rust string literal
-
-      if (kind === "fixed") {
-        const length = fieldAny.length || 0;
-        if (encoding === "latin1" || encoding === "ascii") {
-          lines.push(`${indent}let const_str_bytes: Vec<u8> = ${constStr}.chars().map(|c| c as u8).collect();`);
-        } else {
-          lines.push(`${indent}let const_str_bytes: &[u8] = ${constStr}.as_bytes();`);
-        }
-        const writeByteCall = aligned ? "encoder.write_byte" : "encoder.write_uint8";
-        lines.push(`${indent}for i in 0..${length} {`);
-        lines.push(`${indent}    if i < const_str_bytes.len() {`);
-        lines.push(`${indent}        ${writeByteCall}(const_str_bytes[i]);`);
-        lines.push(`${indent}    } else {`);
-        lines.push(`${indent}        ${writeByteCall}(0);`);
-        lines.push(`${indent}    }`);
-        lines.push(`${indent}}`);
-      } else {
-        throw new Error(`Unsupported string const kind: ${kind} (field: ${field.name})`);
-      }
+    case "string":
+      lines.push(...generateEncodeString(field, rustStringLiteral(value), endianness, indent, aligned));
       break;
-    }
     case "array": {
-      if (!Array.isArray(value)) {
-        throw new Error(`Const array field '${field.name}' must have an array value`);
-      }
-      const fieldAny = field as any;
-      const itemType = fieldAny.items?.type;
-      const itemEndian = mapEndianness(fieldAny.items?.endianness || defaultEndianness);
-      const rustTypes: Record<string, string> = {
-        uint8: "u8", int8: "i8", uint16: "u16", int16: "i16",
-        uint32: "u32", int32: "i32", uint64: "u64", int64: "i64",
-      };
-      const rType = rustTypes[itemType];
-      if (!rType) {
-        throw new Error(`Unsupported const array item type '${itemType}' (field: ${field.name})`);
-      }
-      const literals = value.map((v: number) => `${v}${rType}`).join(", ");
-      lines.push(`${indent}for &v in &[${literals}] {`);
-      lines.push(`${indent}    ${emitEncoderWrite(itemType, "v", itemEndian, aligned)}`);
+      const { type: itemType, endianness: itemEndianness } = (field as any).items;
+      lines.push(`${indent}for &v in &[${rustConstItems(field)}] {`);
+      lines.push(`${indent}    ${emitEncoderWrite(itemType, "v", mapEndianness(itemEndianness || defaultEndianness), aligned)}`);
       lines.push(`${indent}}`);
       break;
     }
@@ -6708,6 +6669,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     // Generate the decode for the inner value
     const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);
     lines.push(...innerLines);
+    lines.push(...generateConstCheck(field, `${varName}inner_`, defaultEndianness, `${indent}    `));
     lines.push(`${indent}    Some(${varName}inner_)`);
     lines.push(`${indent}} else {`);
     lines.push(`${indent}    None`);
@@ -6909,54 +6871,27 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     }
   }
 
-  // Add const field validation - if the decoded value doesn't match the expected const,
-  // return an error. This is critical for choice decoder try-each-variant to work.
-  const fieldAny2 = field as any;
-  if (fieldAny2.const != null) {
-    const constVal = fieldAny2.const;
-    const expectedType = field.type as string;
-
-    if (expectedType === "string") {
-      // String const validation - compare decoded string to expected value
-      const rustStrLiteral = JSON.stringify(constVal);
-      lines.push(`${indent}if ${varName} != ${rustStrLiteral} {`);
-      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("const string mismatch: expected ${constVal}, got {}", ${varName})));`);
-      lines.push(`${indent}}`);
-    } else if (expectedType === "array" && Array.isArray(constVal)) {
-      const itemType = fieldAny2.items?.type as string | undefined;
-      const suffixMap: Record<string, string> = {
-        uint8: "u8", uint16: "u16", uint32: "u32", uint64: "u64",
-        int8: "i8", int16: "i16", int32: "i32", int64: "i64",
-        float32: "f32", float64: "f64",
-      };
-      const suffix = (itemType && suffixMap[itemType]) || "";
-      const elems = constVal.map((v: any) =>
-        itemType === "bool" ? (v ? "true" : "false") : `${v}${suffix}`
-      ).join(", ");
-      lines.push(`${indent}if ${varName}.as_slice() != &[${elems}] {`);
-      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("const array mismatch: expected {:?}, got {:?}", &[${elems}], &${varName})));`);
-      lines.push(`${indent}}`);
-    } else {
-      // Generate appropriate literal suffix for the comparison
-      let rustConstExpr: string;
-      switch (expectedType) {
-        case "uint8": rustConstExpr = `${constVal}u8`; break;
-        case "uint16": rustConstExpr = `${constVal}u16`; break;
-        case "uint32": rustConstExpr = `${constVal}u32`; break;
-        case "uint64": rustConstExpr = `${constVal}u64`; break;
-        case "int8": rustConstExpr = `${constVal}i8`; break;
-        case "int16": rustConstExpr = `${constVal}i16`; break;
-        case "int32": rustConstExpr = `${constVal}i32`; break;
-        case "int64": rustConstExpr = `${constVal}i64`; break;
-        default: rustConstExpr = `${constVal}`; break;
-      }
-      lines.push(`${indent}if ${varName} != ${rustConstExpr} {`);
-      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("expected ${constVal}, got {}", ${varName})));`);
-      lines.push(`${indent}}`);
-    }
-  }
+  lines.push(...generateConstCheck(field, varName, defaultEndianness, indent));
 
   return lines;
+}
+
+/**
+ * Generates a check that a const field was decoded to the schema's value. A
+ * choice that tries each variant depends on it.
+ */
+function generateConstCheck(field: Field, varName: string, defaultEndianness: string, indent: string): string[] {
+  const constValue = (field as any).const;
+  if (constValue == null) return [];
+  const differs =
+    field.type === "string" ? `${varName} != ${rustStringLiteral(constValue)}`
+    : Array.isArray(constValue) ? `${varName}.as_slice() != &[${rustConstItems(field)}]`
+    : `${varName} != ${generateConstFieldExpression(field, defaultEndianness)}`;
+  return [
+    `${indent}if ${differs} {`,
+    `${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("{}{:?}", ${rustStringLiteral(constMismatchMessage(field))}, ${varName})));`,
+    `${indent}}`,
+  ];
 }
 
 /**

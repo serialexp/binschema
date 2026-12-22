@@ -146,7 +146,8 @@ cases). Work through in order; each item is one commit.
   Follow-ups:
   - [ ] `field_id_delta` in a `bit` field masks a delta that does not fit.
   - [ ] TS emits nothing for a `count_of` computed field; the other four
-    implement it. Check whether the schema should allow it.
+    implement it. The Zod `ComputedFieldSchema` enum leaves it out, so only a
+    conditional field (see C13) can carry it. Add it to both.
   - [ ] Python leaves a deferred patch that never resolves as a zero.
   - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
     marker, so it is an encode error there.
@@ -414,12 +415,19 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - Follow-up: a union variant that reads `_root` or parent fields is not
     given them when the union is an array item (Go inline unions pass the
     fields of the containing type only when it is a field; bitfields never).
-- [ ] **C11 `const` fixed-array validation & Zig decode verification.**
-  Zig writes `const` arrays (`zig/encode.ts:138`) without verifying decoded
-  values (`zig/decode.ts:73`); Go (`go.ts:3411`) and Rust (`rust.ts:5776`) emit
-  literal elements without checking literal length against declared fixed
-  length. Validate `const` array kind/length/element range centrally and verify
-  decoded constants in Zig.
+- [x] **C11 `const` fixed-array validation & Zig decode verification.**
+  The validator checks every `const`: it must fit the field's type and have a
+  fixed size. Every decoder rejects bytes that contradict one; only Rust did, and
+  not for conditional fields. That also fixed: two fixed-length utf8/ascii/latin1
+  strings in one struct (generated TS did not load), utf16 const strings in Python
+  (written with a byte order mark) and Rust, 64-bit const arrays in TS, const text
+  that needs escaping, conditional const arrays in Zig, and const arrays, strings
+  and conditional consts behind a TS `from_after_field` length.
+  Suites: `tests/composite/const-verification.test.ts`,
+  `tests/schema/const-validation.test.ts`.
+  - [ ] A fixed-length string ends at its first zero byte in TS, but only loses its
+    trailing zeros in Python and Zig (Go and Rust not checked). `41 00 42` decodes
+    differently; pick one rule and add a suite.
 - [ ] **C12 Cross-target expression & conditional semantics divergence.**
   Python `//` floors while TS truncates toward zero (`python.ts:2340`,
   `expression-evaluator.ts:179`); Go and Rust emit unguarded division that can

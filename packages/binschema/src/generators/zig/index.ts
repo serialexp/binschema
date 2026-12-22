@@ -515,6 +515,7 @@ function fieldDefault(field: any, schema: BinarySchema): string {
   // Optional fields default to null so a struct can be built with them absent.
   if (field.type === "optional") return " = null";
   if (!field.computed && field.const === undefined) return "";
+  if (field.conditional) return " = null";
   if (field.type === "bool") return " = false";
   if (field.type === "varlength") return " = 0";
   // A const/computed string, bytes, or array field is stored as a slice; an empty

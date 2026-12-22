@@ -15,7 +15,7 @@ import {
   stringNeedsTranscode,
   utf16EndiannessLiteral,
 } from "./types.js";
-import { ZigNotImplemented, type EmitCtx } from "./encode.js";
+import { ZigNotImplemented, zigStringLiteral, type EmitCtx } from "./encode.js";
 import { emitEnumDecode } from "./enum.js";
 import { emitBitfieldDecode } from "./bitfield.js";
 import { emitOptionalDecode } from "./optional.js";
@@ -62,6 +62,7 @@ export function generateFieldDecode(
     return [
       `${indent}if (${cond}) {`,
       ...inner,
+      ...emitConstCheck(field, `${lhs}.?`, indent + "    "),
       `${indent}} else {`,
       `${indent}    ${lhs} = null;`,
       `${indent}}`,
@@ -71,8 +72,25 @@ export function generateFieldDecode(
     return emitFieldIdDeltaDecode(field, ctx, `${target}.${fname}`, indent);
   }
   // Computed and const fields are present on the wire (they were written during
-  // encode), so they decode exactly like their declared primitive type.
-  return emitDecodeValue(field, ctx, `${target}.${fname}`, target, indent);
+  // encode), so they decode exactly like their declared type. A const field must
+  // then hold the schema's value.
+  return [
+    ...emitDecodeValue(field, ctx, `${target}.${fname}`, target, indent),
+    ...emitConstCheck(field, `${target}.${fname}`, indent),
+  ];
+}
+
+/** Reject a decoded const field (`value`) that differs from the schema's value. */
+function emitConstCheck(field: any, value: string, indent: string): string[] {
+  if (field.const === undefined) return [];
+  const itemType = Array.isArray(field.const) ? zigPrimitiveType(field.items) : "u8";
+  const expected = Array.isArray(field.const)
+    ? `&[_]${itemType}{ ${field.const.join(", ")} }`
+    : zigStringLiteral(String(field.const));
+  const differs = typeof field.const === "number"
+    ? `${value} != ${field.const}`
+    : `!std.mem.eql(${itemType}, ${value}, ${expected})`;
+  return [`${indent}if (${differs}) return error.InvalidValue;`];
 }
 
 /**

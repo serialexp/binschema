@@ -160,7 +160,7 @@ function emitConstEncode(field: any, ctx: EmitCtx, indent: string): string[] {
 }
 
 /** A double-quoted Zig string literal with byte-precise escaping. */
-function zigStringLiteral(s: string): string {
+export function zigStringLiteral(s: string): string {
   let out = '"';
   for (const ch of s) {
     const c = ch.codePointAt(0)!;

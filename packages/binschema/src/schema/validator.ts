@@ -806,6 +806,76 @@ function validatePositionField(
   // Alignment is validated by Zod schema (must be power of 2)
 }
 
+const INTEGER_BITS: Record<string, number> = {
+  uint8: 8, uint16: 16, uint32: 32, uint64: 64,
+  int8: 8, int16: 16, int32: 32, int64: 64,
+};
+
+/**
+ * Validate a `const`: a value that the field can hold, whose encoded size is fixed
+ */
+function validateConst(field: any, path: string, errors: ValidationError[]): void {
+  const problem =
+    field.type === "string" ? stringConstProblem(field)
+    : field.type === "array" ? arrayConstProblem(field)
+    : integerConstProblem(field.const, field.type);
+  if (problem) errors.push({ path, message: problem });
+}
+
+function integerConstProblem(value: any, type: string): string | undefined {
+  const bits = INTEGER_BITS[type];
+  if (bits === undefined) return `A const is not supported on type '${type}'`;
+  if (!Number.isSafeInteger(value)) {
+    return `Const ${JSON.stringify(value)} is not an integer between -(2^53 - 1) and 2^53 - 1`;
+  }
+  const min = type.startsWith("u") ? 0 : -(2 ** (bits - 1));
+  const max = type.startsWith("u") ? 2 ** bits - 1 : 2 ** (bits - 1) - 1;
+  if (value < min || value > max) return `Const ${value} is out of range for ${type}`;
+  return undefined;
+}
+
+function arrayConstProblem(field: any): string | undefined {
+  if (!Array.isArray(field.const)) return "The const of an array must be an array";
+  if (field.kind !== "fixed") {
+    return `Array const is only supported on fixed-length arrays (got kind '${field.kind}')`;
+  }
+  if (field.transform !== undefined) return "Array const cannot be combined with a transform";
+  if (field.const.length === 0) return "Array const has no items";
+  if (field.const.length !== field.length) {
+    return `Array const has ${field.const.length} items, but the array's length is ${field.length}`;
+  }
+  for (const [i, item] of field.const.entries()) {
+    const problem = integerConstProblem(item, field.items?.type);
+    if (problem) return `Item ${i}: ${problem}`;
+  }
+  return undefined;
+}
+
+function stringConstProblem(field: any): string | undefined {
+  const value = field.const;
+  if (typeof value !== "string") return "The const of a string must be a string";
+  if (field.kind !== "fixed") {
+    return `String const is only supported on fixed-length strings (got kind '${field.kind}')`;
+  }
+  const encoding = field.encoding || "utf8";
+  const quoted = `String const ${JSON.stringify(value)}`;
+  // Zero bytes are the padding of a fixed-length string, so decoding stops there.
+  if (value.includes("\0")) return `${quoted} contains a zero character, which a fixed-length string cannot hold`;
+  if (/\p{Surrogate}/u.test(value)) return `${quoted} contains an unpaired surrogate`;
+  const highest = encoding === "ascii" ? 0x7f : encoding === "latin1" ? 0xff : undefined;
+  if (highest !== undefined && [...value].some((char) => char.codePointAt(0)! > highest)) {
+    return `${quoted} has characters outside ${encoding}`;
+  }
+  const byteLength =
+    encoding === "utf16" ? value.length * 2
+    : encoding === "utf8" ? new TextEncoder().encode(value).length
+    : value.length;
+  if (byteLength > field.length) {
+    return `${quoted} is ${byteLength} bytes in ${encoding}, which exceeds fixed length ${field.length}`;
+  }
+  return undefined;
+}
+
 /**
  * Validate a discriminated union
  */
@@ -1579,33 +1649,8 @@ function validateField(
     }
   }
 
-  // Validate string const
-  if (fieldType === "string" && (field as any).const !== undefined) {
-    const fieldAny = field as any;
-    if (fieldAny.kind !== "fixed") {
-      errors.push({
-        path: `${path} (${field.name})`,
-        message: `String const is only supported on fixed-length strings (got kind '${fieldAny.kind}')`,
-      });
-    } else {
-      const constStr = fieldAny.const;
-      const fixedLength = fieldAny.length;
-      // Check byte length in declared encoding
-      const encoding = fieldAny.encoding || "utf8";
-      let byteLength: number;
-      if (encoding === "utf8") {
-        byteLength = new TextEncoder().encode(constStr).length;
-      } else {
-        // ASCII/Latin-1: 1 byte per character
-        byteLength = constStr.length;
-      }
-      if (byteLength > fixedLength) {
-        errors.push({
-          path: `${path} (${field.name})`,
-          message: `String const '${constStr}' is ${byteLength} bytes in ${encoding} encoding, exceeds fixed length ${fixedLength}`,
-        });
-      }
-    }
+  if ((field as any).const !== undefined) {
+    validateConst(field as any, `${path} (${field.name})`, errors);
   }
 
   // Check discriminated union fields

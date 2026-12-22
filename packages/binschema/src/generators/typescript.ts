@@ -2,7 +2,7 @@ import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
-import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType, unionPayloadTypes } from "./typescript/type-utils.js";
+import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType, unionPayloadTypes } from "./typescript/type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
@@ -33,6 +33,7 @@ import {
   generateEncodeString,
   generateDecodeString
 } from "./typescript/string-support.js";
+import { constLiteral, generateConstCheck } from "./typescript/const-support.js";
 import {
   generateEncodeArray,
   generateDecodeArray,
@@ -1220,23 +1221,33 @@ function generateEncodeField(
     return generateEncodeComputedField(field, schema, globalEndianness, indent, undefined, typeName, allFields);
   }
 
-  // Handle const fields - write the constant value directly
   if (fieldAny.const !== undefined) {
-    const constValue = fieldAny.const;
-    if (fieldAny.type === "string") {
-      return generateEncodeString(field, globalEndianness, JSON.stringify(constValue), indent);
-    }
-    if (fieldAny.type === "array" && Array.isArray(constValue)) {
-      const constVar = `_const_${sanitizeVarName(fieldName)}`;
-      return `${indent}{\n${indent}  const ${constVar} = ${JSON.stringify(constValue)};\n${generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar)}${indent}}\n`;
-    }
-    return generateEncodeFieldCoreImpl(field, schema, globalEndianness, constValue.toString(), indent, undefined, baseContextVar);
+    return generateEncodeConst(field, schema, globalEndianness, indent, baseContextVar);
   }
 
   const valuePath = `value.${fieldName}`;
 
   // generateEncodeFieldCore handles both conditional and non-conditional fields
   return generateEncodeFieldCore(field, schema, globalEndianness, valuePath, indent, undefined, undefined, baseContextVar, addTraceLogs);
+}
+
+/**
+ * Generate the write of a const field, which has no value in the input
+ */
+function generateEncodeConst(
+  field: Field,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  indent: string,
+  baseContextVar?: string
+): string {
+  if (field.type !== "string" && field.type !== "array") {
+    return generateEncodeFieldCoreImpl(field, schema, globalEndianness, constLiteral(field), indent, undefined, baseContextVar);
+  }
+  const constVar = `_const_${field.name}`;
+  return `${indent}{\n${indent}  const ${constVar} = ${constLiteral(field)};\n`
+    + generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar)
+    + `${indent}}\n`;
 }
 
 /**
@@ -1280,19 +1291,8 @@ function generateEncodeFieldCore(
     const baseObjectPath = lastDotIndex > 0 ? valuePath.substring(0, lastDotIndex) : "value";
     code += generateEncodeComputedField(field, schema, globalEndianness, indent, baseObjectPath, typeName, containingFields);
   }
-  // Handle const fields - write the constant value directly
   else if (fieldAny.const !== undefined) {
-    const constValue = fieldAny.const;
-    if (fieldAny.type === "string") {
-      code += generateEncodeString(field, globalEndianness, JSON.stringify(constValue), indent);
-    } else if (fieldAny.type === "array" && Array.isArray(constValue)) {
-      const constVar = `_const_${sanitizeVarName(fieldName)}`;
-      code += `${indent}{\n${indent}  const ${constVar} = ${JSON.stringify(constValue)};\n`;
-      code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar);
-      code += `${indent}}\n`;
-    } else {
-      code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, constValue.toString(), indent, undefined, baseContextVar);
-    }
+    code += generateEncodeConst(field, schema, globalEndianness, indent, baseContextVar);
   }
   // Handle conditional fields
   else if (isFieldConditional(field)) {
@@ -1916,7 +1916,7 @@ function generateDecoderWithLazyFields(
   let code = "";
 
   // Decode sequence fields first
-  code += `${indent}const sequenceData: any = {};\n\n`;
+  code += `${indent}const value: any = {};\n\n`;
 
   // Stateful accumulator for field_id_delta computed fields (mirrors encode).
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
@@ -1926,7 +1926,7 @@ function generateDecoderWithLazyFields(
   const nested = nestingTypes(schema).has(typeName);
   if (nested) code += `${indent}this.enterNested();\n`;
   for (const field of fields) {
-    code += generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs).replace(/value\./g, "sequenceData.");
+    code += generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs);
   }
   if (nested) code += `${indent}this.leaveNested();\n`;
 
@@ -1935,7 +1935,7 @@ function generateDecoderWithLazyFields(
   code += `${indent}// Pass root decoder (if available from context) so nested position fields can seek in full byte array\n`;
   code += `${indent}const decoder = this.context?._rootDecoder || this;\n`;
   code += `${indent}const root = this.context?._root;\n`;
-  code += `${indent}const instance = new ${typeName}Instance(decoder, sequenceData, root);\n`;
+  code += `${indent}const instance = new ${typeName}Instance(decoder, value, root);\n`;
   code += `${indent}return instance as ${typeName};\n`;
 
   return code;
@@ -1994,11 +1994,13 @@ function generateDecodeFieldCore(
     const tsCondition = convertConditionalToTypeScript(condition, basePath);
     let code = `${indent}if (${tsCondition}) {\n`;
     code += generateDecodeFieldCoreImpl(field, schema, globalEndianness, fieldName, indent + "  ", addTraceLogs);
+    code += generateConstCheck(field, targetPath, indent + "  ");
     code += `${indent}}\n`;
     return code;
   }
 
-  return generateDecodeFieldCoreImpl(field, schema, globalEndianness, fieldName, indent, addTraceLogs);
+  return generateDecodeFieldCoreImpl(field, schema, globalEndianness, fieldName, indent, addTraceLogs)
+    + generateConstCheck(field, getTargetPath(fieldName), indent);
 }
 
 /**

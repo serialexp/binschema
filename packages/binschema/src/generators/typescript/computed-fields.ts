@@ -8,6 +8,8 @@ import { getTypeFields, encoderClassName } from "./type-utils.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { nestedContextArgument } from "./context-extension.js";
+import { generateEncodeString } from "./string-support.js";
+import { constLiteral } from "./const-support.js";
 
 /**
  * Generate size dispatch code for a discriminated_union target field.
@@ -142,7 +144,9 @@ function generateFieldEncodingToBytes(
     const condition = (fieldAny as any).conditional;
     // Convert condition to TypeScript
     const tsCondition = convertConditionalToTypeScript(condition, baseObjectPath);
-    code += `${indent}if (${tsCondition} && ${valuePath} !== undefined) {\n`;
+    // A const field has no value that could be missing
+    const present = fieldAny.const === undefined ? ` && ${valuePath} !== undefined` : "";
+    code += `${indent}if (${tsCondition}${present}) {\n`;
     const innerCode = generateFieldEncodingToBytesCore(
       field,
       schema,
@@ -215,7 +219,7 @@ function generateFieldEncodingToBytesCore(
 
   // For arrays, we need to import the array encoding logic
   // This is complex because arrays can have different kinds and item types
-  if (fieldAny.type === 'array') {
+  if (fieldAny.type === 'array' && fieldAny.const === undefined) {
     code += `${indent}// Encode ${fieldName} (array)\n`;
     code += `${indent}{\n`;
     code += `${indent}  const ${tempEncoderVar} = new BitStreamEncoder();\n`;
@@ -299,8 +303,7 @@ function generateFieldEncodingToBytesCore(
     // This will handle nested from_after_field recursively!
     code += generateComputedFieldToTempEncoder(field, schema, globalEndianness, indent + "  ", baseObjectPath, tempEncoderVar, containingFields);
   } else if (fieldAny.const !== undefined) {
-    // Const field - write the constant value
-    code += generatePrimitiveEncoding(field, globalEndianness, indent + "  ", tempEncoderVar, fieldAny.const.toString());
+    code += generateConstToTempEncoder(fieldAny, globalEndianness, indent + "  ", tempEncoderVar);
   } else {
     // Regular field - write the value
     code += generatePrimitiveEncoding(field, globalEndianness, indent + "  ", tempEncoderVar, valuePath);
@@ -387,6 +390,23 @@ function generatePrimitiveEncoding(
   }
 
   return code;
+}
+
+/**
+ * Generate the write of a const field to a temp encoder
+ */
+function generateConstToTempEncoder(field: any, globalEndianness: Endianness, indent: string, encoderVar: string): string {
+  if (field.type === "string") {
+    const constVar = `_const_${field.name}`;
+    return `${indent}const ${constVar} = ${constLiteral(field)};\n`
+      + generateEncodeString(field, globalEndianness, constVar, indent).replace(/\bthis\./g, `${encoderVar}.`);
+  }
+  if (field.type === "array") {
+    return `${indent}for (const item of ${constLiteral(field)}) {\n`
+      + generatePrimitiveEncoding(field.items, globalEndianness, indent + "  ", encoderVar, "item")
+      + `${indent}}\n`;
+  }
+  return generatePrimitiveEncoding(field, globalEndianness, indent, encoderVar, constLiteral(field));
 }
 
 /**

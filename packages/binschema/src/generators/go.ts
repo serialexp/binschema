@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { constMismatchMessage } from "./const-message.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 import { bitWidthOf, fixedWidthOf, mustEncodeToMeasure } from "./measurable-size.js";
@@ -4270,6 +4271,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     lines.push(`${indent}if ${condition} {`);
     const innerLines = generateDecodeFieldImpl(field, fieldName, varName, endianness, runtimeEndianness, indent + "\t", schema, parentTypeName);
     lines.push(...innerLines);
+    lines.push(...generateConstCheck(fieldAny, fieldName, indent + "\t"));
     lines.push(`${indent}}`);
     lines.push(``);
     return lines;
@@ -4280,7 +4282,34 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     return generateDecodeOptional(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema);
   }
 
-  return generateDecodeFieldImpl(field, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName);
+  return [
+    ...generateDecodeFieldImpl(field, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName),
+    ...generateConstCheck(fieldAny, fieldName, indent),
+  ];
+}
+
+/**
+ * Generates a check that a const field was decoded to the schema's value
+ */
+function generateConstCheck(field: any, fieldName: string, indent: string): string[] {
+  if (field.const === undefined) return [];
+  const mismatch = (inner: string) =>
+    `${inner}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "%s%v", ${JSON.stringify(constMismatchMessage(field))}, result.${fieldName})`;
+  if (Array.isArray(field.const)) {
+    const itemType = mapPrimitiveToGoType(field.items.type);
+    return [
+      `${indent}for i, want := range [...]${itemType}{${field.const.join(", ")}} {`,
+      `${indent}\tif result.${fieldName}[i] != want {`,
+      mismatch(`${indent}\t`),
+      `${indent}\t}`,
+      `${indent}}`,
+    ];
+  }
+  return [
+    `${indent}if result.${fieldName} != ${JSON.stringify(field.const)} {`,
+    mismatch(indent),
+    `${indent}}`,
+  ];
 }
 
 /**

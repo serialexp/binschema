@@ -14,7 +14,7 @@
  */
 
 import type { Field, BinarySchema } from "../../schema/binary-schema.js";
-import { encoderClassName, sanitizeVarName, valueTypeName } from "./type-utils.js";
+import { encoderClassName, valueTypeName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { analyzeSchemaContextRequirements } from "./context-analysis.js";
@@ -106,21 +106,12 @@ function generateUnconditionalFieldSize(
   }
 
   if (field.const !== undefined) {
-    if (field.type === "string" && field.kind === "fixed" && field.length) {
-      return `${indent}size += ${field.length}; // ${name} (string const)\n`;
-    }
-    if (Array.isArray(field.const)) {
-      const itemWidth = field.kind === "fixed" ? fixedWidthOf(field.items?.type, schema) : undefined;
-      if (itemWidth !== undefined) {
-        return `${indent}size += ${field.const.length * itemWidth}; // ${name} (array const)\n`;
-      }
-      const constVar = `_const_${sanitizeVarName(name)}`;
-      return `${indent}{\n${indent}  const ${constVar} = ${JSON.stringify(field.const)};\n`
-        + generateValueSize(field, constVar, name, schema, indent + "  ", "size")
-        + `${indent}}\n`;
-    }
-    const literal = typeof field.const === "string" ? JSON.stringify(field.const) : String(field.const);
-    return generateValueSize(field, literal, name, schema, indent, "size");
+    // The validator only allows constants whose size is fixed.
+    const width = field.type === "string" ? field.length
+      : field.type === "array" ? field.length * fixedWidthOf(field.items.type)!
+      : fixedWidthOf(field.type);
+    if (width === undefined) throw new Error(`calculateSize: no width for const field '${name}' of type '${field.type}'`);
+    return `${indent}size += ${width}; // ${name} (const)\n`;
   }
 
   return generateValueSize(field, valueExpr, name, schema, indent, "size");

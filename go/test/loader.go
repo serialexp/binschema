@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,19 @@ type TestCase struct {
 	RoundTripOnly       bool        `json:"round_trip_only,omitempty"` // Skip byte assertion; only assert encode->decode == value (non-deterministic codecs)
 }
 
+var escapeSequence = regexp.MustCompile(`(?s)\\(?:x[0-9a-fA-F]{2}|.)`)
+
+// withoutHexEscapes rewrites \xHH as \u00HH. Both are JSON5, but the parser only
+// knows the second.
+func withoutHexEscapes(data []byte) []byte {
+	return escapeSequence.ReplaceAllFunc(data, func(escape []byte) []byte {
+		if escape[1] != 'x' {
+			return escape
+		}
+		return append([]byte(`\u00`), escape[2:]...)
+	})
+}
+
 // LoadTestSuite loads a single test suite from a JSON file
 func LoadTestSuite(path string) (*TestSuite, error) {
 	data, err := os.ReadFile(path)
@@ -53,7 +67,7 @@ func LoadTestSuite(path string) (*TestSuite, error) {
 	}
 
 	var suite TestSuite
-	if err := json5.Unmarshal(data, &suite); err != nil {
+	if err := json5.Unmarshal(withoutHexEscapes(data), &suite); err != nil {
 		return nil, fmt.Errorf("failed to parse test file %s: %w", path, err)
 	}
 

@@ -37,11 +37,7 @@ export function generateEncodeString(
   }
 
   // Sanitize variable name (replace dots with underscores)
-  // If valuePath is a string literal (e.g., JSON.stringify("SIZE")), use the field name for the variable
-  const isLiteral = valuePath.startsWith('"') || valuePath.startsWith("'");
-  const bytesVarName = isLiteral
-    ? `${(field.name || "const_str").replace(/\./g, "_")}_bytes`
-    : valuePath.replace(/\./g, "_") + "_bytes";
+  const bytesVarName = valuePath.replace(/\./g, "_") + "_bytes";
 
   // Convert string to bytes
   if (encoding === "utf16") {
@@ -227,18 +223,19 @@ export function generateDecodeString(
       code += `${indent}${target} = String.fromCharCode(...${unitsVarName});\n`;
     } else {
       // Find actual string length (before first null byte)
-      code += `${indent}let actualLength = ${bytesVarName}.indexOf(0);\n`;
-      code += `${indent}if (actualLength === -1) actualLength = ${bytesVarName}.length;\n`;
+      const endVarName = fieldName.replace(/\./g, "_") + "_end";
+      code += `${indent}let ${endVarName} = ${bytesVarName}.indexOf(0);\n`;
+      code += `${indent}if (${endVarName} === -1) ${endVarName} = ${bytesVarName}.length;\n`;
 
       // Convert bytes to string (only up to first null)
       if (encoding === "utf8") {
         code += `${indent}try {\n`;
-        code += `${indent}  ${target} = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(${bytesVarName}.subarray(0, actualLength));\n`;
+        code += `${indent}  ${target} = new globalThis.TextDecoder("utf-8", { fatal: true }).decode(${bytesVarName}.subarray(0, ${endVarName}));\n`;
         code += `${indent}} catch (e) {\n`;
         code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_UTF8, "Invalid UTF-8 in decoded string", { cause: e as Error });\n`;
         code += `${indent}}\n`;
       } else if (encoding === "ascii" || encoding === "latin1") {
-        code += `${indent}${target} = String.fromCharCode(...${bytesVarName}.subarray(0, actualLength));\n`;
+        code += `${indent}${target} = String.fromCharCode(...${bytesVarName}.subarray(0, ${endVarName}));\n`;
       }
     }
   } else if (kind === "field_referenced") {

@@ -5,6 +5,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { constMismatchMessage } from "./const-message.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 
@@ -280,12 +281,13 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
 
   // Use .get() for conditional/optional fields to avoid KeyError when field is absent
   const useGet = isFieldConditional(field) || field.type === 'optional';
-  const fieldAccess = field.name
+  let fieldAccess = field.name
     ? (useGet ? `${valuePath}.get("${field.name}")` : `${valuePath}["${field.name}"]`)
     : valuePath;
+  // A const field is written like any other, but from the schema's value.
   if (field.const !== undefined) {
-    code += generateConstEncode(field, indent, endianness);
-    return code;
+    code += `${indent}_const = ${JSON.stringify(field.const)}\n`;
+    fieldAccess = "_const";
   }
 
   // Handle computed fields
@@ -405,82 +407,6 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
       return assertNever(fieldType, "Python field encoding");
   }
 
-  return code;
-}
-
-function generateConstEncode(field: any, indent: string, endianness: string): string {
-  let code = '';
-  const value = field.const;
-
-  if (field.type === "string") {
-    // String const - encode as fixed-length ASCII
-    const encoding = field.encoding || "utf8";
-    const length = field.length;
-    if (length !== undefined) {
-      code += `${indent}const_str = "${value}"\n`;
-      code += `${indent}encoded = const_str.encode("${encoding === 'utf8' ? 'utf-8' : encoding}")\n`;
-      code += `${indent}if len(encoded) > ${length}:\n`;
-      code += `${indent}    raise ValueError(f"String const '{const_str}' is {len(encoded)} bytes, max is ${length}")\n`;
-      code += `${indent}encoder.write_bytes(encoded)\n`;
-      // Pad with zeros if needed
-      code += `${indent}for _ in range(${length} - len(encoded)):\n`;
-      code += `${indent}    encoder.write_uint8(0)\n`;
-    } else {
-      code += `${indent}encoder.write_bytes("${value}".encode("${encoding === 'utf8' ? 'utf-8' : encoding}"))\n`;
-    }
-    return code;
-  }
-
-  switch (field.type) {
-    case "uint8":
-      code += `${indent}encoder.write_uint8(${value})\n`;
-      break;
-    case "uint16":
-      code += `${indent}encoder.write_uint16(${value}, ${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "uint32":
-      code += `${indent}encoder.write_uint32(${value}, ${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "uint64":
-      code += `${indent}encoder.write_uint64(${value}, ${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "bit":
-      code += `${indent}encoder.write_bits(${value}, ${field.size || 1})\n`;
-      break;
-    case "array": {
-      if (!Array.isArray(value)) {
-        throw new Error(`Python generator: const array field '${field.name}' must have an array value`);
-      }
-      const itemType = field.items?.type;
-      const itemEndian = pyEndianness(field.items?.endianness || endianness);
-      const writeMap: Record<string, string> = {
-        uint8: "encoder.write_uint8(_v)",
-        int8: "encoder.write_int8(_v)",
-        uint16: `encoder.write_uint16(_v, ${itemEndian})`,
-        int16: `encoder.write_int16(_v, ${itemEndian})`,
-        uint32: `encoder.write_uint32(_v, ${itemEndian})`,
-        int32: `encoder.write_int32(_v, ${itemEndian})`,
-        uint64: `encoder.write_uint64(_v, ${itemEndian})`,
-        int64: `encoder.write_int64(_v, ${itemEndian})`,
-      };
-      const writeStmt = writeMap[itemType];
-      if (!writeStmt) {
-        throw new Error(`Python generator: unsupported const array item type '${itemType}' for field '${field.name}'`);
-      }
-      code += `${indent}for _v in [${value.join(", ")}]:\n`;
-      code += `${indent}    ${writeStmt}\n`;
-      break;
-    }
-    default:
-      // A `const` field the const-encoder has no case for used to emit a bare
-      // comment, so the value was silently never written and the encoded bytes
-      // did not match the schema. Fail at generation time instead. (The schema
-      // allows `const` on uint8/uint16/uint32/bytes and on strings, which are
-      // handled above.)
-      throw new Error(
-        `Python generator cannot encode a const value for field type '${field.type}'`,
-      );
-  }
   return code;
 }
 
@@ -1931,9 +1857,12 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
 
   const fieldAssign = field.name ? `${resultPath}["${field.name}"]` : resultPath;
 
-  // Handle const fields - read and validate
+  // A const field is read like any other, then compared with the schema's value.
   if (field.const !== undefined) {
-    code += generateConstDecode(field, fieldAssign, indent, endianness);
+    const { const: expected, conditional: _handled, ...plain } = field;
+    code += generateFieldDecode(plain, resultPath, indent, endianness, schema, bitOrder);
+    code += `${indent}if ${fieldAssign} != ${JSON.stringify(expected)}:\n`;
+    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(constMismatchMessage(field))} + repr(${fieldAssign}))\n`;
     return code;
   }
 
@@ -2076,71 +2005,6 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
     default:
       // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
       return assertNever(fieldType, "Python field decoding");
-  }
-
-  return code;
-}
-
-function generateConstDecode(field: any, fieldAssign: string, indent: string, endianness: string): string {
-  let code = '';
-
-  if (field.type === "string") {
-    const encoding = field.encoding || "utf8";
-    const pyEncoding = pyEncodingName(encoding, field.endianness || endianness);
-    if (field.length !== undefined) {
-      code += `${indent}_const_bytes = decoder.read_bytes_slice(${field.length})\n`;
-      code += `${indent}${fieldAssign} = _decode_text(_const_bytes.rstrip(b'\\x00'), "${pyEncoding}")\n`;
-    } else {
-      const constLen = Buffer.byteLength(field.const, 'utf8');
-      code += `${indent}_const_bytes = decoder.read_bytes_slice(${constLen})\n`;
-      code += `${indent}${fieldAssign} = _decode_text(_const_bytes, "${pyEncoding}")\n`;
-    }
-    return code;
-  }
-
-  switch (field.type) {
-    case "uint8":
-      code += `${indent}${fieldAssign} = decoder.read_uint8()\n`;
-      break;
-    case "uint16":
-      code += `${indent}${fieldAssign} = decoder.read_uint16(${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "uint32":
-      code += `${indent}${fieldAssign} = decoder.read_uint32(${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "uint64":
-      code += `${indent}${fieldAssign} = decoder.read_uint64(${pyEndianness(field.endianness || endianness)})\n`;
-      break;
-    case "bit":
-      code += `${indent}${fieldAssign} = decoder.read_bits(${field.size || 1})\n`;
-      break;
-    case "array": {
-      const length = field.length ?? (Array.isArray(field.const) ? field.const.length : 0);
-      const itemType = field.items?.type;
-      const itemEndian = pyEndianness(field.items?.endianness || endianness);
-      const readMap: Record<string, string> = {
-        uint8: "decoder.read_uint8()",
-        int8: "decoder.read_int8()",
-        uint16: `decoder.read_uint16(${itemEndian})`,
-        int16: `decoder.read_int16(${itemEndian})`,
-        uint32: `decoder.read_uint32(${itemEndian})`,
-        int32: `decoder.read_int32(${itemEndian})`,
-        uint64: `decoder.read_uint64(${itemEndian})`,
-        int64: `decoder.read_int64(${itemEndian})`,
-      };
-      const readExpr = readMap[itemType];
-      if (!readExpr) {
-        throw new Error(`Python generator: unsupported const array item type '${itemType}' for field '${field.name}'`);
-      }
-      code += `${indent}${fieldAssign} = [${readExpr} for _ in range(${length})]\n`;
-      break;
-    }
-    default:
-      // See generateConstEncode: silently skipping a const field desynchronises
-      // the decoder from the byte stream, which is worse than refusing.
-      throw new Error(
-        `Python generator cannot decode a const value for field type '${field.type}'`,
-      );
   }
 
   return code;
