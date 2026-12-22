@@ -737,7 +737,7 @@ pub const BitStreamDecoder = struct {
         if (first_byte < 0x80) return first_byte;
         const num_bytes = first_byte & 0x7F;
         if (num_bytes == 0) return error.InvalidEncoding;
-        if (num_bytes > 4) return error.InvalidEncoding;
+        if (num_bytes > 8) return error.InvalidEncoding;
         var value: u64 = 0;
         var i: u8 = 0;
         while (i < num_bytes) : (i += 1) value = (value << 8) | try self.readUint8();

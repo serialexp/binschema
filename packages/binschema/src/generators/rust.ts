@@ -6443,7 +6443,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     // Compute the delta (cast to the item's Rust type), advance the accumulator,
     // and bind a reference so the item encoder's `*itemVar` deref still applies.
     const itemRustType = mapFieldToRustTypeForInput(itemField, schema as BinarySchema);
-    lines.push(`${indent}    let item_delta = ((*item as i64) - item_delta_prev) as ${itemRustType};`);
+    lines.push(`${indent}    let item_delta = (*item as i64).wrapping_sub(item_delta_prev) as ${itemRustType};`);
     lines.push(`${indent}    item_delta_prev = *item as i64;`);
     lines.push(`${indent}    let item_delta_ref = &item_delta;`);
     encodeItemVar = "item_delta_ref";
@@ -8097,7 +8097,7 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   if (isDeltaTransform) {
     // The decoded value is a delta; reconstruct the absolute via a running i64
     // sum, then cast back to the item's Rust type.
-    lines.push(`${indent}    item_delta_run += item as i64;`);
+    lines.push(`${indent}    item_delta_run = item_delta_run.wrapping_add(item as i64);`);
     lines.push(`${indent}    ${varName}.push(item_delta_run as ${itemType});`);
   } else {
     lines.push(`${indent}    ${varName}.push(item);`);

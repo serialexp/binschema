@@ -2,7 +2,7 @@
 // ABOUTME: Produces byte-for-byte compatible code with TypeScript runtime
 // ABOUTME: Reference: src/generators/typescript.ts is the canonical implementation
 
-import { type BinarySchema, type Field, type Endianness, isEnumType } from "../schema/binary-schema.js";
+import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
@@ -757,7 +757,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
       code += `${indent}${framedPrev} = 0\n`;
     }
     code += `${indent}for ${framedItem} in ${fieldAccess}:\n`;
-    const itemCode = generateArrayItemEncode(items, isDelta ? `(${framedItem} - ${framedPrev})` : framedItem, indent + '    ', endianness, schema, bitOrder);
+    const itemCode = generateArrayItemEncode(items, isDelta ? `(${wrapToItem(items, `${framedItem} - ${framedPrev}`)})` : framedItem, indent + '    ', endianness, schema, bitOrder);
     code += itemCode.replace(/\bencoder\b/g, framedEncoder);
     if (isDelta) {
       code += `${indent}    ${framedPrev} = ${framedItem}\n`;
@@ -839,8 +839,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
 
   // Delta transform: loop-local accumulator holding the previous absolute value.
   // Each element is written as value[i] - prev using the item's own encoding; the
-  // logical array is absolutes on both sides. (Python ints are arbitrary precision,
-  // so no range caveat here.)
+  // logical array is absolutes on both sides.
   const isDeltaTransform = field.transform === "delta";
   const deltaPrevVar = `_delta_prev_${encUid}`;
 
@@ -854,7 +853,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
   let encItemForItem = encItemVar;
   if (isDeltaTransform) {
     const deltaVar = `_delta_${encUid}`;
-    code += `${indent}    ${deltaVar} = ${encItemVar} - ${deltaPrevVar}\n`;
+    code += `${indent}    ${deltaVar} = ${wrapToItem(items, `${encItemVar} - ${deltaPrevVar}`)}\n`;
     code += `${indent}    ${deltaPrevVar} = ${encItemVar}\n`;
     encItemForItem = deltaVar;
   }
@@ -2460,6 +2459,20 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
   return code;
 }
 
+/**
+ * Reduce an integer expression to the range of a `transform: "delta"` item, 64
+ * bits for a varlength. Differences wrap around as they do in the other targets,
+ * and Python integers do not do so by themselves.
+ */
+function wrapToItem(item: any, expr: string): string {
+  const signed = item.type === "varlength" ? isSignedVarlengthEncoding(item.encoding) : item.type.startsWith("int");
+  const bits = item.type === "varlength" ? 64 : Number(item.type.match(/\d+$/)[0]);
+  const mask = `0x${((1n << BigInt(bits)) - 1n).toString(16)}`;
+  if (!signed) return `(${expr}) & ${mask}`;
+  const half = `0x${(1n << BigInt(bits - 1)).toString(16)}`;
+  return `((${expr} + ${half}) & ${mask}) - ${half}`;
+}
+
 function generateArrayItemDecode(items: any, arrayVar: string, itemVar: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string, deltaRunVar?: string): string {
   let code = '';
 
@@ -2467,7 +2480,7 @@ function generateArrayItemDecode(items: any, arrayVar: string, itemVar: string, 
   // the running accumulator, then append the absolute.
   const appendValue = (v: string) => {
     if (deltaRunVar) {
-      code += `${indent}${deltaRunVar} += ${v}\n`;
+      code += `${indent}${deltaRunVar} = ${wrapToItem(items, `${deltaRunVar} + ${v}`)}\n`;
       code += `${indent}${arrayVar}.append(${deltaRunVar})\n`;
     } else {
       code += `${indent}${arrayVar}.append(${v})\n`;

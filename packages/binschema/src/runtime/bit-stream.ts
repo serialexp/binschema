@@ -20,6 +20,33 @@ const MAX_LENGTH: Record<LengthType, number | bigint> = {
   uint64: 0xffffffffffffffffn,
 };
 
+const MAX_UINT64 = 0xffffffffffffffffn;
+const MIN_INT64 = -(1n << 63n);
+const MAX_INT64 = (1n << 63n) - 1n;
+
+/**
+ * Check a value before any of its bytes are written. A number beyond
+ * Number.MAX_SAFE_INTEGER may already have been rounded, so those must be bigint.
+ */
+function checkedInteger(value: number | bigint, min: bigint, max: bigint, encoding: string): bigint {
+  if (typeof value !== "bigint" && !Number.isSafeInteger(value)) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} encoding requires an integer (a bigint above 2^53 - 1), got ${value}`);
+  }
+  const integer = BigInt(value);
+  if (integer < 0n && min === 0n) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} encoding requires non-negative value, got ${value}`);
+  }
+  if (integer < min || integer > max) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${encoding} value ${value} is out of range (${min} to ${max})`);
+  }
+  return integer;
+}
+
+/** Decoded varlengths are numbers where a number can hold them exactly, and bigints beyond. */
+function numberIfSafe(value: bigint): number | bigint {
+  return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+}
+
 /**
  * BitStreamEncoder - Write bits to a byte stream
  */
@@ -259,11 +286,7 @@ export class BitStreamEncoder {
    * - Long form: 0x80+N followed by N bytes big-endian (values 128+)
    */
   writeVarlengthDER(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? value : BigInt(value);
-
-    if (val < 0n) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `DER length encoding requires non-negative value, got ${val}`);
-    }
+    const val = checkedInteger(value, 0n, MAX_UINT64, "DER length");
 
     if (val < 128n) {
       // Short form: single byte
@@ -275,10 +298,6 @@ export class BitStreamEncoder {
       while (temp > 0n) {
         numBytes++;
         temp >>= 8n;
-      }
-
-      if (numBytes > 8) {
-        throw new BinSchemaError(ErrorCode.INVALID_VALUE, `DER length too large: ${numBytes} bytes (max 8 supported)`);
       }
 
       // Write length-of-length byte
@@ -297,11 +316,7 @@ export class BitStreamEncoder {
    * - Used in Protocol Buffers, WebAssembly, DWARF
    */
   writeVarlengthLEB128(value: number | bigint): void {
-    let val = typeof value === 'bigint' ? value : BigInt(value);
-
-    if (val < 0n) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `LEB128 encoding requires non-negative value, got ${val}`);
-    }
+    let val = checkedInteger(value, 0n, MAX_UINT64, "LEB128");
 
     do {
       let byte = Number(val & 0x7Fn); // Get lower 7 bits
@@ -321,7 +336,7 @@ export class BitStreamEncoder {
    * zigzag(n) = (n << 1) ^ (n >> 63)  [arithmetic shift], computed in 64-bit.
    */
   writeVarlengthZigZag(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? value : BigInt(value);
+    const val = checkedInteger(value, MIN_INT64, MAX_INT64, "ZigZag");
     // 64-bit zigzag: map signed -> unsigned. asUintN keeps it in the u64 domain.
     const zz = BigInt.asUintN(64, (val << 1n) ^ (val >> 63n));
     this.writeVarlengthLEB128(zz);
@@ -332,7 +347,7 @@ export class BitStreamEncoder {
    * Sign-extension based; a distinct wire format from zigzag.
    */
   writeVarlengthSLEB128(value: number | bigint): void {
-    let val = typeof value === 'bigint' ? value : BigInt(value);
+    let val = checkedInteger(value, MIN_INT64, MAX_INT64, "SLEB128");
     let more = true;
     while (more) {
       let byte = Number(val & 0x7Fn);
@@ -354,11 +369,8 @@ export class BitStreamEncoder {
    * - Used in Matroska/WebM
    */
   writeVarlengthEBML(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? value : BigInt(value);
-
-    if (val < 0n) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT encoding requires non-negative value, got ${val}`);
-    }
+    // The all-ones value of each width is reserved.
+    const val = checkedInteger(value, 0n, (1n << 56n) - 2n, "EBML VINT");
 
     // Determine width needed (including marker bit) using BigInt so widths 5..8
     // don't wrap JS's 32-bit shift count.
@@ -368,10 +380,6 @@ export class BitStreamEncoder {
     while (val > maxVal && width < 8) {
       width++;
       maxVal = (1n << BigInt(width * 7)) - 2n;
-    }
-
-    if (val > maxVal) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `EBML VINT value ${val} too large for 8-byte encoding`);
     }
 
     const markerBit = 1n << BigInt(width * 7);
@@ -390,15 +398,7 @@ export class BitStreamEncoder {
    * - Max 4 bytes (28 bits), max value 0x0FFFFFFF
    */
   writeVarlengthVLQ(value: number | bigint): void {
-    const val = typeof value === 'bigint' ? Number(value) : value;
-
-    if (val < 0) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `VLQ encoding requires non-negative value, got ${val}`);
-    }
-
-    if (val > 0x0FFFFFFF) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `VLQ value ${val} exceeds maximum (0x0FFFFFFF)`);
-    }
+    const val = Number(checkedInteger(value, 0n, 0x0FFFFFFFn, "VLQ"));
 
     // Collect bytes in reverse order (LSB first)
     const bytes: number[] = [];
@@ -1137,12 +1137,17 @@ export class BitStreamDecoder {
     return view.getFloat64(0, endianness === "little_endian");
   }
 
+  /** The logical value of a 64-bit running sum: a number where that is exact. */
+  protected numberIfSafe(value: bigint): number | bigint {
+    return numberIfSafe(value);
+  }
+
   /**
    * Read variable-length integer (DER encoding)
    * - Short form: 0x00-0x7F (values 0-127)
    * - Long form: 0x80+N followed by N bytes big-endian (values 128+)
    */
-  readVarlengthDER(): number {
+  readVarlengthDER(): number | bigint {
     const firstByte = this.readUint8();
 
     if (firstByte < 0x80) {
@@ -1168,7 +1173,7 @@ export class BitStreamDecoder {
       value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : (value as unknown as number);
+    return numberIfSafe(value);
   }
 
   /**
@@ -1176,7 +1181,7 @@ export class BitStreamDecoder {
    * - MSB continuation bit, little-endian, 7 bits per byte
    * - Used in Protocol Buffers, WebAssembly, DWARF
    */
-  readVarlengthLEB128(): number {
+  readVarlengthLEB128(): number | bigint {
     return this.readLEB128(false);
   }
 
@@ -1185,7 +1190,7 @@ export class BitStreamDecoder {
    * else. Rejects over-long forms (a multi-byte encoding whose last byte is
    * 0x00) and values above 64 bits, so each value has exactly one encoding.
    */
-  readVarlengthLEB128Canonical(): number {
+  readVarlengthLEB128Canonical(): number | bigint {
     return this.readLEB128(true);
   }
 
@@ -1194,7 +1199,7 @@ export class BitStreamDecoder {
    * (plain LEB128) and are an error in canonical form. Values above
    * Number.MAX_SAFE_INTEGER come back as a bigint rather than losing precision.
    */
-  private readLEB128(canonical: boolean): number {
+  private readLEB128(canonical: boolean): number | bigint {
     let result = 0n;
     let index = 0;
 
@@ -1219,28 +1224,23 @@ export class BitStreamDecoder {
       index++;
     }
 
-    return result <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(result) : (result as unknown as number);
+    return numberIfSafe(result);
   }
 
   /**
    * Read zigzag-encoded signed varint (unsigned LEB128 then zigzag-decode).
    */
-  readVarlengthZigZag(): number {
+  readVarlengthZigZag(): number | bigint {
     // Reuse the 64-bit LEB128 reader so bit-64 overflow is caught uniformly.
-    const raw = this.readLEB128(false) as number | bigint;
-    const u = typeof raw === 'bigint' ? raw : BigInt(raw);
+    const u = BigInt(this.readLEB128(false));
     // zigzag decode: (u >> 1) ^ -(u & 1)
-    const signed = (u >> 1n) ^ -(u & 1n);
-    if (signed >= BigInt(Number.MIN_SAFE_INTEGER) && signed <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      return Number(signed);
-    }
-    return signed as unknown as number;
+    return numberIfSafe((u >> 1n) ^ -(u & 1n));
   }
 
   /**
    * Read signed LEB128 (SLEB128) limited to 64-bit signed range with sign extension.
    */
-  readVarlengthSLEB128(): number {
+  readVarlengthSLEB128(): number | bigint {
     let result = 0n;
     let index = 0;
     while (true) {
@@ -1265,10 +1265,7 @@ export class BitStreamDecoder {
       }
       index++;
     }
-    if (result >= BigInt(Number.MIN_SAFE_INTEGER) && result <= BigInt(Number.MAX_SAFE_INTEGER)) {
-      return Number(result);
-    }
-    return result as unknown as number;
+    return numberIfSafe(result);
   }
 
   /**
@@ -1276,7 +1273,7 @@ export class BitStreamDecoder {
    * - Leading zeros indicate width, self-synchronizing
    * - Used in Matroska/WebM
    */
-  readVarlengthEBML(): number {
+  readVarlengthEBML(): number | bigint {
     const firstByte = this.readUint8();
 
     // Find width by counting leading zeros
@@ -1300,7 +1297,7 @@ export class BitStreamDecoder {
       value = (value << 8n) | BigInt(this.readUint8());
     }
 
-    return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : (value as unknown as number);
+    return numberIfSafe(value);
   }
 
   /**

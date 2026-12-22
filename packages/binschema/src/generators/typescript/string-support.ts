@@ -150,7 +150,7 @@ export function generateDecodeString(
         lengthRead = `Number(this.readUint64("${globalEndianness}"))`;
         break;
       case "varlength":
-        lengthRead = `this.${getVarlengthReadMethod(field.length_encoding || "der")}()`;
+        lengthRead = `Number(this.${getVarlengthReadMethod(field.length_encoding || "der")}())`;
         break;
     }
 
@@ -160,7 +160,7 @@ export function generateDecodeString(
 
     // Read bytes (bulk read)
     const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-    code += `${indent}const ${bytesVarName} = this.readBytesSlice(${lengthVarName});\n`;
+    code += `${indent}const ${bytesVarName} = this.readBytesSlice(Number(${lengthVarName}));\n`;
 
     // Convert bytes to string
     code += generateBytesToString(encoding, endianness, bytesVarName, target, indent);
@@ -276,7 +276,7 @@ export function generateDecodeString(
 
     // Read bytes (bulk read)
     const bytesVarName = fieldName.replace(/\./g, "_") + "_bytes";
-    code += `${indent}const ${bytesVarName} = this.readBytesSlice(${lengthVarName});\n`;
+    code += `${indent}const ${bytesVarName} = this.readBytesSlice(Number(${lengthVarName}));\n`;
 
     // Convert bytes to string
     code += generateBytesToString(encoding, endianness, bytesVarName, target, indent);

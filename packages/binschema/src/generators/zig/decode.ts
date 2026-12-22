@@ -580,7 +580,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}while (try ${DEC}.nextInFrame(&${frame})) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
-    if (isDelta) lines.push(`${indent}    ${runVar} += ${item};`);
+    if (isDelta) lines.push(`${indent}    ${runVar} +%= ${item};`);
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${isDelta ? runVar : item});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}try ${DEC}.leaveFrame(${frame});`);
@@ -653,7 +653,7 @@ function emitCountedArrayLoop(
     if (isDelta) {
       lines.push(`${indent}    var ${dit}: ${itemType} = undefined;`);
       lines.push(...emitDecodeValue(itemField, ctx, dit, structVar, indent + "    "));
-      lines.push(`${indent}    ${runVar} += ${dit};`);
+      lines.push(`${indent}    ${runVar} +%= ${dit};`);
       lines.push(`${indent}    ${buf}[${i}] = ${runVar};`);
     } else {
       lines.push(...emitDecodeValue(itemField, ctx, `${buf}[${i}]`, structVar, indent + "    "));
@@ -676,7 +676,7 @@ function emitCountedArrayLoop(
   lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
   lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
   if (isDelta) {
-    lines.push(`${indent}    ${runVar} += ${item};`);
+    lines.push(`${indent}    ${runVar} +%= ${item};`);
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${runVar});`);
   } else {
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);

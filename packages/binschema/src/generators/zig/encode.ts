@@ -489,15 +489,14 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   // Delta transform: a pure wire transform on array elements. The logical array
   // is absolutes on both sides; on the wire we write value[i] - prev using the
   // item's own encoding (a loop-local accumulator starting at 0). Negative deltas
-  // require a signed item encoding (e.g. zigzag varlength); on a plain unsigned
-  // item it only round-trips for monotonic data (the author's responsibility).
+  // wrap around in an unsigned item, and wrap back on decode.
   if (field.transform === "delta") {
     const itemType = zigDeclaredType(itemField, ctx.schema);
     const prevVar = uniqueVar("_delta_prev");
     const deltaVar = uniqueVar("_delta");
     lines.push(`${indent}var ${prevVar}: ${itemType} = 0;`);
     lines.push(`${indent}for (${value}) |${itemVar}| {`);
-    lines.push(`${indent}    const ${deltaVar}: ${itemType} = ${itemVar} - ${prevVar};`);
+    lines.push(`${indent}    const ${deltaVar}: ${itemType} = ${itemVar} -% ${prevVar};`);
     lines.push(`${indent}    ${prevVar} = ${itemVar};`);
     lines.push(...emitEncodeValue(itemField, deltaVar, ctx, indent + "    "));
     lines.push(`${indent}}`);

@@ -1,5 +1,5 @@
 import { BinarySchema, TypeDef, Field, isEnumType } from "../../schema/binary-schema.js";
-import { arrayTypeOf, getTypeFields, sanitizeTypeName, valueTypeName } from "./type-utils.js";
+import { arrayTypeOf, getTypeFields, integerType, sanitizeTypeName, valueTypeName } from "./type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./documentation.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -120,18 +120,18 @@ export function getFieldTypeScriptType(
       case "uint8":
       case "uint16":
       case "uint32":
+      case "uint64":
       case "int8":
       case "int16":
       case "int32":
+      case "int64":
       case "varlength":
+        return integerType(field);
       case "float32":
       case "float64":
         return "number";
       case "bool":
         return "boolean";
-      case "uint64":
-      case "int64":
-        return "bigint";
       case "array":
         const itemType = getFieldTypeScriptType(field.items as Field, schema, useInputTypes);
         return arrayTypeOf(itemType);
@@ -225,13 +225,13 @@ function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema,
     case "int8":
     case "int16":
     case "int32":
+    case "uint64":
+    case "int64":
     case "varlength":
+      return integerType({ type: typeRef });
     case "float32":
     case "float64":
       return "number";
-    case "uint64":
-    case "int64":
-      return "bigint";
     case "bool":
       return "boolean";
     case "string":

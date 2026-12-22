@@ -133,3 +133,23 @@ export function sanitizeEnumMemberName(name: string): string {
 export function arrayTypeOf(itemType: string): string {
   return itemType.includes("|") ? `(${itemType})[]` : `${itemType}[]`;
 }
+
+/**
+ * TypeScript type of an integer field. Decoders return a bigint for values a
+ * number cannot hold exactly: always for types wider than 53 bits, and depending
+ * on the value for varlengths (except VLQ, which ends at 28 bits).
+ */
+export function integerType(field: { type: string; size?: number; encoding?: string }): "number" | "bigint" | "number | bigint" {
+  switch (field.type) {
+    case "uint64":
+    case "int64":
+      return "bigint";
+    case "bit":
+    case "int":
+      return (field.size ?? 0) > 53 ? "bigint" : "number";
+    case "varlength":
+      return field.encoding === "vlq" ? "number" : "number | bigint";
+    default:
+      return "number";
+  }
+}

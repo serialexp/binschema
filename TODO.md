@@ -324,15 +324,17 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
 
 ### Medium severity
 
-- [ ] **C6 TypeScript varlength return typing & writer/reader domain mismatches.**
-  - `packages/binschema/src/runtime/bit-stream.ts:888`, `:939`, `:954`, `:988`,
-    `:1020` declare `number` return types while returning `bigint` outside
-    `MAX_SAFE_INTEGER`, risking runtime `TypeError` on caller arithmetic. Expose
-    accurate types and use checked conversion at length/count/offset boundaries.
-  - Writers (`:290`, `:316`, `:325`) disagree with reader domains (`:924`,
-    `:969`): LEB128/SLEB128 writers emit values outside 64-bit reader bounds,
-    and ZigZag silently folds out-of-range values into 64 bits. Validate ranges
-    and safe-integer inputs before writing any bytes.
+- [x] **C6 TypeScript varlength return typing & writer/reader domain mismatches.**
+  Varlength readers and generated types say `number | bigint` (VLQ: `number`),
+  `bit`/`int` fields wider than 53 bits say `bigint`, and lengths and counts are
+  converted where they are used, which also fixes strings whose length is in a
+  `uint64` field. Writers check the range before writing anything. `transform:
+  "delta"` wraps around at the item's width in every target; before, TS threw on
+  64-bit items, Zig trapped, and TS and Python decoded a wrapped value wrongly.
+  Follow-up:
+  - [ ] The fixed-width writers of TypeScript and Python still mask a value that
+    does not fit (`writeUint8(300)` writes 44). Go, Rust and Zig cannot be given
+    one.
 - [ ] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.**
   - Zig DER reader caps at 4 length octets (`zig/runtime/bitstream.zig:557`)
     while writer (`:180`) and all other runtimes handle 8. Also enforce minimal

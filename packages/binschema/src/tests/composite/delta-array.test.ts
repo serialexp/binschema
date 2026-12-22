@@ -12,8 +12,11 @@ import { defineTestSuite } from "../../schema/test-schema.js";
  * Delta is orthogonal to the item's wire type: each delta is written/read using
  * the item's own declared encoding. A `varlength` item with `encoding: "zigzag"`
  * therefore yields zigzag-varint deltas — the right default, since deltas go
- * negative when the data dips. On a plain unsigned fixed-width item it only works
- * for monotonic data (author's responsibility, like Thrift).
+ * negative when the data dips.
+ *
+ * The arithmetic wraps around at the item's width (64 bits for a varlength), so
+ * data that dips round-trips for unsigned items too. For an unsigned varlength
+ * that costs ten bytes per dip.
  */
 
 // --- Suite 1: signed deltas via zigzag varlength ---------------------------
@@ -129,6 +132,101 @@ export const deltaArrayFixedUint8TestSuite = defineTestSuite({
       description: "Monotonic uint8: deltas 5,2,3,2",
       value: { values: [5, 7, 10, 12] },
       bytes: [5, 2, 3, 2],
+    },
+  ],
+});
+
+// --- Suite 4: deltas that wrap around at the item's width -------------------
+const wrapping = (type: "uint8" | "int8" | "uint16" | "uint32" | "int32" | "uint64" | "int64") => ({
+  name: type,
+  type: "array" as const,
+  kind: "length_prefixed" as const,
+  length_type: "uint8" as const,
+  transform: "delta" as const,
+  items: { type },
+});
+
+export const deltaArrayWrappingTestSuite = defineTestSuite({
+  name: "delta_array_wrapping",
+  description: "transform=delta wraps around at the width of the item",
+
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "DeltaWrapping": {
+        sequence: [
+          wrapping("uint8"), wrapping("int8"), wrapping("uint16"), wrapping("uint32"),
+          wrapping("int32"), wrapping("uint64"), wrapping("int64"),
+        ],
+      },
+    },
+  },
+
+  test_type: "DeltaWrapping",
+
+  test_cases: [
+    {
+      description: "Largest steps up and down",
+      value: {
+        uint8: [200, 100],                   // 200, -100 = 156
+        int8: [-128, 127],                   // -128, 255 = -1
+        uint16: [1, 0],                      // 1, -1 = 0xffff
+        uint32: [0xffffffff, 0],             // 0xffffffff, -0xffffffff = 1
+        int32: [2147483647, -2147483648],    // 0x7fffffff, -0xffffffff = 1
+        uint64: [18446744073709551615n, 0n], // 2^64 - 1, 1
+        int64: [-9223372036854775808n, 9223372036854775807n], // -2^63, 2^64 - 1 = -1
+      },
+      bytes: [
+        2, 0xc8, 0x9c,
+        2, 0x80, 0xff,
+        2, 0x00, 0x01, 0xff, 0xff,
+        2, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+        2, 0x7f, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+        2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        2, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      ],
+    },
+  ],
+});
+
+// --- Suite 5: 64-bit varlength items ----------------------------------------
+// leb128 [5, 3]: -2 mod 2^64 = 0xfffffffffffffffe: 7 bits 0x7e, eight times 0x7f, 1
+// leb128 [2^53, 2^53 + 1]: 2^53 is bit 4 of the eighth group (49 + 4): 7 x 0x80, 0x10
+// zigzag [2^63 - 1, -2^63]: zz = 2^64 - 2 (0xfe, 8 x 0xff, 0x01), then 1 - 2^64 + ... = 1, zz 2
+export const deltaArrayVarlength64TestSuite = defineTestSuite({
+  name: "delta_array_varlength_64bit",
+  description: "transform=delta over varlength items across the 64-bit range",
+
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "DeltaVar64": {
+        sequence: [
+          { name: "up", type: "array", kind: "length_prefixed", length_type: "uint8", transform: "delta", items: { type: "varlength", encoding: "leb128" } },
+          { name: "signed", type: "array", kind: "byte_length_prefixed", length_type: "uint8", transform: "delta", items: { type: "varlength", encoding: "zigzag" } },
+        ],
+      },
+    },
+  },
+
+  test_type: "DeltaVar64",
+
+  test_cases: [
+    {
+      description: "Values beyond 2^53, and the whole signed range in one step",
+      value: { up: [9007199254740992n, 9007199254740993n], signed: [9223372036854775807n, -9223372036854775808n] },
+      bytes: [
+        2, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10, 0x01,
+        11, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x02,
+      ],
+    },
+    {
+      description: "A dip in unsigned items wraps around at 64 bits",
+      value: { up: [5, 3], signed: [-1, -3] }, // zz(-1) = 1, zz(-2) = 3
+      bytes: [
+        2, 0x05, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        2, 0x01, 0x03,
+      ],
     },
   ],
 });

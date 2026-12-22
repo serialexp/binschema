@@ -2,7 +2,7 @@ import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
-import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf } from "./typescript/type-utils.js";
+import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType } from "./typescript/type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
@@ -565,21 +565,22 @@ function getElementTypeScriptType(element: any, schema: BinarySchema): string {
   if ('type' in element) {
     switch (element.type) {
       case "bit":
+      case "int":
       case "uint8":
       case "uint16":
       case "uint32":
+      case "uint64":
       case "int8":
       case "int16":
       case "int32":
+      case "int64":
       case "varlength":
+        return integerType(element);
       case "float32":
       case "float64":
         return "number";
       case "bool":
         return "boolean";
-      case "uint64":
-      case "int64":
-        return "bigint";
       case "array":
         const itemType = getElementTypeScriptType(element.items, schema);
         return arrayTypeOf(itemType);
@@ -847,18 +848,18 @@ function getFieldTypeScriptType(field: Field, schema: BinarySchema): string {
       case "uint8":
       case "uint16":
       case "uint32":
+      case "uint64":
       case "int8":
       case "int16":
       case "int32":
+      case "int64":
       case "varlength":
+        return integerType(field as any);
       case "float32":
       case "float64":
         return "number";
       case "bool":
         return "boolean";
-      case "uint64":
-      case "int64":
-        return "bigint";
       case "array":
         const itemType = getFieldTypeScriptType(field.items as Field, schema);
         return arrayTypeOf(itemType);
@@ -2134,15 +2135,15 @@ function generateDecodeFieldCoreImpl(
           'der': 'readVarlengthDER', 'leb128': 'readVarlengthLEB128', 'leb128_canonical': 'readVarlengthLEB128Canonical', 'ebml': 'readVarlengthEBML',
           'vlq': 'readVarlengthVLQ', 'zigzag': 'readVarlengthZigZag', 'leb128_signed': 'readVarlengthSLEB128',
         };
-        readExpr = `this.${methodMap[encoding]}()`;
+        readExpr = `Number(this.${methodMap[encoding]}())`;
         break;
       }
       default:
         throw new Error(`Computed field '${fieldName}' (field_id_delta) has unsupported type '${field.type}'. Supported types: bit, uint8, uint16, uint32, uint64, varlength`);
     }
     let code = `${indent}const __delta_${fieldName} = ${readExpr};\n`;
-    code += `${indent}${target} = __field_id_acc + __delta_${fieldName};\n`;
-    code += `${indent}__field_id_acc = ${target};\n`;
+    code += `${indent}__field_id_acc += __delta_${fieldName};\n`;
+    code += `${indent}${target} = ${field.type === "uint64" ? "BigInt(__field_id_acc)" : "__field_id_acc"};\n`;
     return code;
   }
 

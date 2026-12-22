@@ -3,7 +3,7 @@
  * Handles all array kinds: length_prefixed, fixed, field_referenced, null_terminated, signature_terminated, eof_terminated, variant_terminated.
  */
 
-import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
+import { BinarySchema, Endianness, Field, isSignedVarlengthEncoding } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
 import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
@@ -11,6 +11,45 @@ import { ARRAY_ITER_SUFFIX } from "./shared.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
 import { schemaRequiresContext } from "./context-analysis.js";
+
+/*
+ * Delta arithmetic (`transform: "delta"`) wraps around at the item's width, 64
+ * bits for a varlength, as fixed-width integers do in the other targets. So a
+ * difference that is out of the item's range still decodes to the value it came
+ * from. Items up to 32 bits use numbers, wider ones bigints.
+ */
+
+function usesBigInt(item: any): boolean {
+  return item.type === "uint64" || item.type === "int64" || item.type === "varlength";
+}
+
+function deltaZero(item: any): string {
+  return usesBigInt(item) ? "0n" : "0";
+}
+
+function deltaOperand(item: any, value: string): string {
+  return item.type === "varlength" ? `BigInt(${value})` : value;
+}
+
+/** Reduce an integer expression to the item's range. */
+function wrapToItem(item: any, expr: string): string {
+  switch (item.type) {
+    case "uint8": return `(${expr}) & 0xff`;
+    case "uint16": return `(${expr}) & 0xffff`;
+    case "uint32": return `(${expr}) >>> 0`;
+    case "int8": return `((${expr}) << 24) >> 24`;
+    case "int16": return `((${expr}) << 16) >> 16`;
+    case "int32": return `(${expr}) | 0`;
+    case "uint64": return `BigInt.asUintN(64, ${expr})`;
+    case "int64": return `BigInt.asIntN(64, ${expr})`;
+    case "varlength": return `BigInt.${isSignedVarlengthEncoding(item.encoding) ? "asIntN" : "asUintN"}(64, ${expr})`;
+    default: throw new Error(`transform 'delta' does not support items of type '${item.type}'`);
+  }
+}
+
+function deltaBetween(item: any, value: string, previous: string): string {
+  return wrapToItem(item, `${deltaOperand(item, value)} - ${previous}`);
+}
 
 /**
  * Calculate the size of a fixed-size primitive type item for length_prefixed_items.
@@ -114,7 +153,7 @@ export function generateEncodeArray(
     const itemVar = valuePath.replace(/[.\[\]]/g, "_") + "_measure_item";
     const measurePrevVar = `${itemVar}_delta_prev`;
     if (field.transform === "delta") {
-      code += `${indent}let ${measurePrevVar} = 0;\n`;
+      code += `${indent}let ${measurePrevVar} = ${deltaZero(field.items)};\n`;
     }
     code += `${indent}for (const ${itemVar} of ${valuePath}) {\n`;
 
@@ -144,8 +183,8 @@ export function generateEncodeArray(
       if (field.transform === "delta") {
         // The wire carries the deltas, so those are what must be measured.
         measuredVar = `${itemVar}_delta`;
-        code += `${indent}  const ${measuredVar} = ${itemVar} - ${measurePrevVar};\n`;
-        code += `${indent}  ${measurePrevVar} = ${itemVar};\n`;
+        code += `${indent}  const ${measuredVar} = ${deltaBetween(field.items, itemVar, measurePrevVar)};\n`;
+        code += `${indent}  ${measurePrevVar} = ${deltaOperand(field.items, itemVar)};\n`;
       }
       code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, measuredVar, indent + "  ")
         .replace(/\bthis\./g, `${tempEncoderVar}.`);
@@ -309,7 +348,7 @@ export function generateEncodeArray(
   // Encode writes value[i] - prev; the logical array is absolutes on both sides.
   const isDeltaTransform = (field as any).transform === "delta";
   if (isDeltaTransform) {
-    code += `${indent}let ${itemVar}_delta_prev = 0;\n`;
+    code += `${indent}let ${itemVar}_delta_prev = ${deltaZero(field.items)};\n`;
   }
 
   code += `${indent}for (let ${itemVar}_index = 0; ${itemVar}_index < ${valuePath}.length; ${itemVar}_index++) {\n`;
@@ -423,8 +462,8 @@ export function generateEncodeArray(
     let encodeValueVar = itemVar;
     if (isDeltaTransform) {
       encodeValueVar = `${itemVar}_delta`;
-      code += `${indent}  const ${encodeValueVar} = ${itemVar} - ${itemVar}_delta_prev;\n`;
-      code += `${indent}  ${itemVar}_delta_prev = ${itemVar};\n`;
+      code += `${indent}  const ${encodeValueVar} = ${deltaBetween(field.items, itemVar, `${itemVar}_delta_prev`)};\n`;
+      code += `${indent}  ${itemVar}_delta_prev = ${deltaOperand(field.items, itemVar)};\n`;
     }
     code += generateEncodeFieldCoreImpl(
       field.items as Field,
@@ -506,7 +545,7 @@ export function generateDecodeArray(
   const isDeltaTransform = (field as any).transform === "delta";
   const deltaRunVar = fieldName.replace(/[.\[\]]/g, "_") + "_delta_run";
   if (isDeltaTransform) {
-    code += `${indent}let ${deltaRunVar} = 0;\n`;
+    code += `${indent}let ${deltaRunVar} = ${deltaZero(field.items)};\n`;
   }
 
   const minItemBits = minArrayItemBits(field, schema);
@@ -540,7 +579,7 @@ export function generateDecodeArray(
         lengthRead = `Number(this.readUint64("${globalEndianness}"))`;
         break;
       case "varlength":
-        lengthRead = `this.${getVarlengthReadMethod(field.length_encoding || "der")}()`;
+        lengthRead = `Number(this.${getVarlengthReadMethod(field.length_encoding || "der")}())`;
         break;
     }
     // Sanitize fieldName for use in variable name (replace dots with underscores)
@@ -627,9 +666,9 @@ export function generateDecodeArray(
     for (const fieldRef of uniqueFieldRefs) {
       const fullPath = parentPath + fieldRef;
       if (isArrayItem) {
-        code += `${indent}${lengthVarName}_context['${fieldRef}'] = ${fullPath};\n`;
+        code += `${indent}${lengthVarName}_context['${fieldRef}'] = Number(${fullPath});\n`;
       } else {
-        code += `${indent}${lengthVarName}_context['${fieldRef}'] = value.${fullPath};\n`;
+        code += `${indent}${lengthVarName}_context['${fieldRef}'] = Number(value.${fullPath});\n`;
       }
     }
 
@@ -648,7 +687,7 @@ export function generateDecodeArray(
     code += `${indent}const ${headerVarName} = this.readUint8();\n`;
     code += `${indent}let ${lengthVarName} = (${headerVarName} >> 4) & 0x0F;\n`;
     code += `${indent}if (${lengthVarName} === 0x0F) {\n`;
-    code += `${indent}  ${lengthVarName} = this.readVarlengthLEB128();\n`;
+    code += `${indent}  ${lengthVarName} = Number(this.readVarlengthLEB128());\n`;
     code += `${indent}}\n`;
     code += countedLoop(lengthVarName);
   } else if (field.kind === "byte_length_prefixed") {
@@ -669,7 +708,7 @@ export function generateDecodeArray(
     } else if (lengthType === "varlength") {
       const encoding = field.length_encoding || "der";
       const methodName = getVarlengthReadMethod(encoding);
-      code += `${indent}const ${lengthVarName} = this.${methodName}();\n`;
+      code += `${indent}const ${lengthVarName} = Number(this.${methodName}());\n`;
     } else {
       throw new Error(`Unsupported length_type for byte_length_prefixed array: ${lengthType}`);
     }
@@ -763,8 +802,8 @@ export function generateDecodeArray(
     code += itemDecodeCode;
     if (isDeltaTransform) {
       // The wire value is a delta; reconstruct the absolute via running sum.
-      code += `${indent}  ${deltaRunVar} += ${itemVar};\n`;
-      code += `${indent}  ${target}.push(${deltaRunVar});\n`;
+      code += `${indent}  ${deltaRunVar} = ${wrapToItem(field.items, `${deltaRunVar} + ${deltaOperand(field.items, itemVar)}`)};\n`;
+      code += `${indent}  ${target}.push(${field.items.type === "varlength" ? `this.numberIfSafe(${deltaRunVar})` : deltaRunVar});\n`;
     } else {
       code += `${indent}  ${target}.push(${itemVar});\n`;
     }
