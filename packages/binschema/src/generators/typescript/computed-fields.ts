@@ -908,7 +908,7 @@ export function generateEncodeComputedField(
       code += `${indent}let ${fieldName}_occurrenceCount = 0;\n`;
       code += `${indent}let ${fieldName}_targetItem: any;\n`;
       code += `${indent}for (const item of ${fieldName}_array) {\n`;
-      code += `${indent}  if (item.type === '${filterType}') {\n`;
+      code += `${indent}  if (item.type === undefined || item.type === '${filterType}') {\n`;
       code += `${indent}    if (${fieldName}_occurrenceCount === ${fieldName}_correlationIndex) {\n`;
       code += `${indent}      ${fieldName}_targetItem = item;\n`;
       code += `${indent}      break;\n`;
@@ -935,7 +935,10 @@ export function generateEncodeComputedField(
 
       const targetPath = `${fieldName}_targetItem${remainingPath}`;
 
-      if (computed.encoding) {
+      if (remainingPath === "") {
+        // The target is the element itself: its length is its encoded size.
+        code += `${indent}${computedVar} = new ${encoderClassName(filterType)}().calculateSize(${targetPath});\n`;
+      } else if (computed.encoding) {
         code += `${indent}{\n`;
         code += `${indent}  const encoder = new TextEncoder();\n`;
         code += `${indent}  ${computedVar} = encoder.encode(${targetPath}).length;\n`;
@@ -989,20 +992,23 @@ export function generateEncodeComputedField(
       // Walk the array to find the first/last item matching the filter type.
       // If items have a `.type` discriminator, filter by it; if items have no
       // `.type` field at all (homogeneous array), every item matches.
-      code += `${indent}let targetItem: any = undefined;\n`;
+      code += `${indent}let ${fieldName}_targetItem: any = undefined;\n`;
       if (selector === "first") {
         code += `${indent}for (let i = 0; i < ${fieldName}_array_len.length; i++) {\n`;
       } else {
         code += `${indent}for (let i = ${fieldName}_array_len.length - 1; i >= 0; i--) {\n`;
       }
       code += `${indent}  const it = ${fieldName}_array_len[i];\n`;
-      code += `${indent}  if (it && (it.type === undefined || it.type === '${filterType}')) { targetItem = it; break; }\n`;
+      code += `${indent}  if (it && (it.type === undefined || it.type === '${filterType}')) { ${fieldName}_targetItem = it; break; }\n`;
       code += `${indent}}\n`;
-      code += `${indent}if (targetItem === undefined) throw new Error('${selector} ${filterType} not found in ${arrayPath}');\n`;
+      code += `${indent}if (${fieldName}_targetItem === undefined) throw new Error('${selector} ${filterType} not found in ${arrayPath}');\n`;
 
-      const targetPath = `targetItem${remainingPath}`;
+      const targetPath = `${fieldName}_targetItem${remainingPath}`;
 
-      if (computed.encoding) {
+      if (remainingPath === "") {
+        // The target is the element itself: its length is its encoded size.
+        code += `${indent}${computedVar} = new ${encoderClassName(filterType)}().calculateSize(${targetPath});\n`;
+      } else if (computed.encoding) {
         code += `${indent}{\n`;
         code += `${indent}  const encoder = new TextEncoder();\n`;
         code += `${indent}  ${computedVar} = encoder.encode(${targetPath}).length;\n`;
@@ -1174,7 +1180,7 @@ export function generateEncodeComputedField(
       code += `${indent}let ${fieldName}_occurrenceCount = 0;\n`;
       code += `${indent}let ${fieldName}_targetItem: any;\n`;
       code += `${indent}for (const item of ${fieldName}_array) {\n`;
-      code += `${indent}  if (item.type === '${filterType}') {\n`;
+      code += `${indent}  if (item.type === undefined || item.type === '${filterType}') {\n`;
       code += `${indent}    if (${fieldName}_occurrenceCount === ${fieldName}_correlationIndex) {\n`;
       code += `${indent}      ${fieldName}_targetItem = item;\n`;
       code += `${indent}      break;\n`;
@@ -1216,18 +1222,18 @@ export function generateEncodeComputedField(
       code += `${indent}  }\n`;
       code += `${indent}}\n`;
       code += `${indent}if (!${fieldName}_array_crc) throw new Error('Array \\'${arrayPath}\\' not found in scope or parent context');\n`;
-      code += `${indent}let targetItem: any = undefined;\n`;
+      code += `${indent}let ${fieldName}_targetItem: any = undefined;\n`;
       if (selector === "first") {
         code += `${indent}for (let i = 0; i < ${fieldName}_array_crc.length; i++) {\n`;
       } else {
         code += `${indent}for (let i = ${fieldName}_array_crc.length - 1; i >= 0; i--) {\n`;
       }
       code += `${indent}  const it = ${fieldName}_array_crc[i];\n`;
-      code += `${indent}  if (it && (it.type === undefined || it.type === '${filterType}')) { targetItem = it; break; }\n`;
+      code += `${indent}  if (it && (it.type === undefined || it.type === '${filterType}')) { ${fieldName}_targetItem = it; break; }\n`;
       code += `${indent}}\n`;
-      code += `${indent}if (targetItem === undefined) throw new Error('${selector} ${filterType} not found in ${arrayPath}');\n`;
+      code += `${indent}if (${fieldName}_targetItem === undefined) throw new Error('${selector} ${filterType} not found in ${arrayPath}');\n`;
 
-      const targetPath = `targetItem${remainingPath}`;
+      const targetPath = `${fieldName}_targetItem${remainingPath}`;
       code += `${indent}const ${computedVar} = crc32(${targetPath});\n`;
     } else {
       // Regular path resolution

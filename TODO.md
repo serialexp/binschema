@@ -105,8 +105,8 @@ cases). Work through in order; each item is one commit.
   sets it through a nested `HeaderOutput`, which carries the field; the encoder
   recomputes it and ignores the value, where TypeScript throws. That one needs an
   API decision (a unified struct holding Output types accepts computed values).
-  Not fixed, same class: `first<T>`/`last<T>` `length_of`/`crc32_of` fallbacks
-  (`None => 0`), TypeScript throws there too; `From<Input> for Output` sizes use
+  The `first<T>`/`last<T>` fallbacks of the same class are fixed under T19. Not
+  fixed: `From<Input> for Output` sizes use
   `unwrap_or(0)` because `From` cannot fail; and `item.encode()?` snapshots in
   `emitItemFieldInserts` still run strict.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
@@ -119,10 +119,24 @@ cases). Work through in order; each item is one commit.
   cannot express (each harness names or counts them). The new Zig cases caught
   `corresponding<T>` without a partner encoding a sentinel/zero instead of
   failing; unresolved deferred patches are now an encode error.
-- [ ] **T19 `length_of`/`crc32_of` over `first<T>`/`last<T>` with no match
-  diverges.** TS, Go and Zig raise an encode error; Python writes `0xFFFFFFFF`
-  (length, `python.ts` `generateSelectorLength`) or 0 (crc,
-  `generateSelectorCrc32`); Rust writes 0. Needs a TestSuite.
+- [x] **T19 `length_of`/`crc32_of` over `first<T>`/`last<T>` with no match
+  diverges.** Every language now fails the encode (`selector-no-match.test.ts`).
+  The suites also found, and this fixed: TS and Go could not match
+  `corresponding<T>` in an array of one item type; TS and Zig (and Go for
+  `corresponding`) had no whole-item length; two selectors in one struct did not
+  compile in TS; Go missed the `reflect` import; Rust wrote a position for a
+  length or checksum selector inside a choice variant, and 0 for a parent
+  reference it did not support there; Python could not checksum an item of an
+  array that comes later. Follow-ups:
+  - [ ] `crc32_of` a whole selected item (no sub-field) works in Python only. Rust
+    and Zig refuse it at generation, Go at run time, and TS passes the item object
+    to `crc32`. Implement it or refuse it in the validator.
+  - [ ] `length_of`/`crc32_of` of a sub-field that is itself missing writes 0 in
+    Rust (`emitSelectorValue`, `unwrap_or(0)`).
+  - [ ] TS and Python tell item types apart by the item's `type` key, so an array
+    of one struct that has a field called `type` never matches a selector.
+  - [ ] The nine new suites are baselined in `typecheck-baseline.json`, for the
+    same strict-tsc errors as the existing selector suites.
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).

@@ -552,10 +552,11 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       // sub-field length isn't known here (the element encodes later), so reserve
       // a slot now and defer a selector_length patch. The resolver reads the
       // chosen element's frame (`subfield.length`) once the tree is encoded.
-      if (!sel.subPath) {
-        throw new ZigNotImplemented(`${t} selector without a sub-field (element byte size — sum_of_type_sizes, Phase 4)`);
+      // Without a sub-field, a length is the element's own encoded size.
+      if (!sel.subPath && t !== "length_of") {
+        throw new ZigNotImplemented(`${t} selector without a sub-field`);
       }
-      if (sel.subPath.includes(".")) {
+      if (sel.subPath?.includes(".")) {
         throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
       }
       return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, ctx.selfTypeName, offset);
@@ -789,7 +790,8 @@ function emitSelectorPositionPatch(
  * resolver finds the matching element (see emitSelectorArrayRecording — each
  * element records its top frame), then reads the named sub-field from that
  * frame: its logical length (selector_length) or its encoded byte range, CRC'd
- * (selector_crc32). Both stay deferred until the whole tree is encoded.
+ * (selector_crc32). A length without a sub-field is the element's own encoded
+ * size. Both stay deferred until the whole tree is encoded.
  */
 function emitSelectorFramePatch(
   field: any,
@@ -805,13 +807,14 @@ function emitSelectorFramePatch(
   const width = PATCH_WIDTH[intType];
   const { lines: occLines, occ } = emitOccurrenceCapture(field, sel, selfTypeName, indent);
   const off = offset ? `, .offset = ${offset}` : "";
+  const subField = sel.subPath ? `, .sub_field = "${sel.subPath}"` : "";
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
     ...occLines,
     `${indent}try ${CTX}.addDeferredPatch(.{ .${op} = .{ ` +
       `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
       `.array_name = "${sel.arrayName}", .selector = .${sel.selector}, ` +
-      `.filter_type = "${sel.filterType}", .sub_field = "${sel.subPath}"${occ}${off} } });`,
+      `.filter_type = "${sel.filterType}"${subField}${occ}${off} } });`,
   ];
 }
 

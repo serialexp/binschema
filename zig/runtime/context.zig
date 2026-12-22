@@ -119,7 +119,8 @@ pub const Patch = union(enum) {
         array_name: []const u8,
         selector: SelectorKind,
         filter_type: ?[]const u8,
-        sub_field: []const u8,
+        /// Null for the element as a whole.
+        sub_field: ?[]const u8 = null,
         occurrence: ?usize = null,
         /// The schema's constant `offset`, added to the length.
         offset: i64 = 0,
@@ -405,8 +406,9 @@ pub const EncodeContext = struct {
                 },
                 .selector_length => |sp| blk: {
                     const e = self.selectorEntry(sp.array_name, sp.filter_type, sp.selector, sp.occurrence) orelse break :blk null;
+                    const sub_field = sp.sub_field orelse break :blk try bitstream.offsetLength(e.end - e.offset, sp.offset);
                     const fr = e.frame orelse break :blk null;
-                    const info = fr.fields.get(sp.sub_field) orelse break :blk null;
+                    const info = fr.fields.get(sub_field) orelse break :blk null;
                     break :blk try bitstream.offsetLength(info.length orelse break :blk null, sp.offset);
                 },
                 .selector_crc32 => |sp| blk: {

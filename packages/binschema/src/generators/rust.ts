@@ -2305,12 +2305,55 @@ function emitEncodeMeasuring(lines: string[], needsContext: boolean, options: { 
 }
 
 /**
- * Arm for a corresponding<T> sub-field lookup (length_of, crc32_of) that found no array or
- * item. Only a measuring encode may continue, since the context is not filled yet; for the
- * real encode the target does not exist, so it fails as the TypeScript generator does.
+ * Arm for a lookup of a computed field's target that found nothing. Only a measuring encode
+ * may continue, since the context is not filled yet; for the real encode the target does not
+ * exist, so it fails as the TypeScript generator does.
  */
-function correspondingMissingArm(ctxRef: string, arrayPath: string, filterType: string): string {
-  return `if ${ctxRef}.is_measuring() { 0 } else { return Err(binschema_runtime::BinSchemaError::InvalidValue("corresponding<${filterType}> selector found no item in '${arrayPath}'".to_string())) }`;
+function missingTargetArm(ctxRef: string, message: string): string {
+  return `if ${ctxRef}.is_measuring() { 0 } else { return Err(binschema_runtime::BinSchemaError::InvalidValue("${message}".to_string())) }`;
+}
+
+/** The missing-target arm of a first<T> / last<T> / corresponding<T> selector. */
+function selectorMissingArm(ctxRef: string, selector: string, arrayPath: string, filterType: string): string {
+  return missingTargetArm(ctxRef, `${selector}<${filterType}> selector found no item in '${arrayPath}'`);
+}
+
+/**
+ * Binds `varName` to the length or CRC-32 of what a selector picks: `emitItem` is the
+ * expression that looks the item up in `array_val`. A length_of may also target the item as
+ * a whole, which is then its encoded size.
+ */
+function emitSelectorValue(
+  computedType: string,
+  selector: string,
+  info: { arrayPath: string; filterType: string },
+  remainingPath: string,
+  itemExpr: string,
+  ctxRef: string,
+  varName: string,
+  indent: string,
+): string[] {
+  const subField = remainingPath.replace(/^\./, "");
+  if (computedType === "crc32_of" && !subField) {
+    // Items are kept as field values, not bytes, so there is nothing to checksum
+    throw new Error(`Rust generator does not support crc32_of a whole ${selector}<${info.filterType}> item, only of one of its fields`);
+  }
+  const value = computedType === "crc32_of" ? "binschema_runtime::crc32(&v.to_bytes())" : "v.length_of_value()";
+  const missing = selectorMissingArm(ctxRef, selector, info.arrayPath, info.filterType);
+  return [
+    `${indent}let ${varName} = match ${ctxRef}.find_parent_field("${info.arrayPath}") {`,
+    `${indent}    Some(array_val) => match array_val.${itemExpr} {`,
+    `${indent}        Some(item_fields) => item_fields.get("${subField || "_encoded_size"}").map(|v| ${value}).unwrap_or(0),`,
+    `${indent}        None => ${missing},`,
+    `${indent}    },`,
+    `${indent}    None => ${missing},`,
+    `${indent}};`,
+  ];
+}
+
+/** Item lookup for first<T> / last<T>, see emitSelectorValue. */
+function firstLastItemExpr(selector: string, filterType: string): string {
+  return `${selector === "first" ? "first_item_of_type" : "last_item_of_type"}("${filterType}")`;
 }
 
 /**
@@ -2597,6 +2640,17 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
             const firstLastInfo = parseFirstLastTarget(target);
             if (firstLastInfo) {
               const { arrayPath, filterType, selector } = firstLastInfo;
+              if (computed.type === "length_of" || computed.type === "crc32_of") {
+                lines.push(`                // Computed field '${field.name}': ${computed.type} '${target}'`);
+                lines.push(...emitSelectorValue(
+                  computed.type, selector, firstLastInfo, target.substring(target.indexOf("]") + 1),
+                  firstLastItemExpr(selector, filterType), "ctx", computedVarName, "                "));
+                if (computed.type === "length_of") {
+                  lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
+                }
+                lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
+                continue;
+              }
               const positionKey = `${arrayPath}_${filterType}`;
               lines.push(`                // Computed field '${field.name}': position_of with ${selector}<${filterType}> selector`);
               if (selector === "first") {
@@ -2620,57 +2674,19 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
 
               if (computed.type === "position_of") {
                 lines.push(`                let ${computedVarName} = ctx.corresponding_position("${positionKey}", ${computedVarName}_corr_idx)?;`);
-              } else if (computed.type === "length_of") {
-                // length_of with corresponding selector: look up sub-field from Items in parent context
-                const { remainingPath } = correspondingInfo;
-                const fieldAccess = remainingPath ? remainingPath.slice(1) : ""; // Remove leading "."
-                lines.push(`                let ${computedVarName} = match ctx.find_parent_field("${arrayPath}") {`);
-                lines.push(`                    Some(array_val) => {`);
-                lines.push(`                        match array_val.get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx) {`);
-                if (fieldAccess) {
-                  lines.push(`                            Some(item_fields) => {`);
-                  lines.push(`                                item_fields.get("${fieldAccess}").map(|v| v.length_of_value()).unwrap_or(0)`);
-                  lines.push(`                            },`);
-                } else {
-                  lines.push(`                            Some(item_fields) => {`);
-                  lines.push(`                                item_fields.get("_encoded_size").map(|v| v.length_of_value()).unwrap_or(0)`);
-                  lines.push(`                            },`);
-                }
-                lines.push(`                            None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
-                lines.push(`                        }`);
-                lines.push(`                    },`);
-                lines.push(`                    None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
-                lines.push(`                };`);
-              } else if (computed.type === "crc32_of") {
-                // crc32_of with corresponding selector: look up sub-field bytes from Items
-                const { remainingPath } = correspondingInfo;
-                const fieldAccess = remainingPath ? remainingPath.slice(1) : "";
-                lines.push(`                let ${computedVarName} = match ctx.find_parent_field("${arrayPath}") {`);
-                lines.push(`                    Some(array_val) => {`);
-                lines.push(`                        match array_val.get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx) {`);
-                if (fieldAccess) {
-                  lines.push(`                            Some(item_fields) => {`);
-                  lines.push(`                                item_fields.get("${fieldAccess}").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
-                  lines.push(`                            },`);
-                } else {
-                  lines.push(`                            Some(item_fields) => {`);
-                  lines.push(`                                item_fields.get("_encoded_size").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
-                  lines.push(`                            },`);
-                }
-                lines.push(`                            None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
-                lines.push(`                        }`);
-                lines.push(`                    },`);
-                lines.push(`                    None => ${correspondingMissingArm("ctx", arrayPath, filterType)},`);
-                lines.push(`                };`);
+              } else if (computed.type === "length_of" || computed.type === "crc32_of") {
+                lines.push(...emitSelectorValue(
+                  computed.type, "corresponding", correspondingInfo, correspondingInfo.remainingPath || "",
+                  `get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx)`, "ctx", computedVarName, "                "));
               } else if (computed.type === "sum_of_type_sizes") {
                 // sum_of_type_sizes with corresponding selector
                 const elementType = computed.element_type || filterType;
                 lines.push(`                let ${computedVarName} = match ctx.find_parent_field("${arrayPath}") {`);
                 lines.push(`                    Some(field_value) => field_value.sum_type_sizes("${elementType}"),`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${missingTargetArm("ctx", `array '${arrayPath}' not found`)},`);
                 lines.push(`                };`);
               } else {
-                lines.push(`                let ${computedVarName} = 0_usize; // ${computed.type} with corresponding not fully implemented`);
+                throw new Error(`Rust generator does not support ${computed.type} with a corresponding selector inside a choice variant: ${target}`);
               }
               if (computed.type === "length_of") {
                 lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
@@ -2687,12 +2703,12 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
               if (computed.type === "length_of") {
                 lines.push(`                let ${computedVarName} = match ctx.get_parent_field(${levelsUp}, "${targetFieldName}") {`);
                 lines.push(`                    Some(field_value) => field_value.length_of_value(),`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${missingTargetArm("ctx", `parent field '${targetFieldName}' not found`)},`);
                 lines.push(`                };`);
               } else if (computed.type === "count_of") {
                 lines.push(`                let ${computedVarName} = match ctx.get_parent_field(${levelsUp}, "${targetFieldName}") {`);
                 lines.push(`                    Some(field_value) => field_value.len(),`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${missingTargetArm("ctx", `parent field '${targetFieldName}' not found`)},`);
                 lines.push(`                };`);
               } else if (computed.type === "position_of") {
                 const fieldSize = getFieldSize(field);
@@ -2701,10 +2717,15 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
                 const elementType = computed.element_type || "";
                 lines.push(`                let ${computedVarName} = match ctx.get_parent_field(${levelsUp}, "${targetFieldName}") {`);
                 lines.push(`                    Some(field_value) => field_value.sum_type_sizes("${elementType}"),`);
-                lines.push(`                    None => 0,`);
+                lines.push(`                    None => ${missingTargetArm("ctx", `parent field '${targetFieldName}' not found`)},`);
+                lines.push(`                };`);
+              } else if (computed.type === "crc32_of") {
+                lines.push(`                let ${computedVarName} = match ctx.get_parent_field(${levelsUp}, "${targetFieldName}") {`);
+                lines.push(`                    Some(field_value) => binschema_runtime::crc32(&field_value.to_bytes()),`);
+                lines.push(`                    None => ${missingTargetArm("ctx", `parent field '${targetFieldName}' not found`)},`);
                 lines.push(`                };`);
               } else {
-                lines.push(`                let ${computedVarName} = 0_usize; // ${computed.type} with parent ref not fully implemented in choice`);
+                throw new Error(`Rust generator does not support ${computed.type} with a parent reference inside a choice variant: ${target}`);
               }
               lines.push(...emitLengthOffset(computedVarName, computed.offset, "                "));
               lines.push(...generateComputedFieldWrite(field, computedVarName, fieldEndianness, "                "));
@@ -5156,26 +5177,12 @@ function generateEncodeComputedField(
       // length_of with first/last selector - find the first/last item of the
       // given type in the parent array, then take either its `_encoded_size`
       // (no sub-field path) or the length of a named sub-field.
-      const { arrayPath, filterType, selector } = firstLastInfoLen;
+      const { filterType, selector } = firstLastInfoLen;
       const ctxRef = ctxVar || "child_ctx";
       const remainingPath = target.substring(target.indexOf(']') + 1);
-      const fieldAccess = remainingPath ? remainingPath.slice(1) : ""; // strip leading "."
-      const accessor = selector === "first" ? "first_item_of_type" : "last_item_of_type";
-
-      lines.push(`${indent}// Computed field '${fieldName}': length_of '${target}' (${selector}<${filterType}>${remainingPath || ""})`);
-      lines.push(`${indent}let ${computedVarName} = match ${ctxRef}.find_parent_field("${arrayPath}") {`);
-      lines.push(`${indent}    Some(array_val) => {`);
-      lines.push(`${indent}        match array_val.${accessor}("${filterType}") {`);
-      if (fieldAccess) {
-        lines.push(`${indent}            Some(item_fields) => item_fields.get("${fieldAccess}").map(|v| v.length_of_value()).unwrap_or(0),`);
-      } else {
-        lines.push(`${indent}            Some(item_fields) => item_fields.get("_encoded_size").map(|v| v.length_of_value()).unwrap_or(0),`);
-      }
-      lines.push(`${indent}            None => 0,`);
-      lines.push(`${indent}        }`);
-      lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => 0,`);
-      lines.push(`${indent}};`);
+      lines.push(`${indent}// Computed field '${fieldName}': length_of '${target}'`);
+      lines.push(...emitSelectorValue(
+        "length_of", selector, firstLastInfoLen, remainingPath, firstLastItemExpr(selector, filterType), ctxRef, computedVarName, indent));
       lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;
@@ -5184,9 +5191,8 @@ function generateEncodeComputedField(
     // Check for corresponding selector in length_of target (MUST come before simple parent ref check)
     const correspondingInfoLen = parseCorrespondingTarget(target);
     if (correspondingInfoLen) {
-      const { levelsUp, arrayPath, filterType, remainingPath } = correspondingInfoLen;
+      const { arrayPath, filterType, remainingPath } = correspondingInfoLen;
       const ctxRef = ctxVar || "child_ctx";
-      const fieldAccess = remainingPath ? remainingPath.slice(1) : ""; // Remove leading "."
 
       lines.push(`${indent}// Computed field '${fieldName}': length_of '${target}' (corresponding<${filterType}>${remainingPath || ""})`);
       // Determine correlation index: same-array (type index) vs cross-array (array index)
@@ -5200,24 +5206,9 @@ function generateEncodeComputedField(
       lines.push(`${indent}        ${ctxRef}.get_any_array_iteration().map(|(_, idx)| idx).unwrap_or(0)`);
       lines.push(`${indent}    }`);
       lines.push(`${indent}};`);
-      // Find the corresponding item and access its sub-field
-      lines.push(`${indent}let ${computedVarName} = match ${ctxRef}.find_parent_field("${arrayPath}") {`);
-      lines.push(`${indent}    Some(array_val) => {`);
-      lines.push(`${indent}        match array_val.get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx) {`);
-      if (fieldAccess) {
-        lines.push(`${indent}            Some(item_fields) => {`);
-        lines.push(`${indent}                item_fields.get("${fieldAccess}").map(|v| v.length_of_value()).unwrap_or(0)`);
-        lines.push(`${indent}            },`);
-      } else {
-        lines.push(`${indent}            Some(item_fields) => {`);
-        lines.push(`${indent}                item_fields.get("_encoded_size").map(|v| v.length_of_value()).unwrap_or(0)`);
-        lines.push(`${indent}            },`);
-      }
-      lines.push(`${indent}            None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
-      lines.push(`${indent}        }`);
-      lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
-      lines.push(`${indent}};`);
+      lines.push(...emitSelectorValue(
+        "length_of", "corresponding", correspondingInfoLen, remainingPath || "",
+        `get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx)`, ctxRef, computedVarName, indent));
       lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
       lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
       return lines;
@@ -5321,9 +5312,8 @@ function generateEncodeComputedField(
     // Check for corresponding selector FIRST (before simple parent ref)
     const correspondingInfoCrc = parseCorrespondingTarget(target);
     if (correspondingInfoCrc) {
-      const { levelsUp, arrayPath, filterType, remainingPath } = correspondingInfoCrc;
+      const { arrayPath, filterType, remainingPath } = correspondingInfoCrc;
       const ctxRef = ctxVar || "child_ctx";
-      const fieldAccess = remainingPath ? remainingPath.slice(1) : ""; // Remove leading "."
 
       lines.push(`${indent}// Computed field '${fieldName}': crc32_of '${target}' (corresponding<${filterType}>${remainingPath || ""})`);
       // Determine correlation index: same-array vs cross-array
@@ -5335,24 +5325,9 @@ function generateEncodeComputedField(
       lines.push(`${indent}        ${ctxRef}.get_any_array_iteration().map(|(_, idx)| idx).unwrap_or(0)`);
       lines.push(`${indent}    }`);
       lines.push(`${indent}};`);
-      // Find corresponding item and compute CRC32 of its sub-field
-      lines.push(`${indent}let ${computedVarName} = match ${ctxRef}.find_parent_field("${arrayPath}") {`);
-      lines.push(`${indent}    Some(array_val) => {`);
-      lines.push(`${indent}        match array_val.get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx) {`);
-      if (fieldAccess) {
-        lines.push(`${indent}            Some(item_fields) => {`);
-        lines.push(`${indent}                item_fields.get("${fieldAccess}").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
-        lines.push(`${indent}            },`);
-      } else {
-        lines.push(`${indent}            Some(item_fields) => {`);
-        lines.push(`${indent}                item_fields.get("_encoded_size").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0)`);
-        lines.push(`${indent}            },`);
-      }
-      lines.push(`${indent}            None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
-      lines.push(`${indent}        }`);
-      lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => ${correspondingMissingArm(ctxRef, arrayPath, filterType)},`);
-      lines.push(`${indent}};`);
+      lines.push(...emitSelectorValue(
+        "crc32_of", "corresponding", correspondingInfoCrc, remainingPath || "",
+        `get_nth_item_of_type("${filterType}", ${computedVarName}_corr_idx)`, ctxRef, computedVarName, indent));
       lines.push(`${indent}encoder.write_uint32(${computedVarName}, Endianness::${rustEndianness});`);
       return lines;
     }
@@ -5360,26 +5335,12 @@ function generateEncodeComputedField(
     // Check for first/last selector in crc32_of target
     const firstLastInfoCrc = parseFirstLastTarget(target);
     if (firstLastInfoCrc) {
-      const { arrayPath, filterType, selector } = firstLastInfoCrc;
+      const { filterType, selector } = firstLastInfoCrc;
       const ctxRef = ctxVar || "child_ctx";
       const remainingPath = target.substring(target.indexOf(']') + 1);
-      const fieldAccess = remainingPath ? remainingPath.slice(1) : "";
-      const accessor = selector === "first" ? "first_item_of_type" : "last_item_of_type";
-
-      lines.push(`${indent}// Computed field '${fieldName}': crc32_of '${target}' (${selector}<${filterType}>${remainingPath || ""})`);
-      lines.push(`${indent}let ${computedVarName} = match ${ctxRef}.find_parent_field("${arrayPath}") {`);
-      lines.push(`${indent}    Some(array_val) => {`);
-      lines.push(`${indent}        match array_val.${accessor}("${filterType}") {`);
-      if (fieldAccess) {
-        lines.push(`${indent}            Some(item_fields) => item_fields.get("${fieldAccess}").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0),`);
-      } else {
-        lines.push(`${indent}            Some(item_fields) => item_fields.get("_encoded_size").map(|v| binschema_runtime::crc32(&v.to_bytes())).unwrap_or(0),`);
-      }
-      lines.push(`${indent}            None => 0,`);
-      lines.push(`${indent}        }`);
-      lines.push(`${indent}    },`);
-      lines.push(`${indent}    None => 0,`);
-      lines.push(`${indent}};`);
+      lines.push(`${indent}// Computed field '${fieldName}': crc32_of '${target}'`);
+      lines.push(...emitSelectorValue(
+        "crc32_of", selector, firstLastInfoCrc, remainingPath, firstLastItemExpr(selector, filterType), ctxRef, computedVarName, indent));
       lines.push(`${indent}encoder.write_uint32(${computedVarName}, Endianness::${rustEndianness});`);
       return lines;
     }

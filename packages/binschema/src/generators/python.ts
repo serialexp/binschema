@@ -1234,7 +1234,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       // must have been encoded before this point (Container encodes items
       // before summary).
       code += `${indent}# CRC32 of selector target ${target}\n`;
-      code += generateSelectorCrc32(field, flInfo || corrInfo, !!corrInfo, indent, e, schema);
+      code += generateSelectorCrc32(field, flInfo || corrInfo, !!corrInfo, valuePath, indent, e, schema);
     } else {
       code += `${indent}# CRC32 computed field - write placeholder, back-patch later\n`;
       code += `${indent}_crc_pos_${field.name} = encoder.byte_offset\n`;
@@ -1533,12 +1533,33 @@ function parseFirstLastTarget(target: string): {
   };
 }
 
+/** The array a first/last selector looks through: N levels up the parents stack, or a sibling. */
+function selectorArrayAccess(info: { arrayPath: string; parents: number }, valuePath: string): string {
+  return info.parents > 0
+    ? `_ctx["parents"][${-(info.parents + 1)}]["${info.arrayPath}"]`
+    : `${valuePath}["${info.arrayPath}"]`;
+}
+
+/**
+ * Statements for a selector that found no item: nothing was measured, so there is no
+ * value to write. A trial encode only sizes the output and may run before the array
+ * is known, so it carries on with a placeholder.
+ */
+function selectorMissing(field: any, resultVar: string, selector: string, arrayPath: string, indent: string): string {
+  const message = `Field '${field.name}': ${field.computed.type} found no ${selector} in '${arrayPath}'`;
+  return (
+    `${indent}if not _ctx.get("trial_mode"):\n` +
+    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(message)})\n` +
+    `${indent}${resultVar} = 0\n`
+  );
+}
+
 /**
  * Generate code that looks up the first/last array item matching a type,
  * then sets `_computed_length_<field>` to the byte length of the addressed
  * sub-value. The array is fetched from `_parent_value` for `../` references
- * or `value` for same-scope references. Falls back to a sentinel
- * (0xFFFFFFFF) if no matching item exists, matching the TS behavior.
+ * or `value` for same-scope references. A selector that matches no item fails
+ * the encode (see selectorMissing).
  */
 function generateSelectorLength(
   field: any,
@@ -1550,16 +1571,9 @@ function generateSelectorLength(
 ): string {
   if (!flInfo) return '';
   let code = '';
-  const { arrayPath, parents, selector, filterType, remainingPath } = flInfo;
+  const { arrayPath, selector, filterType, remainingPath } = flInfo;
   const lengthVar = `_computed_length_${field.name}`;
-  // Build access for arrayPath: walk N levels up the parents stack.
-  let arrAccess: string;
-  if (parents > 0) {
-    arrAccess = `_ctx["parents"][${-(parents + 1)}]["${arrayPath}"]`;
-  } else {
-    arrAccess = `${valuePath}["${arrayPath}"]`;
-  }
-  code += `${indent}_sel_arr_${field.name} = ${arrAccess} or []\n`;
+  code += `${indent}_sel_arr_${field.name} = ${selectorArrayAccess(flInfo, valuePath)} or []\n`;
   code += `${indent}_sel_target_${field.name} = None\n`;
   const iter = selector === "first"
     ? `_sel_arr_${field.name}`
@@ -1570,7 +1584,7 @@ function generateSelectorLength(
   code += `${indent}        _sel_target_${field.name} = _sel_item\n`;
   code += `${indent}        break\n`;
   code += `${indent}if _sel_target_${field.name} is None:\n`;
-  code += `${indent}    ${lengthVar} = 0xFFFFFFFF  # sentinel: no match\n`;
+  code += selectorMissing(field, lengthVar, `${selector}<${filterType}>`, arrayPath, `${indent}    `);
   code += `${indent}else:\n`;
   // Resolve remainingPath (e.g. ".payload" → ["payload"])
   // Unwrap choice/DU `{type, value}` wrapping first if remainingPath traverses
@@ -1637,10 +1651,7 @@ function generateCorrespondingLength(
   code += `${indent}            _corr_target_${field.name} = _citem\n`;
   code += `${indent}            break\n`;
   code += `${indent}if _corr_target_${field.name} is None:\n`;
-  code += `${indent}    if _ctx.get("trial_mode"):\n`;
-  code += `${indent}        ${lengthVar} = 0\n`;
-  code += `${indent}    else:\n`;
-  code += `${indent}        raise RuntimeError("corresponding<${filterType}> in '${arrayPath}' found no match at occurrence " + str(_corr_n_${field.name}) + " (length_of for field '${field.name}')")\n`;
+  code += selectorMissing(field, lengthVar, `corresponding<${filterType}>`, arrayPath, `${indent}    `);
   code += `${indent}if _corr_target_${field.name} is not None:\n`;
   if (remainingPath) {
     const parts = remainingPath.split('.').filter(p => p);
@@ -1699,7 +1710,7 @@ function generateCorrespondingPositionOf(
   code += `${indent}            _corr_found_${field.name} = True\n`;
   code += `${indent}            break\n`;
   code += `${indent}if not _corr_found_${field.name} and not _ctx.get("trial_mode"):\n`;
-  code += `${indent}    raise RuntimeError("corresponding<${filterType}> in '${arrayPath}' found no match at occurrence " + str(_corr_n_${field.name}) + " (position_of for field '${field.name}')")\n`;
+  code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${field.name}': position_of found no corresponding<${filterType}> in '${arrayPath}'")\n`;
   const alignment = field.computed?.alignment || 1;
   if (alignment > 1) {
     code += `${indent}${posVar} = ${posVar} // ${alignment}\n`;
@@ -1710,13 +1721,15 @@ function generateCorrespondingPositionOf(
 
 /**
  * Generate inline CRC32 for a first<T>/last<T>/corresponding<T> selector.
- * Resolves the target array item via _ctx[array_offsets], traverses any
+ * Resolves the target array item (via _ctx[array_offsets] for corresponding<T>,
+ * in the array itself for first/last, which may be encoded later), traverses any
  * remainingPath, serializes (or coerces) to bytes, and writes CRC32 directly.
  */
 function generateSelectorCrc32(
   field: any,
   info: any,
   isCorresponding: boolean,
+  valuePath: string,
   indent: string,
   endianness: string,
   schema: BinarySchema
@@ -1725,9 +1738,9 @@ function generateSelectorCrc32(
   let code = '';
   const { arrayPath, filterType, remainingPath } = info;
   const itemVar = `_crc_item_${field.name}`;
-  code += `${indent}_crc_arr_${field.name} = _ctx["array_offsets"].get("${arrayPath}", [])\n`;
   code += `${indent}${itemVar} = None\n`;
   if (isCorresponding) {
+    code += `${indent}_crc_arr_${field.name} = _ctx["array_offsets"].get("${arrayPath}", [])\n`;
     code += `${indent}if _ctx.get("current_array") == "${arrayPath}":\n`;
     code += `${indent}    _crc_n_${field.name} = _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get(_self_variant_type, _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get("${filterType}", 0))\n`;
     code += `${indent}else:\n`;
@@ -1743,14 +1756,15 @@ function generateSelectorCrc32(
   } else {
     const sel = info.selector;
     const iter = sel === "first" ? `_crc_arr_${field.name}` : `reversed(_crc_arr_${field.name})`;
-    code += `${indent}for _coff, _citem in ${iter}:\n`;
+    code += `${indent}_crc_arr_${field.name} = ${selectorArrayAccess(info, valuePath)} or []\n`;
+    code += `${indent}for _citem in ${iter}:\n`;
     code += `${indent}    _ct = _citem.get("type") if isinstance(_citem, dict) else None\n`;
     code += `${indent}    if _ct == "${filterType}" or _ct is None:\n`;
     code += `${indent}        ${itemVar} = _citem\n`;
     code += `${indent}        break\n`;
   }
   code += `${indent}if ${itemVar} is None:\n`;
-  code += `${indent}    _crc_val_${field.name} = 0\n`;
+  code += selectorMissing(field, `_crc_val_${field.name}`, `${isCorresponding ? "corresponding" : info.selector}<${filterType}>`, arrayPath, `${indent}    `);
   code += `${indent}else:\n`;
   // Traverse remainingPath if any
   if (remainingPath) {

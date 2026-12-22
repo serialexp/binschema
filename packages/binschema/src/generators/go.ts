@@ -58,77 +58,18 @@ function getTypesNeedingContext(schema: BinarySchema): Set<string> {
   return result;
 }
 
-/**
- * Check if any type in the schema has computed fields with parent references (../)
- * that require the reflect package (length_of/count_of use reflect for the default slice case,
- * sum_of_sizes and sum_of_type_sizes always use reflect)
- * This is used to determine if we need to import the reflect package
- */
-function hasParentReferenceComputedFields(schema: BinarySchema): boolean {
-  for (const typeDef of Object.values(schema.types)) {
-    if (!("sequence" in typeDef)) continue;
-
-    for (const field of typeDef.sequence) {
-      const fieldAny = field as any;
-      const computed = fieldAny.computed;
-      if (!computed) continue;
-
-      // sum_of_sizes and sum_of_type_sizes always use reflect
-      if (computed.type === "sum_of_sizes" || computed.type === "sum_of_type_sizes") {
-        return true;
-      }
-
-      if (!computed?.target?.startsWith("../")) continue;
-
-      // length_of and count_of require reflect for the default slice case
-      if (computed.type === "length_of" || computed.type === "count_of") {
-        return true;
-      }
-
-      // length_of / crc32_of with first<T> / last<T> selectors use reflect to
-      // walk the parent array and pick the chosen item — see the early-return
-      // branch in generateComputedFieldEncoding.
-      if (
-        (computed.type === "length_of" || computed.type === "crc32_of") &&
-        parseFirstLastTarget(computed.target) !== null
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+/** Standard packages that generated code may call, by import path. */
+const GO_STANDARD_PACKAGES = ["fmt", "reflect", "unicode/utf16"];
 
 /**
- * Check if any string fields use utf16 encoding, which requires the unicode/utf16 import
+ * Import paths of the standard packages the generated code calls. Read off the code
+ * itself, since Go rejects a missing import and an unused one alike.
  */
-function hasUTF16Strings(schema: BinarySchema): boolean {
-  for (const typeDef of Object.values(schema.types)) {
-    if (!("sequence" in typeDef)) {
-      // Check standalone string type
-      if ((typeDef as any).type === "string" && (typeDef as any).encoding === "utf16") {
-        return true;
-      }
-      continue;
-    }
-    for (const field of typeDef.sequence) {
-      if ((field as any).type === "string" && (field as any).encoding === "utf16") {
-        return true;
-      }
-      // Check optional value_type
-      if ((field as any).type === "optional") {
-        const vt = (field as any).value_type;
-        if (typeof vt === "object" && vt.type === "string" && vt.encoding === "utf16") {
-          return true;
-        }
-      }
-      // Check array items
-      if ((field as any).type === "array" && (field as any).items?.type === "string" && (field as any).items?.encoding === "utf16") {
-        return true;
-      }
-    }
-  }
-  return false;
+function usedStandardPackages(lines: string[]): string[] {
+  const code = lines
+    .map(line => line.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/\/.*$/, ""))
+    .join("\n");
+  return GO_STANDARD_PACKAGES.filter(path => new RegExp(`\\b${path.split("/").pop()}\\.[A-Z]`).test(code));
 }
 
 /**
@@ -806,6 +747,13 @@ function generateComputedFieldEncoding(
       lines.push(`${indent}\treturn nil, fmt.Errorf("${selector} ${filterType} not found in '${arrayPath}'")`);
       lines.push(`${indent}}`);
 
+      if (computedType === "length_of" && remainingSegments.length === 0) {
+        // The item as a whole: its encoded size
+        lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Target.(*${goFilterType}).CalculateSize())`);
+        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
+        return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
+      }
+
       // Walk remaining path via reflection (e.g. ".payload" → .FieldByName("Payload"))
       lines.push(`${indent}${computedVarName}FieldV := reflect.ValueOf(${computedVarName}Target).Elem()`);
       for (const segment of remainingSegments) {
@@ -956,9 +904,10 @@ function generateComputedFieldEncoding(
     return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
   }
 
-  // Handle corresponding selectors with field access (e.g., ../blocks[corresponding<DataBlock>].payload)
+  // Handle corresponding selectors with field access (e.g., ../blocks[corresponding<DataBlock>].payload),
+  // or without, for the length of the item as a whole
   const correspondingWithFieldInfo = parseCorrespondingTarget(target);
-  if (correspondingWithFieldInfo && correspondingWithFieldInfo.remainingPath) {
+  if (correspondingWithFieldInfo && (correspondingWithFieldInfo.remainingPath || computedType === "length_of")) {
     const { levelsUp, arrayPath, filterType, remainingPath } = correspondingWithFieldInfo;
     const goFilterType = toGoTypeName(filterType);
     // Extract field name from remaining path (e.g., ".payload" -> "Payload")
@@ -966,7 +915,7 @@ function generateComputedFieldEncoding(
     const goFieldAccess = toGoFieldName(fieldAccess);
 
     lines.push(`${indent}// Corresponding correlation with field access: ${target}`);
-    lines.push(`${indent}// Get the corresponding ${filterType} from ${arrayPath}, then access ${remainingPath}`);
+    lines.push(`${indent}// Get the corresponding ${filterType} from ${arrayPath}${remainingPath ? `, then access ${remainingPath}` : ""}`);
 
     // Check for same-array vs cross-array correlation
     lines.push(`${indent}${computedVarName}Iter, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
@@ -1005,7 +954,12 @@ function generateComputedFieldEncoding(
     lines.push(`${indent}${computedVarName}OccurrenceCount := 0`);
     lines.push(`${indent}for ${computedVarName}i := 0; ${computedVarName}i < ${computedVarName}Rv.Len(); ${computedVarName}i++ {`);
     lines.push(`${indent}\t${computedVarName}Elem := ${computedVarName}Rv.Index(${computedVarName}i).Interface()`);
-    lines.push(`${indent}\tif typed, ok := ${computedVarName}Elem.(*${goFilterType}); ok {`);
+    // Choice variants are stored as *T, the items of a []T by value
+    lines.push(`${indent}\ttyped, ok := ${computedVarName}Elem.(*${goFilterType})`);
+    lines.push(`${indent}\tif value, isValue := ${computedVarName}Elem.(${goFilterType}); isValue {`);
+    lines.push(`${indent}\t\ttyped, ok = &value, true`);
+    lines.push(`${indent}\t}`);
+    lines.push(`${indent}\tif ok {`);
     lines.push(`${indent}\t\tif ${computedVarName}OccurrenceCount == ${computedVarName}CorrelationIdx {`);
     lines.push(`${indent}\t\t\t${computedVarName}TargetItem = typed`);
     lines.push(`${indent}\t\t\tbreak`);
@@ -1016,6 +970,12 @@ function generateComputedFieldEncoding(
     lines.push(`${indent}if ${computedVarName}TargetItem == nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("corresponding ${filterType} at index %d not found in ${arrayPath}", ${computedVarName}CorrelationIdx)`);
     lines.push(`${indent}}`);
+
+    if (!remainingPath) {
+      lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}TargetItem.CalculateSize())`);
+      lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
+      return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
+    }
 
     // Access the field and compute based on type
     lines.push(`${indent}// Access ${remainingPath} from the target item`);
@@ -1049,24 +1009,14 @@ function generateComputedFieldEncoding(
 
       case "crc32_of":
         // CRC32 of the field value from the corresponding item
-        // Check if the field type is known at code-gen time to avoid type assertions
-        if (isFieldByteArray(filterType, fieldAccess, schema)) {
-          // Field is a []uint8 - directly compute CRC32 without type assertions
-          lines.push(`${indent}${computedVarName} := ${goType}(runtime.CRC32(${targetFieldAccess}))`);
-        } else {
-          // Field type is complex - need to encode to bytes first
-          lines.push(`${indent}var ${computedVarName} ${goType}`);
-          lines.push(`${indent}if encoder, ok := ${targetFieldAccess}.(interface{ Encode() ([]byte, error) }); ok {`);
-          lines.push(`${indent}\tif bytes, err := encoder.Encode(); err == nil {`);
-          lines.push(`${indent}\t\t${computedVarName} = ${goType}(runtime.CRC32(bytes))`);
-          lines.push(`${indent}\t}`);
-          lines.push(`${indent}}`);
+        if (!isFieldByteArray(filterType, fieldAccess, schema)) {
+          throw new Error(`Go generator only supports crc32_of a byte array field of a corresponding item: ${target}`);
         }
+        lines.push(`${indent}${computedVarName} := ${goType}(runtime.CRC32(${targetFieldAccess}))`);
         break;
 
       default:
-        lines.push(`${indent}// Unsupported computed type '${computedType}' with corresponding field access`);
-        lines.push(`${indent}var ${computedVarName} ${goType} = 0`);
+        throw new Error(`Go generator does not support ${computedType} of a corresponding item's field: ${target}`);
     }
 
     return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
@@ -1507,35 +1457,8 @@ export function generateGo(
   const defaultEndianness = schema.config?.endianness || "big_endian";
   const defaultBitOrder = schema.config?.bit_order || "msb_first";
 
-  // Check if we need io import (only for nested structs that need Encode())
-  const needsIOImport = hasNestedStructs(schema);
-
   // Collect choice types from the schema
   const choiceTypes = collectChoiceTypes(schema);
-
-  // Check if we need reflect import (for parent reference computed fields)
-  const needsReflectImport = hasParentReferenceComputedFields(schema);
-
-  // Check if we need unicode/utf16 import (for UTF-16 string encoding)
-  const needsUTF16Import = hasUTF16Strings(schema);
-
-  // Package and imports
-  lines.push(`package ${pkg}`);
-  lines.push(``);
-  lines.push(`import (`);
-  lines.push(`\t"fmt"`);
-  if (needsIOImport) {
-    lines.push(`\t"io"`);
-  }
-  if (needsReflectImport) {
-    lines.push(`\t"reflect"`);
-  }
-  if (needsUTF16Import) {
-    lines.push(`\t"unicode/utf16"`);
-  }
-  lines.push(`\t"${runtimePkg}"`);
-  lines.push(`)`);
-  lines.push(``);
 
   // Generate choice interfaces first
   for (const [choiceName, choiceDef] of choiceTypes) {
@@ -1576,8 +1499,18 @@ export function generateGo(
 
   // Choice decode logic is now inlined at each call site - no shared function needed
 
+  const header = [
+    `package ${pkg}`,
+    ``,
+    `import (`,
+    ...usedStandardPackages(lines).map(path => `\t"${path}"`),
+    `\t"${runtimePkg}"`,
+    `)`,
+    ``,
+  ];
+
   return {
-    code: lines.join("\n"),
+    code: [...header, ...lines].join("\n"),
     typeName,
   };
 }
@@ -1813,15 +1746,6 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
   lines.push(``);
 
   return lines;
-}
-
-/**
- * Checks if schema has nested struct types (which require io import)
- */
-function hasNestedStructs(schema: BinarySchema): boolean {
-  // Always return false for now - io import is never actually used
-  // We encode nested structs by calling their Encode() method which returns []byte
-  return false;
 }
 
 /**

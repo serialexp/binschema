@@ -542,6 +542,14 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     `decompressobj` returns truncated output unless you look at `eof`, and several
     accept concatenated gzip members. See `compressed_*_untrusted`.
 
+13. **A field name is anybody's word.** If a decoder keeps each field in a local
+    of the same name, a field called `result`, `len`, `decoder` or `string` hides
+    the decoder's own variable, a builtin or an import. A list of reserved words
+    never catches up with the generator. Give field locals a shape no other
+    generated name has (Go and Rust end them in `_`), and work out imports and
+    unused parameters from the emitted code, not from a guess about the schema.
+    See `local_names_*`.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are
