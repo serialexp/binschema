@@ -93,7 +93,7 @@ just test-go-debug uint8                      # Debug mode (saves generated code
 ```bash
 # Rust test suite - batched compilation (slower, ~60s compile time)
 just test-rust                        # Run all Rust tests (saves output to rust/test-output.txt)
-just test-rust primitives             # Filter tests
+just test-rust primitives             # Filter tests by suite name
 just test-rust-debug                  # Debug mode (saves generated code to rust/tmp-rust-debug/)
 just test-rust-debug uint8            # Debug with filter
 just test-rust-categorize             # Categorize failures from last run (instant, no recompilation!)
@@ -102,7 +102,7 @@ just test-rust-errors                 # Show errors from last run (instant, no r
 
 **⚠️ Important**: Always use `just test-rust` commands instead of raw `cargo test` commands. The just recipes handle temporary directory cleanup (`rm -rf tmp-rust`) and environment variables correctly. NEVER use raw shell commands with `rm -rf` for running tests - always use the just commands.
 
-**Note**: Rust tests require compilation of all generated code together, which takes ~60 seconds. Filter and report parameters are passed as environment variables but require implementation in `rust/tests/compile_batch.rs` to take effect.
+**Note**: Rust tests require compilation of all generated code together, which takes minutes for the full corpus; a filter brings that down to seconds. The filter matches parts of suite names, ignoring case, and `|` separates alternatives (`just test-rust 'dns|zip'`). It is not a regex.
 
 ### TypeScript Test Flags
 
