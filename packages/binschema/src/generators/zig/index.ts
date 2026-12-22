@@ -16,6 +16,7 @@ import {
   DEC,
   ROOT,
   PARENT_ROOT,
+  decodeEntryPoints,
   ALLOC,
   ERR,
   encodeParams,
@@ -318,10 +319,10 @@ function generateStructCode(
   lines.push(``);
 
   // decode(): construct a decoder and delegate.
-  lines.push(`    pub fn decode(${ALLOC}: std.mem.Allocator, bytes: []const u8) ${ERR}!${typeNameZ} {`);
-  lines.push(`        var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`);
-  lines.push(`        return decodeWith(${ALLOC}, &${DEC}, null);`);
-  lines.push(`    }`);
+  lines.push(...decodeEntryPoints("decode", typeNameZ, [
+    `        var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`,
+    `        return decodeWith(${ALLOC}, &${DEC}, null);`,
+  ], "    "));
   lines.push(``);
 
   // decodeWith(): the threaded worker.
@@ -578,10 +579,10 @@ function generateAliasFunctions(
   lines.push(``);
 
   // decode<Name>: build decoder, delegate.
-  lines.push(`pub fn decode${pascal}(${ALLOC}: std.mem.Allocator, bytes: []const u8) ${ERR}!${valueType} {`);
-  lines.push(`    var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`);
-  lines.push(`    return decode${pascal}With(${ALLOC}, &${DEC}, null);`);
-  lines.push(`}`);
+  lines.push(...decodeEntryPoints(`decode${pascal}`, valueType, [
+    `    var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`,
+    `    return decode${pascal}With(${ALLOC}, &${DEC}, null);`,
+  ]));
   lines.push(``);
 
   // decode<Name>With: threaded worker.

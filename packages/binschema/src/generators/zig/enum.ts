@@ -2,7 +2,7 @@
 // ABOUTME: Enums are represented at the API as their repr integer (u8/u16/u32);
 // decode validates the value is a declared variant, else errors.
 
-import { RT, ENC, CTX, DEC, ALLOC, ROOT, ERR } from "./context.js";
+import { RT, ENC, CTX, DEC, ALLOC, ROOT, ERR, decodeEntryPoints } from "./context.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigBitOrder } from "./types.js";
 import { ZigNotImplemented } from "./encode.js";
@@ -125,15 +125,15 @@ export function generateEnumCode(
   lines.push(``);
 
   // decode<Name>(allocator, bytes)
-  lines.push(`pub fn decode${typeNameZ}(${ALLOC}: std.mem.Allocator, bytes: []const u8) ${ERR}!${reprType} {`);
-  lines.push(`    _ = ${ALLOC};`);
-  lines.push(`    var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`);
   const raw = uniqueVar("_e");
-  lines.push(`    var ${raw}: ${reprType} = undefined;`);
-  lines.push(...emitReprRead(repr, raw, e, "    "));
-  lines.push(...emitEnumValidate(typeDef, raw, "    "));
-  lines.push(`    return ${raw};`);
-  lines.push(`}`);
+  lines.push(...decodeEntryPoints(`decode${typeNameZ}`, reprType, [
+    `    _ = ${ALLOC};`,
+    `    var ${DEC} = ${RT}.BitStreamDecoder.init(bytes, ${bo});`,
+    `    var ${raw}: ${reprType} = undefined;`,
+    ...emitReprRead(repr, raw, e, "    "),
+    ...emitEnumValidate(typeDef, raw, "    "),
+    `    return ${raw};`,
+  ]));
 
   return lines;
 }

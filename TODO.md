@@ -359,12 +359,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - TypeScript `seek()` accepts `NaN` and fractional coordinates
     (`packages/binschema/src/runtime/bit-stream.ts:1076`, `:1096`). Validate
     integrality before mutating cursor state.
-- [ ] **C8 Zig partial-decode cleanup leaks nested child allocations.**
-  `packages/binschema/src/generators/zig/decode.ts:624`, `:640` and
-  `zig/index.ts:320`: `errdefer` frees outer container storage without freeing
-  previously decoded heap-owning elements or earlier struct fields on failure.
-  Emit recursive cleanup (or arena-owned decode results). (The zero-width item
-  budget that was part of this item is done, see T12.)
+- [x] **C8 Zig partial-decode cleanup leaks nested child allocations.** `decode`
+  returns a `Decoded(T)` that owns an arena, so a failed decode frees everything
+  and a successful one can be freed at all; `decodeLeaky` uses the caller's arena.
+  The Zig harness decodes with a leak-checking allocator.
 - [ ] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
   - TS (`typescript/size-calculation.ts:269`) checks `if` instead of `conditional`
     (Go is fixed) and sizes delta arrays from the absolute values; TS also sizes fixed strings from content

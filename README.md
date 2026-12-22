@@ -262,6 +262,20 @@ The limit is process-wide and can be changed:
 A codec you register receives the declared size as `expected_size`. It should
 stop once its output exceeds that; the runtime can only check the result.
 
+### Memory in Zig
+
+`decode` returns the value together with the arena that holds its strings and
+arrays. The value also points into the input, so keep the input until you are done:
+
+```zig
+const decoded = try Packet.decode(allocator, bytes);
+defer decoded.deinit();
+use(decoded.value);
+```
+
+`Packet.decodeLeaky(arena, bytes)` returns just the value, for callers that already
+have an arena. It frees nothing itself, not even when it fails.
+
 ### Recursive Types
 
 A type may contain itself, directly or through other types, as long as a value can

@@ -488,14 +488,12 @@ const EXPECT_REJECTED = [
   `    }`,
 ];
 
-/** The bytes must not decode. */
+/** The bytes must not decode, and what was decoded before the error must be freed. */
 function decodeErrorTest(testName: string, decodeFn: string, bytes: number[]): string {
   return [
     `test "${zigStr(testName)}" {`,
     `    const bytes = ${byteArrayLiteral(bytes)};`,
-    `    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);`,
-    `    defer arena.deinit();`,
-    `    if (${decodeFn}(arena.allocator(), &bytes)) |_| {`,
+    `    if (${decodeFn}(std.testing.allocator, &bytes)) |_| {`,
     `        return error.ExpectedDecodeError;`,
     ...EXPECT_REJECTED,
     `}`,
@@ -656,9 +654,9 @@ function main() {
         block.push(`test "${zigStr(testName)}" {`);
         block.push(`    const a = std.testing.allocator;`);
         block.push(`    const bytes = ${byteArrayLiteral(expected)};`);
-        block.push(`    var arena = std.heap.ArenaAllocator.init(a);`);
-        block.push(`    defer arena.deinit();`);
-        block.push(`    const decoded = try ${alias}.${tn}.decode(arena.allocator(), &bytes);`);
+        block.push(`    const result = try ${alias}.${tn}.decode(a, &bytes);`);
+        block.push(`    defer result.deinit();`);
+        block.push(`    const decoded = result.value;`);
         block.push(`    const expected = ${expectedExpr};`);
         block.push(`    try expectSame(@TypeOf(decoded), expected, decoded);`);
         block.push(`}`);
@@ -675,12 +673,12 @@ function main() {
         if (ttIsStruct) {
           valueExprStr = structValueExpr(alias, suite, tc.value);
           encodeCall = `v.encode(a)`;
-          decodeCall = `${alias}.${tn}.decode(arena.allocator(), bytes)`;
+          decodeCall = `${alias}.${tn}.decode(a, bytes)`;
           reencodeCall = `decoded.encode(a)`;
         } else {
           valueExprStr = valueExpr({ type: suite.test_type }, tc.value, suite.schema, alias);
           encodeCall = `${alias}.encode${tn}(v, a)`;
-          decodeCall = `${alias}.decode${tn}(arena.allocator(), bytes)`;
+          decodeCall = `${alias}.decode${tn}(a, bytes)`;
           reencodeCall = `${alias}.encode${tn}(decoded, a)`;
         }
       } catch (e:any) {
@@ -715,9 +713,9 @@ function main() {
       if (tc.round_trip_only) {
         // No byte pinning (output not stable across impls, e.g. real deflate):
         // assert encode -> decode -> re-encode reproduces the first encoding.
-        block.push(`    var arena = std.heap.ArenaAllocator.init(a);`);
-        block.push(`    defer arena.deinit();`);
-        block.push(`    const decoded = try ${decodeCall};`);
+        block.push(`    const result = try ${decodeCall};`);
+        block.push(`    defer result.deinit();`);
+        block.push(`    const decoded = result.value;`);
         block.push(...checkDecoded);
         block.push(`    const rebytes = try ${reencodeCall};`);
         block.push(`    defer a.free(rebytes);`);
@@ -725,10 +723,9 @@ function main() {
       } else {
         block.push(`    const expected = ${byteArrayLiteral(expected)};`);
         block.push(`    try std.testing.expectEqualSlices(u8, &expected, bytes);`);
-        // Arena owns any slices the decoder allocates (arrays); freed wholesale.
-        block.push(`    var arena = std.heap.ArenaAllocator.init(a);`);
-        block.push(`    defer arena.deinit();`);
-        block.push(`    const decoded = try ${decodeCall};`);
+        block.push(`    const result = try ${decodeCall};`);
+        block.push(`    defer result.deinit();`);
+        block.push(`    const decoded = result.value;`);
         block.push(...checkDecoded);
         block.push(`    const rebytes = try ${reencodeCall};`);
         block.push(`    defer a.free(rebytes);`);

@@ -67,7 +67,6 @@ export function emitPointerDecode(
   return [
     `${indent}{`,
     `${indent}    const ${box} = try ${ALLOC}.create(${valueType});`,
-    `${indent}    errdefer ${ALLOC}.destroy(${box});`,
     ...decodeInto(`${box}.*`, indent + "    "),
     `${indent}    ${lhs} = ${box};`,
     `${indent}}`,

@@ -12,6 +12,7 @@ const context = @import("context.zig");
 const errors = @import("errors.zig");
 const codecs = @import("codecs.zig");
 const strenc = @import("strenc.zig");
+const decoded = @import("decoded.zig");
 
 // ---- bitstream ----
 pub const BitStreamEncoder = bitstream.BitStreamEncoder;
@@ -25,6 +26,10 @@ pub const checkedIntCast = bitstream.checkedIntCast;
 pub const offsetLength = bitstream.offsetLength;
 pub const setMaxNestingDepth = bitstream.setMaxNestingDepth;
 pub const default_max_nesting_depth = bitstream.default_max_nesting_depth;
+
+// ---- decode results ----
+pub const Decoded = decoded.Decoded;
+pub const decodeOwned = decoded.decodeOwned;
 
 // ---- context ----
 pub const EncodeContext = context.EncodeContext;
@@ -92,4 +97,5 @@ test {
     _ = errors;
     _ = codecs;
     _ = strenc;
+    _ = decoded;
 }

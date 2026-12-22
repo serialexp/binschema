@@ -548,7 +548,7 @@ pub const SensorReading = struct {
     timestamp: u32,
 
     pub fn encode(self: SensorReading, allocator: std.mem.Allocator) binschema.Error![]u8 { ... }
-    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!SensorReading { ... }
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!binschema.Decoded(SensorReading) { ... }
 };</code></pre>
               <details>
                 <summary>View full generated code</summary>
@@ -579,7 +579,14 @@ pub const SensorReading = struct {
         try enc.writeUint32(self.timestamp, .big_endian);
     }
 
-    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!SensorReading {
+    /// Decode into memory that `deinit` of the result frees. The result also
+    /// points into `bytes`.
+    pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!binschema.Decoded(SensorReading) {
+        return binschema.decodeOwned(SensorReading, allocator, bytes, decodeLeaky);
+    }
+
+    /// `decode` for callers with an arena: never frees anything itself.
+    pub fn decodeLeaky(allocator: std.mem.Allocator, bytes: []const u8) binschema.Error!SensorReading {
         var dec = binschema.BitStreamDecoder.init(bytes, .msb_first);
         return decodeWith(allocator, &amp;dec, null);
     }
@@ -721,7 +728,9 @@ pub fn main() !void {
     // bytes: []u8 — ready to send over the wire
 
     // Decode binary back to a typed struct
-    const reading = try SensorReading.decode(allocator, bytes);
+    const decoded = try SensorReading.decode(allocator, bytes);
+    defer decoded.deinit();
+    const reading = decoded.value;
     std.debug.print("{d}\n", .{reading.temperature}); // 23.5
     std.debug.print("{d}\n", .{reading.device_id});   // 42
 }</code></pre>

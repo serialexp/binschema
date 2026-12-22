@@ -449,8 +449,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}try ${DEC}.checkItemCount(${cntVar}, ${minItemBits});`);
     const buf = uniqueVar("_buf");
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
-    // Free the slice if any element decode below fails (e.g. a truncated buffer).
-    lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
     const ilen = uniqueVar("_ilen");
     lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
     lines.push(...emitLengthPrefixDecode(field.item_length_type || "uint32", ilen, ctx, indent + "    "));
@@ -464,14 +462,13 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   if (kind === "eof_terminated") {
     // Unknown count: accumulate until the buffer is exhausted.
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
-    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (${DEC}.hasMore()) {`);
     lines.push(...nextItem);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+    lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
   }
 
@@ -486,7 +483,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     }
     const arms = terminals.map((t) => `${indent}        .${zigTypeName(t)} => break,`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
-    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(...nextItem);
@@ -498,7 +494,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}        else => {},`);
     lines.push(`${indent}    }`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+    lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
   }
 
@@ -511,7 +507,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     const term = field.terminator !== undefined ? field.terminator : 0;
     const terminals: string[] = field.terminal_variants || [];
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
-    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${DEC}.peekUint8()) == ${term}) {`);
@@ -529,7 +524,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
       lines.push(`${indent}    }`);
     }
     lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+    lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
   }
 
@@ -550,7 +545,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
       null;
     if (peek === null) throw new ZigNotImplemented(`signature terminator type '${tt}'`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
-    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (true) {`);
     lines.push(`${indent}    if (!${DEC}.hasMore()) break;`);
     lines.push(`${indent}    if ((try ${peek}) == ${tv}) break;`);
@@ -559,7 +553,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+    lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
   }
 
@@ -576,7 +570,6 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}var ${frame} = try ${DEC}.enterFrame(${lenUsize});`);
     if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
     lines.push(`${indent}var ${list} = std.ArrayList(${itemType}).empty;`);
-    lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
     lines.push(`${indent}while (try ${DEC}.nextInFrame(&${frame})) {`);
     lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
     lines.push(...emitDecodeValue(itemField, ctx, item, structVar, indent + "    "));
@@ -584,7 +577,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${isDelta ? runVar : item});`);
     lines.push(`${indent}}`);
     lines.push(`${indent}try ${DEC}.leaveFrame(${frame});`);
-    lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+    lines.push(`${indent}${lhs} = ${list}.items;`);
     return lines;
   }
 
@@ -648,7 +641,6 @@ function emitCountedArrayLoop(
     const buf = uniqueVar("_buf");
     if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
     lines.push(`${indent}const ${buf} = try ${ALLOC}.alloc(${itemType}, ${cntVar});`);
-    lines.push(`${indent}errdefer ${ALLOC}.free(${buf});`);
     lines.push(`${indent}for (0..${buf}.len) |${i}| {`);
     if (isDelta) {
       lines.push(`${indent}    var ${dit}: ${itemType} = undefined;`);
@@ -670,7 +662,6 @@ function emitCountedArrayLoop(
   const item = uniqueVar("_it");
   if (isDelta) lines.push(`${indent}var ${runVar}: ${itemType} = 0;`);
   lines.push(`${indent}var ${list} = try std.ArrayList(${itemType}).initCapacity(${ALLOC}, @min(${cntVar}, 1024));`);
-  lines.push(`${indent}errdefer ${list}.deinit(${ALLOC});`);
   lines.push(`${indent}for (0..${cntVar}) |_| {`);
   lines.push(...nextItem);
   lines.push(`${indent}    var ${item}: ${itemType} = undefined;`);
@@ -682,7 +673,7 @@ function emitCountedArrayLoop(
     lines.push(`${indent}    try ${list}.append(${ALLOC}, ${item});`);
   }
   lines.push(`${indent}}`);
-  lines.push(`${indent}${lhs} = try ${list}.toOwnedSlice(${ALLOC});`);
+  lines.push(`${indent}${lhs} = ${list}.items;`);
   return lines;
 }
 

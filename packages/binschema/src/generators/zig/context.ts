@@ -18,7 +18,7 @@ export const CTX = "ctx"; // *EncodeContext
 export const DEC = "dec"; // *BitStreamDecoder
 export const ROOT = "root"; // the effective root pointer used inside a decode body
 export const PARENT_ROOT = "root_in"; // the inherited root param (null at the entry)
-export const ALLOC = "allocator"; // std.mem.Allocator threaded into decode (owned slices)
+export const ALLOC = "allocator"; // std.mem.Allocator threaded into decode; always an arena, so nothing is freed one by one
 
 /** Parameter list for an `encodeInto`-style method (no leading self). */
 export function encodeParams(): string {
@@ -50,6 +50,28 @@ export function decodeArgs(): string {
 
 /** Standard error/return type used everywhere. */
 export const ERR = `${RT}.Error`;
+
+/**
+ * The functions callers decode with. `<name>` gives the value its own arena:
+ * strings and arrays may or may not point into the input, so a caller could not
+ * tell what to free, and neither could a decode that fails halfway. `<name>Leaky`
+ * takes the caller's arena. Its statements are `leakyBody`.
+ */
+export function decodeEntryPoints(name: string, valueType: string, leakyBody: string[], indent = ""): string[] {
+  const params = `${ALLOC}: std.mem.Allocator, bytes: []const u8`;
+  return [
+    `${indent}/// Decode into memory that \`deinit\` of the result frees. The result also`,
+    `${indent}/// points into \`bytes\`.`,
+    `${indent}pub fn ${name}(${params}) ${ERR}!${RT}.Decoded(${valueType}) {`,
+    `${indent}    return ${RT}.decodeOwned(${valueType}, ${ALLOC}, bytes, ${name}Leaky);`,
+    `${indent}}`,
+    ``,
+    `${indent}/// \`${name}\` for callers with an arena: never frees anything itself.`,
+    `${indent}pub fn ${name}Leaky(${params}) ${ERR}!${valueType} {`,
+    ...leakyBody,
+    `${indent}}`,
+  ];
+}
 
 /**
  * Emit a `_ = name;` discard for a threaded param a stub doesn't yet use, so the
