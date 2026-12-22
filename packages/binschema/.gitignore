@@ -1,7 +1,8 @@
-# Files copied in by prepublishOnly (build artifacts, not source)
+# Files that packing copies in (scripts/package-files.ts), not source
 README.md
 llms.txt
 ts-runtime/
 go-runtime/
 rust-runtime/
 python-runtime/
+zig-runtime/

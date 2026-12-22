@@ -462,11 +462,15 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     `tsc`, like the other parent references in `typecheck-baseline.json`.
   - [ ] `makeUniqueComputedVar` puts the time and a random string into the
     generated TypeScript, so its output differs on every run.
-- [ ] **C14 Clean `npm pack` tarball omits bundled runtimes.**
-  `packages/binschema/package.json:17`, `:30`: runtime staging runs in
-  `prepublishOnly` instead of `prepack`, so `npm pack` omits runtime
-  directories. Move staging to `prepack` and smoke-test an installed tarball
-  outside the monorepo.
+- [x] **C14 Clean `npm pack` tarball omits bundled runtimes.**
+  `scripts/package-files.ts` stages the runtimes in `prepack` and removes them
+  in `postpack`; `src/cli/runtime-sources.ts` is the one list of what belongs to
+  each runtime. In the repository the CLI always uses the sources, never a
+  staged copy. `just test-package` (also in CI) installs both tarballs outside
+  the repository and compares what they generate with the repository's output.
+  It found that `dist/runtime/fflate.js` was never built, so importing the
+  published `binschema` failed. `zod-metadata-extractor` now publishes only
+  `dist`.
 
 ### Low severity, performance & coverage
 

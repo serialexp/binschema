@@ -41,6 +41,9 @@ jobs:
       - name: Check generated TypeScript against strict browser tsc
         run: bun packages/binschema/src/test-runner/typecheck-output.ts
 
+      - name: Install the packed packages outside the repository and generate code
+        run: bun packages/binschema/scripts/smoke-package.ts
+
   test-go:
     runs-on: depot-ubuntu-24.04
     steps:

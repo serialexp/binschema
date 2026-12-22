@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { resolve, join, dirname, relative } from "path";
-import { fileURLToPath } from "url";
 import { spawn } from "child_process";
 import JSON5 from "json5";
 import {
@@ -18,6 +17,7 @@ import {
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { transformProtocolToBinary } from "../schema/protocol-to-binary.js";
 import { copyRuntimeFile, vendoredRuntimeBanner } from "./vendored-runtime.js";
+import { findRepoRoot, listRuntimeFiles, packageRoot, runtimeDir } from "./runtime-sources.js";
 
 async function main() {
   const argv = process.argv.slice(2);
@@ -66,19 +66,7 @@ async function handleHelp(command: HelpCommand): Promise<void> {
 }
 
 async function handleLlm(): Promise<void> {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-  const candidates = [
-    join(packageRoot, "llms.txt"),
-    resolve(packageRoot, "..", "..", "llms.txt"),
-  ];
-  const llmsPath = candidates.find((p) => existsSync(p));
-  if (!llmsPath) {
-    console.error("llms.txt not found in package root or repository root.");
-    process.exitCode = 1;
-    return;
-  }
-  console.log(readFileSync(llmsPath, "utf-8"));
+  console.log(readFileSync(join(findRepoRoot() ?? packageRoot, "llms.txt"), "utf-8"));
 }
 
 async function handleValidate(command: ValidateCommand): Promise<void> {
@@ -227,17 +215,10 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
       if (schemaUsesCompression(schema)) {
         runtimeFiles.push("codecs.ts", "fflate.js", "fflate.d.ts");
       }
-      const runtimeDir = findTsRuntimeDir();
-      if (!runtimeDir) {
-        throw new Error(
-          "Could not find TypeScript runtime source files. " +
-          "If running from source, ensure the src/runtime/ directory exists; " +
-          "in a published package, ts-runtime/ should be present."
-        );
-      }
+      const runtimeSrcDir = runtimeDir("ts");
       for (const file of runtimeFiles) {
         copyRuntimeFile(
-          join(runtimeDir, file),
+          join(runtimeSrcDir, file),
           join(absoluteOut, file),
           "packages/binschema/src/runtime/",
         );
@@ -345,46 +326,6 @@ function resolveTypeName(schema: BinarySchema): string | undefined {
 }
 
 /**
- * Find the TypeScript runtime source files. Searches:
- * 1. ts-runtime/ next to the package root (published npm package)
- * 2. src/runtime/ relative to package root (development in monorepo)
- */
-function findTsRuntimeDir(): string | null {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-
-  // Published package: ts-runtime/ in package root
-  const publishedPath = join(packageRoot, "ts-runtime");
-  if (existsSync(publishedPath)) return publishedPath;
-
-  // Development: source lives in src/runtime/
-  const devPath = join(packageRoot, "src", "runtime");
-  if (existsSync(devPath)) return devPath;
-
-  return null;
-}
-
-/**
- * Find the Go runtime source files. Searches:
- * 1. go-runtime/ next to the package root (published npm package)
- * 2. ../../go/runtime/ relative to package root (development in monorepo)
- */
-function findGoRuntimeDir(): string | null {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-
-  // Published package: go-runtime/ in package root
-  const publishedPath = join(packageRoot, "go-runtime");
-  if (existsSync(publishedPath)) return publishedPath;
-
-  // Development: monorepo structure
-  const devPath = resolve(packageRoot, "..", "..", "go", "runtime");
-  if (existsSync(devPath)) return devPath;
-
-  return null;
-}
-
-/**
  * Walk up from a directory to find a go.mod file.
  * Returns the module name and the directory containing go.mod.
  */
@@ -410,19 +351,12 @@ async function runGoGenerator(opts: { schema: BinarySchema; typeName: string; ou
   mkdirSync(opts.outputDir, { recursive: true });
 
   // Copy runtime files to outputDir/runtime/
-  const runtimeSrcDir = findGoRuntimeDir();
-  if (!runtimeSrcDir) {
-    throw new Error(
-      "Could not find Go runtime source files. " +
-      "If running from source, ensure the go/runtime/ directory exists."
-    );
-  }
+  const runtimeSrcDir = runtimeDir("go");
 
   const runtimeDestDir = join(opts.outputDir, "runtime");
   mkdirSync(runtimeDestDir, { recursive: true });
 
-  const runtimeFiles = readdirSync(runtimeSrcDir).filter(f => f.endsWith(".go") && !f.endsWith("_test.go"));
-  for (const file of runtimeFiles) {
+  for (const file of listRuntimeFiles("go", runtimeSrcDir)) {
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeDestDir, file), "go/runtime/");
   }
 
@@ -452,45 +386,19 @@ async function runGoGenerator(opts: { schema: BinarySchema; typeName: string; ou
   console.log(`Copied Go runtime files → ${runtimeDestDir}/`);
 }
 
-/**
- * Find the Rust runtime source files. Searches:
- * 1. rust-runtime/ next to the package root (published npm package)
- * 2. ../../rust/src/ relative to package root (development in monorepo)
- */
-function findRustRuntimeDir(): string | null {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-
-  // Published package: rust-runtime/ in package root
-  const publishedPath = join(packageRoot, "rust-runtime");
-  if (existsSync(publishedPath)) return publishedPath;
-
-  // Development: monorepo structure
-  const devPath = resolve(packageRoot, "..", "..", "rust", "src");
-  if (existsSync(devPath)) return devPath;
-
-  return null;
-}
-
 async function runRustGenerator(opts: { schema: BinarySchema; typeName: string; outputDir: string }): Promise<void> {
   mkdirSync(opts.outputDir, { recursive: true });
 
   // Copy runtime files to outputDir/binschema_runtime/ as a local crate
-  const runtimeSrcDir = findRustRuntimeDir();
-  if (!runtimeSrcDir) {
-    throw new Error(
-      "Could not find Rust runtime source files. " +
-      "If running from source, ensure the rust/src/ directory exists."
-    );
-  }
+  const runtimeSrcDir = runtimeDir("rust");
 
   const runtimeCrateDir = join(opts.outputDir, "binschema_runtime");
   const runtimeCrateSrcDir = join(runtimeCrateDir, "src");
   mkdirSync(runtimeCrateSrcDir, { recursive: true });
 
-  // Copy runtime source files (exclude test_schema.rs which is test-only)
-  const runtimeFiles = ["bitstream.rs", "context.rs", "codecs.rs", "expr.rs"];
-  for (const file of runtimeFiles) {
+  // Copy the runtime source files; lib.rs is rewritten below
+  for (const file of listRuntimeFiles("rust", runtimeSrcDir)) {
+    if (file === "lib.rs") continue;
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeCrateSrcDir, file), "rust/src/");
   }
 
@@ -554,43 +462,16 @@ path = "src/lib.rs"
   console.log(`Copied Rust runtime crate → ${runtimeCrateDir}/`);
 }
 
-/**
- * Find the Python runtime source files. Searches:
- * 1. python-runtime/ next to the package root (published npm package)
- * 2. ../../python/runtime/ relative to package root (development in monorepo)
- */
-function findPythonRuntimeDir(): string | null {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-
-  // Published package: python-runtime/ in package root
-  const publishedPath = join(packageRoot, "python-runtime");
-  if (existsSync(publishedPath)) return publishedPath;
-
-  // Development: monorepo structure
-  const devPath = resolve(packageRoot, "..", "..", "python", "runtime");
-  if (existsSync(devPath)) return devPath;
-
-  return null;
-}
-
 async function runPythonGenerator(opts: { schema: BinarySchema; typeName: string; outputDir: string }): Promise<void> {
   mkdirSync(opts.outputDir, { recursive: true });
 
   // Copy runtime files to outputDir/binschema_runtime/
-  const runtimeSrcDir = findPythonRuntimeDir();
-  if (!runtimeSrcDir) {
-    throw new Error(
-      "Could not find Python runtime source files. " +
-      "If running from source, ensure the python/runtime/ directory exists."
-    );
-  }
+  const runtimeSrcDir = runtimeDir("python");
 
   const runtimeDestDir = join(opts.outputDir, "binschema_runtime");
   mkdirSync(runtimeDestDir, { recursive: true });
 
-  const runtimeFiles = readdirSync(runtimeSrcDir).filter(f => f.endsWith(".py"));
-  for (const file of runtimeFiles) {
+  for (const file of listRuntimeFiles("python", runtimeSrcDir)) {
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeDestDir, file), "python/runtime/", "#");
   }
 
@@ -603,43 +484,18 @@ async function runPythonGenerator(opts: { schema: BinarySchema; typeName: string
   console.log(`Copied Python runtime files → ${runtimeDestDir}/`);
 }
 
-/**
- * Find the Zig runtime source files. Searches:
- * 1. zig-runtime/ next to the package root (published npm package)
- * 2. ../../zig/runtime/ relative to package root (development in monorepo)
- */
-function findZigRuntimeDir(): string | null {
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  const packageRoot = resolve(__dirname, "..", "..");
-
-  const publishedPath = join(packageRoot, "zig-runtime");
-  if (existsSync(publishedPath)) return publishedPath;
-
-  const devPath = resolve(packageRoot, "..", "..", "zig", "runtime");
-  if (existsSync(devPath)) return devPath;
-
-  return null;
-}
-
 async function runZigGenerator(opts: { schema: BinarySchema; typeName: string; outputDir: string }): Promise<void> {
   mkdirSync(opts.outputDir, { recursive: true });
 
   // Copy runtime files to outputDir/binschema/ — the generated code imports the
   // "binschema" module (root file binschema.zig); the consumer's build.zig wires
   // that module to <out>/binschema/binschema.zig.
-  const runtimeSrcDir = findZigRuntimeDir();
-  if (!runtimeSrcDir) {
-    throw new Error(
-      "Could not find Zig runtime source files. " +
-      "If running from source, ensure the zig/runtime/ directory exists."
-    );
-  }
+  const runtimeSrcDir = runtimeDir("zig");
 
   const runtimeDestDir = join(opts.outputDir, "binschema");
   mkdirSync(runtimeDestDir, { recursive: true });
 
-  const runtimeFiles = readdirSync(runtimeSrcDir).filter(f => f.endsWith(".zig"));
-  for (const file of runtimeFiles) {
+  for (const file of listRuntimeFiles("zig", runtimeSrcDir)) {
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeDestDir, file), "zig/runtime/");
   }
 

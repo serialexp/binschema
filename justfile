@@ -125,6 +125,11 @@ test-python-runtime:
 # All runtime unit tests
 test-runtimes: test-rust-runtime test-go-runtime test-python-runtime test-zig-runtime
 
+# Pack the published packages, install them outside the repository and check
+# that the installed CLI generates what the one in the repository does.
+test-package:
+    bun packages/binschema/scripts/smoke-package.ts
+
 # ========== Website ==========
 
 # Regenerate website example code from the demo sensor schema
@@ -137,17 +142,14 @@ regen-website-examples:
     OUT_DIR="$ROOT/website/src/examples"
     CLI="$ROOT/packages/binschema/dist/cli/index.js"
     mkdir -p "$ROOT/tmp/gen-ts" "$ROOT/tmp/gen-go" "$ROOT/tmp/gen-rust" "$ROOT/tmp/gen-python" "$ROOT/tmp/gen-zig"
-    # TypeScript generator needs to run from packages/binschema to find runtime files
-    cd "$ROOT/packages/binschema"
     node "$CLI" generate --language ts --schema "$SCHEMA" --out "$ROOT/tmp/gen-ts"
-    cd "$ROOT"
     node "$CLI" generate --language go --schema "$SCHEMA" --out "$ROOT/tmp/gen-go"
     node "$CLI" generate --language rust --schema "$SCHEMA" --out "$ROOT/tmp/gen-rust"
     node "$CLI" generate --language python --schema "$SCHEMA" --out "$ROOT/tmp/gen-python"
     node "$CLI" generate --language zig --schema "$SCHEMA" --out "$ROOT/tmp/gen-zig"
     cp "$ROOT/tmp/gen-ts/generated.ts" "$OUT_DIR/demo-sensor.generated.ts"
     cp "$ROOT/tmp/gen-go/generated.go" "$OUT_DIR/demo-sensor.generated.go"
-    cp "$ROOT/tmp/gen-rust/generated.rs" "$OUT_DIR/demo-sensor.generated.rs"
+    cp "$ROOT/tmp/gen-rust/src/generated.rs" "$OUT_DIR/demo-sensor.generated.rs"
     cp "$ROOT/tmp/gen-python/generated.py" "$OUT_DIR/demo-sensor.generated.py"
     cp "$ROOT/tmp/gen-zig/generated.zig" "$OUT_DIR/demo-sensor.generated.zig"
     echo "Regenerated website example code in $OUT_DIR"

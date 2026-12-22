@@ -20,6 +20,10 @@
     "!dist/**/*.test.d.ts",
     "!dist/tests",
     "!dist/examples",
+    "!dist/test-runner",
+    "!dist/run-tests.*",
+    "!dist/test-example.*",
+    "!dist/generate-*",
     "llms.txt",
     "ts-runtime",
     "go-runtime",
@@ -28,8 +32,9 @@
     "zig-runtime"
   ],
   "scripts": {
-    "build": "tsc",
-    "prepublishOnly": "cp ../../README.md . && cp ../../llms.txt . && rm -rf ts-runtime && mkdir -p ts-runtime && cp -r src/runtime/. ts-runtime/ && mkdir -p go-runtime && cp ../../go/runtime/*.go go-runtime/ && rm -f go-runtime/*_test.go && mkdir -p rust-runtime && cp ../../rust/src/lib.rs ../../rust/src/bitstream.rs ../../rust/src/context.rs ../../rust/src/codecs.rs ../../rust/src/expr.rs rust-runtime/ && mkdir -p python-runtime && cp ../../python/runtime/*.py python-runtime/ && mkdir -p zig-runtime && cp ../../zig/runtime/*.zig zig-runtime/",
+    "build": "tsc && cp src/runtime/fflate.js dist/runtime/",
+    "prepack": "bun run scripts/package-files.ts stage && bun run build",
+    "postpack": "bun run scripts/package-files.ts clean",
     "test": "bun run src/run-tests.ts",
     "test:filter": "bun run src/run-tests.ts --filter",
     "watch": "tsc --watch",
@@ -47,7 +52,6 @@
   "devDependencies": {
     "@types/node": "^24.7.1",
     "ajv": "^8.17.1",
-    "ajv-formats": "^3.0.1",
     "typescript": "^5.9.3"
   },
   "dependencies": {
