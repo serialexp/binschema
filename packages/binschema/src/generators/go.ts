@@ -1662,6 +1662,54 @@ function generateTypeAlias(name: string, typeDef: any, defaultEndianness: string
   return lines;
 }
 
+/** Declares `discriminator`: the value that a union peeks at to tell its variants apart. */
+function goPeekDiscriminator(
+  discriminator: { peek: "uint8" | "uint16" | "uint32"; endianness?: string },
+  decoderVar: string,
+  defaultEndianness: string,
+  indent: string
+): string[] {
+  const byteOrder = discriminator.peek === "uint8" ? "" : `runtime.${mapEndianness(discriminator.endianness || defaultEndianness)}`;
+  return [
+    `${indent}discriminator, err := ${decoderVar}.Peek${toGoTypeName(discriminator.peek)}(${byteOrder})`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, fmt.Errorf("failed to peek discriminator: %w", err)`,
+    `${indent}}`,
+  ];
+}
+
+/**
+ * An if/else chain over the variants of a union: `emit` gives the code for the first
+ * one whose `when` holds for `value`, a Go expression. The fallback, a variant without
+ * a `when`, takes what is left; without one that is an error about `unionName`.
+ */
+function goVariantChain(
+  variants: any[],
+  value: string,
+  indent: string,
+  unionName: string,
+  emit: (variant: any, indent: string) => string[]
+): string[] {
+  const lines: string[] = [];
+  for (const variant of variants.filter((v) => v.when)) {
+    const condition = (variant.when as string)
+      .replace(/\bvalue\b/g, () => value)
+      .replace(/===/g, "==")
+      .replace(/!==/g, "!=")
+      .replace(/'([^']*)'/g, '"$1"');
+    lines.push(`${indent}${lines.length === 0 ? "" : "} else "}if ${condition} {`, ...emit(variant, indent + "\t"));
+  }
+  const fallback = variants.find((v) => !v.when);
+  return [
+    ...lines,
+    `${indent}} else {`,
+    ...(fallback
+      ? emit(fallback, indent + "\t")
+      : [`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator value for ${unionName}: %v", ${value})`]),
+    `${indent}}`,
+  ];
+}
+
 /**
  * Generates a discriminated union type as a Go interface
  */
@@ -1703,54 +1751,10 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
   if (nestingTypes(schema).has(name)) lines.push(...goNestingGuard());
 
   if (discriminator.peek) {
-    // Peek-based discriminator
-    const peekType = discriminator.peek;
-    const endianness = discriminator.endianness || defaultEndianness;
-    const runtimeEndianness = mapEndianness(endianness);
-
-    // Peek at discriminator value
-    switch (peekType) {
-      case "uint8":
-        lines.push(`\tdiscriminator, err := decoder.PeekUint8()`);
-        break;
-      case "uint16":
-        lines.push(`\tdiscriminator, err := decoder.PeekUint16(runtime.${runtimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`\tdiscriminator, err := decoder.PeekUint32(runtime.${runtimeEndianness})`);
-        break;
-      default:
-        lines.push(`\tdiscriminator, err := decoder.PeekUint8()`);
-    }
-    lines.push(`\tif err != nil {`);
-    lines.push(`\t\treturn nil, fmt.Errorf("failed to peek discriminator: %w", err)`);
-    lines.push(`\t}`);
-    lines.push(``);
-
-    // Generate switch for each variant
-    let isFirst = true;
-    for (const variant of variants) {
-      if (variant.when) {
-        // Parse the condition (e.g., "value == 0x01" -> "discriminator == 0x01")
-        // Also convert JavaScript operators to Go (=== to ==, !== to !=)
-        // Convert JS single-quoted strings to Go double-quoted strings
-        let condition = variant.when.replace(/\bvalue\b/g, 'discriminator');
-        condition = condition.replace(/===/g, '==').replace(/!==/g, '!=');
-        condition = condition.replace(/'([^']*)'/g, '"$1"');
-        const ifKeyword = isFirst ? "if" : "} else if";
-        isFirst = false;
-
-        const variantTypeName = toGoTypeName(variant.type);
-        lines.push(`\t${ifKeyword} ${condition} {`);
-        lines.push(`\t\treturn decode${variantTypeName}WithDecoder(decoder)`);
-      }
-    }
-
-    if (!isFirst) {
-      lines.push(`\t} else {`);
-      lines.push(`\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator: %v", discriminator)`);
-      lines.push(`\t}`);
-    }
+    lines.push(...goPeekDiscriminator(discriminator, "decoder", defaultEndianness, "\t"));
+    lines.push(...goVariantChain(variants, "discriminator", "\t", `discriminated union ${name}`, (variant, indent) => [
+      `${indent}return decode${toGoTypeName(variant.type)}WithDecoder(decoder)`,
+    ]));
   } else if (discriminator.field) {
     // Standalone decode cannot access the parent's discriminator field; callers dispatch inline via generateDecodeStandaloneDUFieldDiscriminator.
     lines.push(`\treturn nil, fmt.Errorf("field-based discriminator requires parent struct context")`);
@@ -2712,7 +2716,7 @@ function generateInstanceFieldDecoding(
   schema: BinarySchema,
   defaultEndianness: string,
   indent: string,
-  rootFields?: Field[]
+  rootFields: Field[]
 ): string[] {
   const lines: string[] = [];
 
@@ -2753,55 +2757,39 @@ function generateInstanceFieldDecoding(
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to seek to instance ${instance.name}: %w", err)`);
     lines.push(`${indent}\t}`);
 
-    // Decode the type at that position
-    if (typeof instanceType === "object" && instanceType.discriminator && instanceType.variants) {
-      // Inline discriminated union
-      lines.push(...generateInlineDiscriminatedUnionDecode(
-        instanceType,
-        `result.${fieldName}`,
-        schema,
-        defaultEndianness,
-        indent + "\t"
-      ));
-    } else {
-      // Check if the type is a discriminated union (interface) in the schema
-      const typeDef = schema.types[instanceType];
-      const isDiscriminatedUnion =
-        typeDef && ("type" in typeDef && (typeDef as any).type === "discriminated_union") ||
-        (typeDef && "variants" in typeDef && "discriminator" in typeDef);
-
-      // Check if the instance type needs context (for field references)
-      const instanceTypeNeedsCtx = typeNeedsContext(instanceType, schema);
-
-      if (instanceTypeNeedsCtx) {
-        // Build context with _root.* fields from the containing type (sequence fields + already-decoded instance fields)
-        lines.push(`${indent}\tinstanceCtx := map[string]interface{}{`);
-        if (rootFields) {
-          for (const rootField of rootFields) {
-            const goFieldName = toGoFieldName(rootField.name);
-            lines.push(`${indent}\t\t"_root.${rootField.name}": result.${goFieldName},`);
-          }
-        }
-        // Add already-decoded instance fields to context (expanded to include their sub-fields)
-        for (const { name: decodedFieldName, typeName: decodedTypeName } of decodedInstanceFields) {
-          const goDecodedFieldName = toGoFieldName(decodedFieldName);
-          // Add the instance field itself
-          lines.push(`${indent}\t\t"_root.${decodedFieldName}": result.${goDecodedFieldName},`);
-          // Also add nested fields from the instance type
-          const decodedTypeDef = schema.types[decodedTypeName];
-          if (decodedTypeDef && "sequence" in decodedTypeDef) {
-            for (const subField of decodedTypeDef.sequence) {
-              const goSubFieldName = toGoFieldName(subField.name);
-              lines.push(`${indent}\t\t"_root.${decodedFieldName}.${subField.name}": result.${goDecodedFieldName}.${goSubFieldName},`);
-            }
-          }
-        }
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\t${fieldName}Value, err := decode${instanceType}WithDecoderAndContext(decoder, instanceCtx)`);
-      } else {
-        // Simple type reference - no context needed
-        lines.push(`${indent}\t${fieldName}Value, err := decode${instanceType}WithDecoder(decoder)`);
+    const isInlineUnion = typeof instanceType === "object" && instanceType.discriminator && instanceType.variants;
+    const decodedTypes: string[] = isInlineUnion ? instanceType.variants.map((variant: any) => variant.type) : [instanceType];
+    if (decodedTypes.some((type) => typeNeedsContext(type, schema))) {
+      // Build context with _root.* fields from the containing type (sequence fields + already-decoded instance fields)
+      lines.push(`${indent}\tinstanceCtx := map[string]interface{}{`);
+      for (const rootField of rootFields) {
+        lines.push(`${indent}\t\t"_root.${rootField.name}": result.${toGoFieldName(rootField.name)},`);
       }
+      // Add already-decoded instance fields to context (expanded to include their sub-fields)
+      for (const { name: decodedFieldName, typeName: decodedTypeName } of decodedInstanceFields) {
+        const goDecodedFieldName = toGoFieldName(decodedFieldName);
+        // Add the instance field itself
+        lines.push(`${indent}\t\t"_root.${decodedFieldName}": result.${goDecodedFieldName},`);
+        // Also add nested fields from the instance type
+        const decodedTypeDef = schema.types[decodedTypeName];
+        if (decodedTypeDef && "sequence" in decodedTypeDef) {
+          for (const subField of decodedTypeDef.sequence) {
+            const goSubFieldName = toGoFieldName(subField.name);
+            lines.push(`${indent}\t\t"_root.${decodedFieldName}.${subField.name}": result.${goDecodedFieldName}.${goSubFieldName},`);
+          }
+        }
+      }
+      lines.push(`${indent}\t}`);
+    }
+    const decodeCall = (type: string) => typeNeedsContext(type, schema)
+      ? `decode${toGoTypeName(type)}WithDecoderAndContext(decoder, instanceCtx)`
+      : `decode${toGoTypeName(type)}WithDecoder(decoder)`;
+
+    // Decode the type at that position
+    if (isInlineUnion) {
+      lines.push(...generateInlineDiscriminatedUnionDecode(instance, defaultEndianness, indent + "\t", decodeCall));
+    } else {
+      lines.push(`${indent}\t${fieldName}Value, err := ${decodeCall(instanceType)}`);
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode instance field ${instance.name}: %w", err)`);
       lines.push(`${indent}\t}`);
@@ -2825,67 +2813,31 @@ function generateInstanceFieldDecoding(
 }
 
 /**
- * Generates code to decode an inline discriminated union for instance fields
+ * Generates code to decode an inline discriminated union for instance fields.
+ * `decodeCall` gives the call that decodes a type at the current position.
  */
 function generateInlineDiscriminatedUnionDecode(
-  unionDef: any,
-  targetVar: string,
-  schema: BinarySchema,
+  instance: any,
   defaultEndianness: string,
-  indent: string
+  indent: string,
+  decodeCall: (type: string) => string
 ): string[] {
-  const lines: string[] = [];
-  const discriminator = unionDef.discriminator;
-  const variants = unionDef.variants;
-
-  // Get discriminator value
-  if (discriminator.peek) {
-    const peekType = discriminator.peek;
-    const peekEndianness = discriminator.endianness || defaultEndianness;
-    const runtimeEndianness = mapEndianness(peekEndianness);
-
-    lines.push(`${indent}discriminatorValue, err := decoder.Peek${toGoTypeName(peekType)}(runtime.${runtimeEndianness})`);
-    lines.push(`${indent}if err != nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to peek discriminator: %w", err)`);
-    lines.push(`${indent}}`);
-  } else if (discriminator.field) {
-    // Field-based discriminator
-    const fieldPath = discriminator.field;
-    const fieldName = toGoFieldName(fieldPath);
-    lines.push(`${indent}discriminatorValue := result.${fieldName}`);
-  }
-
-  // Generate switch cases
-  lines.push(`${indent}switch discriminatorValue {`);
-  for (const variant of variants) {
-    // Convert "value == 0x01" to Go condition
-    const condition = variant.when.replace(/\bvalue\b/g, "discriminatorValue")
-      .replace(/===\s*/g, "== ")
-      .replace(/!==\s*/g, "!= ");
-
-    // Extract just the value from "discriminatorValue == 0x01"
-    const match = condition.match(/==\s*(.+)$/);
-    if (match) {
-      lines.push(`${indent}case ${match[1].trim()}:`);
-    } else {
-      // Fallback for other conditions
-      lines.push(`${indent}// ${condition}`);
-      continue;
-    }
-
-    const variantType = variant.type;
-    lines.push(`${indent}\tvariantValue, err := decode${variantType}WithDecoder(decoder)`);
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${variantType}: %w", err)`);
-    lines.push(`${indent}\t}`);
-    // For inline unions, store as wrapped value
-    lines.push(`${indent}\t${targetVar} = map[string]interface{}{"type": "${variantType}", "value": variantValue}`);
-  }
-  lines.push(`${indent}default:`);
-  lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator value: %v", discriminatorValue)`);
-  lines.push(`${indent}}`);
-
-  return lines;
+  const { discriminator, variants } = instance.type;
+  const target = `result.${toGoFieldName(instance.name)}`;
+  // The instances of a type are decoded with the type itself as the root
+  const fieldPath: string | undefined = discriminator.field?.replace(/^_root\./, "");
+  const value = fieldPath ? `result.${toGoFieldPath(fieldPath)}` : "discriminator";
+  return [
+    ...(fieldPath ? [] : goPeekDiscriminator(discriminator, "decoder", defaultEndianness, indent)),
+    ...goVariantChain(variants, value, indent, `instance ${instance.name}`, (variant, inner) => [
+      `${inner}variantValue, err := ${decodeCall(variant.type)}`,
+      `${inner}if err != nil {`,
+      `${inner}\treturn nil, fmt.Errorf("failed to decode ${variant.type}: %w", err)`,
+      `${inner}}`,
+      // Inline unions of an instance are stored as a tagged value
+      `${inner}${target} = map[string]interface{}{"type": "${variant.type}", "value": variantValue}`,
+    ]),
+  ];
 }
 
 /**
@@ -3340,8 +3292,7 @@ function generateEncodeArrayWithBackReference(
   lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
   lines.push(`${indent}\tswitch v := ${itemVar}.(type) {`);
 
-  for (const variant of variants) {
-    const variantTypeName = variant.type;
+  for (const variantTypeName of new Set<string>(variants.map((variant: any) => variant.type))) {
     const goTypeName = toGoTypeName(variantTypeName);
     const variantTypeDef = schema.types[variantTypeName];
     const variantTypeDefAny = variantTypeDef as any;
@@ -4402,8 +4353,6 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
           fieldName,
           refTypeDef,
           indent,
-          schema,
-          parentTypeName,
         ));
         return lines;
       }
@@ -5351,7 +5300,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     type: items.type,
     ...(items as any)
   };
-  const innerLines = generateDecodeFieldImpl(itemField, "", itemVar, endianness, runtimeEndianness, indent + "\t", schema);
+  const innerLines = generateDecodeFieldImpl(itemField, "", itemVar, endianness, runtimeEndianness, indent + "\t", schema, parentTypeName);
   lines.push(...innerLines);
 
   // Determine if item is a struct type (decode returns pointer, need to dereference)
@@ -6017,6 +5966,12 @@ function generateDecodeInlineDiscriminatedUnion(
   // Determine which decoder variable to use in variant decode calls
   const decoderVar = byteBudget ? "subDecoder" : "decoder";
 
+  // An array item has no field of its own: the loop appends the variable it leaves
+  const target = fieldName ? `result.${fieldName}` : varName;
+  if (!fieldName) {
+    lines.push(`${indent}var ${varName} interface{}`);
+  }
+
   // Helper to generate variant decode call - uses context if variant needs it
   function generateVariantDecodeCall(variant: any, innerIndent: string): string[] {
     const result: string[] = [];
@@ -6052,7 +6007,7 @@ function generateDecodeInlineDiscriminatedUnion(
     result.push(`${innerIndent}if err != nil {`);
     result.push(`${innerIndent}\treturn nil, fmt.Errorf("failed to decode ${variant.type} variant: %w", err)`);
     result.push(`${innerIndent}}`);
-    result.push(`${innerIndent}result.${fieldName} = variantValue`);
+    result.push(`${innerIndent}${target} = variantValue`);
     return result;
   }
 
@@ -6068,131 +6023,14 @@ function generateDecodeInlineDiscriminatedUnion(
     lines.push(``);
   }
 
+  const unionName = field.name || "union";
   if (discriminator.peek) {
     // Peek-based discriminator (e.g., DNS compression)
-    const peekType = discriminator.peek;
-    const peekEndianness = discriminator.endianness || endianness || "big_endian";
-    const peekRuntimeEndianness = mapEndianness(peekEndianness);
-
-    // Peek at discriminator value
-    switch (peekType) {
-      case "uint8":
-        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint8()`);
-        break;
-      case "uint16":
-        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint16(runtime.${peekRuntimeEndianness})`);
-        break;
-      case "uint32":
-        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint32(runtime.${peekRuntimeEndianness})`);
-        break;
-      default:
-        lines.push(`${indent}discriminator, err := ${decoderVar}.PeekUint8()`);
-    }
-    lines.push(`${indent}if err != nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to peek discriminator for ${field.name || 'union'}: %w", err)`);
-    lines.push(`${indent}}`);
-    lines.push(``);
-
-    // Find fallback variant (no 'when' condition)
-    const peekFallbackVariant = variants.find((v: any) => !v.when);
-
-    // Generate if-else chain for each variant
-    let isFirst = true;
-    for (const variant of variants) {
-      if (variant.when) {
-        // Convert condition: replace 'value' with 'discriminator'
-        // Also convert JavaScript operators to Go (=== to ==, !== to !=)
-        // Convert JS single-quoted strings to Go double-quoted strings
-        let condition = variant.when.replace(/\bvalue\b/g, 'discriminator');
-        condition = condition.replace(/===/g, '==').replace(/!==/g, '!=');
-        condition = condition.replace(/'([^']*)'/g, '"$1"');
-        const ifKeyword = isFirst ? "if" : "} else if";
-        isFirst = false;
-
-        lines.push(`${indent}${ifKeyword} ${condition} {`);
-        lines.push(...generateVariantDecodeCall(variant, indent + "\t"));
-      }
-    }
-
-    if (!isFirst) {
-      lines.push(`${indent}} else {`);
-      if (peekFallbackVariant) {
-        lines.push(...generateVariantDecodeCall(peekFallbackVariant, indent + "\t"));
-      } else {
-        lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator value: %v", discriminator)`);
-      }
-      lines.push(`${indent}}`);
-    }
+    lines.push(...goPeekDiscriminator(discriminator, decoderVar, endianness || "big_endian", indent));
+    lines.push(...goVariantChain(variants, "discriminator", indent, unionName, generateVariantDecodeCall));
   } else if (discriminator.field) {
     // Field-based discriminator (use previously decoded field value)
-    const fieldPath = toGoFieldPath(discriminator.field);
-    const discriminatorVar = `result.${fieldPath}`;
-
-    // Build enum reverse map if discriminator field type is an enum
-    let enumReverseLookup: Map<number, string> | null = null;
-    let goEnumPrefix: string = "";
-    if (schema && parentTypeName) {
-      const parentTypeDef = schema.types?.[parentTypeName];
-      if (parentTypeDef && "sequence" in parentTypeDef) {
-        const rootFieldName = discriminator.field.split('.')[0];
-        const discField = (parentTypeDef as any).sequence.find((f: any) => f.name === rootFieldName);
-        if (discField && !discriminator.field.includes('.') && typeof discField.type === 'string') {
-          const discTypeDef = schema.types?.[discField.type];
-          if (discTypeDef && isEnumType(discTypeDef)) {
-            enumReverseLookup = new Map<number, string>();
-            goEnumPrefix = toGoTypeName(discField.type);
-            const enumVariants = (discTypeDef as any).variants as Record<string, number>;
-            for (const [name, value] of Object.entries(enumVariants)) {
-              enumReverseLookup.set(value, name);
-            }
-          }
-        }
-      }
-    }
-
-    // Find fallback variant (no 'when' condition)
-    const fieldFallbackVariant = variants.find((v: any) => !v.when);
-
-    // Generate if-else chain for each variant
-    let isFirst = true;
-    for (const variant of variants) {
-      if (variant.when) {
-        // Convert condition: replace 'value' with the discriminator variable
-        // Also convert JavaScript operators to Go (=== to ==, !== to !=)
-        // Convert JS single-quoted strings to Go double-quoted strings
-        let condition = variant.when.replace(/\bvalue\b/g, discriminatorVar);
-        condition = condition.replace(/===/g, '==').replace(/!==/g, '!=');
-        condition = condition.replace(/'([^']*)'/g, '"$1"');
-
-        // If discriminator field type is an enum, replace integer literals with Go enum constants
-        if (enumReverseLookup) {
-          condition = condition.replace(/(==|!=)\s*(0x[0-9a-fA-F]+|\d+)/g, (_match: string, op: string, numStr: string) => {
-            const num = Number(numStr);
-            const variantName = enumReverseLookup!.get(num);
-            if (variantName !== undefined) {
-              return `${op} ${goEnumPrefix}${toGoFieldName(variantName)}`;
-            }
-            return _match;
-          });
-        }
-
-        const ifKeyword = isFirst ? "if" : "} else if";
-        isFirst = false;
-
-        lines.push(`${indent}${ifKeyword} ${condition} {`);
-        lines.push(...generateVariantDecodeCall(variant, indent + "\t"));
-      }
-    }
-
-    if (!isFirst) {
-      lines.push(`${indent}} else {`);
-      if (fieldFallbackVariant) {
-        lines.push(...generateVariantDecodeCall(fieldFallbackVariant, indent + "\t"));
-      } else {
-        lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator value for ${field.name || 'union'}: %v", ${discriminatorVar})`);
-      }
-      lines.push(`${indent}}`);
-    }
+    lines.push(...goVariantChain(variants, `result.${toGoFieldPath(discriminator.field)}`, indent, unionName, generateVariantDecodeCall));
   } else {
     lines.push(`${indent}return nil, runtime.NewError(runtime.ErrorSchemaMismatch, "unsupported discriminator type for ${field.name || 'union'}")`);
   }
@@ -6219,92 +6057,20 @@ function generateDecodeStandaloneDUFieldDiscriminator(
   field: any,
   fieldName: string,
   refTypeDef: any,
-  indent: string,
-  schema: BinarySchema,
-  parentTypeName?: string
+  indent: string
 ): string[] {
-  const lines: string[] = [];
-  const variants: any[] = refTypeDef.variants || [];
-  const discriminatorPath = toGoFieldPath(refTypeDef.discriminator.field);
-  const discriminatorVar = `result.${discriminatorPath}`;
-
-  // Enum reverse-map (mirrors the inline-DU code): if the discriminator
-  // field's type is an enum, replace numeric literals in `when` conditions
-  // with the matching Go enum constants.
-  let enumReverseLookup: Map<number, string> | null = null;
-  let goEnumPrefix: string = "";
-  if (parentTypeName) {
-    const parentTypeDef = schema.types?.[parentTypeName];
-    if (parentTypeDef && "sequence" in parentTypeDef) {
-      const rootFieldName = (refTypeDef.discriminator.field as string).split('.')[0];
-      const discField = (parentTypeDef as any).sequence.find((f: any) => f.name === rootFieldName);
-      if (discField && !(refTypeDef.discriminator.field as string).includes('.') && typeof discField.type === 'string') {
-        const discTypeDef = schema.types?.[discField.type];
-        if (discTypeDef && isEnumType(discTypeDef)) {
-          enumReverseLookup = new Map<number, string>();
-          goEnumPrefix = toGoTypeName(discField.type);
-          const enumVariants = (discTypeDef as any).variants as Record<string, number>;
-          for (const [name, value] of Object.entries(enumVariants)) {
-            enumReverseLookup.set(value, name);
-          }
-        }
-      }
-    }
-  }
-
-  const fallbackVariant = variants.find((v) => !v.when);
-  const conditional = variants.filter((v) => v.when);
-
-  const emitVariantCall = (variant: any, innerIndent: string) => {
-    const variantTypeName = toGoTypeName(variant.type);
-    const out: string[] = [];
-    out.push(`${innerIndent}variantValue, err := decode${variantTypeName}WithDecoder(decoder)`);
-    out.push(`${innerIndent}if err != nil {`);
-    out.push(`${innerIndent}\treturn nil, fmt.Errorf("failed to decode ${variant.type} variant: %w", err)`);
-    out.push(`${innerIndent}}`);
-    out.push(`${innerIndent}result.${fieldName} = variantValue`);
-    return out;
-  };
-
-  let isFirst = true;
-  for (const variant of conditional) {
-    let condition = (variant.when as string).replace(/\bvalue\b/g, discriminatorVar);
-    condition = condition.replace(/===/g, '==').replace(/!==/g, '!=');
-    condition = condition.replace(/'([^']*)'/g, '"$1"');
-    if (enumReverseLookup) {
-      condition = condition.replace(/(==|!=)\s*(0x[0-9a-fA-F]+|\d+)/g, (_m: string, op: string, numStr: string) => {
-        const num = Number(numStr);
-        const variantName = enumReverseLookup!.get(num);
-        if (variantName !== undefined) {
-          return `${op} ${goEnumPrefix}${toGoFieldName(variantName)}`;
-        }
-        return _m;
-      });
-    }
-    const ifKeyword = isFirst ? "if" : "} else if";
-    isFirst = false;
-    lines.push(`${indent}${ifKeyword} ${condition} {`);
-    lines.push(...emitVariantCall(variant, indent + "\t"));
-  }
-
-  if (isFirst) {
-    // No conditional variants — single fallback only.
-    if (fallbackVariant) {
-      lines.push(...emitVariantCall(fallbackVariant, indent));
-    } else {
-      lines.push(`${indent}return nil, fmt.Errorf("standalone discriminated_union ${field.type} has no variants")`);
-    }
-  } else {
-    lines.push(`${indent}} else {`);
-    if (fallbackVariant) {
-      lines.push(...emitVariantCall(fallbackVariant, indent + "\t"));
-    } else {
-      lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminator value for ${field.name || 'union'}: %v", ${discriminatorVar})`);
-    }
-    lines.push(`${indent}}`);
-  }
-  lines.push(``);
-  return lines;
+  return [
+    ...goVariantChain(
+      refTypeDef.variants, `result.${toGoFieldPath(refTypeDef.discriminator.field)}`, indent, field.name || "union",
+      (variant, inner) => [
+        `${inner}variantValue, err := decode${toGoTypeName(variant.type)}WithDecoder(decoder)`,
+        `${inner}if err != nil {`,
+        `${inner}\treturn nil, fmt.Errorf("failed to decode ${variant.type} variant: %w", err)`,
+        `${inner}}`,
+        `${inner}result.${fieldName} = variantValue`,
+      ]),
+    ``,
+  ];
 }
 
 /**
@@ -6415,12 +6181,11 @@ function generateEncodeInlineDiscriminatedUnion(
   lines.push(`${indent}// Encode discriminated union variant`);
   lines.push(`${indent}switch v := ${fieldName}.(type) {`);
 
-  for (const variant of variants) {
-    const variantTypeName = toGoTypeName(variant.type);
-    lines.push(`${indent}case *${variantTypeName}:`);
+  for (const variantType of new Set<string>(variants.map((variant: any) => variant.type))) {
+    lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
     lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(${ctxArg})`);
     lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${variant.type} variant: %w", err)`);
+    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${variantType} variant: %w", err)`);
     lines.push(`${indent}\t}`);
     lines.push(`${indent}\tfor _, b := range variantBytes {`);
     lines.push(`${indent}\t\tencoder.WriteUint8(b)`);

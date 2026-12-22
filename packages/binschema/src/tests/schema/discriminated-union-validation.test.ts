@@ -634,6 +634,44 @@ const DISCRIMINATED_UNION_VALIDATION_TESTS: DiscriminatedUnionTestCase[] = [
   },
 
   {
+    description: "Instance union with a fallback that is not last",
+    shouldPass: false,
+    expectedErrors: ["fallback", "last"],
+    schema: {
+      types: {
+        "TypeA": { sequence: [{ name: "a", type: "uint8" }] },
+        "File": {
+          sequence: [{ name: "kind", type: "uint8" }],
+          instances: [{
+            name: "body",
+            type: { discriminator: { field: "kind" }, variants: [{ type: "TypeA" }, { when: "value == 1", type: "TypeA" }] },
+            position: 1,
+          }],
+        },
+      },
+    },
+  },
+
+  {
+    description: "Instance union with uint16 peek missing endianness",
+    shouldPass: false,
+    expectedErrors: ["endianness", "required", "uint16"],
+    schema: {
+      types: {
+        "TypeA": { sequence: [{ name: "a", type: "uint8" }] },
+        "File": {
+          sequence: [{ name: "kind", type: "uint8" }],
+          instances: [{
+            name: "body",
+            type: { discriminator: { peek: "uint16" }, variants: [{ when: "value == 1", type: "TypeA" }] },
+            position: 1,
+          }],
+        },
+      },
+    },
+  },
+
+  {
     description: "Fallback variant (no 'when') as last item (allowed)",
     shouldPass: true,
     schema: {

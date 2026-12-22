@@ -2569,46 +2569,43 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
     code += `${indent}_disc_val = ${pyFieldAccessWithRootFallback(discField)}\n`;
   }
 
-  // Check if variants use `when` conditions or `value` matching
-  const usesWhen = variants.some((v: any) => v.when);
-
-  if (usesWhen) {
-    // When-based matching: convert `when` expressions to Python
-    for (let i = 0; i < variants.length; i++) {
-      const variant = variants[i];
-      const cond = i === 0 ? 'if' : 'elif';
-      if (variant.when) {
-        // Convert "value === 0xFF" style to Python
-        let pyWhen = variant.when
-          .replace(/\bvalue\b/g, '_disc_val')
-          .replace(/===/g, '==')
-          .replace(/!==/g, '!=')
-          .replace(/&&/g, ' and ')
-          .replace(/\|\|/g, ' or ');
-        code += `${indent}${cond} ${pyWhen}:\n`;
-      } else {
-        code += `${indent}${cond} True:\n`;
-      }
-      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`;
-    }
-  } else {
-    for (let i = 0; i < variants.length; i++) {
-      const variant = variants[i];
-      const discValue = variant.value !== undefined ? variant.value : i;
-      const cond = i === 0 ? 'if' : 'elif';
-      code += `${indent}${cond} _disc_val == ${discValue}:\n`;
-      code += `${indent}    ${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`;
-    }
-  }
-  if (!usesWhen || variants.every((v: any) => v.when)) {
-    code += `${indent}else:\n`;
-    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VARIANT, f"Unknown discriminator value: {_disc_val}")\n`;
-  }
+  code += pyVariantChain(variants, "_disc_val", indent, (variant, inner) =>
+    `${inner}${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`,
+    "Unknown discriminator value");
   if (budget) {
     code += `${indent}decoder.leave_region(${dec})\n`;
   }
 
   return code;
+}
+
+/**
+ * An if/elif chain over the variants of a union: `emit` gives the code for the first
+ * one whose `when` holds for `value`, a Python expression. The fallback, a variant
+ * without a `when`, takes what is left; without one that is an INVALID_VARIANT error.
+ */
+function pyVariantChain(
+  variants: any[],
+  value: string,
+  indent: string,
+  emit: (variant: any, indent: string) => string,
+  noMatch: string
+): string {
+  let code = "";
+  for (const variant of variants.filter((v) => v.when)) {
+    const condition = variant.when
+      .replace(/\bvalue\b/g, () => value)
+      .replace(/===/g, "==")
+      .replace(/!==/g, "!=")
+      .replace(/\s*&&\s*/g, " and ")
+      .replace(/\s*\|\|\s*/g, " or ");
+    code += `${indent}${code === "" ? "if" : "elif"} ${condition}:\n${emit(variant, indent + "    ")}`;
+  }
+  const fallback = variants.find((v) => !v.when);
+  code += `${indent}else:\n`;
+  return code + (fallback
+    ? emit(fallback, indent + "    ")
+    : `${indent}    raise BinSchemaError(ErrorCode.INVALID_VARIANT, f"${noMatch}: {${value}}")\n`);
 }
 
 function generateChoiceDecode(field: any, fieldAssign: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
@@ -3064,7 +3061,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     lines.push(`    _saved_pos = decoder.position`);
     lines.push(`    _saved_view = decoder.view_input()`);
     for (const inst of instances) {
-      lines.push(...generateInstanceDecode(inst, schema, '    '));
+      lines.push(...generateInstanceDecode(inst, schema, '    ', endianness));
     }
     lines.push(`    decoder.seek(_saved_pos)`);
     lines.push(`    decoder.restore_view(_saved_view)`);
@@ -3099,7 +3096,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
  *   - a field name reachable from `result` ("data_offset", "header.offset")
  *   - a "_root."-prefixed path resolved against `_root`
  */
-function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string): string[] {
+function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string, endianness: string): string[] {
   const lines: string[] = [];
   const name = inst.name;
   const position = inst.position;
@@ -3133,7 +3130,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string)
   if (typeof instType === 'string') {
     // Resolve alias chain in case instType is a wrapper around a primitive.
     let resolved: string = instType;
-    let resolvedEndianness = 'little_endian';
+    let resolvedEndianness = endianness;
     const seen = new Set<string>();
     while (schema.types[resolved] && !seen.has(resolved)) {
       seen.add(resolved);
@@ -3159,7 +3156,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string)
       lines.push(`${indent}_disc = ${pyPositionPath(union.discriminator.field)}`);
     } else if (union.discriminator.peek) {
       const peekType = union.discriminator.peek;
-      const peekEnd = union.discriminator.endianness || 'little_endian';
+      const peekEnd = union.discriminator.endianness || endianness;
       if (peekType === 'uint8') {
         lines.push(`${indent}_disc = decoder.peek_uint8()`);
       } else if (peekType === 'uint16') {
@@ -3172,25 +3169,9 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string)
     } else {
       throw new Error(`Inline DU instance '${name}' has no discriminator field/peek`);
     }
-    let first = true;
-    let hasFallback = false;
-    for (const variant of union.variants) {
-      if (!variant.when) {
-        // Fallback
-        lines.push(`${indent}else:`);
-        lines.push(`${indent}    result["${name}"] = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}`);
-        hasFallback = true;
-        continue;
-      }
-      const cond = String(variant.when).replace(/\bvalue\b/g, '_disc');
-      lines.push(`${indent}${first ? 'if' : 'elif'} (${cond}):`);
-      lines.push(`${indent}    result["${name}"] = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}`);
-      first = false;
-    }
-    if (!hasFallback) {
-      lines.push(`${indent}else:`);
-      lines.push(`${indent}    raise BinSchemaError(ErrorCode.INVALID_VARIANT, f"Unknown discriminator value {_disc} for instance '${name}'")`);
-    }
+    lines.push(pyVariantChain(union.variants, "_disc", indent, (variant, inner) =>
+      `${inner}result["${name}"] = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`,
+      `Unknown discriminator value for instance '${name}'`).trimEnd());
   } else {
     throw new Error(`Unsupported instance type for '${name}': ${JSON.stringify(instType)}`);
   }

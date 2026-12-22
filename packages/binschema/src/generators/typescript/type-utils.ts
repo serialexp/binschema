@@ -39,6 +39,11 @@ export function getTypeFields(typeDef: TypeDef): Field[] {
   return [];
 }
 
+/** The payload types of a union in order, each once: several conditions may select the same one. */
+export function unionPayloadTypes(variants: { type: string }[]): string[] {
+  return [...new Set(variants.map((variant) => variant.type))];
+}
+
 /**
  * Check if a type definition is a back reference
  */

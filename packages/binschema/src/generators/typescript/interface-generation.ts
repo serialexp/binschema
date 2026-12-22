@@ -1,5 +1,5 @@
 import { BinarySchema, TypeDef, Field, isEnumType } from "../../schema/binary-schema.js";
-import { arrayTypeOf, getTypeFields, integerType, sanitizeTypeName, valueTypeName } from "./type-utils.js";
+import { arrayTypeOf, getTypeFields, integerType, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./documentation.js";
 import { isFieldConditional } from "./conditional.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
@@ -16,14 +16,9 @@ function isInlineDiscriminatedUnion(instanceType: any): instanceType is { discri
  * Produces wrapped format: { type: 'TypeA'; value: TypeAOutput } | { type: 'TypeB'; value: TypeBOutput }
  */
 function generateInlineDiscriminatedUnionType(unionDef: { discriminator: any; variants: any[] }, schema: BinarySchema, useInputTypes: boolean): string {
-  const variants: string[] = [];
-  for (const variant of unionDef.variants) {
-    const variantType = schema.types[variant.type]
-      ? valueTypeName(variant.type, useInputTypes)
-      : variant.type;
-    variants.push(`{ type: '${variant.type}'; value: ${variantType} }`);
-  }
-  return variants.join(" | ");
+  return unionPayloadTypes(unionDef.variants)
+    .map((type) => `{ type: '${type}'; value: ${schema.types[type] ? valueTypeName(type, useInputTypes) : type} }`)
+    .join(" | ");
 }
 
 /**
@@ -262,13 +257,8 @@ function generateDiscriminatedUnionType(field: any, schema: BinarySchema, useInp
     return "any";
   }
 
-  const variantTypes: string[] = [];
-  for (const variant of field.variants) {
-    if (variant.type) {
-      const resolvedType = resolveTypeReference(variant.type, schema, useInputTypes);
-      variantTypes.push(`{ type: '${variant.type}'; value: ${resolvedType} }`);
-    }
-  }
+  const variantTypes = unionPayloadTypes(field.variants)
+    .map((type) => `{ type: '${type}'; value: ${resolveTypeReference(type, schema, useInputTypes)} }`);
 
   return variantTypes.length > 0 ? variantTypes.join(" | ") : "any";
 }

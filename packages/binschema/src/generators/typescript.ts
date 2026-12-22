@@ -2,7 +2,7 @@ import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
-import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType } from "./typescript/type-utils.js";
+import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType, unionPayloadTypes } from "./typescript/type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
@@ -369,6 +369,10 @@ function generateInstanceClass(
     const fieldType = getFieldTypeScriptType(field, schema);
     code += `  ${field.name}: ${fieldType};\n`;
   }
+  // The constructor defines a getter for each of these
+  for (const instance of instances) {
+    code += `  declare readonly ${instance.name}: ${typeName}["${instance.name}"];\n`;
+  }
   code += `\n`;
 
   // Constructor
@@ -448,53 +452,16 @@ function generateInstanceClass(
         code += `            const discriminatorValue = ${fieldAccessPath};\n`;
       } else if (union.discriminator.peek) {
         // Peek-based discriminator - read value at position without consuming
-        const peekType = union.discriminator.peek;
-        const endianness = union.discriminator.endianness || 'little_endian';
-        const isBigEndian = endianness === 'big_endian';
-
-        if (peekType === 'uint8') {
-          code += `            const discriminatorValue = this._decoder['bytes'][Number(position)];\n`;
-        } else if (peekType === 'uint16') {
-          code += `            const discriminatorValue = ${isBigEndian
-            ? `(this._decoder['bytes'][Number(position)] << 8) | this._decoder['bytes'][Number(position) + 1]`
-            : `this._decoder['bytes'][Number(position)] | (this._decoder['bytes'][Number(position) + 1] << 8)`};\n`;
-        } else if (peekType === 'uint32') {
-          code += `            const discriminatorValue = ${isBigEndian
-            ? `(this._decoder['bytes'][Number(position)] << 24) | (this._decoder['bytes'][Number(position) + 1] << 16) | (this._decoder['bytes'][Number(position) + 2] << 8) | this._decoder['bytes'][Number(position) + 3]`
-            : `this._decoder['bytes'][Number(position)] | (this._decoder['bytes'][Number(position) + 1] << 8) | (this._decoder['bytes'][Number(position) + 2] << 16) | (this._decoder['bytes'][Number(position) + 3] << 24)`} >>> 0;\n`;
-        }
+        code += `            const discriminatorValue = ${peekDiscriminatorExpr(union.discriminator, "this._decoder", globalEndianness)};\n`;
       }
 
       code += `            let value: any;\n`;
-
-      // Generate switch cases for variants
-      for (let i = 0; i < union.variants.length; i++) {
-        const variant = union.variants[i];
-        const isLast = i === union.variants.length - 1;
-        const isFallback = !variant.when;
-
-        if (isFallback) {
-          code += `            // Default/fallback variant\n`;
-          code += `            {\n`;
-        } else {
-          // Convert "value == 1" to "discriminatorValue == 1"
-          const condition = variant.when.replace(/\bvalue\b/g, 'discriminatorValue');
-          code += `            ${i === 0 ? 'if' : 'else if'} (${condition}) {\n`;
-        }
-
-        code += `              const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
-        code += `              decoder.adoptUsage(this._decoder);\n`;
-        code += `              value = { type: '${variant.type}', value: decoder.decode() };\n`;
-        code += `              this._decoder.adoptUsage(decoder);\n`;
-        code += `            }`;
-
-        if (!isFallback && isLast) {
-          code += ` else {\n`;
-          code += `              throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown discriminator value for instance '${instance.name}': \${discriminatorValue}\`);\n`;
-          code += `            }`;
-        }
-        code += `\n`;
-      }
+      code += generateVariantChain(union.variants, "discriminatorValue", "            ", (variant, indent) =>
+        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n` +
+        `${indent}decoder.adoptUsage(this._decoder);\n` +
+        `${indent}value = { type: '${variant.type}', value: decoder.decode() };\n` +
+        `${indent}this._decoder.adoptUsage(decoder);\n`,
+        `Unknown discriminator value for instance '${instance.name}'`);
 
       code += `            this._lazyCache.set('${instance.name}', value);\n`;
     } else {
@@ -630,14 +597,8 @@ function generateChoiceType(choiceDef: any, schema: BinarySchema): string {
  * Generate TypeScript union type for discriminated union variants
  */
 function generateDiscriminatedUnionType(unionDef: any, schema: BinarySchema): string {
-  const variants: string[] = [];
-  const seen = new Set<string>();
-  for (const variant of unionDef.variants) {
-    if (seen.has(variant.type)) continue;
-    seen.add(variant.type);
-    const variantType = resolveTypeReference(variant.type, schema);
-    variants.push(`{ type: '${variant.type}'; value: ${variantType} }`);
-  }
+  const variants = unionPayloadTypes(unionDef.variants)
+    .map((type) => `{ type: '${type}'; value: ${resolveTypeReference(type, schema)} }`);
   return "\n  | " + variants.join("\n  | ");
 }
 
@@ -654,17 +615,8 @@ function generateDiscriminatedUnionEnum(
 
   const docLabel = targetLabel ?? enumName;
   const doc = generateJSDoc(`Variant tags for ${docLabel}`, indent);
-  const seen = new Set<string>();
-  const entries = variants
-    .filter((variant: any) => {
-      if (seen.has(variant.type)) return false;
-      seen.add(variant.type);
-      return true;
-    })
-    .map((variant: any) => {
-      const memberName = sanitizeEnumMemberName(variant.type);
-      return `${indent}  ${memberName} = '${variant.type}',`;
-    })
+  const entries = unionPayloadTypes(variants)
+    .map((type) => `${indent}  ${sanitizeEnumMemberName(type)} = '${type}',`)
     .join("\n");
   let code = doc;
   code += `${indent}export const enum ${enumName} {\n`;
@@ -1654,22 +1606,21 @@ function generateEncodeDiscriminatedUnion(
   contextVarName: string = 'context'
 ): string {
   let code = "";
-  const variants = field.variants || [];
+  const payloadTypes = unionPayloadTypes(field.variants || []);
 
-  // Generate if-else chain for each variant
-  for (let i = 0; i < variants.length; i++) {
-    const variant = variants[i];
+  // Generate if-else chain for each payload type
+  for (let i = 0; i < payloadTypes.length; i++) {
+    const payloadType = payloadTypes[i];
     const ifKeyword = i === 0 ? "if" : "else if";
 
-    code += `${indent}${ifKeyword} (${valuePath}.type === '${variant.type}') {\n`;
+    code += `${indent}${ifKeyword} (${valuePath}.type === '${payloadType}') {\n`;
 
     // Track non-back_reference variants in compression dictionary
-    const variantTypeDef = schema.types[variant.type];
+    const variantTypeDef = schema.types[payloadType];
     const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
 
     if (!isBackReference) {
       // Check if variant is a string type that can be referenced by back references
-      const variantTypeDef = schema.types[variant.type];
       const isStringType = variantTypeDef && (variantTypeDef as any).type === "string";
 
       if (isStringType) {
@@ -1683,10 +1634,10 @@ function generateEncodeDiscriminatedUnion(
     }
 
     // Encode the variant value (back references handle their own compression via generateEncodeBackReference)
-    code += generateEncodeTypeReference(variant.type, schema, globalEndianness, `${valuePath}.value`, indent + "  ");
+    code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ");
 
     code += `${indent}}`;
-    if (i < variants.length - 1) {
+    if (i < payloadTypes.length - 1) {
       code += "\n";
     }
   }
@@ -2289,135 +2240,51 @@ function generateDecodeDiscriminatedUnionBody(
   // Determine how to read discriminator
   if (discriminator.peek) {
     // Peek-based discriminator (DNS compression pattern)
-    const peekType = discriminator.peek;
-    const endianness = discriminator.endianness || globalEndianness;
-    const endiannessArg = peekType !== "uint8" ? `'${endianness}'` : "";
-
-    // Peek discriminator value
-    code += `${indent}const discriminator = this.peek${capitalize(peekType)}(${endiannessArg});\n`;
+    code += `${indent}const discriminator = ${peekDiscriminatorExpr(discriminator, "this", globalEndianness)};\n`;
     code += readBudget;
-
-    // Generate if-else chain for each variant
-    for (let i = 0; i < variants.length; i++) {
-      const variant = variants[i];
-
-      if (variant.when) {
-        const condition = variant.when.replace(/\bvalue\b/g, 'discriminator');
-        const ifKeyword = i === 0 ? "if" : "else if";
-
-        code += `${indent}${ifKeyword} (${condition}) {\n`;
-        code += generateVariantDecode(variant, "decodedValue", indent + "  ");
-        code += `${indent}}`;
-        if (i < variants.length - 1) {
-          code += "\n";
-        }
-      } else {
-        // Fallback variant (no 'when' condition)
-        code += ` else {\n`;
-        code += generateVariantDecode(variant, "decodedValue", indent + "  ");
-        code += `${indent}}\n`;
-        return code;
-      }
-    }
-
-    // No fallback - throw error for unknown discriminator
-    code += ` else {\n`;
-    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown discriminator: 0x\${discriminator.toString(16)}\`);\n`;
-    code += `${indent}}\n`;
-
+    code += generateVariantChain(variants, "discriminator", indent,
+      (variant, vi) => generateVariantDecode(variant, "decodedValue", vi), "Unknown discriminator value");
   } else if (discriminator.field) {
     // Field-based discriminator (SuperChat pattern)
-    const discriminatorField = discriminator.field;
-
-    const baseObject = getOwnerObjectPath(target);
-    const discriminatorRef = `${baseObject}.${discriminatorField}`;
     code += readBudget;
-
-    // Generate if-else chain for each variant using previously read field
-    for (let i = 0; i < variants.length; i++) {
-      const variant = variants[i];
-
-      if (variant.when) {
-        const condition = variant.when.replace(/\bvalue\b/g, discriminatorRef);
-        const ifKeyword = i === 0 ? "if" : "else if";
-
-        code += `${indent}${ifKeyword} (${condition}) {\n`;
-        code += generateVariantDecode(variant, "payload", indent + "  ");
-        code += `${indent}}`;
-        if (i < variants.length - 1) {
-          code += "\n";
-        }
-      } else {
-        // Fallback variant
-        code += ` else {\n`;
-        code += generateVariantDecode(variant, "payload", indent + "  ");
-        code += `${indent}}\n`;
-        return code;
-      }
-    }
-
-    // No fallback - throw error for unknown discriminator
-    code += ` else {\n`;
-    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown discriminator value: \${${discriminatorRef}}\`);\n`;
-    code += `${indent}}\n`;
+    code += generateVariantChain(variants, `${getOwnerObjectPath(target)}.${discriminator.field}`, indent,
+      (variant, vi) => generateVariantDecode(variant, "payload", vi), "Unknown discriminator value");
   }
 
   return code;
 }
 
-/**
- * Generate inline decoding for discriminated union within array loop
- */
-function generateDecodeDiscriminatedUnionInline(
-  field: any,
-  schema: BinarySchema,
-  globalEndianness: Endianness,
-  indent: string,
-  arrayName: string
+/** The value that a union peeks at to tell its variants apart. */
+function peekDiscriminatorExpr(
+  discriminator: { peek: string; endianness?: string },
+  decoder: string,
+  globalEndianness: Endianness
 ): string {
-  let code = "";
+  const endianness = discriminator.peek === "uint8" ? "" : `'${discriminator.endianness || globalEndianness}'`;
+  return `${decoder}.peek${capitalize(discriminator.peek)}(${endianness})`;
+}
 
-  const discriminator = field.discriminator || {};
-  const variants = field.variants || [];
-
-  // Determine how to read discriminator
-  if (discriminator.peek) {
-    // Peek-based discriminator
-    const peekType = discriminator.peek;
-    const endianness = discriminator.endianness || globalEndianness;
-    const endiannessArg = peekType !== "uint8" ? `'${endianness}'` : "";
-
-    code += `${indent}const discriminator = this.peek${capitalize(peekType)}(${endiannessArg});\n`;
-
-    // Generate if-else chain for each variant
-    for (let i = 0; i < variants.length; i++) {
-      const variant = variants[i];
-
-      if (variant.when) {
-        const condition = variant.when.replace(/\bvalue\b/g, 'discriminator');
-        const ifKeyword = i === 0 ? "if" : "else if";
-
-        code += `${indent}${ifKeyword} (${condition}) {\n`;
-        code += `${indent}  const decodedValue = ${decodeWithExpr(variant.type, "value")};\n`;
-        code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;
-        code += `${indent}}`;
-        if (i < variants.length - 1) {
-          code += "\n";
-        }
-      } else {
-        // Fallback variant
-        code += ` else {\n`;
-        code += `${indent}  const decodedValue = ${decodeWithExpr(variant.type, "value")};\n`;
-        code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;
-        code += `${indent}}\n`;
-      }
-    }
-  } else {
-    // Field-based discriminator
-    code += `${indent}throw new Error('Field-based discriminator not yet supported in inline discriminated unions');\n`;
+/**
+ * An if/else chain over the variants of a union: `emit` gives the code for the first
+ * one whose `when` holds for `value`, a TypeScript expression. The fallback, a variant
+ * without a `when`, takes what is left; without one that is an INVALID_VARIANT error.
+ */
+function generateVariantChain(
+  variants: any[],
+  value: string,
+  indent: string,
+  emit: (variant: any, indent: string) => string,
+  noMatch: string
+): string {
+  let code = indent;
+  for (const variant of variants.filter((v) => v.when)) {
+    code += `if (${variant.when.replace(/\bvalue\b/g, () => value)}) {\n${emit(variant, indent + "  ")}${indent}} else `;
   }
-
-  return code;
+  const fallback = variants.find((v) => !v.when);
+  const rest = fallback
+    ? emit(fallback, indent + "  ")
+    : `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`${noMatch}: \${${value}}\`);\n`;
+  return `${code}{\n${rest}${indent}}\n`;
 }
 
 /**

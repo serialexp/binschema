@@ -2123,11 +2123,7 @@ function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDe
 
   // Handle peek-based discriminator
   if (discriminator.peek) {
-    lines.push(...generatePeekDispatch(name, {
-      peek: discriminator.peek,
-      endianness: discriminator.endianness || defaultEndianness,
-      arms: variants.map((v: any) => ({ type: v.type, when: v.when })),
-    }, schema));
+    lines.push(...generatePeekDispatch(name, peekDispatch(unionDef, schema)!, schema));
   } else if (discriminator.field) {
     // Field-based discriminator - would need context from parent
     lines.push(`        // Field-based discriminator not yet fully supported`);
@@ -2148,6 +2144,73 @@ interface PeekDispatch {
   endianness: string;
   /** At most one arm has no `when`: the fallback. */
   arms: { type: string; when?: string }[];
+}
+
+/** The dispatch of a `discriminated_union` that peeks, or undefined for one that goes by a field. */
+function peekDispatch(union: any, schema: BinarySchema): PeekDispatch | undefined {
+  const { peek, endianness } = union.discriminator ?? {};
+  return peek && {
+    peek,
+    endianness: endianness || schema.config?.endianness || "big_endian",
+    arms: union.variants.map((variant: any) => ({ type: variant.type, when: variant.when })),
+  };
+}
+
+/** The constants of an enum by their value. */
+interface RustEnumConstants {
+  typeName: string;
+  names: Map<number, string>;
+}
+
+/** The enum that the discriminator field at `path` has as its type, if it has one. */
+function rustDiscriminatorEnum(path: string, containingTypeName: string, schema: BinarySchema): RustEnumConstants | undefined {
+  const siblings: Field[] = (schema.types[containingTypeName] as any)?.sequence ?? [];
+  const type = siblings.find((field) => field.name === path)?.type as string | undefined;
+  const typeDef = type ? (schema.types[type] as any) : undefined;
+  if (!type || !typeDef || !isEnumType(typeDef)) return undefined;
+  const entries = Object.entries(typeDef.variants as Record<string, number>);
+  return { typeName: toRustTypeName(type), names: new Map(entries.map(([name, value]) => [value, name])) };
+}
+
+/**
+ * Binds `varName` to the variant that a decoded field selects: `emit` gives the lines
+ * for the first one whose `when` holds for the field at `path`, the last of them its
+ * value. The fallback, a variant without a `when`, takes what is left; without one
+ * that is an InvalidVariant error.
+ */
+function generateFieldDispatch(
+  union: any,
+  varName: string,
+  indent: string,
+  containingTypeName: string,
+  schema: BinarySchema,
+  emit: (variant: any, indent: string) => string[],
+): string[] {
+  const path: string = union.discriminator.field;
+  const value = toRustLocalName(path);
+  const constants = rustDiscriminatorEnum(path, containingTypeName, schema);
+  const lines: string[] = [];
+  for (const variant of union.variants.filter((v: any) => v.when)) {
+    let condition = translateConditionToRust(variant.when)
+      .replace(/\bvalue\b/g, () => value)
+      .replace(/'([^']*)'/g, '"$1"');
+    if (constants) {
+      condition = condition.replace(/(==|!=)\s*(0x[0-9a-fA-F]+|\d+)/g, (comparison: string, operator: string, literal: string) => {
+        const name = constants.names.get(Number(literal));
+        return name === undefined ? comparison : `${operator} ${constants.typeName}::${toRustTypeName(name)}`;
+      });
+    }
+    lines.push(`${indent}${lines.length === 0 ? `let ${varName} =` : "} else"} if ${condition} {`, ...emit(variant, indent + "    "));
+  }
+  const fallback = union.variants.find((v: any) => !v.when);
+  return [
+    ...lines,
+    `${indent}} else {`,
+    ...(fallback
+      ? emit(fallback, indent + "    ")
+      : [`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${value})));`]),
+    `${indent}};`,
+  ];
 }
 
 /**
@@ -2408,6 +2471,11 @@ function inlineEnumName(parentTypeName: string, fieldName: string): string {
   return `${toRustTypeName(parentTypeName)}${toRustTypeName(fieldName)}`;
 }
 
+/** The payload types of a union. Several conditions may select the same one. */
+function distinctTypes(variants: { type: string }[]): string[] {
+  return [...new Set(variants.map((variant) => variant.type))];
+}
+
 interface InlineUnion {
   variantTypes: string[];
   /** Absent when the bytes themselves do not say which variant follows. */
@@ -2448,17 +2516,9 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
 
     // Handle inline discriminated_union fields
     if (field.type === "discriminated_union" && field.variants) {
-      const variantTypes = field.variants.map((v: any) => v.type);
+      const variantTypes = distinctTypes(field.variants);
       const enumName = inlineEnumName(parentTypeName, field.name || "");
-      const peek = field.discriminator?.peek;
-      unionEnums[enumName] = {
-        variantTypes,
-        dispatch: peek && {
-          peek,
-          endianness: field.discriminator.endianness || schema.config?.endianness || "big_endian",
-          arms: field.variants.map((v: any) => ({ type: v.type, when: v.when })),
-        },
-      };
+      unionEnums[enumName] = { variantTypes, dispatch: peekDispatch(field, schema) };
     }
 
     // Recurse into array items — use the array field's name for the enum name
@@ -2478,7 +2538,8 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
       for (const instance of (typeDef as any).instances || []) {
         if (typeof instance.type === "object" && Array.isArray(instance.type.variants)) {
           unionEnums[inlineEnumName(typeName, instance.name)] = {
-            variantTypes: instance.type.variants.map((v: any) => v.type),
+            variantTypes: distinctTypes(instance.type.variants),
+            dispatch: peekDispatch(instance.type, schema),
           };
         }
       }
@@ -6788,11 +6849,6 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
 
       if (discriminator.field) {
         // Field-based discriminator - generate inline if-else chain
-        // Generates: let varName = if cond { Enum::Variant(decode...) } else { ... };
-        const discriminatorFieldName = toRustLocalName(discriminator.field);
-        const fallbackVariant = variants.find((v: any) => !v.when);
-        const conditionalVariants = variants.filter((v: any) => v.when);
-
         // Helper to generate variant decode expression
         function rustVariantDecodeExpr(variant: any, vi: string): string[] {
           const vTypeName = toRustTypeName(variant.type);
@@ -6821,71 +6877,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
           }
         }
 
-        // Generate the if-else expression
-        for (let i = 0; i < conditionalVariants.length; i++) {
-          const variant = conditionalVariants[i];
-
-          // Convert condition: replace 'value' with discriminator variable, fix JS operators
-          let condition = variant.when.replace(/\bvalue\b/g, discriminatorFieldName);
-          condition = condition.replace(/===/g, '==').replace(/!==/g, '!=');
-          // Convert single-quoted strings to Rust string literals
-          condition = condition.replace(/'([^']*)'/g, '"$1"');
-
-          // If discriminator field type is an enum, replace integer literals with enum variant paths
-          // (Rust enums can't be compared to raw integers)
-          if (allFields) {
-            const rootFieldName = discriminator.field.split('.')[0];
-            const discField = allFields.find((f: any) => f.name === rootFieldName);
-            if (discField && !discriminator.field.includes('.') && typeof discField.type === 'string') {
-              const discTypeDef = schema.types?.[discField.type];
-              if (discTypeDef && isEnumType(discTypeDef)) {
-                const enumVariants = (discTypeDef as any).variants as Record<string, number>;
-                const reverseMap = new Map<number, string>();
-                for (const [name, value] of Object.entries(enumVariants)) {
-                  reverseMap.set(value, name);
-                }
-                const rustEnumName = toRustTypeName(discField.type);
-                condition = condition.replace(/(==|!=)\s*(0x[0-9a-fA-F]+|\d+)/g, (_match: string, op: string, numStr: string) => {
-                  const num = Number(numStr);
-                  const variantName = reverseMap.get(num);
-                  if (variantName !== undefined) {
-                    return `${op} ${rustEnumName}::${toRustTypeName(variantName)}`;
-                  }
-                  return _match;
-                });
-              }
-            }
-          }
-
-          if (i === 0) {
-            lines.push(`${indent}let ${varName} = if ${condition} {`);
-          } else {
-            lines.push(`${indent}} else if ${condition} {`);
-          }
-          lines.push(...rustVariantDecodeExpr(variant, indent + "    "));
-        }
-
-        // Handle fallback or error in the else branch
-        if (fallbackVariant) {
-          if (conditionalVariants.length > 0) {
-            lines.push(`${indent}} else {`);
-          } else {
-            // Only fallback, no conditions - just decode directly
-            lines.push(`${indent}let ${varName} = {`);
-            lines.push(...rustVariantDecodeExpr(fallbackVariant, indent + "    "));
-            lines.push(`${indent}};`);
-          }
-          if (conditionalVariants.length > 0) {
-            lines.push(...rustVariantDecodeExpr(fallbackVariant, indent + "    "));
-            lines.push(`${indent}};`);
-          }
-        } else {
-          if (conditionalVariants.length > 0) {
-            lines.push(`${indent}} else {`);
-            lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${discriminatorFieldName})));`);
-            lines.push(`${indent}};`);
-          }
-        }
+        lines.push(...generateFieldDispatch(fieldAny, varName, indent, containingTypeName, schema, rustVariantDecodeExpr));
       } else if (needsCtx) {
         // Peek-based with context - delegate to enum
         lines.push(`${indent}// Build context for discriminated union variants`);
@@ -6912,55 +6904,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     }
 
     default: {
-      // Type reference. Special-case standalone discriminated_union types
-      // with a FIELD-based discriminator: the DU's own decode_with_decoder
-      // can't run (no access to the parent's tag), so TS inlines the dispatch
-      // at the call site. We do the same — match the previously-decoded
-      // sibling discriminator field against each variant's `when` and emit
-      // the correct variant's decode directly, wrapping in the DU enum.
-      const refTypeDef = schema.types[field.type as string];
-      if (
-        refTypeDef &&
-        (refTypeDef as any).type === "discriminated_union" &&
-        (refTypeDef as any).discriminator?.field
-      ) {
-        const duName = toRustTypeName(field.type);
-        const discriminatorRustField = toRustLocalName((refTypeDef as any).discriminator.field);
-        const variants = ((refTypeDef as any).variants ?? []) as any[];
-        const fallback = variants.find((v) => !v.when);
-        const conditional = variants.filter((v) => v.when);
-
-        const wrapVariantDecode = (variant: any) => {
-          const vt = toRustTypeName(variant.type);
-          const vd = typeNeedsInputOutputSuffix(variant.type, schema) ? `${vt}Output` : vt;
-          return `${duName}::${vt}(${vd}::decode_with_decoder(decoder)?)`;
-        };
-
-        if (conditional.length === 0 && fallback) {
-          lines.push(`${indent}let ${varName} = ${wrapVariantDecode(fallback)};`);
-        } else {
-          for (let i = 0; i < conditional.length; i++) {
-            const variant = conditional[i];
-            const cond = translateConditionToRust(variant.when).replace(/\bvalue\b/g, discriminatorRustField);
-            const head = i === 0
-              ? `${indent}let ${varName} = if ${cond} {`
-              : `${indent}} else if ${cond} {`;
-            lines.push(head);
-            lines.push(`${indent}    ${wrapVariantDecode(variant)}`);
-          }
-          lines.push(`${indent}} else {`);
-          if (fallback) {
-            lines.push(`${indent}    ${wrapVariantDecode(fallback)}`);
-          } else {
-            lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${discriminatorRustField})));`);
-          }
-          lines.push(`${indent}};`);
-        }
-        break;
-      }
-
-      // Type reference - nested struct
-      lines.push(...generateDecodeNestedStruct(field, varName, indent, schema));
+      lines.push(...generateDecodeTypeReferenceField(field, varName, indent, containingTypeName, schema));
       break;
     }
   }
@@ -7028,6 +6972,7 @@ function generateDecodeTypeReferenceField(
   field: any,
   varName: string,
   indent: string,
+  containingTypeName: string,
   schema: BinarySchema,
 ): string[] {
   const lines: string[] = [];
@@ -7046,43 +6991,11 @@ function generateDecodeTypeReferenceField(
     (typeDef as any).type === "discriminated_union" &&
     (typeDef as any).discriminator?.field
   ) {
-    const duName = typeName;
-    const discriminatorRustField = toRustLocalName((typeDef as any).discriminator.field);
-    const variants = ((typeDef as any).variants ?? []) as any[];
-    const fallback = variants.find((v) => !v.when);
-    const conditional = variants.filter((v) => v.when);
-
-    if (conditional.length === 0 && fallback) {
-      // Single fallback — emit the single decode directly, wrapped.
-      const vt = toRustTypeName(fallback.type);
-      const vd = typeNeedsInputOutputSuffix(fallback.type, schema) ? `${vt}Output` : vt;
-      lines.push(`${indent}let ${varName} = ${duName}::${vt}(${vd}::decode_with_decoder(decoder)?);`);
-    } else {
-      // if/else if chain on the parent's discriminator, then fallback or error.
-      for (let i = 0; i < conditional.length; i++) {
-        const variant = conditional[i];
-        const vt = toRustTypeName(variant.type);
-        const vd = typeNeedsInputOutputSuffix(variant.type, schema) ? `${vt}Output` : vt;
-        const cond = translateConditionToRust(variant.when).replace(/\bvalue\b/g, discriminatorRustField);
-        const head = i === 0
-          ? `${indent}let ${varName} = if ${cond} {`
-          : `${indent}} else if ${cond} {`;
-        lines.push(head);
-        lines.push(`${indent}    ${duName}::${vt}(${vd}::decode_with_decoder(decoder)?)`);
-      }
-      if (fallback) {
-        const vt = toRustTypeName(fallback.type);
-        const vd = typeNeedsInputOutputSuffix(fallback.type, schema) ? `${vt}Output` : vt;
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}    ${duName}::${vt}(${vd}::decode_with_decoder(decoder)?)`);
-        lines.push(`${indent}};`);
-      } else {
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${discriminatorRustField})));`);
-        lines.push(`${indent}};`);
-      }
-    }
-    return lines;
+    return generateFieldDispatch(typeDef, varName, indent, containingTypeName, schema, (variant, inner) => {
+      const variantName = toRustTypeName(variant.type);
+      const decodeName = typeNeedsInputOutputSuffix(variant.type, schema) ? `${variantName}Output` : variantName;
+      return [`${inner}${typeName}::${variantName}(${decodeName}::decode_with_decoder(decoder)?)`];
+    });
   }
 
   const isComposite = typeDef && "sequence" in typeDef;
@@ -7113,7 +7026,7 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
   // exhaustive over the built-in keywords (see schema/field-types.ts).
   const fieldType = field.type;
   if (!isBuiltinFieldType(fieldType)) {
-    return generateDecodeTypeReferenceField(field, varName, indent, schema);
+    return generateDecodeTypeReferenceField(field, varName, indent, containingTypeName, schema);
   }
 
   switch (fieldType) {
@@ -7967,26 +7880,6 @@ function generateDecodeArrayItem(items: any, endianness: string, rustEndianness:
       lines.push(`${indent}let item = ${decodeName}::decode_with_decoder(decoder)?;`);
       break;
   }
-
-  return lines;
-}
-
-/**
- * Generates decoding code for nested struct
- * Uses Output suffix only for composite types that need the Input/Output split
- */
-function generateDecodeNestedStruct(field: Field, varName: string, indent: string, schema: BinarySchema): string[] {
-  const lines: string[] = [];
-  const typeName = toRustTypeName(field.type);
-
-  // Check if the referenced type is composite (has sequence) or a type alias
-  const typeDef = schema.types[field.type];
-  const isComposite = typeDef && "sequence" in typeDef;
-
-  // Use Output suffix only for composite types that need the split
-  const needsSplit = isComposite && typeNeedsInputOutputSplit(field.type, schema);
-  const decodeName = needsSplit ? `${typeName}Output` : typeName;
-  lines.push(`${indent}let ${varName} = ${decodeName}::decode_with_decoder(decoder)?;`);
 
   return lines;
 }

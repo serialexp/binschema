@@ -584,7 +584,7 @@ function validatePositionField(
           });
         }
       }
-      // peek-based discriminators don't need field validation
+      validatePeekDiscriminator(inlineUnion.discriminator, `${path} (${instance.name})`, errors);
     }
 
     if (!inlineUnion.variants || !Array.isArray(inlineUnion.variants) || inlineUnion.variants.length === 0) {
@@ -593,15 +593,7 @@ function validatePositionField(
         message: `Inline discriminated union must have at least one variant`
       });
     } else {
-      // Validate each variant's type exists
-      for (const variant of inlineUnion.variants) {
-        if (variant.type && !schema.types[variant.type]) {
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Variant type '${variant.type}' not found in schema.types`
-          });
-        }
-      }
+      validateVariants(inlineUnion.variants, `${path} (${instance.name})`, schema, errors);
     }
   } else {
     errors.push({
@@ -848,38 +840,7 @@ function validateDiscriminatedUnion(
     });
   }
 
-  // Validate peek-based discriminator
-  if (hasPeek) {
-    const validPeekTypes = ["uint8", "uint16", "uint32"];
-    if (!validPeekTypes.includes(disc.peek)) {
-      errors.push({
-        path: `${path} (${field.name})`,
-        message: `Invalid peek type '${disc.peek}' (must be uint8, uint16, or uint32, not uint64)`
-      });
-    }
-
-    // Check endianness requirements
-    if (disc.peek === "uint8" && disc.endianness) {
-      errors.push({
-        path: `${path} (${field.name})`,
-        message: "Endianness is meaningless for uint8 peek (single byte has no endianness)"
-      });
-    }
-
-    if ((disc.peek === "uint16" || disc.peek === "uint32") && !disc.endianness) {
-      errors.push({
-        path: `${path} (${field.name})`,
-        message: `Endianness is required for ${disc.peek} peek`
-      });
-    }
-
-    if (disc.endianness && disc.endianness !== "big_endian" && disc.endianness !== "little_endian") {
-      errors.push({
-        path: `${path} (${field.name})`,
-        message: `Invalid endianness '${disc.endianness}' (must be 'big_endian' or 'little_endian')`
-      });
-    }
-  }
+  validatePeekDiscriminator(disc, `${path} (${field.name})`, errors);
 
   // Validate field-based discriminator
   if (hasField && parentFields) {
@@ -985,8 +946,48 @@ function validateDiscriminatedUnion(
     return;
   }
 
+  validateVariants(field.variants, path, schema, errors);
+}
+
+/** Check what a discriminator peeks at: its width and byte order. */
+function validatePeekDiscriminator(disc: any, path: string, errors: ValidationError[]): void {
+  if (disc.peek === undefined) return;
+
+  const validPeekTypes = ["uint8", "uint16", "uint32"];
+  if (!validPeekTypes.includes(disc.peek)) {
+    errors.push({
+      path,
+      message: `Invalid peek type '${disc.peek}' (must be uint8, uint16, or uint32, not uint64)`
+    });
+  }
+
+  // Check endianness requirements
+  if (disc.peek === "uint8" && disc.endianness) {
+    errors.push({
+      path,
+      message: "Endianness is meaningless for uint8 peek (single byte has no endianness)"
+    });
+  }
+
+  if ((disc.peek === "uint16" || disc.peek === "uint32") && !disc.endianness) {
+    errors.push({
+      path,
+      message: `Endianness is required for ${disc.peek} peek`
+    });
+  }
+
+  if (disc.endianness && disc.endianness !== "big_endian" && disc.endianness !== "little_endian") {
+    errors.push({
+      path,
+      message: `Invalid endianness '${disc.endianness}' (must be 'big_endian' or 'little_endian')`
+    });
+  }
+}
+
+/** Check the conditions and the types of the variants of a discriminated union. */
+function validateVariants(variants: any[], path: string, schema: BinarySchema, errors: ValidationError[]): void {
   // Check that at least one variant has a 'when' condition (can't have only fallback)
-  const hasNonFallback = field.variants.some((v: any) => v.when);
+  const hasNonFallback = variants.some((v: any) => v.when);
   if (!hasNonFallback) {
     errors.push({
       path: `${path}.variants`,
@@ -995,8 +996,8 @@ function validateDiscriminatedUnion(
   }
 
   // Check fallback variant (no 'when') can only be last
-  for (let i = 0; i < field.variants.length; i++) {
-    const variant = field.variants[i];
+  for (let i = 0; i < variants.length; i++) {
+    const variant = variants[i];
 
     if (!variant.type) {
       errors.push({
@@ -1008,7 +1009,7 @@ function validateDiscriminatedUnion(
 
     if (!variant.when) {
       // Fallback variant
-      if (i !== field.variants.length - 1) {
+      if (i !== variants.length - 1) {
         errors.push({
           path: `${path}.variants[${i}]`,
           message: "Fallback variant (no 'when' condition) can only be in the last position"

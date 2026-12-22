@@ -396,7 +396,7 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     (`makeUniqueComputedVar`), so the output differs on every run.
   - [ ] TS varlength sizes are inline BigInt functions; a runtime helper would be
     smaller and faster.
-- [ ] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
+- [x] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
   - `go.ts:3254`, `:6473`: inline instance decoder parses `when` by slicing
     after `==`, turning non-`==` predicates into comments and breaking compound
     predicates. Reuse ordinary union dispatch with instance discriminator and
@@ -404,6 +404,16 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - `go.ts:6785`: inline union encoder still emits duplicate type-switch cases
     when multiple discriminators map to the same payload type. Deduplicate
     encode cases while preserving every decode predicate.
+  - Done: each generator has one variant dispatcher, used by every kind of
+    union. That also fixed: TS instance unions always taking the fallback, Go
+    named peek unions ignoring it, Go not compiling arrays of inline unions,
+    Rust peeking instance unions taking the first variant that decodes, and
+    Python instance unions not translating `&&`/`||`. The validator checks
+    the variants and the peek of an instance union like those of a field.
+    Suites: `tests/composite/union-predicates.test.ts`.
+  - Follow-up: a union variant that reads `_root` or parent fields is not
+    given them when the union is an array item (Go inline unions pass the
+    fields of the containing type only when it is a field; bitfields never).
 - [ ] **C11 `const` fixed-array validation & Zig decode verification.**
   Zig writes `const` arrays (`zig/encode.ts:138`) without verifying decoded
   values (`zig/decode.ts:73`); Go (`go.ts:3411`) and Rust (`rust.ts:5776`) emit

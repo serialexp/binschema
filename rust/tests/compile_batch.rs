@@ -1753,6 +1753,16 @@ fn format_array_with_field(
         }
     }
 
+    // Inline discriminated union: the enum is named after the array field
+    if let ("discriminated_union", Some(variants)) = (item_type.as_str(), &items.variants) {
+        let variant_types: Vec<String> = variants.iter().map(|v| v.type_name.clone()).collect();
+        let field_name = field.name.as_deref().unwrap_or("");
+        let formatted: Vec<String> = arr.iter()
+            .map(|v| format_inline_discriminated_union_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
+            .collect();
+        return format!("vec![{}]", formatted.join(", "));
+    }
+
     // Check if items are a named type in the schema
     if let Some(type_def) = schema.types.get(item_type) {
         match type_def {
@@ -1826,6 +1836,16 @@ fn format_array_with_field_and_suffix(
                 .collect();
             return format!("vec![{}]", formatted.join(", "));
         }
+    }
+
+    // Inline discriminated union: the enum is named after the array field
+    if let ("discriminated_union", Some(variants)) = (item_type.as_str(), &items.variants) {
+        let variant_types: Vec<String> = variants.iter().map(|v| v.type_name.clone()).collect();
+        let field_name = field.name.as_deref().unwrap_or("");
+        let formatted: Vec<String> = arr.iter()
+            .map(|v| format_inline_discriminated_union_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
+            .collect();
+        return format!("vec![{}]", formatted.join(", "));
     }
 
     // Check if items are a named type in the schema - propagate suffix
