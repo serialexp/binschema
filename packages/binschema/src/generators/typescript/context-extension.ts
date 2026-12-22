@@ -38,15 +38,17 @@ export function generateArrayContextExtension(
   // Use field-specific variable name to avoid redeclaration when multiple arrays exist
   const contextVarName = `extendedContext_${fieldName}`;
 
-  // Extract parent object path (e.g., "value.messages" -> "value")
+  // Extract parent object path (e.g., "value.messages" -> "value"). An array that
+  // is an item of another array, or a type of its own, is not in a struct: what
+  // it is in has been added already.
   const lastDot = valuePath.lastIndexOf('.');
-  const parentPath = lastDot >= 0 ? valuePath.substring(0, lastDot) : valuePath;
+  const parentPath = lastDot >= 0 ? valuePath.substring(0, lastDot) : undefined;
 
   let code = `${indent}// Extend context for array iteration\n`;
   code += `${indent}const ${contextVarName}: EncodingContext = {\n`;
   code += `${indent}  ...${baseContextVar},\n`;
   // EncodingContext has parents only when the schema looks them up
-  if (requirements.needsParentFields.size > 0) {
+  if (requirements.needsParentFields.size > 0 && parentPath !== undefined) {
     code += `${indent}  parents: [\n`;
     code += `${indent}    ...${baseContextVar}.parents,\n`;
     // Pass entire parent object so nested types can access sibling fields

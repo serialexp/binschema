@@ -67,7 +67,7 @@ needs them.
   `corresponding<T>`.
 - `current_arrays` — a **stack** of the active array names, so occurrence is
   counted in the **referencer's own innermost array** (unifies ZIP same-array
-  with sibling-array `../../` correlation; see pitfall #2).
+  with sibling-array `../` correlation; see pitfall #2).
 - `deferred_patches` + `resolveDeferredPatches(encoder)` — the queue of
   position/length/crc32/sum patches resolved *after* the encode pass.
 - `compression_dict` (+ an absolute base offset) — `back_reference` / DNS-label
@@ -300,8 +300,8 @@ selectors (no sub-field, `sum_of_type_sizes`) remain Phase 4 (#24).
 > - **Rust**: the homogeneous-array context collector stored only each element's
 >   `_encoded_size`, never its sub-fields, so `item_fields.get("payload")`
 >   resolved to 0. The `choice` path populated full sub-fields and worked. Fixed
->   by snapshotting each element's sub-fields (shared `emitItemFieldInserts`
->   helper, now used by both the choice and homogeneous paths) — `rust.ts`.
+>   by snapshotting each element's sub-fields, in one place for both the choice
+>   and homogeneous paths (`arrayItems` in `rust-encode.ts`).
 > Both languages now pass the two homogeneous suites with no regression to the
 > DU-flavored peers.
 
@@ -436,7 +436,7 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
 2. **Occurrence is counted in the referencer's OWN (innermost) array, not the
    target array.** This unifies same-array correlation (ZIP: local file headers
    ↔ central-directory entries live in the *same* element stream) with
-   cross-array correlation (sibling arrays via `../../`). If you count in the
+   cross-array correlation (sibling arrays via `../`). If you count in the
    target array you get ZIP right and every sibling-array schema wrong (the three
    `sibling_array_cross_reference` / `inner_references_outer_array` /
    `deep_nesting_cross_reference` suites). Fix: a `current_arrays` stack the array
@@ -574,6 +574,24 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     Fields sit behind wrappers (optionals, alias structs, pointers) that differ by
     target; `expression_condition_wrapped_fields` goes through them. See
     `expression_*`.
+
+16. **Encode a union variant with the encoder of its type, not with a second set of
+    field emitters.** Rust wrote the fields of a variant inline where the union was
+    encoded. That second set lagged behind the real one for months: conditional
+    fields, bitfields, nested unions and several array kinds did not compile or lost
+    their framing, and each was found by a user. The usual reason to inline is the
+    context (`../` from a variant refers to the struct *around* the union). A union
+    is not a frame: pass it the context it got, and the variant's own encoder does
+    the rest. The same goes for array items and optionals: describe the value as a
+    field and hand it to the one field encoder. Suites `variant_fields_*`,
+    `union_parent_reference`, `inline_item_framing`.
+
+17. **Whether a field starts at a byte boundary is a fact about the schema, not the
+    struct.** Rust picked its unchecked byte-aligned reads and writes by adding up the
+    bits within one struct, so whatever followed a nested struct of 3 bits, or was
+    inside a struct that started mid-byte, came out wrong in release builds without
+    an error. `rust-alignment.ts` works it out for all types together. A generator
+    without such fast paths does not need it. Suites `unaligned_*`.
 
 ### Zig-specific
 

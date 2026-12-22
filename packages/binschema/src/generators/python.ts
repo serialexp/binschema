@@ -3101,14 +3101,9 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
     lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": []}`);
     lines.push(`        if "field_offset_stacks" not in _ctx:`);
     lines.push(`            _ctx["field_offset_stacks"] = []`);
-    lines.push(`        _ctx["parents"].append(value)`);
-    lines.push(`        _ctx["field_offset_stacks"].append({})`);
   }
+  // No frame of its own: `../` in a variant starts from the struct the union is in
   lines.push(generateDiscriminatedUnionEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
-  if (needsCtx) {
-    lines.push(`        _ctx["parents"].pop()`);
-    lines.push(`        _ctx["field_offset_stacks"].pop()`);
-  }
   lines.push(`        return encoder.finish()`);
   lines.push(``);
 

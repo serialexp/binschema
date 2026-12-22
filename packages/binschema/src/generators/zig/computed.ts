@@ -22,7 +22,7 @@
 
 import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX, ERR } from "./context.js";
-import { zigFieldName, uniqueVar } from "./naming.js";
+import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
@@ -273,17 +273,17 @@ export function emitCorrelationArrayLoop(
 
 /** Local var holding a position/crc placeholder handle for field `name`. */
 export function placeholderVar(name: string): string {
-  return `_ph_${name}`;
+  return zigFieldLocal("_ph_", name);
 }
 
 /** Local var holding the start byte offset of a tracked target field. */
 export function fieldOffVar(name: string): string {
-  return `_field_off_${zigFieldName(name)}`;
+  return zigFieldLocal("_field_off_", name);
 }
 
 /** Local var holding the start byte offset of a field, for parent-frame range recording. */
 export function frameStartVar(name: string): string {
-  return `_s_${zigFieldName(name)}`;
+  return zigFieldLocal("_s_", name);
 }
 
 /**
@@ -445,7 +445,7 @@ export function emitFrameLengthRegistration(
 
 /** Local var holding the end byte offset of a crc32 target field. */
 export function fieldEndVar(name: string): string {
-  return `_field_end_${zigFieldName(name)}`;
+  return zigFieldLocal("_field_end_", name);
 }
 
 /**
@@ -783,7 +783,7 @@ function emitOccurrenceCapture(
   if (!selfTypeName) {
     throw new ZigNotImplemented("corresponding<T> selector outside a named struct");
   }
-  const occVar = `_corr_n_${zigFieldName(field.name)}`;
+  const occVar = zigFieldLocal("_corr_n_", field.name);
   return {
     lines: [`${indent}const ${occVar} = ${CTX}.selfOccurrence("${selfTypeName}", "${sel.arrayName}");`],
     occ: `, .occurrence = ${occVar}`,
@@ -894,7 +894,7 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
     if (c.type === "position_of") {
       const align = c.alignment || 1;
       if (align > 1) {
-        const v = `_pos_${f.name}`;
+        const v = zigFieldLocal("_pos_", f.name);
         lines.push(`${inner}var ${v}: usize = ${fieldOffVar(c.target)};`);
         lines.push(`${inner}if (${v} % ${align} != 0) ${v} += ${align} - (${v} % ${align});`);
         lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${v}, ${e});`);

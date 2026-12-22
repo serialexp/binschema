@@ -1,5 +1,7 @@
 package runtime
 
+import "fmt"
+
 // EncodingContext holds state needed during encoding for computed fields.
 // It enables multi-pass encoding, parent references, and position tracking.
 type EncodingContext struct {
@@ -8,8 +10,9 @@ type EncodingContext struct {
 	// The last element is the immediate parent, first is the root.
 	Parents []map[string]interface{}
 
-	// ArrayIterations tracks active array loops for corresponding<Type> correlations.
-	ArrayIterations map[string]*ArrayIteration
+	// CurrentArray is the innermost array whose items are being encoded, for
+	// corresponding<Type> correlations. Nil outside of such arrays.
+	CurrentArray *ArrayIteration
 
 	// Positions tracks byte positions for position_of computed fields.
 	// Key format: "arrayName_typeName", Value: slice of positions for each occurrence.
@@ -31,20 +34,16 @@ type EncodingContext struct {
 	CompressionDict map[string]int
 }
 
-// ArrayIteration tracks state of an array being encoded.
-// Used for corresponding<Type>, first<Type>, and last<Type> selectors.
+// ArrayIteration tells which item of an array is being encoded.
 type ArrayIteration struct {
-	Items       interface{}    // The array being iterated
-	Index       int            // Current index in the array
-	FieldName   string         // Name of the array field
-	TypeIndices map[string]int // Type occurrence counters for choice/discriminated union arrays
+	FieldName string // Name of the array field
+	Index     int    // Index of the item
 }
 
 // NewEncodingContext creates an empty encoding context.
 func NewEncodingContext() *EncodingContext {
 	return &EncodingContext{
 		Parents:         make([]map[string]interface{}, 0),
-		ArrayIterations: make(map[string]*ArrayIteration),
 		Positions:       make(map[string][]int),
 		TypeIndices:     make(map[string]map[string]int),
 		ByteOffset:      0,
@@ -54,7 +53,7 @@ func NewEncodingContext() *EncodingContext {
 
 // ExtendWithParent creates a new context with an additional parent added.
 // The new parent becomes the most recent (innermost) parent.
-// ArrayIterations, Positions, TypeIndices, and CompressionDict are shared (not copied) for efficient updates.
+// Positions, TypeIndices, and CompressionDict are shared (not copied) for efficient updates.
 func (ctx *EncodingContext) ExtendWithParent(parent map[string]interface{}) *EncodingContext {
 	if ctx == nil {
 		ctx = NewEncodingContext()
@@ -66,7 +65,7 @@ func (ctx *EncodingContext) ExtendWithParent(parent map[string]interface{}) *Enc
 
 	return &EncodingContext{
 		Parents:         newParents,
-		ArrayIterations: ctx.ArrayIterations, // Shared reference
+		CurrentArray:    ctx.CurrentArray,
 		Positions:       ctx.Positions,       // Shared reference
 		TypeIndices:     ctx.TypeIndices,     // Shared reference
 		ByteOffset:      ctx.ByteOffset,
@@ -74,33 +73,16 @@ func (ctx *EncodingContext) ExtendWithParent(parent map[string]interface{}) *Enc
 	}
 }
 
-// ExtendWithArrayIteration creates a new context with an array iteration added.
+// ExtendWithArrayIteration creates a new context for item index of an array.
 // TypeIndices and CompressionDict are shared at the EncodingContext level to persist state across iterations.
-func (ctx *EncodingContext) ExtendWithArrayIteration(fieldName string, items interface{}, index int) *EncodingContext {
+func (ctx *EncodingContext) ExtendWithArrayIteration(fieldName string, index int) *EncodingContext {
 	if ctx == nil {
 		ctx = NewEncodingContext()
 	}
 
-	// Create a new ArrayIterations map that includes the new iteration
-	newIterations := make(map[string]*ArrayIteration, len(ctx.ArrayIterations)+1)
-	for k, v := range ctx.ArrayIterations {
-		newIterations[k] = v
-	}
-	newIterations[fieldName] = &ArrayIteration{
-		Items:     items,
-		Index:     index,
-		FieldName: fieldName,
-		// TypeIndices is now stored at the context level, not per-iteration
-	}
-
-	return &EncodingContext{
-		Parents:         ctx.Parents,
-		ArrayIterations: newIterations,
-		Positions:       ctx.Positions,       // Shared reference
-		TypeIndices:     ctx.TypeIndices,     // Shared reference (persists across iterations)
-		ByteOffset:      ctx.ByteOffset,
-		CompressionDict: ctx.CompressionDict, // Shared reference (persists across iterations)
-	}
+	extended := *ctx
+	extended.CurrentArray = &ArrayIteration{FieldName: fieldName, Index: index}
+	return &extended
 }
 
 // GetParentField retrieves a field value from N levels up in the parent chain.
@@ -192,29 +174,23 @@ func (ctx *EncodingContext) TrackPosition(key string, position int) {
 	ctx.Positions[key] = append(ctx.Positions[key], position)
 }
 
-// GetArrayIteration retrieves the current array iteration state for a field.
-func (ctx *EncodingContext) GetArrayIteration(fieldName string) (*ArrayIteration, bool) {
-	if ctx == nil || ctx.ArrayIterations == nil {
-		return nil, false
+// CorrelationIndex tells which item a corresponding<Type> selector on the array
+// arrayFieldName picks for the item of type currentType that is being encoded.
+// Within one array the nth item of a type goes with the nth item of another;
+// between arrays, items with the same index go together.
+func (ctx *EncodingContext) CorrelationIndex(arrayFieldName, currentType string) (int, error) {
+	if ctx == nil || ctx.CurrentArray == nil {
+		return 0, fmt.Errorf("corresponding selector on '%s' used outside of an array", arrayFieldName)
 	}
-
-	iter, ok := ctx.ArrayIterations[fieldName]
-	return iter, ok
-}
-
-// GetAnyArrayIteration retrieves any active array iteration for cross-array correlation.
-// Returns the iteration and true if any iteration is found.
-// This is used when cross-referencing between sibling arrays.
-func (ctx *EncodingContext) GetAnyArrayIteration() (*ArrayIteration, bool) {
-	if ctx == nil || ctx.ArrayIterations == nil || len(ctx.ArrayIterations) == 0 {
-		return nil, false
+	if ctx.CurrentArray.FieldName != arrayFieldName {
+		return ctx.CurrentArray.Index, nil
 	}
-
-	// Return the first (and typically only) active iteration
-	for _, iter := range ctx.ArrayIterations {
-		return iter, true
+	// The counter went up before the item was encoded
+	occurrences := ctx.GetTypeIndex(arrayFieldName, currentType)
+	if occurrences == 0 {
+		return 0, fmt.Errorf("'%s' has no '%s' yet for a corresponding selector to count", arrayFieldName, currentType)
 	}
-	return nil, false
+	return occurrences - 1, nil
 }
 
 // GetTypeIndex retrieves the type occurrence index for a discriminated union type.
@@ -259,7 +235,7 @@ func (ctx *EncodingContext) WithByteOffset(offset int) *EncodingContext {
 
 	return &EncodingContext{
 		Parents:         ctx.Parents,
-		ArrayIterations: ctx.ArrayIterations,
+		CurrentArray:    ctx.CurrentArray,
 		Positions:       ctx.Positions,
 		TypeIndices:     ctx.TypeIndices,
 		ByteOffset:      offset,

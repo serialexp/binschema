@@ -529,35 +529,26 @@ export function parseFirstLastTarget(target: string): { arrayPath: string; filte
 }
 
 /**
- * Check if an array field contains choice types with corresponding<Type> position_of references
- * Returns map of types that need position tracking
+ * The item types of an array whose positions a `position_of ...[corresponding<Type>]`
+ * looks up, from the array itself or from any other type in the schema.
  */
-export function detectCorrespondingTracking(field: any, schema: BinarySchema): Set<string> | null {
-  const itemsType = field.items?.type;
-  if (itemsType !== "choice") return null;
+export function detectCorrespondingTracking(field: any, schema: BinarySchema): Set<string> {
+  const itemTypes = field.items?.type === "choice"
+    ? (field.items.choices ?? []).map((choice: any) => choice.type)
+    : [field.items?.type];
+  const tracked = new Set<string>();
 
-  const choices = field.items?.choices || [];
-  const typesNeedingTracking = new Set<string>();
-
-  // Check each choice type for computed position_of fields using corresponding<Type>
-  for (const choice of choices) {
-    const choiceTypeDef = schema.types[choice.type];
-    if (!choiceTypeDef) continue;
-
-    const fields = getTypeFields(choiceTypeDef);
-    for (const f of fields) {
-      const fAny = f as any;
-      if (fAny.computed?.type === "position_of") {
-        const sameIndexInfo = parseCorrespondingTarget(fAny.computed.target);
-        if (sameIndexInfo) {
-          // This choice type uses corresponding - add the filter type to tracking set
-          typesNeedingTracking.add(sameIndexInfo.filterType);
-        }
+  for (const typeDef of Object.values(schema.types)) {
+    for (const f of getTypeFields(typeDef)) {
+      const computed = (f as any).computed;
+      const selector = computed?.type === "position_of" ? parseCorrespondingTarget(computed.target) : null;
+      if (selector?.arrayPath === field.name && itemTypes.includes(selector?.filterType)) {
+        tracked.add(selector!.filterType);
       }
     }
   }
 
-  return typesNeedingTracking.size > 0 ? typesNeedingTracking : null;
+  return tracked;
 }
 
 /**

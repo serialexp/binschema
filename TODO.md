@@ -5,14 +5,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **Rust: a `choice` field inside a union variant arm is NotImplemented.**
-  The arm inliners (`generateUnionEnum`, both choice and discriminated_union)
-  have no case for a nested `choice`, so encoding that arm returns
-  `NotImplemented`. citybuilder's `FramePayload` has three such arms
-  (`ClaimSpotResult.result`, `CommandResult.result`, a `command` choice); it
-  encodes messages through the payload structs, so they are never hit. Needs a
-  `variant_inlined_choice_*` suite first. Found 2026-11-12.
-
 - **Other varint readers accept non-minimal forms.** Only `leb128_canonical`
   rejects over-long encodings. The `der` reader accepts a long form for values
   below 128 and leading zero length bytes, although DER requires the minimal
@@ -91,8 +83,7 @@ cases). Work through in order; each item is one commit.
   API decision (a unified struct holding Output types accepts computed values).
   The `first<T>`/`last<T>` fallbacks of the same class are fixed under T19. Not
   fixed: `From<Input> for Output` sizes use
-  `unwrap_or(0)` because `From` cannot fail; and `item.encode()?` snapshots in
-  `emitItemFieldInserts` still run strict.
+  `unwrap_or(0)` because `From` cannot fail.
 - [x] **T6 Python decode-error cases always pass** (12 cases). The loader sets a
   missing `value` to `None`, so `encode(None)` raises and the `should_error`
   branch passes without the decoder running (`python/test/run_tests.py`).
@@ -115,8 +106,6 @@ cases). Work through in order; each item is one commit.
   - [ ] `crc32_of` a whole selected item (no sub-field) works in Python only. Rust
     and Zig refuse it at generation, Go at run time, and TS passes the item object
     to `crc32`. Implement it or refuse it in the validator.
-  - [ ] `length_of`/`crc32_of` of a sub-field that is itself missing writes 0 in
-    Rust (`emitSelectorValue`, `unwrap_or(0)`).
   - [ ] TS and Python tell item types apart by the item's `type` key, so an array
     of one struct that has a field called `type` never matches a selector.
   - [ ] The nine new suites are baselined in `typecheck-baseline.json`, for the
@@ -170,9 +159,9 @@ cases). Work through in order; each item is one commit.
   - [x] Sub-decoders had a zero-width budget of their own; they now share the
     parent's (T13). TS arms no longer copy the rest of the input
     per item either, nor do TS instances (C3).
-  - [ ] Rust decodes a nested array of a kind other than `length_prefixed` or
-    `fixed` as if it were fixed with length 0 (from reading the generator, not
-    tested). Go refuses such a schema with an error.
+  - [x] Rust decoded a nested array of a kind other than `length_prefixed` or
+    `fixed` as if it were fixed with length 0, and Go refused `byte_length_prefixed`
+    and `null_terminated` ones (fixed, suite `inline_item_framing`).
   - [x] A negative `computed_count` traps in Zig instead of failing (fixed with
     C12).
 - [x] **T13 Decompression has no output cap (all 5 runtimes).** All `compressed`
@@ -217,8 +206,8 @@ cases). Work through in order; each item is one commit.
   - [ ] Encoding a very deep native value is not limited and can exhaust the stack.
   - [ ] A back-reference whose target is a union never compresses against a plain
     variant of that union: the dictionary keys differ. It is encoded in full.
-  - [ ] Rust encoding clones subtrees when it converts Output to Input
-    (`XInput::from(v.f.clone())`) at every level: quadratic in depth.
+  - [x] Rust encoding cloned subtrees when it converted Output to Input at every
+    level. Output types now encode themselves.
   - [ ] Rust code uses bare `Vec` and `Option`, which schema types of those names
     hide.
 - [x] **T17 Rust generator ignores inline `optional` value type config.**
@@ -282,14 +271,14 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   arrays were mis-measured or did not compile in some targets.
   Follow-ups:
   - [ ] Nested `byte_length_prefixed` arrays are encoded twice per level (once to
-    measure) in TS, and for struct items in Go and Rust, so cost is exponential
+    measure) in TS, and for struct items in Go, so cost is exponential
     in nesting depth. Encode once and splice, or reserve and patch as Zig does.
   - [ ] TS sub-decoders (`choice`/union arms) drop the child's bit offset when
     control returns to the parent.
   - [ ] Zig fixed-width placeholders assume a byte-aligned encoder: after a bit
     field, `patch` overwrites whole bytes at the wrong bit position.
-  - [ ] Rust struct items of a `byte_length_prefixed` array are measured without
-    the compression context, so back-references inside them can mis-size it.
+  - [x] Rust struct items of a `byte_length_prefixed` array were measured without
+    the compression context, so back-references inside them could mis-size it.
   - [ ] TS instance classes do not declare their lazy fields (TS2420/TS2352), so
     every schema with `instances` fails strict `tsc`; and a string
     `description` on an instance is emitted one character per JSDoc line.
@@ -371,8 +360,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   `length_of`/`crc32_of` counts a conditional target only when it is written.
   Follow-ups, found by reading the generators; none has a suite yet:
   - [ ] `position_of <sibling>` is wrong when a variable-size field lies between it
-    and its target: Go falls back to the current position (`generateComputedValue`),
-    Rust adds only the field's own size. Go can use `goFieldsSize`.
+    and its target: Go falls back to the current position (`generateComputedValue`).
+    It can use `goFieldsSize`. (Rust is fixed.)
   - [ ] `position_of ../field` in Go is only right when the header struct comes first
     and the field is the header's last.
   - [ ] TS `from_after_field` content (`generateFieldEncodingToBytesCore`) is a
@@ -451,11 +440,39 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   the way: `count_of` of an array alias (Go, Rust), of a conditional array that is
   not written (Python), and of a parent's array of numbers or strings (Rust).
   Follow-ups:
-  - [ ] Rust encodes the fields of a union or choice variant with a second,
-    weaker set of emitters. A conditional field, a `bit`/`int`/`bitfield`, and
-    arrays that are byte-length-prefixed, null-terminated or have item lengths
-    do not compile, return `NotImplemented`, or lose their framing. Encode
-    a variant with the encoder of its type instead.
+  - [x] Rust encoded the fields of a union or choice variant with a second,
+    weaker set of emitters. A variant is now encoded by the encoder of its type
+    (`generators/rust-encode.ts`); suites `variant_fields_*`. They also found, and
+    this fixed: `../` from a variant or an array item looked at the wrong struct in
+    TypeScript, Go and Python, and `corresponding<T>` between two arrays had no
+    positions in TypeScript and Go. Rust fields after or inside something that ends
+    in the middle of a byte were written as if they were aligned.
+    Follow-ups, none of which has a suite yet:
+    - [ ] A named type that is a `choice` does not work in Go (pointer mismatch in
+      the field) and Python (the encoder is missing). Go and Python need the case
+      next to the one of a named `discriminated_union`.
+    - [ ] Go encodes arrays whose items use a selector separately
+      (`generateEncodeArrayWithIterationContext`, `...WithCorresponding`): some
+      array kinds lose their framing, conditional arrays bypass it, and choice
+      items that select from a sibling array get no iteration context.
+    - [ ] The offset of a back reference in a `length_prefixed_items` array leaves
+      out the item's length prefix in TypeScript. The positions of the items leave
+      it out in every language.
+    - [ ] Every generator but Rust ignores the number of `../`s before an array
+      in `corresponding<T>`: `../../items` works where only `../items` exists.
+      Rust ignores it for `position_of`. The validator should check the path.
+    - [ ] `sum_of_sizes` of an array: TypeScript guesses the width of each item from
+      its value (1 and 2 count as one byte each in a `uint16` array), Go and Rust
+      add the items, and Python and Zig also count the length prefix. A number as
+      a target counts 0 in TypeScript and Go.
+    - [ ] The length of a struct field (`length_of`) is measured by encoding it, at
+      every level: 2^depth for nested ones, in TypeScript and Rust.
+    - [ ] Back references: an offset that does not fit `offset_mask` is cut off
+      silently, and the encoders ignore `offset_from: current_position`.
+    - [ ] `position_of` in a nested struct counts from the start of the message in
+      Rust, and from the start of the struct in TypeScript (from reading, to verify).
+    - [ ] A Rust alias of an array of an inline `choice` gets no enum for it.
+    - [ ] Rust does not check the length of a fixed array on encode.
   - [ ] A `../` target that is conditional: a nested `count_of`/`length_of`
     does not know whether the parent writes it.
   - [ ] The generated TypeScript of `count_of` with `../` does not pass strict

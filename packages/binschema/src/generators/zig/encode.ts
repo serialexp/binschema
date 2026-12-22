@@ -3,7 +3,7 @@
 
 import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX } from "./context.js";
-import { zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
+import { zigFieldLocal, zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
   zigEndianness,
   zigPrimitiveType,
@@ -113,9 +113,8 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
 function emitPaddingEncode(field: any, indent: string): string[] {
   const align = field.align_to ?? field.pad_to;
   if (!align || align < 1) throw new ZigNotImplemented(`padding without align_to`);
-  const tag = zigFieldName(field.name || "padding");
-  const need = `_pad_need_${tag}`;
-  const i = `_pad_i_${tag}`;
+  const need = zigFieldLocal("_pad_need_", field.name || "padding");
+  const i = zigFieldLocal("_pad_i_", field.name || "padding");
   return [
     `${indent}const ${need} = (${align} - (${ENC}.byteOffset() % ${align})) % ${align};`,
     `${indent}var ${i}: usize = 0;`,

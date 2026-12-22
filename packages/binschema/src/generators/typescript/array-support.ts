@@ -12,7 +12,7 @@ import { convertCountToTypeScript } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
-import { schemaRequiresContext } from "./context-analysis.js";
+import { analyzeSchemaContextRequirements, schemaRequiresContext } from "./context-analysis.js";
 
 /**
  * Calculate the size of a fixed-size primitive type item for length_prefixed_items.
@@ -110,53 +110,25 @@ export function generateEncodeArray(
     const byteLengthVarName = valuePath.replace(/\./g, "_") + "_byteLength";
     const tempEncoderVar = valuePath.replace(/[.\[\]]/g, "_") + "_tempEncoder";
 
-    code += `${indent}// First pass: encode items to temporary encoder to measure total byte length\n`;
+    // The same items, on an encoder of their own and with a dictionary of their
+    // own: what is only measured is not there for a back reference to point at.
+    code += `${indent}// First pass: encode the items on their own to measure them\n`;
     code += `${indent}const ${tempEncoderVar} = new (this.constructor as any)();\n`;
-
-    const itemVar = valuePath.replace(/[.\[\]]/g, "_") + "_measure_item";
-    const measurePrevVar = `${itemVar}_delta_prev`;
-    if (field.transform === "delta") {
-      code += `${indent}let ${measurePrevVar} = ${deltaZero(field.items)};\n`;
+    const hasContext = schemaRequiresContext(schema);
+    if (hasContext) {
+      const dictionary = analyzeSchemaContextRequirements(schema).usesBackReferences
+        ? `, compressionDict: new Map(${baseContextVar}.compressionDict || this.compressionDict)`
+        : "";
+      code += `${indent}const ${tempEncoderVar}_context: EncodingContext = { ...${baseContextVar}${dictionary} };\n`;
     }
-    code += `${indent}for (const ${itemVar} of ${valuePath}) {\n`;
-
-    // Encode each item to measure its size
-    const itemType = field.items?.type;
-    const isPrimitive = ['uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'float32', 'uint64', 'int64', 'float64'].includes(itemType || '');
-
-    if (itemType === 'choice') {
-      // Choice array: need to determine type and encode accordingly
-      const choices = field.items?.choices || [];
-      code += `${indent}  // Determine item type and encode to measure size\n`;
-      for (const choice of choices) {
-        code += `${indent}  if (${itemVar}.type === '${choice.type}') {\n`;
-        code += `${indent}    const itemEncoder = new ${encoderClassName(choice.type)}();\n`;
-        code += `${indent}    const itemBytes = itemEncoder.encode(${itemVar} as ${choice.type});\n`;
-        code += `${indent}    ${tempEncoderVar}.writeBytes(itemBytes);\n`;
-        code += `${indent}  }\n`;
-      }
-    } else if (isPrimitive) {
-      // Primitive type: directly write to temp encoder
-      const writeMethod = getWriteMethodForType(itemType || '', globalEndianness, itemVar);
-      code += `${indent}  ${tempEncoderVar}.${writeMethod};\n`;
-    } else if (isBuiltinFieldType(itemType)) {
-      // Inline item type without an encoder class of its own (string, nested
-      // array, bit, ...): run its inline encoding against the temp encoder.
-      let measuredVar = itemVar;
-      if (field.transform === "delta") {
-        // The wire carries the deltas, so those are what must be measured.
-        measuredVar = `${itemVar}_delta`;
-        code += `${indent}  const ${measuredVar} = ${deltaBetween(field.items, itemVar, measurePrevVar)};\n`;
-        code += `${indent}  ${measurePrevVar} = ${deltaOperand(field.items, itemVar)};\n`;
-      }
-      code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, measuredVar, indent + "  ")
-        .replace(/\bthis\./g, `${tempEncoderVar}.`);
-    } else {
-      // Custom type: encode to measure size
-      code += `${indent}  const itemEncoder = new ${encoderClassName(itemType)}();\n`;
-      code += `${indent}  const itemBytes = itemEncoder.encode(${itemVar});\n`;
-      code += `${indent}  ${tempEncoderVar}.writeBytes(itemBytes);\n`;
+    code += `${indent}{\n`;
+    if (hasContext) {
+      code += `${indent}  const context = ${tempEncoderVar}_context;\n`;
     }
+    code += generateEncodeArray(
+      { ...field, kind: "eof_terminated" },
+      schema, globalEndianness, valuePath, indent + "  ", generateEncodeFieldCoreImpl, "context"
+    ).replace(/\bthis\./g, `${tempEncoderVar}.`);
     code += `${indent}}\n`;
     code += `${indent}const ${byteLengthVarName} = ${tempEncoderVar}.wholeByteLength();\n\n`;
 
@@ -176,7 +148,7 @@ export function generateEncodeArray(
   const fieldName = field.name || valuePath.split('.').pop() || 'array';
 
   // Check if this array needs position tracking (corresponding, first/last)
-  const correspondingTypes = detectCorrespondingTracking(field, schema) || new Set();
+  const correspondingTypes = detectCorrespondingTracking(field, schema);
   const firstLastTypes = detectFirstLastTracking(fieldName, schema);
 
   // Merge all types that need position tracking
@@ -394,7 +366,8 @@ export function generateEncodeArray(
         schema,
         globalEndianness,
         itemVar,
-        indent + "  "
+        indent + "  ",
+        schemaRequiresContext(schema) ? getContextVarName(fieldName) : undefined
       );
 
       // Replace 'this.' with '${itemVar}_temp.' in the generated encoding code

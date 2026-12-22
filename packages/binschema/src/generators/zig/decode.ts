@@ -3,7 +3,7 @@
 
 import { translateConditional, translateCount } from "./expression.js";
 import { DEC, ALLOC, ROOT, RT } from "./context.js";
-import { zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
+import { zigFieldLocal, zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
   zigEndianness,
   zigPrimitiveType,
@@ -130,8 +130,7 @@ function emitFieldIdDeltaDecode(field: any, ctx: EmitCtx, lhs: string, indent: s
 function emitPaddingDecode(field: any, indent: string): string[] {
   const align = field.align_to ?? field.pad_to;
   if (!align || align < 1) throw new ZigNotImplemented(`padding without align_to`);
-  const tag = zigFieldName(field.name || "padding");
-  const need = `_pad_need_${tag}`;
+  const need = zigFieldLocal("_pad_need_", field.name || "padding");
   return [
     `${indent}const ${need} = (${align} - (${DEC}.position() % ${align})) % ${align};`,
     `${indent}_ = try ${DEC}.readBytesSlice(${need});`,

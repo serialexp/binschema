@@ -591,6 +591,33 @@ function generateComputedFieldWrite(field: Field, valueExpr: string, runtimeEndi
   return [goLengthWrite(fieldAny.type, fieldAny.encoding, valueExpr, runtimeEndianness, indent)];
 }
 
+/** Declare `<varName>CorrelationIdx`: which item a corresponding<T> selector on `arrayPath` picks. */
+function goCorrelationIndex(varName: string, arrayPath: string, containingTypeName: string | undefined, indent: string): string[] {
+  return [
+    `${indent}${varName}CorrelationIdx, err := ctx.CorrelationIndex("${arrayPath}", "${containingTypeName ?? ""}")`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, err`,
+    `${indent}}`,
+  ];
+}
+
+/** Declare `<varName>Pos`: the position of the item that `arrayPath[corresponding<filterType>]` picks. */
+function goCorrespondingPosition(
+  varName: string,
+  arrayPath: string,
+  filterType: string,
+  containingTypeName: string | undefined,
+  indent: string
+): string[] {
+  return [
+    ...goCorrelationIndex(varName, arrayPath, containingTypeName, indent),
+    `${indent}${varName}Pos, ${varName}PosOk := ctx.GetPosition("${arrayPath}_${filterType}", ${varName}CorrelationIdx)`,
+    `${indent}if !${varName}PosOk {`,
+    `${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${varName}CorrelationIdx)`,
+    `${indent}}`,
+  ];
+}
+
 /** The condition under which the encoder writes `field`; undefined when it always does. */
 function goWrittenCondition(
   field: Field | undefined,
@@ -676,39 +703,9 @@ function generateComputedFieldEncoding(
       // corresponding selector - look up position using type occurrence index
       // For same-array correlation: Nth instance of CurrentType -> Nth instance of TargetType
       const { arrayPath, filterType } = correspondingInfo;
-      const positionKey = `${arrayPath}_${filterType}`;
       lines.push(`${indent}// position_of with corresponding<${filterType}> selector`);
 
-      // Use type occurrence index for same-array correlation
-      // The type counter was incremented BEFORE encoding, so we subtract 1 to get the correlation index
-      // E.g., first IndexEntry has typeIndex=1, so correlationIndex=0 (references first DataBlock)
-      if (containingTypeName) {
-        // Verify array iteration context exists
-        lines.push(`${indent}_, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
-        lines.push(`${indent}if !${computedVarName}IterOk {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("array iteration context not found for ${arrayPath}")`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}// Get type occurrence index for current type (${containingTypeName})`);
-        lines.push(`${indent}${computedVarName}TypeIdx := ctx.GetTypeIndex("${arrayPath}", "${containingTypeName}")`);
-        lines.push(`${indent}if ${computedVarName}TypeIdx == 0 {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("type occurrence index not found for ${containingTypeName} in ${arrayPath}")`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${computedVarName}CorrelationIdx := ${computedVarName}TypeIdx - 1 // Counter was incremented before encoding`);
-        lines.push(`${indent}${computedVarName}Pos, ${computedVarName}PosOk := ctx.GetPosition("${positionKey}", ${computedVarName}CorrelationIdx)`);
-        lines.push(`${indent}if !${computedVarName}PosOk {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${computedVarName}CorrelationIdx)`);
-        lines.push(`${indent}}`);
-      } else {
-        // Fallback to array index if type name not available (shouldn't happen for corresponding)
-        lines.push(`${indent}${computedVarName}ArrayIter, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
-        lines.push(`${indent}if !${computedVarName}IterOk {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("array iteration context not found for ${arrayPath}")`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${computedVarName}Pos, ${computedVarName}PosOk := ctx.GetPosition("${positionKey}", ${computedVarName}ArrayIter.Index)`);
-        lines.push(`${indent}if !${computedVarName}PosOk {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${computedVarName}ArrayIter.Index)`);
-        lines.push(`${indent}}`);
-      }
+      lines.push(...goCorrespondingPosition(computedVarName, arrayPath, filterType, containingTypeName, indent));
       lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Pos)`);
 
       // Generate the write code
@@ -938,29 +935,7 @@ function generateComputedFieldEncoding(
     lines.push(`${indent}// Corresponding correlation with field access: ${target}`);
     lines.push(`${indent}// Get the corresponding ${filterType} from ${arrayPath}${remainingPath ? `, then access ${remainingPath}` : ""}`);
 
-    // Check for same-array vs cross-array correlation
-    lines.push(`${indent}${computedVarName}Iter, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
-    lines.push(`${indent}var ${computedVarName}CorrelationIdx int`);
-    lines.push(`${indent}if ${computedVarName}IterOk {`);
-    lines.push(`${indent}\t// Same-array correlation: use type occurrence index`);
-    if (containingTypeName) {
-      lines.push(`${indent}\t${computedVarName}TypeIdx := ctx.GetTypeIndex("${arrayPath}", "${containingTypeName}")`);
-      lines.push(`${indent}\tif ${computedVarName}TypeIdx == 0 {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("type occurrence index not found for ${containingTypeName} in ${arrayPath}")`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\t${computedVarName}CorrelationIdx = ${computedVarName}TypeIdx - 1 // Counter was incremented before encoding`);
-    } else {
-      lines.push(`${indent}\t${computedVarName}CorrelationIdx = ${computedVarName}Iter.Index`);
-    }
-    lines.push(`${indent}} else {`);
-    lines.push(`${indent}\t// Cross-array correlation: use current array index from any containing array`);
-    lines.push(`${indent}\t${computedVarName}AnyIter, ${computedVarName}AnyIterOk := ctx.GetAnyArrayIteration()`);
-    lines.push(`${indent}\tif !${computedVarName}AnyIterOk {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("no array iteration context found for cross-array correlation to ${arrayPath}")`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\t${computedVarName}CorrelationIdx = ${computedVarName}AnyIter.Index`);
-    lines.push(`${indent}}`);
-    lines.push(`${indent}_ = ${computedVarName}Iter // May be nil in cross-array case`)
+    lines.push(...goCorrelationIndex(computedVarName, arrayPath, containingTypeName, indent));
 
     // Get the array from parent context by searching all parents (like TypeScript)
     lines.push(`${indent}// Find the target array in parent context (search through all parents)`);
@@ -1162,38 +1137,10 @@ function generateComputedFieldEncoding(
       } else if (correspondingInfo) {
         // corresponding selector - look up position using type occurrence index
         const { arrayPath, filterType } = correspondingInfo;
-        const positionKey = `${arrayPath}_${filterType}`;
         lines.push(`${indent}// position_of with corresponding selector - looking up from context`);
         lines.push(`${indent}_ = ${computedVarName}Raw // Using context for position lookup`);
 
-        // Use type occurrence index for same-array correlation
-        if (containingTypeName) {
-          // Verify array iteration context exists
-          lines.push(`${indent}_, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
-          lines.push(`${indent}if !${computedVarName}IterOk {`);
-          lines.push(`${indent}\treturn nil, fmt.Errorf("array iteration context not found for ${arrayPath}")`);
-          lines.push(`${indent}}`);
-          lines.push(`${indent}// Get type occurrence index for current type (${containingTypeName})`);
-          lines.push(`${indent}${computedVarName}TypeIdx := ctx.GetTypeIndex("${arrayPath}", "${containingTypeName}")`);
-          lines.push(`${indent}if ${computedVarName}TypeIdx == 0 {`);
-          lines.push(`${indent}\treturn nil, fmt.Errorf("type occurrence index not found for ${containingTypeName} in ${arrayPath}")`);
-          lines.push(`${indent}}`);
-          lines.push(`${indent}${computedVarName}CorrelationIdx := ${computedVarName}TypeIdx - 1 // Counter was incremented before encoding`);
-          lines.push(`${indent}${computedVarName}Pos, ${computedVarName}PosOk := ctx.GetPosition("${positionKey}", ${computedVarName}CorrelationIdx)`);
-          lines.push(`${indent}if !${computedVarName}PosOk {`);
-          lines.push(`${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${computedVarName}CorrelationIdx)`);
-          lines.push(`${indent}}`);
-        } else {
-          // Fallback to array index if type name not available
-          lines.push(`${indent}${computedVarName}ArrayIter, ${computedVarName}IterOk := ctx.GetArrayIteration("${arrayPath}")`);
-          lines.push(`${indent}if !${computedVarName}IterOk {`);
-          lines.push(`${indent}\treturn nil, fmt.Errorf("array iteration context not found for ${arrayPath}")`);
-          lines.push(`${indent}}`);
-          lines.push(`${indent}${computedVarName}Pos, ${computedVarName}PosOk := ctx.GetPosition("${positionKey}", ${computedVarName}ArrayIter.Index)`);
-          lines.push(`${indent}if !${computedVarName}PosOk {`);
-          lines.push(`${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${computedVarName}ArrayIter.Index)`);
-          lines.push(`${indent}}`);
-        }
+        lines.push(...goCorrespondingPosition(computedVarName, arrayPath, filterType, containingTypeName, indent));
         lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Pos)`);
       } else {
         // Regular parent reference - position is current position + size of current field
@@ -3129,7 +3076,7 @@ function generateEncodeArrayWithCorresponding(
   // Extend context with array iteration
   // The context extension needs to happen at each iteration with the current index
   lines.push(`${indent}\t// Extend context with array iteration state`);
-  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${fieldName}, ${idxVar})`);
+  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${idxVar})`);
 
   // Determine item type and increment type counter
   lines.push(`${indent}\t// Increment type occurrence counter for the item type`);
@@ -3202,7 +3149,7 @@ function generateEncodeArrayWithIterationContext(
 
   // Extend context with array iteration
   lines.push(`${indent}\t// Extend context with array iteration state for cross-array references`);
-  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${fieldName}, ${idxVar})`);
+  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${idxVar})`);
 
   // Encode item with context
   lines.push(`${indent}\t${itemVar}_bytes, err := ${itemVar}.EncodeWithContext(${arrName}_iterCtx)`);
@@ -5024,65 +4971,24 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   // Decode item
   const itemVar = `${varName}Item`;
 
-  // Handle nested arrays specially (items.type === "array")
+  // An array item that is an array itself is decoded like a field of a struct
+  // with just that field, whatever its kind.
   if (items.type === "array") {
-    // Generate inline nested array decoding
-    const innerItems = items.items;
-    const innerItemType = mapFieldToGoType(innerItems);
-    const innerKind = items.kind || "length_prefixed";
     const rowVar = `${varName}Row`;
-    const minInnerBits = schema ? minArrayItemBits(items, schema) : 0;
-    const assignsInnerByIndex = innerKind === "fixed" || minInnerBits > 0;
-
-    // Read inner array length
-    if (innerKind === "length_prefixed") {
-      lines.push(`${indent}\tinnerLength, err := ${goLengthPrefixReadCall(items, runtimeEndianness)}`);
-      lines.push(`${indent}\tif err != nil {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode nested array length: %w", err)`);
-      lines.push(`${indent}\t}`);
-      lines.push(...goCountedLoop({
-        slice: `${rowVar} :=`, itemType: innerItemType, count: "innerLength", minItemBits: minInnerBits,
-        varPrefix: rowVar, indexVar: "j", what: `${field.name} row`, indent: indent + "\t",
-      }));
-    } else if (innerKind === "fixed") {
-      const innerLength = items.length || 0;
-      lines.push(`${indent}\t${rowVar} := make([]${innerItemType}, ${innerLength})`);
-      lines.push(`${indent}\tfor j := 0; j < ${innerLength}; j++ {`);
-    } else {
-      throw new Error(`Go: array items of kind '${innerKind}' are not supported (field '${field.name}')`);
-    }
-
-    // Decode inner array items
-    const innerItemVar = `${varName}InnerItem`;
-    const innerItemField: Field = {
-      name: "",
-      type: innerItems.type,
-      ...(innerItems as any)
-    };
-    const innerItemLines = generateDecodeFieldImpl(innerItemField, "", innerItemVar, endianness, runtimeEndianness, indent + "\t\t", schema);
-    lines.push(...innerItemLines);
-
-    // Assign inner item to nested array
-    const isInnerDiscriminatedUnionTypeRef = schema && schema.types[innerItems.type] &&
-      ((schema.types[innerItems.type] as any).type === "discriminated_union" ||
-       (schema.types[innerItems.type] as any).variants !== undefined);
-    const isInnerStructItem = !isPrimitiveType(innerItems.type) &&
-      !["string", "array", "bit", "int", "bitfield", "discriminated_union"].includes(innerItems.type) &&
-      !isInnerDiscriminatedUnionTypeRef;
-    const innerItemValue = isInnerStructItem ? `*${innerItemVar}` : innerItemVar;
-    lines.push(assignsInnerByIndex
-      ? `${indent}\t\t${rowVar}[j] = ${innerItemValue}`
-      : `${indent}\t\t${rowVar} = append(${rowVar}, ${innerItemValue})`);
+    const rowType = mapFieldToGoType(items, undefined, schema);
+    lines.push(`${indent}\t${rowVar}, err := func() (${rowType}, error) {`);
+    lines.push(`${indent}\t\tvar result struct{ Items ${rowType} }`);
+    lines.push(...generateDecodeArray({ ...items, name: `${field.name}_row` }, "Items", rowVar, endianness, runtimeEndianness, indent + "\t\t", schema));
+    lines.push(`${indent}\t\treturn result.Items, nil`);
+    lines.push(`${indent}\t}()`);
+    lines.push(`${indent}\tif err != nil {`);
+    lines.push(`${indent}\t\treturn nil, err`);
     lines.push(`${indent}\t}`);
-
-    if (assignsByIndex) {
-      lines.push(`${indent}\tresult.${fieldName}[i] = ${rowVar}`);
-    } else {
-      lines.push(`${indent}\tresult.${fieldName} = append(result.${fieldName}, ${rowVar})`);
-    }
+    lines.push(assignsByIndex
+      ? `${indent}\tresult.${fieldName}[i] = ${rowVar}`
+      : `${indent}\tresult.${fieldName} = append(result.${fieldName}, ${rowVar})`);
     lines.push(`${indent}}`);
     lines.push(...leaveFrame);
-
     lines.push(``);
     return lines;
   }

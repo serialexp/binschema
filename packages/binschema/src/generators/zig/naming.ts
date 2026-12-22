@@ -54,6 +54,11 @@ export function zigFieldName(name: string): string {
   return zigIdent(toSnakeCase(name));
 }
 
+/** A local variable that belongs to field `name`. The prefix goes before any escaping. */
+export function zigFieldLocal(prefix: string, name: string): string {
+  return zigIdent(prefix + toSnakeCase(name));
+}
+
 /** A Zig type name: PascalCase (type names rarely collide, but escape just in case). */
 export function zigTypeName(name: string): string {
   const pascal = toPascalCase(name);
