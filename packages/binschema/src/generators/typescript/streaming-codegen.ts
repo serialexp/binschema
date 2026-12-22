@@ -235,7 +235,7 @@ export function generateStreamingWrapper(
     code += ` * item before decoding; safe against partial items at chunk boundaries.\n`;
   } else {
     code += ` * Uses speculative retry-on-INCOMPLETE_DATA: each item is attempted against\n`;
-    code += ` * the current buffer; if too short, another chunk is pulled and the item is\n`;
+    code += ` * the current buffer; if too short, more chunks are pulled and the item is\n`;
     code += ` * retried from the same position. Works for variable-length items.\n`;
   }
   code += ` */\n`;

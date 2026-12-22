@@ -629,6 +629,11 @@ export class BitStreamDecoder {
     return this._input;
   }
 
+  /** The error for a read that needs the input to be at least `needed` bytes long. */
+  private incomplete(needed: number, message = "Unexpected end of stream"): BinSchemaError {
+    return new BinSchemaError(ErrorCode.INCOMPLETE_DATA, message, { position: this.byteOffset, needed });
+  }
+
   /**
    * Start decoding a run of `byteLength` bytes. Until `leaveFrame`, reads stop
    * at the end of the run as they would at the end of the input.
@@ -636,10 +641,9 @@ export class BitStreamDecoder {
   enterFrame(byteLength: number): DecodeFrame {
     const available = this._bytes.length - this.byteOffset - (this.bitOffset > 0 ? 1 : 0);
     if (byteLength > available) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Unexpected end of stream: ${byteLength} bytes declared, ${available} left`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this._bytes.length + byteLength - available,
+        `Unexpected end of stream: ${byteLength} bytes declared, ${available} left`
       );
     }
     const endByte = this.byteOffset + byteLength;
@@ -716,10 +720,9 @@ export class BitStreamDecoder {
     }
     const available = this._bytes.length - this.byteOffset;
     if (items * minItemBits > available * 8) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Unexpected end of stream: ${count} items declared, ${available} bytes left`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + Math.ceil((items * minItemBits) / 8),
+        `Unexpected end of stream: ${count} items declared, ${available} bytes left`
       );
     }
     return items;
@@ -826,7 +829,7 @@ export class BitStreamDecoder {
     // Fast path: MSB-first reads of <=8 bits
     if (this.bitOrder === "msb_first" && size <= 8) {
       if (this.byteOffset >= this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 1);
       }
       const bitsAvailable = 8 - this.bitOffset;
       if (size <= bitsAvailable) {
@@ -843,7 +846,7 @@ export class BitStreamDecoder {
       }
       // Cross byte boundary — two bytes
       if (this.byteOffset + 1 >= this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 2);
       }
       const bitsFromFirst = bitsAvailable;
       const bitsFromSecond = size - bitsFromFirst;
@@ -924,7 +927,7 @@ export class BitStreamDecoder {
    */
   readBit(): number {
     if (this.byteOffset >= this.bytes.length) {
-      throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+      throw this.incomplete(this.byteOffset + 1);
     }
 
     const currentByte = this.bytes[this.byteOffset];
@@ -955,7 +958,7 @@ export class BitStreamDecoder {
     if (this.bitOffset === 0) {
       // Byte-aligned: read directly
       if (this.byteOffset >= this.bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 1);
       }
       return this.bytes[this.byteOffset++];
     } else {
@@ -981,7 +984,7 @@ export class BitStreamDecoder {
       throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid slice length: ${n}`, { position: this.byteOffset });
     }
     if (n > this._bytes.length - this.byteOffset) {
-      throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+      throw this.incomplete(this.byteOffset + n);
     }
     const slice = this._bytes.subarray(this.byteOffset, this.byteOffset + n);
     this.byteOffset += n;
@@ -994,7 +997,7 @@ export class BitStreamDecoder {
   readUint16(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 2 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 2);
       }
       const v = this._dataView.getUint16(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 2;
@@ -1018,7 +1021,7 @@ export class BitStreamDecoder {
   readUint32(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 4 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 4);
       }
       const v = this._dataView.getUint32(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 4;
@@ -1098,7 +1101,7 @@ export class BitStreamDecoder {
   readFloat32(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 4 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 4);
       }
       const v = this._dataView.getFloat32(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 4;
@@ -1119,7 +1122,7 @@ export class BitStreamDecoder {
   readFloat64(endianness: Endianness): number {
     if (this.bitOffset === 0) {
       if (this.byteOffset + 8 > this._bytes.length) {
-        throw new BinSchemaError(ErrorCode.INCOMPLETE_DATA, "Unexpected end of stream", { position: this.byteOffset });
+        throw this.incomplete(this.byteOffset + 8);
       }
       const v = this._dataView.getFloat64(this.byteOffset, endianness === "little_endian");
       this.byteOffset += 8;
@@ -1434,10 +1437,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset >= this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 1 byte at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 1,
+        `Peek out of bounds: attempted to peek 1 byte at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 
@@ -1458,10 +1460,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset + 2 > this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 2 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 2,
+        `Peek out of bounds: attempted to peek 2 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 
@@ -1486,10 +1487,9 @@ export class BitStreamDecoder {
     }
 
     if (this.byteOffset + 4 > this.bytes.length) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Peek out of bounds: attempted to peek 4 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`,
-        { position: this.byteOffset }
+      throw this.incomplete(
+        this.byteOffset + 4,
+        `Peek out of bounds: attempted to peek 4 bytes at offset ${this.byteOffset} (buffer size: ${this.bytes.length})`
       );
     }
 

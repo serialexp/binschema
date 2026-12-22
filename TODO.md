@@ -169,8 +169,8 @@ cases). Work through in order; each item is one commit.
   `untrusted_count_*` and `zero_width_*` suites and runtime unit tests.
   Follow-ups:
   - [x] Sub-decoders had a zero-width budget of their own; they now share the
-    parent's (T13). That TS arms copy the rest of the input per item, which is
-    quadratic, is part of C3.
+    parent's (T13). TS arms no longer copy the rest of the input
+    per item either, nor do TS instances (C3).
   - [ ] Rust decodes a nested array of a kind other than `length_prefixed` or
     `fixed` as if it were fixed with length 0 (from reading the generator, not
     tested). Go refuses such a schema with an error.
@@ -293,12 +293,14 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] TS instance classes do not declare their lazy fields (TS2420/TS2352), so
     every schema with `instances` fails strict `tsc`; and a string
     `description` on an instance is emitted one character per JSDoc line.
-- [ ] **C3 Quadratic copying & re-decoding in TypeScript's streaming decoder.**
-  `packages/binschema/src/runtime/stream-decoder.ts:117` allocates a new buffer
-  and copies the entire pending item on every non-empty chunk, and the greedy
-  retry loop restarts decoding from byte 0 on `INCOMPLETE_DATA` (`:498`, `:506`).
-  Use bounded, amortized buffering and avoid $O(n^2)$ copying/re-decoding on
-  fragmented streams.
+- [x] **C3 Quadratic copying & re-decoding in TypeScript's streaming decoder.**
+  The buffer grows geometrically, a retry waits for the bytes the failed read
+  asked for (`BinSchemaError.needed`), and an item that keeps failing collects
+  the chunks that have already arrived before it is tried again. An empty chunk
+  no longer counts as the end of the stream, and `readExactly` no longer
+  allocates a claimed length up front. A source that trickles one small chunk at
+  a time still costs one attempt per chunk; only resumable decoders would avoid
+  that.
 - [ ] **C4 Semantic validator accepts unresolved aliases and unconditional self-cycles.**
   `packages/binschema/src/schema/validator.ts:141` skips ordinary references in
   alias validation, and cycle detection (`:1871`, `:1917`) explicitly ignores
@@ -440,6 +442,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - Zig (`zig/runtime/bitstream.zig:673`) and Python
     (`python/runtime/bitstream.py:756`) `push/pop` position save only byte
     offset, losing sub-byte bit offset.
+  - Generated TypeScript decodes ASCII/Latin-1/UTF-16 strings with
+    `String.fromCharCode(...bytes)` (`generators/typescript/string-support.ts`),
+    which overflows the call stack for strings of a few hundred kilobytes.
 
 ## Rust generator: `From<Input> for Output` Shape 2 refactor
 

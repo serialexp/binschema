@@ -475,7 +475,7 @@ function generateInstanceClass(
           code += `            ${i === 0 ? 'if' : 'else if'} (${condition}) {\n`;
         }
 
-        code += `              const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].slice(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
+        code += `              const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
         code += `              decoder.adoptUsage(this._decoder);\n`;
         code += `              value = { type: '${variant.type}', value: decoder.decode() };\n`;
         code += `              this._decoder.adoptUsage(decoder);\n`;
@@ -492,7 +492,7 @@ function generateInstanceClass(
       code += `            this._lazyCache.set('${instance.name}', value);\n`;
     } else {
       // Simple type reference
-      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].slice(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
+      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
       code += `            decoder.adoptUsage(this._decoder);\n`;
       code += `            const value = decoder.decode();\n`;
       code += `            this._decoder.adoptUsage(decoder);\n`;

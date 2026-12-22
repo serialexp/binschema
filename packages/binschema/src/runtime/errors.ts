@@ -54,18 +54,24 @@ export class BinSchemaError extends Error {
   readonly code: ErrorCodeValue;
   /** Byte offset where the error was detected, if available. */
   readonly position?: number;
+  /**
+   * With INCOMPLETE_DATA: the least number of bytes the decoder's input must have
+   * for the read that failed to succeed. Later reads may need still more.
+   */
+  readonly needed?: number;
   /** Free-form context (field name, type name, decoder state) for debugging. */
   readonly context?: string;
 
   constructor(
     code: ErrorCodeValue,
     message: string,
-    options?: { position?: number; context?: string; cause?: unknown }
+    options?: { position?: number; needed?: number; context?: string; cause?: unknown }
   ) {
     super(message);
     this.name = "BinSchemaError";
     this.code = code;
     if (options?.position !== undefined) this.position = options.position;
+    if (options?.needed !== undefined) this.needed = options.needed;
     if (options?.context !== undefined) this.context = options.context;
     if (options?.cause !== undefined) {
       // Preserve native cause chaining when supported.

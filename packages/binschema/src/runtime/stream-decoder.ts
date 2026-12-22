@@ -9,9 +9,9 @@
  *
  * Core mechanism: retry-on-INCOMPLETE_DATA. Each per-item decode is attempted
  * over the current accumulated buffer; if the decoder throws `BinSchemaError`
- * with `code === INCOMPLETE_DATA`, the streaming layer pulls another chunk
- * from the underlying reader and retries from the saved position. Any other
- * error is fatal and propagates to the caller.
+ * with `code === INCOMPLETE_DATA`, the streaming layer pulls chunks until it
+ * has the bytes the failed read asked for (`needed`) and retries from the saved
+ * position. Any other error is fatal and propagates to the caller.
  *
  * Two flavours are provided:
  *
@@ -27,7 +27,8 @@
  *
  * Both flavours return `AsyncGenerator<T>`. Backpressure is natural: the
  * generator only pulls from the underlying reader when the consumer asks for
- * another item.
+ * another item. The reader belongs to the generator while it runs: bytes that
+ * arrived behind the array are not handed back.
  */
 
 import { BitStreamDecoder, type Endianness } from "./bit-stream.js";
@@ -48,35 +49,40 @@ function lengthTypeBytes(t: LengthType): number {
 }
 
 /**
- * Buffered accumulator over a `ReadableStreamDefaultReader<Uint8Array>`.
+ * Received but not yet consumed bytes of a `ReadableStreamDefaultReader<Uint8Array>`.
  *
- * Owns a growable byte buffer of "received but not yet consumed" bytes, plus
- * a sub-byte `headBitOffset` (0-7) tracking the bit position within
- * `bytes[0]` where the next unread bit lives. The bit offset is essential
- * for items whose wire size is not a whole number of bytes — e.g. an array
- * of 3-bit fields packs items densely across byte boundaries, and the
- * streaming layer cannot truncate the head byte until all its bits have
- * been consumed.
+ * The live bytes are `storage[start, end)`. A chunk that arrives while nothing is
+ * buffered is used as the storage itself. Otherwise it is copied behind the live
+ * bytes, and storage that has no room for it is replaced by storage twice the
+ * size needed, so the copying adds up to a small multiple of the bytes received.
+ * Bytes never move within storage: decoded items may hold views of it.
  *
- * Pull more bytes via `pullChunk()`, consume a (byteDelta, bitDelta) prefix
- * via `advance()`, snapshot/inspect via `bytes` + `headBitOffset`.
- *
- * Not exported as a class for now — callers go through the higher-level
- * generators. Exposed only to the streaming primitives in this file.
+ * `headBitOffset` (0-7) is the position of the next unread bit in `bytes[0]`.
+ * Items need not be a whole number of bytes (an array of 3-bit fields packs them
+ * densely), so a byte stays buffered until all its bits have been consumed.
  */
 class StreamingBuffer {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
-  private buffer: Uint8Array = new Uint8Array(0);
-  private _headBitOffset: number = 0;
-  private eof: boolean = false;
+  private storage: Uint8Array = new Uint8Array(0);
+  private start = 0;
+  private end = 0;
+  private _headBitOffset = 0;
+  private eof = false;
+  /** A read that was started but whose chunk is not in the buffer yet. */
+  private pendingRead: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> | null = null;
 
   constructor(reader: ReadableStreamDefaultReader<Uint8Array>) {
     this.reader = reader;
   }
 
+  /** Number of bytes buffered. */
+  get length(): number {
+    return this.end - this.start;
+  }
+
   /** Bytes currently buffered (zero-copy view; do not mutate). */
   get bytes(): Uint8Array {
-    return this.buffer;
+    return this.storage.subarray(this.start, this.end);
   }
 
   /**
@@ -87,67 +93,93 @@ class StreamingBuffer {
     return this._headBitOffset;
   }
 
-  /** True once the underlying reader has signalled EOF. */
-  get isEof(): boolean {
-    return this.eof;
-  }
-
   /**
-   * Pull one more chunk from the underlying reader and append it to the
-   * buffer. Returns the number of bytes added (0 if EOF was reached).
+   * Wait for the next chunk and buffer it. Returns false at the end of the
+   * stream; a chunk may be empty, so true does not mean that bytes were added.
    *
    * Errors from `reader.read()` propagate unchanged — these are typically
    * network errors that the caller wants to surface as-is.
    */
-  async pullChunk(): Promise<number> {
-    if (this.eof) return 0;
-    const { value, done } = await this.reader.read();
+  private async pullChunk(): Promise<boolean> {
+    if (this.eof) return false;
+    const read = this.pendingRead ?? this.reader.read();
+    this.pendingRead = null;
+    const { value, done } = await read;
     if (done) {
       this.eof = true;
-      return 0;
+      return false;
     }
-    if (!value || value.length === 0) {
-      // Spurious empty chunk — treat as no-op so the caller can decide
-      // whether to retry or surface as EOF.
-      return 0;
+    if (value && value.length > 0) this.append(value);
+    return true;
+  }
+
+  private append(chunk: Uint8Array): void {
+    const live = this.length;
+    if (live === 0) {
+      // The chunk leaves no room behind it, so nothing is ever written into it.
+      this.storage = chunk;
+      this.start = 0;
+      this.end = chunk.length;
+      return;
     }
-    if (this.buffer.length === 0) {
-      this.buffer = value;
-    } else {
-      const merged = new Uint8Array(this.buffer.length + value.length);
-      merged.set(this.buffer, 0);
-      merged.set(value, this.buffer.length);
-      this.buffer = merged;
+    if (this.end + chunk.length > this.storage.length) {
+      const grown = new Uint8Array(2 * (live + chunk.length));
+      grown.set(this.bytes, 0);
+      this.storage = grown;
+      this.start = 0;
+      this.end = live;
     }
-    return value.length;
+    this.storage.set(chunk, this.end);
+    this.end += chunk.length;
   }
 
   /**
-   * Drop the first `n` bytes from the buffer and reset headBitOffset to 0.
-   * Caller must guarantee `n <= buffer.length`. Use this for byte-aligned
-   * consumption (length prefixes, length_prefixed_items item slices).
+   * Buffer at least `n` whole bytes (counted from `bytes[0]`, whatever the head
+   * bit offset). Returns false if the stream ends first.
    */
-  consume(n: number): void {
-    if (n < 0 || n > this.buffer.length) {
+  async fill(n: number): Promise<boolean> {
+    while (this.length < n) {
+      if (!(await this.pullChunk())) return false;
+    }
+    return true;
+  }
+
+  /** As `fill`, but throws `BinSchemaError(INCOMPLETE_DATA)` if the stream ends first. */
+  async ensure(n: number): Promise<void> {
+    if (!(await this.fill(n))) {
       throw new BinSchemaError(
-        ErrorCode.INVALID_VALUE,
-        `StreamingBuffer.consume(${n}) out of range (buffered=${this.buffer.length})`
+        ErrorCode.INCOMPLETE_DATA,
+        `Stream ended with ${this.length} buffered bytes, needed ${n}`
       );
     }
-    this.buffer = this.buffer.subarray(n);
-    this._headBitOffset = 0;
   }
 
   /**
-   * Advance the buffer head to absolute position `(byteOffset, bitOffset)`
-   * within the current buffer (measured from `bytes[0]` ignoring the
-   * existing headBitOffset — caller passes the decoder's raw post-read
-   * position). The buffer's first `byteOffset` bytes are dropped; the
-   * remainder is preserved with `_headBitOffset = bitOffset`.
-   *
-   * If `bitOffset > 0`, byte `byteOffset` is retained because it still
-   * contains unread bits. If `bitOffset === 0`, byte `byteOffset` is the
-   * next byte to read from bit 0 (no retention needed beyond it).
+   * Buffer chunks that have already arrived, up to `limit` bytes, without
+   * waiting for the source to produce more. The read that finds nothing stays
+   * pending and is what the next pull waits for; so does one that failed, which
+   * leaves its error to that pull.
+   */
+  async takeArrived(limit: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const nothingArrived = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), 0);
+    });
+    try {
+      while (this.length < limit && !this.eof) {
+        this.pendingRead ??= this.reader.read();
+        const arrived = this.pendingRead.then(() => true, () => false);
+        if (!(await Promise.race([arrived, nothingArrived]))) return;
+        await this.pullChunk();
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Drop the bytes before `(byteOffset, bitOffset)`, a decoder's position after
+   * reading from `decoderAtHead()`. A byte with unread bits stays buffered.
    */
   advance(byteOffset: number, bitOffset: number): void {
     if (bitOffset < 0 || bitOffset > 7) {
@@ -156,51 +188,20 @@ class StreamingBuffer {
         `StreamingBuffer.advance bitOffset ${bitOffset} out of range`
       );
     }
-    if (byteOffset < 0 || byteOffset > this.buffer.length) {
+    if (byteOffset < 0 || byteOffset + (bitOffset > 0 ? 1 : 0) > this.length) {
       throw new BinSchemaError(
         ErrorCode.INVALID_VALUE,
-        `StreamingBuffer.advance byteOffset ${byteOffset} out of range (buffered=${this.buffer.length})`
+        `StreamingBuffer.advance byteOffset ${byteOffset} out of range (buffered=${this.length})`
       );
     }
-    this.buffer = this.buffer.subarray(byteOffset);
+    this.start += byteOffset;
     this._headBitOffset = bitOffset;
   }
 
-  /**
-   * Ensure at least `n` whole bytes are buffered (the head bit offset is
-   * counted against `bytes[0]`; this method is byte-granular). Pulls chunks
-   * as needed. Throws `BinSchemaError(INCOMPLETE_DATA)` if EOF arrives first.
-   */
-  async ensure(n: number): Promise<void> {
-    while (this.buffer.length < n) {
-      const added = await this.pullChunk();
-      if (added === 0 && this.buffer.length < n) {
-        throw new BinSchemaError(
-          ErrorCode.INCOMPLETE_DATA,
-          `Stream ended with ${this.buffer.length} buffered bytes, needed ${n}`
-        );
-      }
-    }
-  }
-
-  /**
-   * Construct a fresh BitStreamDecoder over the current buffer, seeked to
-   * the current headBitOffset so the next decode resumes from the correct
-   * sub-byte position. Returns null if the buffer is empty (the decoder
-   * would have no head byte to anchor a non-zero bit offset to).
-   */
+  /** A decoder over the buffered bytes, positioned at the next unread bit. */
   decoderAtHead(): BitStreamDecoder {
-    const d = new BitStreamDecoder(this.buffer);
-    if (this._headBitOffset > 0) {
-      // Must have at least one buffered byte for the bit offset to be valid.
-      if (this.buffer.length === 0) {
-        throw new BinSchemaError(
-          ErrorCode.INCOMPLETE_DATA,
-          `StreamingBuffer has non-zero headBitOffset but empty buffer (internal invariant violated)`
-        );
-      }
-      d.seekBits(0, this._headBitOffset);
-    }
+    const d = new BitStreamDecoder(this.bytes);
+    if (this._headBitOffset > 0) d.seekBits(0, this._headBitOffset);
     return d;
   }
 }
@@ -212,8 +213,8 @@ class StreamingBuffer {
  * Throws `BinSchemaError(INCOMPLETE_DATA)` if EOF arrives before `n` bytes
  * have been collected. Other errors from `reader.read()` propagate unchanged.
  *
- * This is the lowest-level streaming primitive. Higher-level generators use
- * it internally to read length prefixes and item-sized slices.
+ * Bytes behind the first `n` that arrived in the same chunk are discarded. To
+ * decode a sequence of items, use the generators below.
  */
 export async function readExactly(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -222,38 +223,16 @@ export async function readExactly(
   if (n < 0) {
     throw new BinSchemaError(ErrorCode.INVALID_VALUE, `readExactly(n=${n}) requires non-negative n`);
   }
-  if (n === 0) return new Uint8Array(0);
-
-  const out = new Uint8Array(n);
-  let filled = 0;
-
-  // Drain reader.read() until we have `n` bytes. Each call may return less
-  // than the remaining need, more (in which case the unused tail is lost —
-  // see note below), or done=true (EOF).
-  //
-  // Note: this primitive does not retain unconsumed bytes. If a chunk arrives
-  // that overshoots `n`, the surplus is discarded. Callers that need to
-  // preserve overshoot should use `StreamingBuffer` directly.
-  while (filled < n) {
-    const { value, done } = await reader.read();
-    if (done) {
-      throw new BinSchemaError(
-        ErrorCode.INCOMPLETE_DATA,
-        `Stream ended after ${filled} bytes, expected ${n}`
-      );
-    }
-    if (!value || value.length === 0) continue;
-
-    const take = Math.min(value.length, n - filled);
-    out.set(value.subarray(0, take), filled);
-    filled += take;
-    if (take < value.length) {
-      // Surplus bytes in the chunk are discarded. This is a documented
-      // limitation of the bare `readExactly` helper.
-      break;
-    }
+  // `n` may be a length someone else claims, so memory is only taken for bytes
+  // that arrive.
+  const buf = new StreamingBuffer(reader);
+  if (!(await buf.fill(n))) {
+    throw new BinSchemaError(
+      ErrorCode.INCOMPLETE_DATA,
+      `Stream ended after ${buf.length} bytes, expected ${n}`
+    );
   }
-  return out;
+  return buf.bytes.slice(0, n);
 }
 
 /**
@@ -341,8 +320,16 @@ export interface LengthPrefixedItemsStreamOptions<T> extends ArrayStreamOptionsB
  *
  * The streaming layer speculatively runs `decodeItem` against the current
  * buffer. On INCOMPLETE_DATA it refills and retries; any other error is fatal.
+ * `decodeItem` can therefore run several times for one item.
  */
 export type GreedyStreamOptions<T> = ArrayStreamOptionsBase<T>;
+
+/**
+ * How many bytes failed attempts at an item may have gone over, relative to the
+ * bytes buffered, before chunks are collected instead of tried one by one.
+ */
+const RETRY_BUDGET_FACTOR = 4;
+const RETRY_BUDGET_BYTES = 4096;
 
 /**
  * Resolve the array length from options. Validates that exactly one source
@@ -444,7 +431,7 @@ export async function* decodeArrayStream<T>(
       }
       throw e;
     }
-    buf.consume(itemLen);
+    buf.advance(itemLen, 0);
     yield item;
   }
 }
@@ -456,6 +443,12 @@ export async function* decodeArrayStream<T>(
  * For each item: speculatively run `decodeItem` against the current buffer.
  * If it throws `BinSchemaError(INCOMPLETE_DATA)`, refill from the reader and
  * retry. Any other error is fatal.
+ *
+ * A large item can arrive in many chunks without the decoder knowing its size
+ * (many small fields). Trying it on every chunk would take quadratic time, so
+ * once the failed attempts have cost several times the bytes buffered, chunks
+ * that have already arrived are collected until the buffer has doubled. An item
+ * is still tried as soon as the source pauses.
  *
  * Works for variable-length items (e.g. structs containing length-prefixed
  * strings) because the per-attempt decoder consumes the item's own framing.
@@ -472,54 +465,36 @@ export async function* decodeArrayGreedy<T>(
     let endByte: number;
     let endBit: number;
 
+    let wasted = 0;
+
     while (true) {
-      let d: BitStreamDecoder;
-      try {
-        d = buf.decoderAtHead();
-      } catch (e) {
-        // Internal invariant — empty buffer with non-zero headBitOffset
-        // surfaces as INCOMPLETE_DATA so the retry loop can pull more.
-        if (e instanceof BinSchemaError && e.code === ErrorCode.INCOMPLETE_DATA) {
-          const added = await buf.pullChunk();
-          if (added === 0 && buf.isEof) {
-            throw new BinSchemaError(
-              ErrorCode.INCOMPLETE_DATA,
-              `Stream ended mid-item (item ${i}/${total}, head bit offset ${buf.headBitOffset})`,
-              { context: `item ${i}/${total}`, cause: e }
-            );
-          }
-          continue;
-        }
-        throw e;
-      }
+      const d = buf.decoderAtHead();
       try {
         item = opts.decodeItem(d);
         endByte = d.position;
         endBit = d.currentBitOffset;
         break;
       } catch (e) {
-        if (e instanceof BinSchemaError && e.code === ErrorCode.INCOMPLETE_DATA) {
-          // Need more bytes. Pull, retry from the saved head position. If
-          // pull yields zero and we're at EOF, the data really is incomplete.
-          const added = await buf.pullChunk();
-          if (added === 0 && buf.isEof) {
-            throw new BinSchemaError(
-              ErrorCode.INCOMPLETE_DATA,
-              `Stream ended mid-item (item ${i}/${total}, ${buf.bytes.length} bytes buffered, head bit ${buf.headBitOffset})`,
-              { context: `item ${i}/${total}`, cause: e }
-            );
-          }
-          continue;
-        }
-        // Fatal decode error — annotate and rethrow.
-        if (e instanceof BinSchemaError) {
+        if (!(e instanceof BinSchemaError)) throw e;
+        if (e.code !== ErrorCode.INCOMPLETE_DATA) {
+          // Fatal decode error — annotate and rethrow.
           throw new BinSchemaError(
             e.code,
             `Failed to decode item ${i}/${total}: ${e.message}`,
             { context: `item ${i}/${total}`, cause: e, position: e.position }
           );
         }
-        throw e;
+        wasted += buf.length;
+        if (!(await buf.fill(Math.max(e.needed ?? 0, buf.length + 1)))) {
+          throw new BinSchemaError(
+            ErrorCode.INCOMPLETE_DATA,
+            `Stream ended mid-item (item ${i}/${total}, ${buf.length} bytes buffered, head bit ${buf.headBitOffset})`,
+            { context: `item ${i}/${total}`, cause: e }
+          );
+        }
+        if (wasted > RETRY_BUDGET_FACTOR * buf.length + RETRY_BUDGET_BYTES) {
+          await buf.takeArrived(2 * buf.length);
+        }
       }
     }
 

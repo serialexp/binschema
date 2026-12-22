@@ -614,6 +614,142 @@ async function testGreedyMixedBitAndByteItem() {
 }
 
 // ---------------------------------------------------------------------------
+// Work done on fragmented streams
+// ---------------------------------------------------------------------------
+
+/** An item of `count` strings, each behind a one-byte length: only decoding it tells where it ends. */
+function encodeStrings(count: number): number[] {
+  const bytes = [count >> 8, count & 0xff];
+  for (let i = 0; i < count; i++) bytes.push(3, 0x61 + (i % 26), 0x62, 0x63);
+  return bytes;
+}
+
+function decodeStrings(d: BitStreamDecoder): number {
+  const count = d.readUint16("big_endian");
+  for (let i = 0; i < count; i++) d.readBytesSlice(d.readUint8());
+  return count;
+}
+
+/** Collects one item and counts the bytes handed to its decoder and the bytes copied to buffer it. */
+async function measureOneItem<T>(bytes: number[], chunkSize: number, decodeItem: (d: BitStreamDecoder) => T) {
+  let attempts = 0;
+  let offered = 0;
+  let copied = 0;
+  const stream = createChunkedStream(bytes, [chunkSize]);
+  const set = Uint8Array.prototype.set;
+  Uint8Array.prototype.set = function (source: ArrayLike<number>, offset?: number) {
+    copied += source.length;
+    return set.call(this, source, offset);
+  };
+  try {
+    const items = await collect(decodeArrayGreedy(stream.getReader(), {
+      arrayLength: 1,
+      endianness: "big_endian",
+      decodeItem: (d) => {
+        attempts++;
+        offered += d.inputBytes.length;
+        return decodeItem(d);
+      },
+    }));
+    return { items, attempts, offered, copied };
+  } finally {
+    Uint8Array.prototype.set = set;
+  }
+}
+
+function assertAtMost(actual: number, limit: number, label: string): void {
+  if (actual > limit) throw new Error(`${label}: ${actual}, expected at most ${limit}`);
+}
+
+async function testKnownLengthIsAwaited() {
+  // The length says how much is missing, so the item is not tried before that is there.
+  const size = 20000;
+  const bytes = [size >> 8, size & 0xff, ...new Array(size).fill(7)];
+  const { items, attempts, copied } = await measureOneItem(bytes, 1, (d) => d.readBytesSlice(d.readUint16("big_endian")).length);
+  assertEqual(items, [size], "length of the item");
+  assertAtMost(attempts, 3, "attempts");
+  assertAtMost(copied, 4 * bytes.length, "bytes copied");
+}
+
+async function testUnknownLengthIsNotRetriedPerChunk() {
+  const bytes = encodeStrings(10000);
+  const { items, offered, copied } = await measureOneItem(bytes, 7, decodeStrings);
+  assertEqual(items, [10000], "strings in the item");
+  assertAtMost(offered, 10 * bytes.length, "bytes offered to the decoder");
+  assertAtMost(copied, 4 * bytes.length, "bytes copied");
+}
+
+/** A stream the test feeds by hand; it stays open until told otherwise. */
+function createManualStream() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+  return { reader: stream.getReader(), controller };
+}
+
+async function testItemIsYieldedWhileStreamStaysOpen() {
+  // Many attempts fail first, so chunks are being collected; the last one must
+  // still not have to wait for a chunk that never comes.
+  const bytes = encodeStrings(3000);
+  const { reader, controller } = createManualStream();
+  const items = decodeArrayGreedy(reader, { arrayLength: 2, endianness: "big_endian", decodeItem: decodeStrings });
+  const first = items.next();
+  for (let i = 0; i < bytes.length; i += 100) {
+    controller.enqueue(new Uint8Array(bytes.slice(i, i + 100)));
+    if (i % 1000 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("item was not yielded")), 5000));
+  assertEqual((await Promise.race([first, timeout])).value, 3000, "strings in the item");
+  // The error of a read that was already waiting belongs to the next item.
+  controller.error(new Error("connection lost"));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await items.next().then(
+    () => { throw new Error("expected the stream's error"); },
+    (e) => assertEqual(e.message, "connection lost", "error of the stream"),
+  );
+}
+
+async function testReadsNoChunkPastTheItem() {
+  const { reader, controller } = createManualStream();
+  for (const chunk of [[0, 2, 1], [0x61, 1], [0x62], [99]]) controller.enqueue(new Uint8Array(chunk));
+  const items = await collect(decodeArrayGreedy(reader, { arrayLength: 1, endianness: "big_endian", decodeItem: decodeStrings }));
+  assertEqual(items, [2], "strings in the item");
+  assertEqual(Array.from((await reader.read()).value!), [99], "chunk after the item");
+}
+
+async function testEmptyChunkIsNotTheEnd() {
+  const chunks = [[], [0], [], [1, 1], [], [5], []];
+  for (const decode of ["greedy", "items"] as const) {
+    const { reader, controller } = createManualStream();
+    for (const chunk of chunks) controller.enqueue(new Uint8Array(chunk));
+    controller.close();
+    const items = decode === "greedy"
+      ? decodeArrayGreedy(reader, { arrayLengthType: "uint16", endianness: "big_endian", decodeItem: (d) => d.readUint16("big_endian") })
+      : decodeArrayStream(reader, { arrayLengthType: "uint16", itemLengthType: "uint8", endianness: "big_endian", decodeItem: (d) => d.readUint8() });
+    assertEqual(await collect(items), decode === "greedy" ? [0x0105] : [5], `empty chunks, ${decode}`);
+  }
+}
+
+async function testClaimedLengthTakesNoMemory() {
+  // 2^53 - 1 bytes cannot be allocated: this must fail because the stream ends.
+  const stream = createChunkedStream([1, 2, 3], [1]);
+  await readExactly(stream.getReader(), Number.MAX_SAFE_INTEGER).then(
+    () => { throw new Error("expected INCOMPLETE_DATA"); },
+    (e) => assertEqual(e.code, "INCOMPLETE_DATA", "error code"),
+  );
+}
+
+async function testItemsKeepTheirBytes() {
+  // Items may hold views of the buffer, so later chunks must not end up in them.
+  const bytes = Array.from({ length: 64 }, (_, i) => i);
+  const items = await collect(decodeArrayGreedy(createChunkedStream(bytes, [3]).getReader(), {
+    arrayLength: 16,
+    endianness: "big_endian",
+    decodeItem: (d) => d.readBytesSlice(4),
+  }));
+  assertEqual(items.flatMap((item) => Array.from(item)), bytes, "bytes of the items");
+}
+
+// ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
 
@@ -653,6 +789,14 @@ export async function runStreamDecoderTests(): Promise<{ passed: number; failed:
     { name: "Greedy: bit-level items with 1-byte chunks", fn: testGreedyBitLevelItemsOneByteChunks },
     { name: "Greedy: bit-level items straddling chunk boundary", fn: testGreedyBitLevelItemsStraddleChunkBoundary },
     { name: "Greedy: mixed bit+byte item ({ bits(3), uint8 }), chunked", fn: testGreedyMixedBitAndByteItem },
+    // Work done on fragmented streams
+    { name: "Greedy: waits for the bytes a length asks for", fn: testKnownLengthIsAwaited },
+    { name: "Greedy: does not decode a large item again for every chunk", fn: testUnknownLengthIsNotRetriedPerChunk },
+    { name: "Greedy: a complete item is yielded while the stream stays open", fn: testItemIsYieldedWhileStreamStaysOpen },
+    { name: "Greedy: reads no chunk past the item", fn: testReadsNoChunkPastTheItem },
+    { name: "An empty chunk is not the end of the stream", fn: testEmptyChunkIsNotTheEnd },
+    { name: "readExactly takes memory only for bytes that arrive", fn: testClaimedLengthTakesNoMemory },
+    { name: "Items keep their bytes when more chunks arrive", fn: testItemsKeepTheirBytes },
   ];
 
   for (const t of tests) {

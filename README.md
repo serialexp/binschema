@@ -367,9 +367,13 @@ for await (const message of decodeMessageArrayStream(reader)) {
   from the reader, then decodes the item over the slice. No speculation.
 - `length_prefixed` arrays (no per-item prefix): the streaming layer
   speculatively decodes each item against the current buffer. On
-  `BinSchemaError(INCOMPLETE_DATA)` it pulls another chunk and retries from
-  the same buffer position. Any other error code is fatal and propagates with
-  per-item context.
+  `BinSchemaError(INCOMPLETE_DATA)` it pulls chunks until it has the bytes the
+  failed read needed and retries from the same buffer position. If a large item
+  keeps failing, it first collects the chunks that have already arrived. Any
+  other error code is fatal and propagates with per-item context.
+
+The reader belongs to the generated function until the array ends. Bytes that
+arrived behind the array are not handed back.
 
 ### Error codes
 
