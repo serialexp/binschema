@@ -13,10 +13,7 @@ import {
   generateDecodeBitfield
 } from "./typescript/bitfield-support.js";
 import {
-  generateEncodeComputedField,
-  resolveComputedFieldPath,
-  detectCorrespondingTracking,
-  detectFirstLastTracking
+  generateEncodeComputedField
 } from "./typescript/computed-fields.js";
 import {
   generateAliasCalculateSizeMethod,
@@ -44,8 +41,8 @@ import {
   generateDecodeCompressed,
   schemaUsesCompression
 } from "./typescript/compressed-support.js";
-import { generateContextInterface, schemaRequiresContext } from "./typescript/context-analysis.js";
-import { generateNestedTypeContextExtension, getContextVarName } from "./typescript/context-extension.js";
+import { hasBackReferences, needsEncodeContext } from "./encode-context.js";
+import { generateContextInterface, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
 import { generateInterfaces, getFieldTypeScriptType as getFieldTypeScriptTypeFromInterface } from "./typescript/interface-generation.js";
 import { generateStreamingWrappers } from "./typescript/streaming-codegen.js";
 
@@ -127,8 +124,7 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
       continue;
     }
 
-    const sanitizedName = sanitizeTypeName(typeName);
-    body += generateTypeCode(sanitizedName, typeDef as TypeDef, schema, globalEndianness, globalBitOrder, addTraceLogs, addEncoderLogs);
+    body += generateTypeCode(typeName, typeDef as TypeDef, schema, globalEndianness, globalBitOrder, addTraceLogs, addEncoderLogs);
     body += "\n\n";
   }
 
@@ -143,6 +139,9 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
   if (exprHelpers.length > 0) {
     code += `import { ${exprHelpers.join(", ")} } from "./expr-helpers.js";\n`;
   }
+  if (body.includes("__bs.")) {
+    code += `import * as __bs from "./encode-context.js";\n`;
+  }
   code += "\n";
 
   return code + body;
@@ -152,7 +151,7 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
  * Generate code for a single type
  */
 function generateTypeCode(
-  typeName: string,
+  schemaName: string,
   typeDef: TypeDef,
   schema: BinarySchema,
   globalEndianness: Endianness,
@@ -160,6 +159,7 @@ function generateTypeCode(
   addTraceLogs: boolean = false,
   addEncoderLogs: boolean = false
 ): string {
+  const typeName = sanitizeTypeName(schemaName);
   const typeDefAny = typeDef as any;
   const fields = getTypeFields(typeDef);
 
@@ -170,7 +170,7 @@ function generateTypeCode(
     code += `export type ${typeName} = string;\n`;
     code += `export type ${typeName}Input = ${typeName};\n`;
     code += `export type ${typeName}Output = ${typeName};\n\n`;
-    code += generateTypeAliasEncoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
+    code += generateTypeAliasEncoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
     code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
     return code;
@@ -181,10 +181,10 @@ function generateTypeCode(
     const itemType = getElementTypeScriptType(typeDefAny.items, schema);
     const docLines = getFieldDocumentation({ ...typeDefAny, name: typeName } as Field, schema);
     let code = generateJSDoc(docLines);
-    code += `export type ${typeName} = ${itemType}[];\n`;
+    code += `export type ${typeName} = ${arrayTypeOf(itemType)};\n`;
     code += `export type ${typeName}Input = ${typeName};\n`;
     code += `export type ${typeName}Output = ${typeName};\n\n`;
-    code += generateTypeAliasEncoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
+    code += generateTypeAliasEncoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
     code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
     return code;
@@ -198,12 +198,12 @@ function generateTypeCode(
   // Check if this is a type alias or composite type
   if (isTypeAlias(typeDef)) {
     // Type alias - generate type alias, encoder, and decoder
-    return generateTypeAliasCode(typeName, typeDef, schema, globalEndianness, globalBitOrder);
+    return generateTypeAliasCode(schemaName, typeDef, schema, globalEndianness, globalBitOrder);
   }
 
   // Composite type - generate interfaces (Input/Output), encoder, and decoder
   const interfaceCode = generateInterfaces(typeName, typeDef, schema);
-  const encoderCode = generateEncoder(typeName, typeDef, schema, globalEndianness, globalBitOrder, addEncoderLogs);
+  const encoderCode = generateEncoder(schemaName, typeDef, schema, globalEndianness, globalBitOrder, addEncoderLogs);
   const decoderCode = generateDecoder(typeName, typeDef, schema, globalEndianness, globalBitOrder, addTraceLogs);
 
   const sections = [interfaceCode];
@@ -487,12 +487,13 @@ function generateInstanceClass(
  * Generate code for a type alias (non-composite type)
  */
 function generateTypeAliasCode(
-  typeName: string,
+  schemaName: string,
   typeDef: TypeDef,
   schema: BinarySchema,
   globalEndianness: Endianness,
   globalBitOrder: string
 ): string {
+  const typeName = sanitizeTypeName(schemaName);
   // Type alias is stored as an element type (no 'name' field)
   const aliasedType = typeDef as any; // Cast to any since it's an element type
   const tsType = getElementTypeScriptType(aliasedType, schema);
@@ -517,7 +518,7 @@ function generateTypeAliasCode(
     }
   }
 
-  sections.push(generateTypeAliasEncoder(typeName, aliasedType, schema, globalEndianness, globalBitOrder));
+  sections.push(generateTypeAliasEncoder(schemaName, aliasedType, schema, globalEndianness, globalBitOrder));
   sections.push(generateTypeAliasDecoder(typeName, aliasedType, schema, globalEndianness, globalBitOrder));
 
   return sections.filter(Boolean).join("\n\n");
@@ -637,10 +638,11 @@ function generateEncodeEntryPoint(inputType: string, hasContext: boolean): strin
 /**
  * Write a value with the encoder class of its type, from the bit this encoder is at
  */
-function generateNestedEncode(typeName: string, encoderVar: string, args: string, indent: string): string {
+function generateNestedEncode(typeName: string, schema: BinarySchema, valuePath: string, indent: string, contextVar: string): string {
+  const encoderVar = `encoder_${valuePath.substring(valuePath.lastIndexOf('.') + 1)}`;
   let code = `${indent}const ${encoderVar} = new ${encoderClassName(typeName)}();\n`;
   code += `${indent}this.beginNested(${encoderVar});\n`;
-  code += `${indent}${encoderVar}.encodeContent(${args});\n`;
+  code += `${indent}${encoderVar}.encodeContent(${valuePath}${nestedContextArgument(typeName, contextVar, schema)});\n`;
   code += `${indent}this.endNested(${encoderVar});\n`;
   return code;
 }
@@ -649,22 +651,19 @@ function generateNestedEncode(typeName: string, encoderVar: string, args: string
  * Generate encoder for a type alias
  */
 function generateTypeAliasEncoder(
-  typeName: string,
+  schemaName: string,
   aliasedType: any,
   schema: BinarySchema,
   globalEndianness: Endianness,
   globalBitOrder: string
 ): string {
+  const typeName = sanitizeTypeName(schemaName);
   let code = `export class ${encoderClassName(typeName)} extends BitStreamEncoder {\n`;
-  code += `  private compressionDict: Map<string, number> = new Map();\n\n`;
   code += `  constructor() {\n`;
   code += `    super("${globalBitOrder}");\n`;
   code += `  }\n\n`;
-  // Add context parameter if schema uses context threading
-  const hasContext = schemaRequiresContext(schema);
+  const hasContext = needsEncodeContext(schemaName, schema);
   code += generateEncodeEntryPoint(`${typeName}Input`, hasContext);
-  code += `    // Reset compression dictionary for each encode\n`;
-  code += `    this.compressionDict.clear();\n\n`;
 
   // Generate encoding logic for the aliased type
   // Create a pseudo-field with no name to use existing encoding logic
@@ -945,52 +944,23 @@ function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema)
  * Generate encoder class
  */
 function generateEncoder(
-  typeName: string,
+  schemaName: string,
   typeDef: TypeDef,
   schema: BinarySchema,
   globalEndianness: Endianness,
   globalBitOrder: string,
   addTraceLogs: boolean = false
 ): string {
+  const typeName = sanitizeTypeName(schemaName);
   const fields = getTypeFields(typeDef);
   let code = `export class ${encoderClassName(typeName)} extends BitStreamEncoder {\n`;
-  code += `  private compressionDict: Map<string, number> = new Map();\n`;
-
-  // Detect if any fields need position tracking (corresponding, first/last) and declare tracking variables
-  for (const field of fields) {
-    if ('type' in field && field.type === 'array') {
-      const fieldName = field.name;
-      const sameIndexTypes = detectCorrespondingTracking(field, schema);
-      const firstLastTypes = detectFirstLastTracking(fieldName, schema);
-
-      // Merge all types that need position tracking
-      const trackingTypes = new Set([...sameIndexTypes, ...firstLastTypes]);
-
-      if (trackingTypes.size > 0) {
-        for (const typeName of trackingTypes) {
-          code += `  private _positions_${fieldName}_${typeName}: number[] = [];\n`;
-        }
-        // Declare index counters for corresponding in choice arrays
-        if (sameIndexTypes.size > 0) {
-          const choices = (field as any).items?.choices || [];
-          for (const choice of choices) {
-            code += `  private _index_${fieldName}_${choice.type}: number = 0;\n`;
-          }
-        }
-      }
-    }
-  }
-
-  code += `\n  constructor() {\n`;
+  code += `  constructor() {\n`;
   code += `    super("${globalBitOrder}");\n`;
   code += `  }\n\n`;
 
   // Generate encode method
-  // Add context parameter if schema uses context threading
-  const hasContext = schemaRequiresContext(schema);
+  const hasContext = needsEncodeContext(schemaName, schema);
   code += generateEncodeEntryPoint(`${typeName}Input`, hasContext);
-  code += `    // Reset compression dictionary for each encode\n`;
-  code += `    this.compressionDict.clear();\n\n`;
 
   // Validate: error if user provides computed fields
   const computedFields = fields.filter(f => (f as any).computed);
@@ -1000,122 +970,6 @@ function generateEncoder(
       code += `    if ((value as any).${field.name} !== undefined) {\n`;
       code += `      throw new Error("Field '${field.name}' is computed and cannot be set manually");\n`;
       code += `    }\n`;
-    }
-    code += `\n`;
-  }
-
-  // Pre-pass: track positions for all arrays with first/last selectors BEFORE encoding any fields
-  // This ensures forward references work (e.g., field1 referencing positions in field2)
-  for (let i = 0; i < fields.length; i++) {
-    const field = fields[i];
-    if ('type' in field && field.type === 'array') {
-      const fieldName = field.name;
-      const firstLastTypes = detectFirstLastTracking(fieldName, schema);
-
-      if (firstLastTypes.size > 0) {
-        code += `    // Pre-pass: track positions for ${fieldName} array (first/last selectors)\n`;
-        code += `    this._positions_${fieldName}_${[...firstLastTypes][0]} = [];\n`;
-
-        // Compute offset by encoding all preceding NON-COMPUTED fields to temp encoder
-        code += `    let value_${fieldName}_offset = this.byteOffset;\n`;
-        for (let j = 0; j < i; j++) {
-          const precedingField = fields[j];
-
-          // Skip computed fields - they reference other fields, not actual data
-          if ((precedingField as any).computed) {
-            continue;
-          }
-
-          const precedingFieldType = (precedingField as any).type;
-          if (precedingFieldType && schema.types[precedingFieldType]) {
-            // Nested struct - encode to measure size
-            // Must extend context so nested struct can access parent fields
-            if (schemaRequiresContext(schema)) {
-              const prepassContextVarName = `prepassContext_${precedingField.name}`;
-              code += `    // Extend context for pre-pass encoding of nested type\n`;
-              code += `    const ${prepassContextVarName}: EncodingContext = {\n`;
-              code += `      ...context,\n`;
-              code += `      parents: [\n`;
-              code += `        ...context.parents,\n`;
-              code += `        value\n`;
-              code += `      ],\n`;
-              code += `      arrayIterations: context.arrayIterations,\n`;
-              code += `      positions: context.positions\n`;
-              code += `    };\n`;
-              code += `    const temp_${precedingField.name}_enc = new ${encoderClassName(precedingFieldType)}();\n`;
-              code += `    value_${fieldName}_offset += temp_${precedingField.name}_enc.encode(value.${precedingField.name}, ${prepassContextVarName}).length;\n`;
-            } else {
-              code += `    const temp_${precedingField.name}_enc = new ${encoderClassName(precedingFieldType)}();\n`;
-              code += `    value_${fieldName}_offset += temp_${precedingField.name}_enc.encode(value.${precedingField.name}).length;\n`;
-            }
-          }
-        }
-
-        // Generate position tracking code for non-choice arrays
-        if ((field as any).items?.type !== 'choice') {
-          const itemType = (field as any).items?.type;
-          if (itemType && firstLastTypes.has(itemType)) {
-            code += `    for (let ${fieldName}_prepass_i = 0; ${fieldName}_prepass_i < value.${fieldName}.length; ${fieldName}_prepass_i++) {\n`;
-            code += `      const item = value.${fieldName}[${fieldName}_prepass_i];\n`;
-
-            // Generate context extension for this array iteration (if schema requires it)
-            if (schemaRequiresContext(schema)) {
-              code += `      // Extend context for array iteration\n`;
-              code += `      const itemContext: EncodingContext = {\n`;
-              code += `        ...context,\n`;
-              code += `        parents: [\n`;
-              code += `          ...context.parents,\n`;
-              code += `          { ${fieldName}: value.${fieldName} }\n`;
-              code += `        ],\n`;
-              code += `        arrayIterations: {\n`;
-              code += `          ...context.arrayIterations,\n`;
-              code += `          ${fieldName}: {\n`;
-              code += `            items: value.${fieldName},\n`;
-              code += `            index: ${fieldName}_prepass_i,\n`;
-              code += `            fieldName: '${fieldName}'\n`;
-              code += `          }\n`;
-              code += `        }\n`;
-              code += `      };\n`;
-            }
-
-            code += `      this._positions_${fieldName}_${itemType}.push(value_${fieldName}_offset);\n`;
-            code += `      // Encode to temp to measure size\n`;
-            code += `      const temp_enc = new ${encoderClassName(itemType)}();\n`;
-            const contextParam = schemaRequiresContext(schema) ? ', itemContext' : '';
-            code += `      value_${fieldName}_offset += temp_enc.encode(item${contextParam}).length;\n`;
-            code += `    }\n\n`;
-          }
-        }
-      }
-    }
-  }
-
-  // If schema uses context and has arrays,
-  // create accumulated context to preserve array iteration info for sibling arrays and nested types
-  // This allows:
-  // 1. Sibling arrays to reference each other via corresponding correlation
-  // 2. Nested types to reference arrays from outer scopes
-  const needsAccumulatedContext = hasContext && fields.filter(f =>
-    'type' in f && f.type === 'array'
-  ).length >= 1;
-
-  if (needsAccumulatedContext) {
-    code += `    // Accumulated context for sibling array corresponding correlation\n`;
-    code += `    let currentContext: EncodingContext = context;\n`;
-
-    // Transfer pre-computed positions into context.positions
-    for (let i = 0; i < fields.length; i++) {
-      const field = fields[i];
-      if ('type' in field && field.type === 'array') {
-        const fieldName = field.name;
-        const firstLastTypes = detectFirstLastTracking(fieldName, schema);
-
-        if (firstLastTypes.size > 0) {
-          for (const itemType of firstLastTypes) {
-            code += `    currentContext.positions.set('${fieldName}_${itemType}', this._positions_${fieldName}_${itemType});\n`;
-          }
-        }
-      }
     }
     code += `\n`;
   }
@@ -1141,11 +995,10 @@ function generateEncoder(
     code += `    let __field_id_acc = 0;\n`;
   }
 
+  const contextVar = nestedContextVar(schemaName, schema);
+  let fieldsCode = "";
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i];
-    const isArray = 'type' in field && field.type === 'array';
-    const isChoiceArray = isArray && (field as any).items?.type === 'choice';
-    const baseContextVarForField = needsAccumulatedContext ? 'currentContext' : 'context';
 
     // Check if this field is after a from_after_field and should be skipped
     // (it's already encoded as part of the from_after_field's content)
@@ -1158,29 +1011,13 @@ function generateEncoder(
       continue;
     }
 
-    code += generateEncodeField(field, schema, globalEndianness, "    ", typeName, fields, baseContextVarForField, addTraceLogs);
-
-    // After encoding any array, preserve its iteration info in accumulated context
-    // This allows subsequent sibling arrays to access it via corresponding correlation
-    if (needsAccumulatedContext && isArray) {
-      const fieldName = field.name;
-      const typeIndicesRef = isChoiceArray ? `value_${fieldName}_typeIndices` : `new Map<string, number>()`;
-      code += `    // Preserve ${fieldName} array context for sibling arrays\n`;
-      code += `    currentContext = {\n`;
-      code += `      ...currentContext,\n`;
-      code += `      arrayIterations: {\n`;
-      code += `        ...currentContext.arrayIterations,\n`;
-      code += `        ${fieldName}: {\n`;
-      code += `          items: value.${fieldName},\n`;
-      code += `          index: value.${fieldName}.length - 1,\n`;
-      code += `          fieldName: '${fieldName}',\n`;
-      code += `          typeIndices: ${typeIndicesRef}\n`;
-      code += `        }\n`;
-      code += `      }\n`;
-      code += `    };\n\n`;
-    }
+    fieldsCode += generateEncodeField(field, schema, globalEndianness, "    ", typeName, fields, contextVar, addTraceLogs);
   }
 
+  if (contextVar !== "context" && fieldsCode.includes(contextVar)) {
+    code += generateNestedContext(typeName, fields, schema, "    ");
+  }
+  code += fieldsCode;
   code += `  }\n`;
 
   // Generate calculateSize method
@@ -1192,18 +1029,6 @@ function generateEncoder(
 }
 
 /**
- * Resolve parent references in computed field targets
- *
- * When nested structs are inlined (current implementation), all encoding happens
- * in the context of the root struct. Therefore, all parent references (../, ../../, etc.)
- * resolve to fields in the root `value` object.
- *
- * Examples:
- *   "field" → "value.field" (sibling field)
- *   "../field" → "value.field" (parent's field, but inlined so same as root)
- *   "../../field" → "value.field" (grandparent's field, but inlined so same as root)
- */
-/**
  * Generate encoding code for a single field
  */
 function generateEncodeField(
@@ -1211,9 +1036,9 @@ function generateEncodeField(
   schema: BinarySchema,
   globalEndianness: Endianness,
   indent: string,
-  typeName?: string,
-  allFields?: Field[],
-  baseContextVar?: string,
+  typeName: string,
+  allFields: Field[],
+  contextVar: string,
   addTraceLogs: boolean = false
 ): string {
   if (!('type' in field)) return "";
@@ -1227,23 +1052,23 @@ function generateEncodeField(
   if (isFieldConditional(field) && (fieldAny.computed || fieldAny.const !== undefined)) {
     const { conditional, ...unconditional } = fieldAny;
     return `${indent}if (${convertConditionalToTypeScript(conditional, "value", allFields && { fields: allFields, schema })}) {\n`
-      + generateEncodeField(unconditional as Field, schema, globalEndianness, indent + "  ", typeName, allFields, baseContextVar, addTraceLogs)
+      + generateEncodeField(unconditional as Field, schema, globalEndianness, indent + "  ", typeName, allFields, contextVar, addTraceLogs)
       + `${indent}}\n`;
   }
 
   // Handle computed fields - generate computation code instead of reading from value
   if (fieldAny.computed) {
-    return generateEncodeComputedField(field, schema, globalEndianness, indent, undefined, typeName, allFields);
+    return generateEncodeComputedField(field, schema, globalEndianness, indent, undefined, typeName, allFields, contextVar);
   }
 
   if (fieldAny.const !== undefined) {
-    return generateEncodeConst(field, schema, globalEndianness, indent, baseContextVar);
+    return generateEncodeConst(field, schema, globalEndianness, indent);
   }
 
   const valuePath = `value.${fieldName}`;
 
   // generateEncodeFieldCore handles both conditional and non-conditional fields
-  return generateEncodeFieldCore(field, schema, globalEndianness, valuePath, indent, undefined, undefined, baseContextVar, addTraceLogs);
+  return generateEncodeFieldCore(field, schema, globalEndianness, valuePath, indent, undefined, undefined, contextVar, addTraceLogs);
 }
 
 /**
@@ -1253,15 +1078,14 @@ function generateEncodeConst(
   field: Field,
   schema: BinarySchema,
   globalEndianness: Endianness,
-  indent: string,
-  baseContextVar?: string
+  indent: string
 ): string {
   if (field.type !== "string" && field.type !== "array") {
-    return generateEncodeFieldCoreImpl(field, schema, globalEndianness, constLiteral(field), indent, undefined, baseContextVar);
+    return generateEncodeFieldCoreImpl(field, schema, globalEndianness, constLiteral(field), indent);
   }
   const constVar = `_const_${field.name}`;
   return `${indent}{\n${indent}  const ${constVar} = ${constLiteral(field)};\n`
-    + generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ", undefined, baseContextVar)
+    + generateEncodeFieldCoreImpl(field, schema, globalEndianness, constVar, indent + "  ")
     + `${indent}}\n`;
 }
 
@@ -1276,7 +1100,7 @@ function generateEncodeFieldCore(
   indent: string,
   typeName?: string,
   containingFields?: Field[],
-  baseContextVar?: string,
+  contextVar: string = "context",
   addTraceLogs: boolean = false
 ): string {
   if (!('type' in field)) return "";
@@ -1304,10 +1128,10 @@ function generateEncodeFieldCore(
     // Extract the base object path (remove the field name)
     const lastDotIndex = valuePath.lastIndexOf('.');
     const baseObjectPath = lastDotIndex > 0 ? valuePath.substring(0, lastDotIndex) : "value";
-    code += generateEncodeComputedField(field, schema, globalEndianness, indent, baseObjectPath, typeName, containingFields);
+    code += generateEncodeComputedField(field, schema, globalEndianness, indent, baseObjectPath, typeName, containingFields, contextVar);
   }
   else if (fieldAny.const !== undefined) {
-    code += generateEncodeConst(field, schema, globalEndianness, indent, baseContextVar);
+    code += generateEncodeConst(field, schema, globalEndianness, indent);
   }
   // Handle conditional fields
   else if (isFieldConditional(field)) {
@@ -1318,11 +1142,11 @@ function generateEncodeFieldCore(
     const tsCondition = convertConditionalToTypeScript(condition, basePath, containingFields && { fields: containingFields, schema });
     // Encode field if condition is true AND value is defined
     code += `${indent}if (${tsCondition} && ${valuePath} !== undefined) {\n`;
-    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", undefined, baseContextVar);
+    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", contextVar);
     code += `${indent}}\n`;
   }
   else {
-    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent, undefined, baseContextVar);
+    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
   if (shouldLog) {
@@ -1341,8 +1165,7 @@ function generateEncodeFieldCoreImpl(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
+  contextVar: string = "context"
 ): string {
   if (!('type' in field)) return "";
 
@@ -1354,7 +1177,7 @@ function generateEncodeFieldCoreImpl(
   // exhaustive over the built-in keywords (see schema/field-types.ts).
   const fieldType = field.type;
   if (!isBuiltinFieldType(fieldType)) {
-    return generateEncodeTypeReference(fieldType, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+    return generateEncodeTypeReference(fieldType, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
   switch (fieldType) {
@@ -1416,11 +1239,11 @@ function generateEncodeFieldCoreImpl(
       return `${indent}this.writeFloat64(${valuePath}, "${endianness}");\n`;
 
     case "array":
-      return generateEncodeArray(field, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, baseContextVar || contextVarName || 'context');
+      return generateEncodeArray(field, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, contextVar);
 
     case "bytes":
       // Delegate to array encoding with implicit uint8 items
-      return generateEncodeArray({ ...field, type: "array", items: { type: "uint8" } }, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, baseContextVar || contextVarName || 'context');
+      return generateEncodeArray({ ...field, type: "array", items: { type: "uint8" } }, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, contextVar);
 
     case "string":
       return generateEncodeString(field, globalEndianness, valuePath, indent);
@@ -1429,16 +1252,16 @@ function generateEncodeFieldCoreImpl(
       return generateEncodeBitfield(field, valuePath, indent);
 
     case "discriminated_union":
-      return generateEncodeDiscriminatedUnion(field, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+      return generateEncodeDiscriminatedUnion(field, schema, globalEndianness, valuePath, indent, contextVar);
 
     case "choice":
-      return generateEncodeChoice(field, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+      return generateEncodeChoice(field, schema, globalEndianness, valuePath, indent, contextVar);
 
     case "back_reference":
-      return generateEncodeBackReference(field, schema, globalEndianness, valuePath, indent, generateEncodeTypeReference);
+      return generateEncodeBackReference(field, schema, globalEndianness, valuePath, indent, generateEncodeTypeReference, contextVar);
 
     case "optional":
-      return generateEncodeOptional(field, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+      return generateEncodeOptional(field, schema, globalEndianness, valuePath, indent, contextVar);
 
     case "compressed":
       return generateEncodeCompressed(field, schema, globalEndianness, valuePath, indent);
@@ -1466,33 +1289,6 @@ function generateEncodeFieldCoreImpl(
 }
 
 /**
- * The context for what is in the union at `valuePath`. A union is not a struct,
- * so `../` in a variant starts from the struct the union is in: an array that the
- * union is an item of has added that already, and otherwise it is added here.
- */
-function unionVariantContext(
-  schema: BinarySchema,
-  valuePath: string,
-  indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
-): { code: string; contextVarName?: string } {
-  if (!schemaRequiresContext(schema) || contextVarName) {
-    return { code: "", contextVarName };
-  }
-  const lastDot = valuePath.lastIndexOf('.');
-  if (lastDot < 0) {
-    // The union is a type of its own, with an encoder that was given the context.
-    return { code: "", contextVarName: baseContextVar ?? "context" };
-  }
-  const fieldName = valuePath.substring(lastDot + 1);
-  return {
-    code: generateNestedTypeContextExtension(fieldName, valuePath.substring(0, lastDot), indent, schema, baseContextVar),
-    contextVarName: getContextVarName(fieldName),
-  };
-}
-
-/**
  * Generate encoding for choice (flat discriminated union)
  */
 function generateEncodeChoice(
@@ -1501,16 +1297,10 @@ function generateEncodeChoice(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
+  contextVar: string = "context"
 ): string {
-  const variantContext = unionVariantContext(schema, valuePath, indent, contextVarName, baseContextVar);
-  let code = variantContext.code;
+  let code = "";
   const choices = field.choices || [];
-
-  // When context is required, use encoder classes to properly pass context
-  // When context is not required, inline for better performance
-  const useEncoderClasses = schemaRequiresContext(schema);
 
   // Generate if-else chain for each choice
   // Unlike discriminated_union, choice uses flat structure (no .value wrapper)
@@ -1520,13 +1310,7 @@ function generateEncodeChoice(
 
     code += `${indent}${ifKeyword} (${valuePath}.type === '${choice.type}') {\n`;
 
-    if (useEncoderClasses) {
-      // Use encoder class to pass context properly
-      code += generateNestedEncode(choice.type, "encoder", `${valuePath} as ${choice.type}, ${variantContext.contextVarName}`, indent + "  ");
-    } else {
-      // Inline encoding when no context needed
-      code += generateEncodeTypeReference(choice.type, schema, globalEndianness, valuePath, indent + "  ");
-    }
+    code += generateEncodeTypeReference(choice.type, schema, globalEndianness, valuePath, indent + "  ", contextVar);
 
     code += `${indent}}`;
     if (i < choices.length - 1) {
@@ -1587,11 +1371,9 @@ function generateDecodeChoice(
 
   // Peek discriminator value using the detected type
   if (discriminatorType === 'uint32') {
-    const endian = discriminatorEndianness === 'big_endian' ? "'big'" : "'little'";
-    code += `${inner}const discriminator = this.peekUint32(${endian});\n`;
+    code += `${inner}const discriminator = this.peekUint32("${discriminatorEndianness}");\n`;
   } else if (discriminatorType === 'uint16') {
-    const endian = discriminatorEndianness === 'big_endian' ? "'big'" : "'little'";
-    code += `${inner}const discriminator = this.peekUint16(${endian});\n`;
+    code += `${inner}const discriminator = this.peekUint16("${discriminatorEndianness}");\n`;
   } else {
     // Default to uint8
     code += `${inner}const discriminator = this.peekUint8();\n`;
@@ -1643,11 +1425,9 @@ function generateEncodeDiscriminatedUnion(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
+  contextVar: string = "context"
 ): string {
-  const variantContext = unionVariantContext(schema, valuePath, indent, contextVarName, baseContextVar);
-  let code = variantContext.code;
+  let code = "";
   const payloadTypes = unionPayloadTypes(field.variants || []);
 
   // Generate if-else chain for each payload type
@@ -1657,26 +1437,12 @@ function generateEncodeDiscriminatedUnion(
 
     code += `${indent}${ifKeyword} (${valuePath}.type === '${payloadType}') {\n`;
 
-    // Track non-back_reference variants in compression dictionary
-    const variantTypeDef = schema.types[payloadType];
-    const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
-
-    if (!isBackReference) {
-      // Check if variant is a string type that can be referenced by back references
-      const isStringType = variantTypeDef && (variantTypeDef as any).type === "string";
-
-      if (isStringType && schemaRequiresContext(schema)) {
-        // Non-reference string variant: record absolute offset before encoding so back references can reuse it
-        code += `${indent}  const valueKey = JSON.stringify(${valuePath}.value);\n`;
-        code += `${indent}  // Use shared compression dict from context (if available) for cross-encoder compression\n`;
-        code += `${indent}  const compressionDict = context.compressionDict || this.compressionDict;\n`;
-        code += `${indent}  const currentOffset = (context.byteOffset || 0) + this.byteOffset;\n`;
-        code += `${indent}  compressionDict.set(valueKey, currentOffset);\n`;
-      }
+    // A string is something a later back_reference can point to
+    if (hasBackReferences(schema) && (schema.types[payloadType] as any)?.type === "string") {
+      code += `${indent}  ${contextVar}.compressionDict.set(JSON.stringify(${valuePath}.value), ${contextVar}.byteOffset + this.byteOffset);\n`;
     }
 
-    // Encode the variant value (back references handle their own compression via generateEncodeBackReference)
-    code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ", variantContext.contextVarName);
+    code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ", contextVar);
 
     code += `${indent}}`;
     if (i < payloadTypes.length - 1) {
@@ -1701,8 +1467,7 @@ function generateEncodeOptional(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
+  contextVar: string = "context"
 ): string {
   const valueType = field.value_type;
   const presenceType = field.presence_type || "uint8";
@@ -1739,7 +1504,7 @@ function generateEncodeOptional(
     syntheticField.endianness = field.endianness;
   }
 
-  code += generateEncodeFieldCoreImpl(syntheticField, schema, globalEndianness, valuePath, indent + "  ", contextVarName, baseContextVar);
+  code += generateEncodeFieldCoreImpl(syntheticField, schema, globalEndianness, valuePath, indent + "  ", contextVar);
   code += `${indent}}\n`;
 
   return code;
@@ -1762,8 +1527,7 @@ function generateEncodeTypeReference(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
+  contextVar: string = "context"
 ): string {
   // Handle undefined/null type references
   if (!typeRef) {
@@ -1785,7 +1549,7 @@ function generateEncodeTypeReference(
           JSON.stringify(field).replace(/"T"/g, `"${typeArg}"`)
         );
         const newValuePath = `${valuePath}.${field.name}`;
-        code += generateEncodeFieldCore(expandedField, schema, globalEndianness, newValuePath, indent);
+        code += generateEncodeFieldCore(expandedField, schema, globalEndianness, newValuePath, indent, undefined, undefined, contextVar);
       }
       return code;
     }
@@ -1798,7 +1562,7 @@ function generateEncodeTypeReference(
   }
 
   if (nestingTypes(schema).has(typeRef)) {
-    return generateEncodeWithOwnEncoder(typeRef, schema, valuePath, indent, contextVarName, baseContextVar);
+    return generateNestedEncode(typeRef, schema, valuePath, indent, contextVar);
   }
 
   const typeDefAny = typeDef as any;
@@ -1811,13 +1575,13 @@ function generateEncodeTypeReference(
   // Handle standalone string types - encode using the aliased string type
   if (typeDefAny.type === 'string') {
     const pseudoField = { ...typeDefAny, name: valuePath.split('.').pop() };
-    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
   // Handle standalone array types - encode using the aliased array type
   if (typeDefAny.type === 'array') {
     const pseudoField = { ...typeDefAny, name: valuePath.split('.').pop() };
-    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
   // Check if this is a type alias
@@ -1825,59 +1589,13 @@ function generateEncodeTypeReference(
     // Type alias - encode directly using the aliased type
     const aliasedType = typeDef as any;
     const pseudoField = { ...aliasedType, name: valuePath.split('.').pop() };
-    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVarName, baseContextVar);
+    return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
   // Composite type - always use encoder class for correctness
   // This ensures each type's encode() method handles its own skip logic,
   // especially important for types with from_after_field computed fields
-  return generateEncodeWithOwnEncoder(typeRef, schema, valuePath, indent, contextVarName, baseContextVar);
-}
-
-/** Encode a value of a named type with that type's encoder class. */
-function generateEncodeWithOwnEncoder(
-  typeRef: string,
-  schema: BinarySchema,
-  valuePath: string,
-  indent: string,
-  contextVarName?: string,
-  baseContextVar?: string
-): string {
-  let code = "";
-
-  // Extract field name and parent path from valuePath (e.g., "value.inner" -> field="inner", parent="value")
-  const lastDot = valuePath.lastIndexOf('.');
-  const fieldName = lastDot >= 0 ? valuePath.substring(lastDot + 1) : valuePath;
-  const parentPath = lastDot >= 0 ? valuePath.substring(0, lastDot) : valuePath;
-  const encoderVarName = `encoder_${fieldName}`;
-
-  // If context is required, extend context and pass it
-  if (schemaRequiresContext(schema)) {
-    // Use provided base context variable, or fallback to contextVarName, or default to 'context'
-    // baseContextVar is the accumulated context (e.g., 'currentContext'), which preserves sibling array info
-    const baseContextVarName = baseContextVar || 'context';
-
-    // The context of an array item or a union variant already has the struct
-    // around it in parents, as has what the encoder of an alias was given
-
-    let contextToPass: string;
-    if (contextVarName || lastDot < 0) {
-      contextToPass = contextVarName ?? baseContextVarName;
-      code += `${indent}// Use existing array context (already has parent)\n`;
-    } else {
-      const nestedContextVarName = `extendedContext_${fieldName}`;
-      contextToPass = nestedContextVarName;
-      code += `${indent}// Extend context for nested type\n`;
-      code += generateNestedTypeContextExtension(fieldName, parentPath, indent, schema, baseContextVarName);
-    }
-
-    code += generateNestedEncode(typeRef, encoderVarName, `${valuePath}, ${contextToPass}`, indent);
-  } else {
-    // No context needed - call encode() without context parameter
-    code += generateNestedEncode(typeRef, encoderVarName, valuePath, indent);
-  }
-
-  return code;
+  return generateNestedEncode(typeRef, schema, valuePath, indent, contextVar);
 }
 
 /**

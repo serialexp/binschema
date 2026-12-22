@@ -34,7 +34,8 @@ export function generateEncodeBackReference(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  generateEncodeTypeReference: (typeRef: string, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string) => string
+  generateEncodeTypeReference: (typeRef: string, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVar: string) => string,
+  contextVar: string
 ): string {
   const storage = field.storage || "uint16"; // uint8, uint16, uint32
   const offsetMask = field.offset_mask || "0x3FFF"; // Default mask for 14-bit offset
@@ -59,9 +60,7 @@ export function generateEncodeBackReference(
 
   // Serialize value for dictionary key (use JSON.stringify for structural equality)
   code += `${indent}const valueKey = JSON.stringify(${valuePath});\n`;
-  code += `${indent}// Use shared compression dict from context (if available) for cross-encoder compression\n`;
-  code += `${indent}const compressionDict = context?.compressionDict || this.compressionDict;\n`;
-  code += `${indent}const existingOffset = compressionDict.get(valueKey);\n\n`;
+  code += `${indent}const existingOffset = ${contextVar}.compressionDict.get(valueKey);\n\n`;
 
   // If found in dictionary, encode as compression pointer bytes
   code += `${indent}if (existingOffset !== undefined) {\n`;
@@ -82,9 +81,8 @@ export function generateEncodeBackReference(
 
   // Otherwise, record offset and encode target value
   code += `${indent}  // First occurrence - record absolute offset and encode target value\n`;
-  code += `${indent}  const currentOffset = (context?.byteOffset || 0) + this.byteOffset;\n`;
-  code += `${indent}  compressionDict.set(valueKey, currentOffset);\n`;
-  code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ");
+  code += `${indent}  ${contextVar}.compressionDict.set(valueKey, ${contextVar}.byteOffset + this.byteOffset);\n`;
+  code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
   code += `${indent}}\n`;
   code += `${outerIndent}}\n`;
 

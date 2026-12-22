@@ -63,6 +63,8 @@ pub const default_max_decompressed_size = codecs.default_max_decompressed_size;
 // ---- string transcoding (latin1 / utf16) ----
 pub const encodeLatin1Alloc = strenc.encodeLatin1Alloc;
 pub const decodeLatin1Alloc = strenc.decodeLatin1Alloc;
+pub const latin1Length = strenc.latin1Length;
+pub const utf16Length = strenc.utf16Length;
 pub const encodeUtf16Alloc = strenc.encodeUtf16Alloc;
 pub const decodeUtf16Alloc = strenc.decodeUtf16Alloc;
 pub const readUtf16Unit = strenc.readUtf16Unit;

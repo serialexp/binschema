@@ -29,6 +29,17 @@ pub fn encodeLatin1Alloc(allocator: std.mem.Allocator, text: []const u8) Error![
     return out.toOwnedSlice(allocator);
 }
 
+/// How many bytes UTF-8 text takes in Latin-1, without encoding it.
+pub fn latin1Length(text: []const u8) Error!usize {
+    return std.unicode.utf8CountCodepoints(text) catch error.InvalidUtf8;
+}
+
+/// How many bytes UTF-8 text takes in UTF-16, without encoding it.
+pub fn utf16Length(text: []const u8) Error!usize {
+    const units = std.unicode.calcUtf16LeLen(text) catch return error.InvalidUtf8;
+    return units * 2;
+}
+
 /// Latin-1 wire bytes -> UTF-8 logical text. Every byte is a code point in
 /// U+0000..U+00FF, re-encoded as UTF-8 (1 byte for <= 0x7F, else 2 bytes).
 pub fn decodeLatin1Alloc(allocator: std.mem.Allocator, bytes: []const u8) Error![]u8 {
@@ -150,4 +161,11 @@ test "utf16 surrogate pair (U+1F600)" {
     const text = try decodeUtf16Alloc(testing.allocator, wire, .big_endian);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings("😀", text);
+}
+
+test "lengths in Latin-1 and UTF-16 are those of the encoded text" {
+    try testing.expectEqual(@as(usize, 4), try latin1Length("café"));
+    try testing.expectEqual(@as(usize, 8), try utf16Length("é€😀"));
+    try testing.expectError(error.InvalidUtf8, latin1Length("\xff"));
+    try testing.expectError(error.InvalidUtf8, utf16Length("\xff"));
 }

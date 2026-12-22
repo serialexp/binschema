@@ -56,21 +56,54 @@ pub const Frame = struct {
     fields: std.StringHashMapUnmanaged(FieldInfo) = .empty,
 };
 
-const PositionEntry = struct {
+const TrackedItem = struct {
+    /// Where the item starts and ends in the output.
     offset: usize,
-    type_name: ?[]const u8,
-    /// The element's own encode frame (sub-field lengths/ranges), captured when
-    /// the element is a struct encoded under a frame. Null for frame-less
-    /// elements. Used to resolve `arr[first<T>].subfield` length_of / crc32_of.
+    end: usize,
+    /// The item's own frame (lengths and ranges of its fields), if it is a struct
+    /// encoded under one. Resolves `arr[first<T>].subfield`.
     frame: ?*Frame = null,
-    /// The element's end byte offset; `end - offset` is its encoded size, summed
-    /// by `sum_of_type_sizes` over all elements of a given type.
-    end: usize = 0,
 };
 
-const IterState = struct {
-    done: bool = false,
-    type_indices: std.StringHashMapUnmanaged(usize) = .empty,
+/// An array whose items a selector (`first<T>`, `last<T>`, `corresponding<T>`) or
+/// a sum of sizes looks up. The struct that holds the array creates it before its
+/// first field, so that what comes before the array can refer to it already.
+pub const TrackedArray = struct {
+    name: []const u8,
+    /// The items encoded so far, by type, in order.
+    items: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(TrackedItem)) = .empty,
+    outer: ?*TrackedArray,
+
+    fn ofType(self: *const TrackedArray, item_type: []const u8) []const TrackedItem {
+        return if (self.items.get(item_type)) |list| list.items else &.{};
+    }
+};
+
+/// The array that is being encoded and the item it is at.
+const ArrayIteration = struct {
+    /// Null if no selector looks into this array.
+    tracked: ?*TrackedArray,
+    /// Items before this one, of any type and of its own type.
+    index: usize = 0,
+    occurrence: usize = 0,
+    started: bool = false,
+};
+
+/// An item picked by a selector, possibly before it is encoded.
+pub const SelectedItem = struct {
+    array: *const TrackedArray,
+    item_type: []const u8,
+    which: union(enum) { first, last, nth: usize },
+
+    fn find(self: SelectedItem) ?TrackedItem {
+        const items = self.array.ofType(self.item_type);
+        const index = switch (self.which) {
+            .first => 0,
+            .last => items.len -% 1,
+            .nth => |n| n,
+        };
+        return if (index < items.len) items[index] else null;
+    }
 };
 
 pub const PatchWidth = enum(u8) { u8 = 1, u16 = 2, u32 = 4, u64 = 8 };
@@ -97,18 +130,13 @@ pub const Patch = union(enum) {
         frame: *Frame,
         field_name: []const u8,
     },
-    /// `position_of(array[first<T>|last<T>|corresponding<T>])`. For corresponding,
-    /// `occurrence` is the 1-based occurrence index of the referencing element,
-    /// captured at encode time (correlate the N-th referencer to the N-th target).
+    /// `position_of(array[first<T>|last<T>|corresponding<T>])`.
     selector_position: struct {
         local_offset: usize,
         width: PatchWidth,
         endianness: Endianness,
-        array_name: []const u8,
-        selector: SelectorKind,
-        filter_type: ?[]const u8,
+        item: SelectedItem,
         alignment: usize = 1,
-        occurrence: ?usize = null,
     },
     /// `length_of(array[first<T>|last<T>|corresponding<T>].subfield)` — logical
     /// length of a sub-field on the selected element (read from its frame).
@@ -116,12 +144,9 @@ pub const Patch = union(enum) {
         local_offset: usize,
         width: PatchWidth,
         endianness: Endianness,
-        array_name: []const u8,
-        selector: SelectorKind,
-        filter_type: ?[]const u8,
+        item: SelectedItem,
         /// Null for the element as a whole.
         sub_field: ?[]const u8 = null,
-        occurrence: ?usize = null,
         /// The schema's constant `offset`, added to the length.
         offset: i64 = 0,
     },
@@ -131,20 +156,17 @@ pub const Patch = union(enum) {
         local_offset: usize,
         width: PatchWidth,
         endianness: Endianness,
-        array_name: []const u8,
-        selector: SelectorKind,
-        filter_type: ?[]const u8,
+        item: SelectedItem,
         sub_field: []const u8,
-        occurrence: ?usize = null,
     },
     /// `sum_of_type_sizes(array, element_type)` — sum of encoded byte sizes of
-    /// every array element whose recorded type matches `element_type`.
+    /// every array element of type `element_type`.
     selector_sum: struct {
         local_offset: usize,
         width: PatchWidth,
         endianness: Endianness,
-        array_name: []const u8,
-        element_type: ?[]const u8,
+        array: *const TrackedArray,
+        element_type: []const u8,
     },
     /// `sum_of_sizes(targets)` — sum of the encoded byte spans of an explicit set
     /// of ancestor fields (`../a`, `../b`, …), read from a captured parent frame.
@@ -165,13 +187,11 @@ pub const EncodeContext = struct {
     /// the mark it took before the element encoded (nesting-safe — nested frames
     /// land at later indices). `frames` is the active stack; this is the log.
     all_frames: std.ArrayListUnmanaged(*Frame) = .empty,
-    positions: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(PositionEntry)) = .empty,
-    array_iterations: std.StringHashMapUnmanaged(IterState) = .empty,
-    /// Stack of the array names currently being encoded (innermost on top). A
-    /// `corresponding<T>` field reads the top to count its referencing element's
-    /// occurrence within its *own* array — which is the target array for a
-    /// same-array correlation (ZIP) and a sibling array for a cross-array one.
-    current_arrays: std.ArrayListUnmanaged([]const u8) = .empty,
+    /// The tracked arrays of the structs being encoded, innermost first.
+    tracked: ?*TrackedArray = null,
+    /// The arrays being encoded (innermost on top) that are tracked or whose items
+    /// hold a `corresponding<T>` selector.
+    iterations: std.ArrayListUnmanaged(ArrayIteration) = .empty,
     deferred_patches: std.ArrayListUnmanaged(Patch) = .empty,
     compression_dict: std.StringHashMapUnmanaged(usize) = .empty,
     absolute_byte_offset: usize = 0,
@@ -251,87 +271,70 @@ pub const EncodeContext = struct {
         return info.length;
     }
 
-    // ---- Array position tracking (selectors) ----
+    // ---- Arrays and their items (selectors) ----
 
-    pub fn recordPosition(
-        self: *EncodeContext,
-        array_name: []const u8,
-        type_name: ?[]const u8,
-        offset: usize,
-        end: usize,
-        frame: ?*Frame,
-    ) Error!void {
-        const a = self.alloc();
-        const gop = try self.positions.getOrPut(a, array_name);
-        if (!gop.found_existing) gop.value_ptr.* = .empty;
-        try gop.value_ptr.append(a, .{ .offset = offset, .type_name = type_name, .end = end, .frame = frame });
+    /// Track an array of the struct that is about to be encoded.
+    pub fn trackArray(self: *EncodeContext, name: []const u8) Error!*TrackedArray {
+        const array = try self.alloc().create(TrackedArray);
+        array.* = .{ .name = name, .outer = self.tracked };
+        self.tracked = array;
+        return array;
     }
 
-    pub fn getPosition(
-        self: *EncodeContext,
-        array_name: []const u8,
-        type_name: ?[]const u8,
-        index: usize,
-    ) ?usize {
-        const entries = self.positions.get(array_name) orelse return null;
-        var count: usize = 0;
-        for (entries.items) |e| {
-            const matches = type_name == null or e.type_name == null or
-                std.mem.eql(u8, e.type_name.?, type_name.?);
-            if (matches) {
-                if (count == index) return e.offset;
-                count += 1;
-            }
+    /// The struct with the array is done. Patches can still refer to the array.
+    pub fn untrackArray(self: *EncodeContext) void {
+        self.tracked = self.tracked.?.outer;
+    }
+
+    /// The tracked array `name` of the closest struct that has one.
+    pub fn trackedArray(self: *const EncodeContext, name: []const u8) Error!*TrackedArray {
+        var candidate = self.tracked;
+        while (candidate) |array| : (candidate = array.outer) {
+            if (std.mem.eql(u8, array.name, name)) return array;
         }
-        return null;
+        return error.InvalidValue;
     }
 
-    // ---- Array iteration state (corresponding<T> correlation) ----
-
-    pub fn iterState(self: *EncodeContext, array_name: []const u8) Error!*IterState {
-        const gop = try self.array_iterations.getOrPut(self.alloc(), array_name);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
-        return gop.value_ptr;
+    /// Start on the items of an array; `tracked` is null if no selector looks into it.
+    pub fn enterArray(self: *EncodeContext, tracked: ?*TrackedArray) Error!void {
+        try self.iterations.append(self.alloc(), .{ .tracked = tracked });
     }
 
-    pub fn markArrayDone(self: *EncodeContext, array_name: []const u8) Error!void {
-        const st = try self.iterState(array_name);
-        st.done = true;
+    pub fn leaveArray(self: *EncodeContext) void {
+        _ = self.iterations.pop();
     }
 
-    pub fn bumpTypeIndex(self: *EncodeContext, array_name: []const u8, type_name: []const u8) Error!usize {
-        const st = try self.iterState(array_name);
-        const gop = try st.type_indices.getOrPut(self.alloc(), type_name);
-        if (!gop.found_existing) gop.value_ptr.* = 0;
-        gop.value_ptr.* += 1;
-        return gop.value_ptr.*;
+    /// Call before encoding each item of the array.
+    pub fn nextItem(self: *EncodeContext, item_type: []const u8) void {
+        const current = &self.iterations.items[self.iterations.items.len - 1];
+        if (current.started) current.index += 1;
+        current.started = true;
+        if (current.tracked) |array| current.occurrence = array.ofType(item_type).len;
     }
 
-    /// The current (already-bumped) occurrence count of `type_name` in
-    /// `array_name`, or 0 if none yet. Read at encode time to capture a
-    /// referencing element's 1-based occurrence for `corresponding<T>`.
-    pub fn typeIndex(self: *EncodeContext, array_name: []const u8, type_name: []const u8) usize {
-        const st = self.array_iterations.get(array_name) orelse return 0;
-        return st.type_indices.get(type_name) orelse 0;
+    /// Call after encoding each item of a tracked array.
+    pub fn trackItem(self: *EncodeContext, array: *TrackedArray, item_type: []const u8, offset: usize, end: usize, frame: ?*Frame) Error!void {
+        const a = self.alloc();
+        const gop = try array.items.getOrPut(a, item_type);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(a, .{ .offset = offset, .end = end, .frame = frame });
     }
 
-    pub fn pushCurrentArray(self: *EncodeContext, array_name: []const u8) Error!void {
-        try self.current_arrays.append(self.alloc(), array_name);
-    }
-
-    pub fn popCurrentArray(self: *EncodeContext) void {
-        if (self.current_arrays.items.len > 0) _ = self.current_arrays.pop();
-    }
-
-    /// The 1-based occurrence of a `corresponding<T>` referencing element of type
-    /// `self_type` within its own (innermost) array, or — when encoded outside any
-    /// array — within `fallback_array` (the correlation target array).
-    pub fn selfOccurrence(self: *EncodeContext, self_type: []const u8, fallback_array: []const u8) usize {
-        const arr = if (self.current_arrays.items.len > 0)
-            self.current_arrays.items[self.current_arrays.items.len - 1]
-        else
-            fallback_array;
-        return self.typeIndex(arr, self_type);
+    /// The item of type `item_type` that a selector on the array `array_name` picks
+    /// for what is being encoded. For `corresponding<T>`: within one array the nth
+    /// item of a type goes with the nth of another; between arrays, items with the
+    /// same index go together.
+    pub fn selectItem(self: *const EncodeContext, array_name: []const u8, selector: SelectorKind, item_type: []const u8) Error!SelectedItem {
+        const array = try self.trackedArray(array_name);
+        return .{ .array = array, .item_type = item_type, .which = switch (selector) {
+            .first => .first,
+            .last => .last,
+            .corresponding => blk: {
+                if (self.iterations.items.len == 0) return error.InvalidValue;
+                const current = self.iterations.items[self.iterations.items.len - 1];
+                break :blk .{ .nth = if (current.tracked == array) current.occurrence else current.index };
+            },
+        } };
     }
 
     // ---- Back-reference compression dictionary ----
@@ -394,45 +397,32 @@ pub const EncodeContext = struct {
                     break :blk bitstream.computeCrc32(enc.bytes.items[r.start..r.end]);
                 },
                 .selector_position => |sp| blk: {
-                    const st = self.array_iterations.get(sp.array_name);
-                    switch (sp.selector) {
-                        .first => {
-                            if (st == null or !st.?.done) break :blk null;
-                            break :blk self.resolveSelectorFirstLast(sp, true);
-                        },
-                        .last => {
-                            if (st == null or !st.?.done) break :blk null;
-                            break :blk self.resolveSelectorFirstLast(sp, false);
-                        },
-                        .corresponding => {
-                            if (self.positions.get(sp.array_name) == null) break :blk null;
-                            break :blk self.resolveSelectorCorresponding(sp);
-                        },
-                    }
+                    const item = sp.item.find() orelse {
+                        // For first/last, "no such item" has a value of its own; a
+                        // correlation without a partner is an error.
+                        if (sp.item.which == .nth) break :blk null;
+                        break :blk notFoundPosition(sp.width);
+                    };
+                    break :blk applyAlignment(item.offset, sp.alignment);
                 },
                 .selector_length => |sp| blk: {
-                    const e = self.selectorEntry(sp.array_name, sp.filter_type, sp.selector, sp.occurrence) orelse break :blk null;
-                    const sub_field = sp.sub_field orelse break :blk try bitstream.offsetLength(e.end - e.offset, sp.offset);
-                    const fr = e.frame orelse break :blk null;
+                    const item = sp.item.find() orelse break :blk null;
+                    const sub_field = sp.sub_field orelse break :blk try bitstream.offsetLength(item.end - item.offset, sp.offset);
+                    const fr = item.frame orelse break :blk null;
                     const info = fr.fields.get(sub_field) orelse break :blk null;
                     break :blk try bitstream.offsetLength(info.length orelse break :blk null, sp.offset);
                 },
                 .selector_crc32 => |sp| blk: {
-                    const e = self.selectorEntry(sp.array_name, sp.filter_type, sp.selector, sp.occurrence) orelse break :blk null;
-                    const fr = e.frame orelse break :blk null;
+                    const item = sp.item.find() orelse break :blk null;
+                    const fr = item.frame orelse break :blk null;
                     const info = fr.fields.get(sp.sub_field) orelse break :blk null;
                     const r = info.range orelse break :blk null;
                     if (r.end <= r.start) break :blk @as(u64, bitstream.computeCrc32(""));
                     break :blk @as(u64, bitstream.computeCrc32(enc.bytes.items[r.start..r.end]));
                 },
                 .selector_sum => |sp| blk: {
-                    const st = self.array_iterations.get(sp.array_name);
-                    if (st == null or !st.?.done) break :blk null;
-                    const entries = (self.positions.get(sp.array_name) orelse break :blk @as(u64, 0)).items;
                     var total: u64 = 0;
-                    for (entries) |e| {
-                        if (matchType(e.type_name, sp.element_type)) total += @as(u64, e.end - e.offset);
-                    }
+                    for (sp.array.ofType(sp.element_type)) |item| total += @as(u64, item.end - item.offset);
                     break :blk total;
                 },
                 .parent_sum => |ps| blk: {
@@ -463,76 +453,6 @@ pub const EncodeContext = struct {
             .selector_sum => |x| .{ x.local_offset, x.width, x.endianness },
             .parent_sum => |x| .{ x.local_offset, x.width, x.endianness },
         };
-    }
-
-    /// The position entry selected by `selector` (first/last/corresponding) over
-    /// `array_name`, filtered by `filter_type`. Shared by the offset (position_of)
-    /// and frame-reading (length_of/crc32_of) selector patches. For corresponding,
-    /// `occurrence` is the 1-based occurrence index captured at encode time (the
-    /// N-th referencer correlates to the N-th matching target); when null, it falls
-    /// back to the final aggregate type count.
-    fn selectorEntry(
-        self: *EncodeContext,
-        array_name: []const u8,
-        filter_type: ?[]const u8,
-        selector: SelectorKind,
-        occurrence: ?usize,
-    ) ?PositionEntry {
-        const entries = (self.positions.get(array_name) orelse return null).items;
-        switch (selector) {
-            .first => {
-                for (entries) |e| {
-                    if (matchType(e.type_name, filter_type)) return e;
-                }
-            },
-            .last => {
-                var i = entries.len;
-                while (i > 0) {
-                    i -= 1;
-                    if (matchType(entries[i].type_name, filter_type)) return entries[i];
-                }
-            },
-            .corresponding => {
-                var target_idx: usize = 0;
-                if (occurrence) |occ| {
-                    target_idx = occ -| 1;
-                } else {
-                    const st = self.array_iterations.get(array_name);
-                    if (filter_type) |ft| {
-                        if (st) |s| {
-                            if (s.type_indices.get(ft)) |c| target_idx = c -| 1;
-                        }
-                    }
-                }
-                var count: usize = 0;
-                for (entries) |e| {
-                    if (matchType(e.type_name, filter_type)) {
-                        if (count == target_idx) return e;
-                        count += 1;
-                    }
-                }
-            },
-        }
-        return null;
-    }
-
-    fn resolveSelectorFirstLast(self: *EncodeContext, sp: anytype, first: bool) u64 {
-        const sel: SelectorKind = if (first) .first else .last;
-        const e = self.selectorEntry(sp.array_name, sp.filter_type, sel, null) orelse return notFoundPosition(sp.width);
-        return applyAlignment(e.offset, sp.alignment);
-    }
-
-    /// Unlike first/last, whose "no such element" is encoded as all ones, a
-    /// correlation without a partner is an error (null here).
-    fn resolveSelectorCorresponding(self: *EncodeContext, sp: anytype) ?u64 {
-        const e = self.selectorEntry(sp.array_name, sp.filter_type, .corresponding, sp.occurrence) orelse return null;
-        return applyAlignment(e.offset, sp.alignment);
-    }
-
-    fn matchType(entry_type: ?[]const u8, filter_type: ?[]const u8) bool {
-        if (filter_type == null) return true;
-        if (entry_type == null) return true;
-        return std.mem.eql(u8, entry_type.?, filter_type.?);
     }
 };
 
@@ -652,17 +572,25 @@ test "a negative scalar is not recorded as a length" {
     try testing.expect(ctx.parentLength(0, "negative") == null);
 }
 
-test "position tracking and selector resolution" {
+test "a selector picks from the closest array of that name" {
     var ctx = EncodeContext.init(testing.allocator);
     defer ctx.deinit();
-    try ctx.recordPosition("items", "Label", 12, 12, null);
-    try ctx.recordPosition("items", "Pointer", 20, 20, null);
-    try ctx.recordPosition("items", "Label", 24, 24, null);
-    try ctx.markArrayDone("items");
+    const outer = try ctx.trackArray("items");
+    const before = try ctx.selectItem("items", .first, "Label");
+    try ctx.trackItem(outer, "Label", 12, 20, null);
+    try ctx.trackItem(outer, "Pointer", 20, 24, null);
+    try ctx.trackItem(outer, "Label", 24, 30, null);
 
-    try testing.expectEqual(@as(usize, 12), ctx.getPosition("items", "Label", 0).?);
-    try testing.expectEqual(@as(usize, 24), ctx.getPosition("items", "Label", 1).?);
-    try testing.expectEqual(@as(usize, 20), ctx.getPosition("items", "Pointer", 0).?);
+    const inner = try ctx.trackArray("items");
+    try ctx.trackItem(inner, "Label", 13, 14, null);
+    try testing.expectEqual(@as(usize, 13), (try ctx.selectItem("items", .last, "Label")).find().?.offset);
+    ctx.untrackArray();
+
+    try testing.expectEqual(@as(usize, 12), before.find().?.offset);
+    try testing.expectEqual(@as(usize, 24), (try ctx.selectItem("items", .last, "Label")).find().?.offset);
+    try testing.expectEqual(@as(usize, 20), (try ctx.selectItem("items", .last, "Pointer")).find().?.offset);
+    try testing.expect((try ctx.selectItem("items", .last, "Other")).find() == null);
+    try testing.expectError(error.InvalidValue, ctx.selectItem("missing", .first, "Label"));
 }
 
 test "frame history captures an element's top frame by mark, nesting-safe" {
@@ -692,6 +620,7 @@ test "selector_length / selector_crc32 resolve a sub-field on the selected eleme
     const ph_len = try enc.placeholderU16();
     const ph_crc = try enc.placeholderU32();
 
+    const chunks = try ctx.trackArray("chunks");
     // Encode two Chunk elements; record each element's offset + frame. Chunk[1]'s
     // payload is "123456789" (CRC32 == 0xCBF43926), 9 bytes long.
     const f0 = try ctx.pushParent();
@@ -700,7 +629,7 @@ test "selector_length / selector_crc32 resolve a sub-field on the selected eleme
     try ctx.setLength(f0, "payload", 2);
     try ctx.setRange(f0, "payload", p0_start, enc.byteOffset());
     ctx.popParent();
-    try ctx.recordPosition("chunks", "Chunk", p0_start, enc.byteOffset(), f0);
+    try ctx.trackItem(chunks, "Chunk", p0_start, enc.byteOffset(), f0);
 
     const f1 = try ctx.pushParent();
     const p1_start = enc.byteOffset();
@@ -708,25 +637,20 @@ test "selector_length / selector_crc32 resolve a sub-field on the selected eleme
     try ctx.setLength(f1, "payload", 9);
     try ctx.setRange(f1, "payload", p1_start, enc.byteOffset());
     ctx.popParent();
-    try ctx.recordPosition("chunks", "Chunk", p1_start, enc.byteOffset(), f1);
-    try ctx.markArrayDone("chunks");
+    try ctx.trackItem(chunks, "Chunk", p1_start, enc.byteOffset(), f1);
 
     try ctx.addDeferredPatch(.{ .selector_length = .{
         .local_offset = ph_len.offset,
         .width = .u16,
         .endianness = .big_endian,
-        .array_name = "chunks",
-        .selector = .last,
-        .filter_type = "Chunk",
+        .item = try ctx.selectItem("chunks", .last, "Chunk"),
         .sub_field = "payload",
     } });
     try ctx.addDeferredPatch(.{ .selector_crc32 = .{
         .local_offset = ph_crc.offset,
         .width = .u32,
         .endianness = .big_endian,
-        .array_name = "chunks",
-        .selector = .last,
-        .filter_type = "Chunk",
+        .item = try ctx.selectItem("chunks", .last, "Chunk"),
         .sub_field = "payload",
     } });
     try ctx.resolveDeferredPatches(&enc);
@@ -752,15 +676,15 @@ test "selector_sum sums encoded byte sizes of matching array elements" {
     // A u32 placeholder for sum_of_type_sizes(blocks, "Data").
     const ph = try enc.placeholderU32();
     // Record three elements: Data(5 bytes), Index(3 bytes), Data(5 bytes).
-    try ctx.recordPosition("blocks", "Data", 0, 5, null);
-    try ctx.recordPosition("blocks", "Index", 5, 8, null);
-    try ctx.recordPosition("blocks", "Data", 8, 13, null);
-    try ctx.markArrayDone("blocks");
+    const blocks = try ctx.trackArray("blocks");
+    try ctx.trackItem(blocks, "Data", 0, 5, null);
+    try ctx.trackItem(blocks, "Index", 5, 8, null);
+    try ctx.trackItem(blocks, "Data", 8, 13, null);
     try ctx.addDeferredPatch(.{ .selector_sum = .{
         .local_offset = ph.offset,
         .width = .u32,
         .endianness = .little_endian,
-        .array_name = "blocks",
+        .array = blocks,
         .element_type = "Data",
     } });
     try ctx.resolveDeferredPatches(&enc);
@@ -774,64 +698,37 @@ test "selector_sum sums encoded byte sizes of matching array elements" {
     try testing.expectEqual(@as(u8, 0), out[3]);
 }
 
-test "corresponding selector_position uses the captured per-element occurrence" {
-    var ctx = EncodeContext.init(testing.allocator);
-    defer ctx.deinit();
-    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
-    defer enc.deinit();
-
-    // Two IndexEntry placeholders, each correlating to the N-th DataBlock.
-    const ph0 = try enc.placeholderU32();
-    const ph1 = try enc.placeholderU32();
-    // Record two DataBlocks (offsets 1 and 7) then two IndexEntry slots.
-    try ctx.recordPosition("sections", "DataBlock", 1, 7, null);
-    try ctx.recordPosition("sections", "DataBlock", 7, 13, null);
-    try ctx.markArrayDone("sections");
-
-    // IndexEntry #1 captured occurrence 1 -> 1st DataBlock (offset 1).
-    try ctx.addDeferredPatch(.{ .selector_position = .{
-        .local_offset = ph0.offset,
-        .width = .u32,
-        .endianness = .little_endian,
-        .array_name = "sections",
-        .selector = .corresponding,
-        .filter_type = "DataBlock",
-        .occurrence = 1,
-    } });
-    // IndexEntry #2 captured occurrence 2 -> 2nd DataBlock (offset 7).
-    try ctx.addDeferredPatch(.{ .selector_position = .{
-        .local_offset = ph1.offset,
-        .width = .u32,
-        .endianness = .little_endian,
-        .array_name = "sections",
-        .selector = .corresponding,
-        .filter_type = "DataBlock",
-        .occurrence = 2,
-    } });
-    try ctx.resolveDeferredPatches(&enc);
-
-    const out = try enc.finish();
-    defer testing.allocator.free(out);
-    try testing.expectEqual(@as(u8, 1), out[0]); // occurrence 1 -> offset 1 (LE u32)
-    try testing.expectEqual(@as(u8, 7), out[4]); // occurrence 2 -> offset 7
-}
-
-test "selfOccurrence reads the innermost current array, falling back otherwise" {
+test "corresponding goes by occurrence within an array and by index between arrays" {
     var ctx = EncodeContext.init(testing.allocator);
     defer ctx.deinit();
 
-    // Simulate encoding the `secondaries` array: push it current, bump per item.
-    try ctx.pushCurrentArray("secondaries");
-    _ = try ctx.bumpTypeIndex("secondaries", "Secondary");
-    // A cross-array corresponding<Primary> reads the referencer's own occurrence.
-    try testing.expectEqual(@as(usize, 1), ctx.selfOccurrence("Secondary", "primaries"));
-    _ = try ctx.bumpTypeIndex("secondaries", "Secondary");
-    try testing.expectEqual(@as(usize, 2), ctx.selfOccurrence("Secondary", "primaries"));
-    ctx.popCurrentArray();
+    // Data, Data, Entry, Entry: the second Entry goes with the second Data.
+    const sections = try ctx.trackArray("sections");
+    try ctx.enterArray(sections);
+    for ([_][]const u8{ "Data", "Data", "Entry", "Entry" }, 0..) |item_type, i| {
+        ctx.nextItem(item_type);
+        try ctx.trackItem(sections, item_type, 6 * i, 6 * i + 6, null);
+    }
+    // Something in an array inside the item, which no selector looks into and which
+    // was left again, does not matter.
+    try ctx.enterArray(null);
+    ctx.nextItem("Other");
+    ctx.leaveArray();
+    try testing.expectEqual(@as(usize, 6), (try ctx.selectItem("sections", .corresponding, "Data")).find().?.offset);
+    ctx.leaveArray();
 
-    // Outside any array, selfOccurrence falls back to the target array's count.
-    _ = try ctx.bumpTypeIndex("primaries", "Primary");
-    try testing.expectEqual(@as(usize, 1), ctx.selfOccurrence("Primary", "primaries"));
+    // The third item of another array has no partner of that type.
+    try ctx.enterArray(null);
+    ctx.nextItem("Ref");
+    try testing.expectEqual(@as(usize, 0), (try ctx.selectItem("sections", .corresponding, "Data")).find().?.offset);
+    ctx.nextItem("Ref");
+    try testing.expectEqual(@as(usize, 6), (try ctx.selectItem("sections", .corresponding, "Data")).find().?.offset);
+    ctx.nextItem("Ref");
+    try testing.expect((try ctx.selectItem("sections", .corresponding, "Data")).find() == null);
+    ctx.leaveArray();
+
+    // Outside every array there is no item to go with.
+    try testing.expectError(error.InvalidValue, ctx.selectItem("sections", .corresponding, "Data"));
 }
 
 test "parent_sum sums the byte spans of an explicit set of parent fields" {

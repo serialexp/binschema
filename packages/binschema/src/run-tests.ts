@@ -331,6 +331,9 @@ function setupRuntimeLibrary(): void {
   // Copy expr-helpers.ts (the operators of conditional, when and count_expr)
   copyFileSync(join(__dirname, 'runtime/expr-helpers.ts'), join(genDir, 'expr-helpers.ts'));
 
+  // Copy encode-context.ts (what array selectors and ../ positions look up)
+  copyFileSync(join(__dirname, 'runtime/encode-context.ts'), join(genDir, 'encode-context.ts'));
+
   // Copy stream-decoder.ts (used by `generate_streaming: true` codegen)
   const streamSource = join(__dirname, 'runtime/stream-decoder.ts');
   const streamDest = join(genDir, 'stream-decoder.ts');

@@ -5,14 +5,16 @@
 
 import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
-import { sanitizeVarName, encoderClassName } from "./type-utils.js";
-import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
+import { sanitizeVarName } from "./type-utils.js";
+import { generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
 import { convertCountToTypeScript } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
-import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
-import { analyzeSchemaContextRequirements, schemaRequiresContext } from "./context-analysis.js";
+import { definitionContextNeeds } from "../encode-context.js";
+import { fixedWidthOf } from "../measurable-size.js";
+import { unionItems } from "./encode-context.js";
+import { measuringContext } from "./size-calculation.js";
 
 /**
  * Calculate the size of a fixed-size primitive type item for length_prefixed_items.
@@ -71,9 +73,12 @@ function getWriteMethodForType(itemType: string, endianness: Endianness, valuePa
   }
 }
 
+/** Whether encoding an item first, to put its size in front, is needed: not for these. */
+const FIXED_SIZE_PRIMITIVES = new Set(["uint8", "int8", "uint16", "int16", "uint32", "int32", "float32", "uint64", "int64", "float64"]);
+
 /**
  * Generate encoding code for arrays (class-based style).
- * Handles all array kinds with corresponding position tracking for choice arrays.
+ * `contextVar` names the context for what is inside the struct that the array is in.
  */
 export function generateEncodeArray(
   field: any,
@@ -81,9 +86,15 @@ export function generateEncodeArray(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  generateEncodeFieldCoreImpl: (field: Field, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVarName?: string) => string,
-  baseContextVar: string = 'context'
+  generateEncodeFieldCoreImpl: (field: Field, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVar?: string) => string,
+  contextVar: string = 'context'
 ): string {
+  // Safety check for items field
+  if (!field.items || typeof field.items !== 'object' || !('type' in field.items)) {
+    throw new Error(`Array field '${field.name ?? valuePath}' has no items, or items without a type`);
+  }
+  const itemNeeds = definitionContextNeeds(field.items, schema);
+
   let code = "";
 
   // Write length prefix if length_prefixed or length_prefixed_items
@@ -104,63 +115,40 @@ export function generateEncodeArray(
     code += `${indent}}\n`;
   }
 
-  // Compute and write byte length for byte_length_prefixed arrays
-  // This requires a double-pass: first encode to measure size, then write length + items
+  // The byte length goes in front of the items, so those are encoded first
   if (field.kind === "byte_length_prefixed") {
-    const byteLengthVarName = valuePath.replace(/\./g, "_") + "_byteLength";
-    const tempEncoderVar = valuePath.replace(/[.\[\]]/g, "_") + "_tempEncoder";
+    const local = valuePath.replace(/[.\[\]]/g, "_");
+    const itemsVar = `${local}_items`;
+    const prefixWidth = fixedWidthOf(field.length_type);
+    // Without a fixed width, the items only know where they start once their size is
+    // known: they are encoded a first time to measure them, and then in place.
+    const inPlace = itemNeeds.offsets && prefixWidth === undefined;
 
-    // The same items, on an encoder of their own and with a dictionary of their
-    // own: what is only measured is not there for a back reference to point at.
-    code += `${indent}// First pass: encode the items on their own to measure them\n`;
-    code += `${indent}const ${tempEncoderVar} = new (this.constructor as any)();\n`;
-    const hasContext = schemaRequiresContext(schema);
-    if (hasContext) {
-      const dictionary = analyzeSchemaContextRequirements(schema).usesBackReferences
-        ? `, compressionDict: new Map(${baseContextVar}.compressionDict || this.compressionDict)`
-        : "";
-      code += `${indent}const ${tempEncoderVar}_context: EncodingContext = { ...${baseContextVar}${dictionary} };\n`;
+    code += `${indent}// The items, on an encoder of their own${inPlace ? " to measure them" : ""}\n`;
+    code += `${indent}const ${itemsVar} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+    let itemsContext = contextVar;
+    if (inPlace) {
+      itemsContext = `${local}_measuring`;
+      code += `${indent}const ${itemsContext}: EncodingContext = ${measuringContext(contextVar, schema)};\n`;
+    } else if (itemNeeds.offsets) {
+      itemsContext = `${local}_context`;
+      code += `${indent}const ${itemsContext}: EncodingContext = { ...${contextVar}, byteOffset: ${contextVar}.byteOffset + this.byteOffset + ${prefixWidth} };\n`;
     }
+    const items = { ...field, kind: "eof_terminated" };
     code += `${indent}{\n`;
-    if (hasContext) {
-      code += `${indent}  const context = ${tempEncoderVar}_context;\n`;
-    }
-    code += generateEncodeArray(
-      { ...field, kind: "eof_terminated" },
-      schema, globalEndianness, valuePath, indent + "  ", generateEncodeFieldCoreImpl, "context"
-    ).replace(/\bthis\./g, `${tempEncoderVar}.`);
+    code += generateEncodeArray(items, schema, globalEndianness, valuePath, indent + "  ", generateEncodeFieldCoreImpl, itemsContext)
+      .replace(/\bthis\./g, `${itemsVar}.`);
     code += `${indent}}\n`;
-    code += `${indent}const ${byteLengthVarName} = ${tempEncoderVar}.wholeByteLength();\n\n`;
-
-    // Now write the computed byte length using length_type
-    code += `${indent}// Write computed byte length prefix\n`;
-    code += generateLengthWrite(field.length_type, byteLengthVarName, globalEndianness, indent, field.length_encoding);
+    code += generateLengthWrite(field.length_type, `${itemsVar}.wholeByteLength()`, globalEndianness, indent, field.length_encoding);
+    return code + (inPlace
+      ? generateEncodeArray(items, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, contextVar)
+      : `${indent}this.writeBytes(${itemsVar}.finish());\n`);
   }
 
   // Note: field_referenced arrays don't write their own length -
   // the length field was already written earlier in the sequence
 
-  // Safety check for items field
-  if (!field.items || typeof field.items !== 'object' || !('type' in field.items)) {
-    return `${indent}// ERROR: Array field '${valuePath}' has undefined or invalid items\n`;
-  }
-
   const fieldName = field.name || valuePath.split('.').pop() || 'array';
-
-  // Check if this array needs position tracking (corresponding, first/last)
-  const correspondingTypes = detectCorrespondingTracking(field, schema);
-  const firstLastTypes = detectFirstLastTracking(fieldName, schema);
-
-  // Merge all types that need position tracking
-  const trackingTypes = new Set([...correspondingTypes, ...firstLastTypes]);
-
-  // Initialize position tracking if needed
-  if (trackingTypes.size > 0 && schemaRequiresContext(schema)) {
-    code += `${indent}// Initialize position tracking (corresponding, first/last) in context\n`;
-    for (const typeName of trackingTypes) {
-      code += `${indent}context.positions.set('${fieldName}_${typeName}', []);\n`;
-    }
-  }
 
   // Validate fixed-length arrays have correct length
   if (field.kind === "fixed" && field.length !== undefined) {
@@ -170,106 +158,17 @@ export function generateEncodeArray(
     code += `${indent}}\n`;
   }
 
-  // Initialize type indices Map for choice arrays (before loop)
-  const isChoiceArray = field.items?.type === "choice";
-  const choiceTypes = isChoiceArray ? (field.items?.choices || []).map((c: any) => c.type) : [];
-  if (isChoiceArray && choiceTypes.length > 0 && schema) {
-    code += `${indent}// Initialize type indices for corresponding correlation\n`;
-    code += `${indent}const ${valuePath.replace(/\./g, "_")}_typeIndices = new Map<string, number>();\n`;
-    for (const typeName of choiceTypes) {
-      code += `${indent}${valuePath.replace(/\./g, "_")}_typeIndices.set('${typeName}', 0);\n`;
-    }
-  }
-
   // Write array elements
   // Use unique variable name to avoid shadowing in nested arrays
   const itemVar = valuePath.replace(/[.\[\]]/g, "_") + ARRAY_ITER_SUFFIX;
 
-  // Pre-pass: compute positions before encoding (for first/last and position_of+corresponding)
-  // Note: length_of+corresponding requires inline tracking during encoding because it needs iteration context
-  if (trackingTypes.size > 0) {
-    code += `${indent}// Pre-pass: compute item positions for first/last selectors\n`;
-    code += `${indent}let ${itemVar}_offset = this.byteOffset;\n`;
-    code += `${indent}for (let ${itemVar}_prepass_index = 0; ${itemVar}_prepass_index < ${valuePath}.length; ${itemVar}_prepass_index++) {\n`;
-    code += `${indent}  const ${itemVar} = ${valuePath}[${itemVar}_prepass_index];\n`;
-
-    // Determine if this is a choice array and extract choice types
-    const isChoiceArray = field.items?.type === "choice";
-    const choiceTypes = isChoiceArray ? (field.items?.choices || []).map((c: any) => c.type) : [];
-
-    // Generate context extension for pre-pass iteration
-    code += generateArrayContextExtension(fieldName, valuePath, itemVar, `${itemVar}_prepass_index`, indent + "  ", schema, isChoiceArray, choiceTypes, baseContextVar);
-
-    // Increment type-specific occurrence counter for choice arrays (needed for corresponding correlation in encoders)
-    if (isChoiceArray && choiceTypes.length > 0) {
-      code += `${indent}  // Increment type-specific occurrence counter\n`;
-      code += `${indent}  const currentItemType_prepass = ${itemVar}.type;\n`;
-      const typeIndicesVar = `${valuePath.replace(/\./g, "_")}_typeIndices`;
-      const contextVar = getContextVarName(fieldName);
-      if (schemaRequiresContext(schema)) {
-        code += `${indent}  const currentTypeIndex_prepass = ${contextVar}.arrayIterations.${fieldName}.typeIndices.get(currentItemType_prepass) ?? 0;\n`;
-        code += `${indent}  ${contextVar}.arrayIterations.${fieldName}.typeIndices.set(currentItemType_prepass, currentTypeIndex_prepass + 1);\n`;
-      } else {
-        code += `${indent}  const currentTypeIndex_prepass = ${typeIndicesVar}.get(currentItemType_prepass) ?? 0;\n`;
-        code += `${indent}  ${typeIndicesVar}.set(currentItemType_prepass, currentTypeIndex_prepass + 1);\n`;
-      }
-    }
-
-    if (field.items?.type === "choice") {
-      // Choice array: track position based on item type in pre-pass
-      // This includes both first/last AND position_of+corresponding types
-      const contextVar = getContextVarName(fieldName);
-      for (const typeName of trackingTypes) {
-        code += `${indent}  if (${itemVar}.type === '${typeName}') {\n`;
-        if (schemaRequiresContext(schema)) {
-          code += `${indent}    ${contextVar}.positions.get('${fieldName}_${typeName}')!.push(${itemVar}_offset);\n`;
-        } else {
-          code += `${indent}    this._positions_${fieldName}_${typeName}.push(${itemVar}_offset);\n`;
-        }
-        code += `${indent}  }\n`;
-      }
-      // After tracking position, advance offset by item size
-      code += `${indent}  // Advance offset by item size\n`;
-      const choices = field.items.choices || [];
-      for (let i = 0; i < choices.length; i++) {
-        const choice = choices[i];
-        const ifOrElseIf = i === 0 ? "if" : "else if";
-        code += `${indent}  ${ifOrElseIf} (${itemVar}.type === '${choice.type}') {\n`;
-        code += `${indent}    // Encode to temporary encoder to measure size\n`;
-        code += `${indent}    const temp_encoder = new ${encoderClassName(choice.type)}();\n`;
-        code += `${indent}    const temp_bytes = temp_encoder.encode(${itemVar} as ${choice.type}${getContextParam(schema, true, fieldName)});\n`;
-        code += `${indent}    ${itemVar}_offset += temp_bytes.length;\n`;
-        code += `${indent}  }\n`;
-      }
-    } else {
-      // Non-choice array: track position for the single item type in pre-pass
-      // This includes both first/last AND position_of+corresponding types
-      const itemType = field.items?.type;
-      const contextVar = getContextVarName(fieldName);
-      if (itemType && trackingTypes.has(itemType)) {
-        if (schemaRequiresContext(schema)) {
-          code += `${indent}  ${contextVar}.positions.get('${fieldName}_${itemType}')!.push(${itemVar}_offset);\n`;
-        } else {
-          code += `${indent}  this._positions_${fieldName}_${itemType}.push(${itemVar}_offset);\n`;
-        }
-        // Advance offset by item size
-        code += `${indent}  // Encode to temporary encoder to measure size\n`;
-        code += `${indent}  const temp_encoder = new ${encoderClassName(itemType)}();\n`;
-        code += `${indent}  const temp_bytes = temp_encoder.encode(${itemVar}${getContextParam(schema, true, fieldName)});\n`;
-        code += `${indent}  ${itemVar}_offset += temp_bytes.length;\n`;
-      }
-    }
-    code += `${indent}}\n\n`;
-  }
-
-  // Reset type indices after pre-pass (they were incremented during pre-pass for position tracking)
-  // This ensures the main encoding loop starts with fresh occurrence counters
-  if (isChoiceArray && choiceTypes.length > 0 && trackingTypes.size > 0) {
-    const typeIndicesVar = `${valuePath.replace(/\./g, "_")}_typeIndices`;
-    code += `${indent}// Reset type indices for main encoding loop\n`;
-    for (const typeName of choiceTypes) {
-      code += `${indent}${typeIndicesVar}.set('${typeName}', 0);\n`;
-    }
+  // For corresponding<T>: which item is being encoded
+  const iterationVar = itemNeeds.correlates ? `${itemVar}_iteration` : undefined;
+  let itemContext = contextVar;
+  if (iterationVar) {
+    itemContext = `${itemVar}_context`;
+    code += `${indent}const ${iterationVar} = new __bs.ArrayIteration(${contextVar}.arrays, "${fieldName}");\n`;
+    code += `${indent}const ${itemContext}: EncodingContext = { ...${contextVar}, currentItem: ${iterationVar} };\n`;
   }
 
   // Track if we encounter a terminal variant (to skip null terminator for null_terminated, or to break for variant_terminated)
@@ -288,111 +187,30 @@ export function generateEncodeArray(
 
   code += `${indent}for (let ${itemVar}_index = 0; ${itemVar}_index < ${valuePath}.length; ${itemVar}_index++) {\n`;
   code += `${indent}  const ${itemVar} = ${valuePath}[${itemVar}_index];\n`;
-
-  // Generate context extension for array iteration
-  code += generateArrayContextExtension(fieldName, valuePath, itemVar, `${itemVar}_index`, indent + "  ", schema, isChoiceArray, choiceTypes, baseContextVar);
-
-  // Increment type-specific occurrence counter for choice arrays (after context extension, before encoding)
-  if (isChoiceArray && choiceTypes.length > 0) {
-    code += `${indent}  // Increment type-specific occurrence counter\n`;
-    code += `${indent}  const currentItemType = ${itemVar}.type;\n`;
-    const typeIndicesVar = `${valuePath.replace(/\./g, "_")}_typeIndices`;
-    const contextVar = getContextVarName(fieldName);
-    if (schemaRequiresContext(schema)) {
-      // When context is enabled, use context.arrayIterations
-      code += `${indent}  const currentTypeIndex = ${contextVar}.arrayIterations.${fieldName}.typeIndices.get(currentItemType) ?? 0;\n`;
-      code += `${indent}  ${contextVar}.arrayIterations.${fieldName}.typeIndices.set(currentItemType, currentTypeIndex + 1);\n`;
-    } else {
-      // When context is not enabled, use local typeIndices Map directly
-      code += `${indent}  const currentTypeIndex = ${typeIndicesVar}.get(currentItemType) ?? 0;\n`;
-      code += `${indent}  ${typeIndicesVar}.set(currentItemType, currentTypeIndex + 1);\n`;
-    }
+  if (iterationVar) {
+    code += `${indent}  ${iterationVar}.next(${unionItems(field.items, schema) ? `${itemVar}.type` : ""});\n`;
   }
 
-  // Track position inline for corresponding types that are NOT already tracked in pre-pass
-  // (i.e., corresponding types used with length_of, not position_of)
-  const correspondingTypesNotInPrePass = new Set(
-    [...correspondingTypes].filter(t => !trackingTypes.has(t))
-  );
-  if (correspondingTypesNotInPrePass.size > 0) {
-    const contextVar = getContextVarName(fieldName);
-    if (field.items?.type === "choice") {
-      // Choice array: track position based on item type
-      code += `${indent}  // Track position for corresponding correlation\n`;
-      for (const typeName of correspondingTypesNotInPrePass) {
-        code += `${indent}  if (${itemVar}.type === '${typeName}') {\n`;
-        if (schemaRequiresContext(schema)) {
-          code += `${indent}    ${contextVar}.positions.get('${fieldName}_${typeName}')!.push(this.byteOffset);\n`;
-        } else {
-          code += `${indent}    this._positions_${fieldName}_${typeName}.push(this.byteOffset);\n`;
-        }
-        code += `${indent}  }\n`;
-      }
-    } else {
-      // Non-choice array: track position for the single item type
-      const itemType = field.items?.type;
-      if (itemType && correspondingTypesNotInPrePass.has(itemType)) {
-        code += `${indent}  // Track position for corresponding correlation\n`;
-        if (schemaRequiresContext(schema)) {
-          code += `${indent}  ${contextVar}.positions.get('${fieldName}_${itemType}')!.push(this.byteOffset);\n`;
-        } else {
-          code += `${indent}  this._positions_${fieldName}_${itemType}.push(this.byteOffset);\n`;
-        }
-      }
+  const framesItems = field.kind === "length_prefixed_items" && field.item_length_type;
+  if (framesItems && !FIXED_SIZE_PRIMITIVES.has(field.items.type)) {
+    // The size goes in front of the item, so that is encoded first
+    const framedVar = `${itemVar}_temp`;
+    let framedContext = itemContext;
+    if (itemNeeds.offsets) {
+      framedContext = `${itemVar}_framed`;
+      code += `${indent}  const ${framedContext}: EncodingContext = { ...${itemContext}, byteOffset: ${itemContext}.byteOffset + this.byteOffset + ${fixedWidthOf(field.item_length_type)} };\n`;
     }
-  }
-
-  // Write item length prefix if length_prefixed_items
-  if (field.kind === "length_prefixed_items" && field.item_length_type) {
-    const itemLengthType = field.item_length_type;
-
-    // Check if this is a fixed-size primitive type
-    const itemType = field.items?.type;
-    const isFixedSizePrimitive = ['uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'float32', 'uint64', 'int64', 'float64'].includes(itemType);
-
-    if (isFixedSizePrimitive) {
-      // For fixed-size primitives, we can write the size directly as a constant
+    code += `${indent}  const ${framedVar} = new BitStreamEncoder("${globalEndianness === 'big_endian' ? 'msb_first' : 'lsb_first'}");\n`;
+    code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, itemVar, indent + "  ", framedContext)
+      .replace(/\bthis\./g, `${framedVar}.`);
+    code += `${indent}  const ${itemVar}_bytes = ${framedVar}.finish();\n`;
+    code += generateLengthWrite(field.item_length_type, `${itemVar}_bytes.length`, globalEndianness, indent + "  ");
+    code += `${indent}  this.writeBytes(${itemVar}_bytes);\n`;
+  } else {
+    if (framesItems) {
       const itemSize = getItemSize(field.items, schema, globalEndianness);
-      code += generateLengthWrite(itemLengthType, `${itemSize}`, globalEndianness, indent + "  ");
-    } else {
-      // For variable-length types, encode to temporary encoder and measure
-      code += `${indent}  // Encode item to temporary encoder to measure size\n`;
-      code += `${indent}  const ${itemVar}_temp = new BitStreamEncoder("${globalEndianness === 'big_endian' ? 'msb_first' : 'lsb_first'}");\n`;
-
-      // Generate inline encoding by reusing the encode logic
-      // We'll encode to temp encoder, then copy the bytes
-      const tempEncoding = generateEncodeFieldCoreImpl(
-        field.items as Field,
-        schema,
-        globalEndianness,
-        itemVar,
-        indent + "  ",
-        schemaRequiresContext(schema) ? getContextVarName(fieldName) : undefined
-      );
-
-      // Replace 'this.' with '${itemVar}_temp.' in the generated encoding code
-      const modifiedEncoding = tempEncoding.replace(/\bthis\./g, `${itemVar}_temp.`);
-      code += modifiedEncoding;
-
-      code += `${indent}  const ${itemVar}_bytes = ${itemVar}_temp.finish();\n`;
-      code += `${indent}  const ${itemVar}_length = ${itemVar}_bytes.length;\n`;
-
-      code += generateLengthWrite(itemLengthType, `${itemVar}_length`, globalEndianness, indent + "  ");
-
-      // Write item bytes
-      code += `${indent}  for (const byte of ${itemVar}_bytes) {\n`;
-      code += `${indent}    this.writeUint8(byte);\n`;
-      code += `${indent}  }\n`;
-
-      // Continue to next iteration (don't encode again)
-      code += `${indent}  continue;\n`;
+      code += generateLengthWrite(field.item_length_type, `${itemSize}`, globalEndianness, indent + "  ");
     }
-  }
-
-  // Only encode if we didn't already handle it in length_prefixed_items above
-  if (!(field.kind === "length_prefixed_items" && field.item_length_type && !['uint8', 'int8', 'uint16', 'int16', 'uint32', 'int32', 'float32', 'uint64', 'int64', 'float64'].includes(field.items?.type))) {
-    // Pass field-specific context variable name for choice arrays
-    const contextVarForItem = schemaRequiresContext(schema) ? getContextVarName(fieldName) : undefined;
     // For delta arrays, write value[i] - prev using the item's own encoding;
     // the value passed to the item encoder is the delta, not the absolute.
     let encodeValueVar = itemVar;
@@ -401,14 +219,7 @@ export function generateEncodeArray(
       code += `${indent}  const ${encodeValueVar} = ${deltaBetween(field.items, itemVar, `${itemVar}_delta_prev`)};\n`;
       code += `${indent}  ${itemVar}_delta_prev = ${deltaOperand(field.items, itemVar)};\n`;
     }
-    code += generateEncodeFieldCoreImpl(
-      field.items as Field,
-      schema,
-      globalEndianness,
-      encodeValueVar,
-      indent + "  ",
-      contextVarForItem
-    );
+    code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, encodeValueVar, indent + "  ", itemContext);
   }
 
   // Check if this is a terminal variant (for null_terminated or variant_terminated arrays with discriminated unions)
@@ -420,17 +231,6 @@ export function generateEncodeArray(
     code += `${indent}    ${terminatedVar} = true;\n`;
     code += `${indent}    break;\n`;
     code += `${indent}  }\n`;
-  }
-
-  // Increment correlation index counter for corresponding tracking only
-  if (correspondingTypes.size > 0 && field.items?.type === "choice") {
-    code += `${indent}  // Increment correlation index for this choice type\n`;
-    const choices = field.items.choices || [];
-    for (const choice of choices) {
-      code += `${indent}  if (${itemVar}.type === '${choice.type}') {\n`;
-      code += `${indent}    this._index_${fieldName}_${choice.type}++;\n`;
-      code += `${indent}  }\n`;
-    }
   }
 
   code += `${indent}}\n`;

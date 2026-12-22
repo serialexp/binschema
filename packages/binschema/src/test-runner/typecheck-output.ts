@@ -19,7 +19,8 @@
  * diagnostics of each code a suite has, and the gate fails on:
  *   - MORE than that, in a new suite or in one that already had some — a regression
  *   - FEWER than that — tighten the baseline so the win can't silently regress later
- * Run with `--update` to rewrite the baseline after an intentional change.
+ * Run with `--update` to rewrite the baseline after an intentional change, and with
+ * `--verbose` to see every diagnostic with the line of generated code it is about.
  *
  * What the gate cannot check is a failure too, never a skip, and has no baseline:
  * a test file that does not load, a suite whose code cannot be generated, two
@@ -55,6 +56,7 @@ const RUNTIME_IMPORTS = [
   "crc32",
   "errors",
   "expr-helpers",
+  "encode-context",
   "stream-decoder",
   "codecs",
 ];
@@ -62,6 +64,7 @@ const RUNTIME_IMPORTS = [
 interface SuiteDiag {
   code: number;
   message: string;
+  source: string;
 }
 
 export interface TypecheckResult {
@@ -191,7 +194,7 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
     byCode.set(d.code, (byCode.get(d.code) || 0) + 1);
     if (!sampleByCode.has(d.code)) sampleByCode.set(d.code, message.slice(0, 100));
     const list = diagsBySuite.get(suite) || [];
-    list.push({ code: d.code, message });
+    list.push({ code: d.code, message, source: sourceLine(d) });
     diagsBySuite.set(suite, list);
   }
 
@@ -204,6 +207,13 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
   };
 }
 
+/** The line of generated code that a diagnostic is about. */
+function sourceLine({ file, start }: ts.Diagnostic): string {
+  if (!file || start === undefined) return "";
+  const { line } = file.getLineAndCharacterOfPosition(start);
+  return `${line + 1}: ${file.text.split("\n", line + 1)[line].trim()}`;
+}
+
 /** suite name -> diagnostic code (`TS2322`) -> how many of them it has. */
 type Counts = Record<string, Record<string, number>>;
 
@@ -213,7 +223,7 @@ interface Baseline {
 }
 
 /** The diagnostics per suite and code, both sorted. */
-export function countDiagnostics(diagsBySuite: Map<string, SuiteDiag[]>): Counts {
+export function countDiagnostics(diagsBySuite: Map<string, Pick<SuiteDiag, "code">[]>): Counts {
   const counts: Counts = {};
   for (const suite of [...diagsBySuite.keys()].sort()) {
     const codes = diagsBySuite.get(suite)!.map((d) => d.code).sort((a, b) => a - b);
@@ -277,6 +287,10 @@ async function main(): Promise<void> {
     console.log("\nby error code:");
     for (const [code, n] of [...result.byCode.entries()].sort((a, b) => b[1] - a[1])) {
       console.log(`  TS${code} x${n}  e.g. ${result.sampleByCode.get(code)}`);
+    }
+    for (const suite of Object.keys(found)) {
+      console.log(`\n${suite}:`);
+      for (const d of result.diagsBySuite.get(suite)!) console.log(`  TS${d.code} ${d.message.split("\n")[0]}\n    ${d.source}`);
     }
   }
 

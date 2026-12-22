@@ -17,8 +17,8 @@ import type { Field, BinarySchema } from "../../schema/binary-schema.js";
 import { encoderClassName, valueTypeName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
-import { analyzeSchemaContextRequirements } from "./context-analysis.js";
-import { bitWidthOf, fixedWidthOf, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
+import { hasBackReferences } from "../encode-context.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
 /**
@@ -124,7 +124,7 @@ function generateUnconditionalFieldSize(
  * `total`. `definition` is a field, or the definition of an array item, an
  * optional value or an alias. `name` is for comments and local variables.
  */
-function generateValueSize(
+export function generateValueSize(
   definition: any,
   valueExpr: string,
   name: string,
@@ -295,21 +295,43 @@ function generateArraySize(
       + `${indent}}\n`;
   }
 
-  let code = generateItemsSize(array, items, valueExpr, name, schema, indent, total);
-  switch (kind) {
+  let code = generateItemsSize(array, items, valueExpr, name, schema, indent, total)
+    + generateArrayHeaderSize(array, items, valueExpr, name, schema, indent, total);
+  if (kind === "null_terminated") code += `${indent}${total} += 1; // ${name} terminator\n`;
+  return code;
+}
+
+/** Code that adds the size of what an array has in front of its first item to `total`. */
+export function generateArrayHeaderSize(
+  array: any,
+  items: any,
+  valueExpr: string,
+  name: string,
+  schema: BinarySchema,
+  indent: string,
+  total: string
+): string {
+  const count = `${valueExpr}.length`;
+  switch (array.kind) {
+    case "byte_length_prefixed":
+      if (fixedWidthOf(array.length_type) === undefined) {
+        // The width of the prefix depends on the byte length of the items.
+        const itemsVar = localName(name, "itemsSize");
+        return `${indent}{\n`
+          + `${indent}  let ${itemsVar} = 0;\n`
+          + generateItemsSize(array, items, valueExpr, name, schema, indent + "  ", itemsVar)
+          + `${indent}  ${total} += ${lengthPrefixSize(array.length_type, array.length_encoding, itemsVar)}; // ${name} length prefix\n`
+          + `${indent}}\n`;
+      }
+      // falls through
     case "length_prefixed":
     case "length_prefixed_items":
-    case "byte_length_prefixed":
-      code += `${indent}${total} += ${lengthPrefixSize(array.length_type, array.length_encoding, count)}; // ${name} length prefix (${array.length_type})\n`;
-      break;
+      return `${indent}${total} += ${lengthPrefixSize(array.length_type, array.length_encoding, count)}; // ${name} length prefix (${array.length_type})\n`;
     case "packed_count":
-      code += `${indent}${total} += ${count} < 15 ? 1 : 1 + ${generateVarlengthSizeExpr("leb128", count)}; // ${name} packed header\n`;
-      break;
-    case "null_terminated":
-      code += `${indent}${total} += 1; // ${name} terminator\n`;
-      break;
+      return `${indent}${total} += ${count} < 15 ? 1 : 1 + ${generateVarlengthSizeExpr("leb128", count)}; // ${name} packed header\n`;
+    default:
+      return "";
   }
-  return code;
 }
 
 function generateItemsSize(
@@ -432,16 +454,42 @@ function foldConstantSizeLines(
 }
 
 /**
- * The context for encoding a value only to measure it. Encoders record
- * positions and compression offsets in the context, and those of a trial run
- * must not end up in the caller's.
+ * Code that adds the bytes that the fields from `from` up to, not including, `to`
+ * take to `total`. They have to start on a byte boundary.
  */
-function measuringContext(schema: BinarySchema): string {
-  const copies = ["...context", "positions: new Map(context.positions)"];
-  if (analyzeSchemaContextRequirements(schema).usesBackReferences) {
-    copies.push("compressionDict: new Map(context.compressionDict)");
-  }
-  return `, { ${copies.join(", ")} }`;
+export function generateFieldsSize(
+  total: string,
+  fields: Field[],
+  from: number,
+  to: number,
+  typeName: string,
+  schema: BinarySchema,
+  indent: string
+): string {
+  const { code, sole } = foldConstantSizeLines(
+    joinBitRuns(fields.slice(from, to)).map((field) => {
+      if (mustEncodeToMeasure([field], schema)) {
+        throw new Error(
+          `TypeScript generator: cannot tell the position of '${fields[to].name}' in '${typeName}', `
+          + `because the size of '${field.name}' before it is only known once it is encoded`
+        );
+      }
+      return generateFieldSizeCalculation(field, schema, indent + "  ", "value", fields);
+    }).join("")
+  );
+  if (code === "") return "";
+  if (sole) return `${indent}${total} += ${sole.value};${sole.comment ? ` // ${sole.comment}` : ""}\n`;
+  return `${indent}{\n${indent}  let size = 0;\n${code}${indent}  ${total} += size;\n${indent}}\n`;
+}
+
+/**
+ * The context for encoding a value only to measure it. Encoders record what a
+ * back_reference can point to, and that of a trial run must not end up in the caller's.
+ */
+export function measuringContext(contextVar: string, schema: BinarySchema): string {
+  return hasBackReferences(schema)
+    ? `{ ...${contextVar}, compressionDict: new Map(${contextVar}.compressionDict) }`
+    : contextVar;
 }
 
 /** The calculateSize() method of the encoder of a struct. */
@@ -484,7 +532,7 @@ function calculateSizeMethod(
   if (encodes) {
     const contextParam = hasContext ? ", context: EncodingContext = emptyContext()" : "";
     code += `  calculateSize(value: ${typeName}Input${contextParam}): number {\n`;
-    code += `    return new ${encoderClassName(typeName)}().encode(value${hasContext ? measuringContext(schema) : ""}).length;\n`;
+    code += `    return new ${encoderClassName(typeName)}().encode(value${hasContext ? `, ${measuringContext("context", schema)}` : ""}).length;\n`;
     return code + `  }\n`;
   }
 

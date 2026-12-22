@@ -1,30 +1,35 @@
 package runtime
 
-import "fmt"
+import (
+	"fmt"
+	"reflect"
+)
 
-// EncodingContext holds state needed during encoding for computed fields.
-// It enables multi-pass encoding, parent references, and position tracking.
+// EncodingContext holds what the encoder of a value takes from the values around
+// it. Types that need nothing from it are encoded without one.
 type EncodingContext struct {
-	// Parents holds parent objects for ../field references.
-	// Each entry is a map of field name -> value.
-	// The last element is the immediate parent, first is the root.
+	// Parents holds the enclosing structs for ../field references, outermost
+	// first. Each entry has the fields that some reference in the schema names.
 	Parents []map[string]interface{}
+
+	// positions has, for each of the Parents, where those of its fields start in the
+	// output that a position_of with a ../ path points to.
+	positions []map[string]int
+
+	// ArrayName is the name of the field that is being encoded, if its type is an
+	// array that selectors look items up in.
+	ArrayName string
 
 	// CurrentArray is the innermost array whose items are being encoded, for
 	// corresponding<Type> correlations. Nil outside of such arrays.
 	CurrentArray *ArrayIteration
 
-	// Positions tracks byte positions for position_of computed fields.
-	// Key format: "arrayName_typeName", Value: slice of positions for each occurrence.
-	Positions map[string][]int
+	// arrays has the arrays of the enclosing structs that selectors look items
+	// up in, the closest first.
+	arrays *TrackedArray
 
-	// TypeIndices tracks type occurrence counters for corresponding<Type> correlations.
-	// Outer key: array name, Inner key: type name, Value: occurrence count.
-	// Shared across all contexts to persist counters across iterations.
-	TypeIndices map[string]map[string]int
-
-	// ByteOffset tracks absolute byte offset across encoder boundaries.
-	// Used for back-reference support and position calculations.
+	// ByteOffset is where the value starts in the whole output. It is kept only
+	// for values that hold something a back_reference or position_of can point to.
 	ByteOffset int
 
 	// CompressionDict maps serialized values to their byte offsets for back_reference compression.
@@ -36,53 +41,111 @@ type EncodingContext struct {
 
 // ArrayIteration tells which item of an array is being encoded.
 type ArrayIteration struct {
-	FieldName string // Name of the array field
-	Index     int    // Index of the item
+	array      *TrackedArray // Nil if no selector looks into this array
+	index      int
+	occurrence int // How many items of the same type come before it
+	seen       map[reflect.Type]int
+}
+
+// NextItem goes to the next item. In an array of a union, item is that item, whose
+// type is counted; nil stands for an item of an array of one type.
+func (a *ArrayIteration) NextItem(item interface{}) {
+	a.index++
+	if item == nil {
+		a.occurrence = a.index
+		return
+	}
+	if a.seen == nil {
+		a.seen = make(map[reflect.Type]int)
+	}
+	itemType := reflect.TypeOf(item)
+	a.occurrence = a.seen[itemType]
+	a.seen[itemType]++
+}
+
+// TrackedItem is an item of an array that a selector can pick.
+type TrackedItem struct {
+	Position int         // Where it starts, if a position_of can ask for that
+	Value    interface{} // A pointer to it
+}
+
+// TrackedArray lists the items of an array by their type.
+type TrackedArray struct {
+	name  string
+	items map[string][]TrackedItem
+	outer *TrackedArray
+}
+
+// Add lists the next item, which is of type itemType.
+func (a *TrackedArray) Add(itemType string, position int, value interface{}) {
+	a.items[itemType] = append(a.items[itemType], TrackedItem{Position: position, Value: value})
 }
 
 // NewEncodingContext creates an empty encoding context.
 func NewEncodingContext() *EncodingContext {
-	return &EncodingContext{
-		Parents:         make([]map[string]interface{}, 0),
-		Positions:       make(map[string][]int),
-		TypeIndices:     make(map[string]map[string]int),
-		ByteOffset:      0,
-		CompressionDict: make(map[string]int),
-	}
+	return &EncodingContext{CompressionDict: make(map[string]int)}
 }
 
-// ExtendWithParent creates a new context with an additional parent added.
-// The new parent becomes the most recent (innermost) parent.
-// Positions, TypeIndices, and CompressionDict are shared (not copied) for efficient updates.
-func (ctx *EncodingContext) ExtendWithParent(parent map[string]interface{}) *EncodingContext {
+// ExtendWithParent creates the context for the types nested in a struct with these fields.
+func (ctx *EncodingContext) ExtendWithParent(fields map[string]interface{}) *EncodingContext {
 	if ctx == nil {
 		ctx = NewEncodingContext()
 	}
-
-	newParents := make([]map[string]interface{}, len(ctx.Parents)+1)
-	copy(newParents, ctx.Parents)
-	newParents[len(ctx.Parents)] = parent
-
-	return &EncodingContext{
-		Parents:         newParents,
-		CurrentArray:    ctx.CurrentArray,
-		Positions:       ctx.Positions,       // Shared reference
-		TypeIndices:     ctx.TypeIndices,     // Shared reference
-		ByteOffset:      ctx.ByteOffset,
-		CompressionDict: ctx.CompressionDict, // Shared reference
-	}
-}
-
-// ExtendWithArrayIteration creates a new context for item index of an array.
-// TypeIndices and CompressionDict are shared at the EncodingContext level to persist state across iterations.
-func (ctx *EncodingContext) ExtendWithArrayIteration(fieldName string, index int) *EncodingContext {
-	if ctx == nil {
-		ctx = NewEncodingContext()
-	}
-
 	extended := *ctx
-	extended.CurrentArray = &ArrayIteration{FieldName: fieldName, Index: index}
+	// The full slice expression makes append copy: siblings share the backing array
+	extended.Parents = append(ctx.Parents[:len(ctx.Parents):len(ctx.Parents)], fields)
+	extended.positions = append(ctx.positions[:len(ctx.positions):len(ctx.positions)], nil)
 	return &extended
+}
+
+// SetFieldPosition tells where a field of the struct this context was extended with starts.
+func (ctx *EncodingContext) SetFieldPosition(name string, position int) {
+	last := len(ctx.positions) - 1
+	if ctx.positions[last] == nil {
+		ctx.positions[last] = make(map[string]int)
+	}
+	ctx.positions[last][name] = position
+}
+
+// GetParentFieldPosition tells where a field of the struct N levels up starts.
+func (ctx *EncodingContext) GetParentFieldPosition(levelsUp int, fieldName string) (int, error) {
+	if ctx != nil && levelsUp >= 1 && levelsUp <= len(ctx.positions) {
+		if position, ok := ctx.positions[len(ctx.positions)-levelsUp][fieldName]; ok {
+			return position, nil
+		}
+	}
+	return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, fieldName)
+}
+
+// EnterArray creates the context for the items of an array. Call NextItem on its
+// CurrentArray before each item.
+func (ctx *EncodingContext) EnterArray(name string) *EncodingContext {
+	extended := *ctx
+	extended.CurrentArray = &ArrayIteration{array: ctx.arrayNamed(name), index: -1}
+	extended.ArrayName = "" // The items are something else
+	return &extended
+}
+
+// WithArrayName creates the context for a field whose type is an array that selectors
+// look items up in.
+func (ctx *EncodingContext) WithArrayName(name string) *EncodingContext {
+	extended := *ctx
+	extended.ArrayName = name
+	return &extended
+}
+
+// WithByteOffset creates a new context with an updated byte offset.
+func (ctx *EncodingContext) WithByteOffset(offset int) *EncodingContext {
+	extended := *ctx
+	extended.ByteOffset = offset
+	return &extended
+}
+
+// TrackArray adds an array of the struct this context was extended with. The
+// caller lists its items.
+func (ctx *EncodingContext) TrackArray(name string) *TrackedArray {
+	ctx.arrays = &TrackedArray{name: name, items: make(map[string][]TrackedItem), outer: ctx.arrays}
+	return ctx.arrays
 }
 
 // GetParentField retrieves a field value from N levels up in the parent chain.
@@ -101,146 +164,95 @@ func (ctx *EncodingContext) GetParentField(levelsUp int, fieldName string) (inte
 	return val, ok
 }
 
-// FindParentField searches through all parents to find a field by name.
-// Searches from outermost (root) to innermost (immediate parent).
-// Returns the field value and true if found, nil and false otherwise.
-func (ctx *EncodingContext) FindParentField(fieldName string) (interface{}, bool) {
-	if ctx == nil || len(ctx.Parents) == 0 {
-		return nil, false
+// arrayNamed finds the closest array with this name.
+func (ctx *EncodingContext) arrayNamed(name string) *TrackedArray {
+	if ctx == nil {
+		return nil
 	}
-
-	// Search from outermost to innermost (like TypeScript's for-of loop)
-	for _, parent := range ctx.Parents {
-		if val, ok := parent[fieldName]; ok {
-			return val, true
+	for array := ctx.arrays; array != nil; array = array.outer {
+		if array.name == name {
+			return array
 		}
 	}
-	return nil, false
+	return nil
 }
 
-// GetPosition retrieves tracked positions for an array/type combination.
-// Key format is "arrayName_typeName".
-func (ctx *EncodingContext) GetPosition(key string, index int) (int, bool) {
-	if ctx == nil || ctx.Positions == nil {
-		return 0, false
+// ItemsOf gives the items of a type in the closest array with this name.
+func (ctx *EncodingContext) ItemsOf(arrayName, itemType string) ([]TrackedItem, error) {
+	array := ctx.arrayNamed(arrayName)
+	if array == nil {
+		return nil, fmt.Errorf("no struct around this one has an array '%s'", arrayName)
 	}
-
-	positions, ok := ctx.Positions[key]
-	if !ok || index < 0 || index >= len(positions) {
-		return 0, false
-	}
-
-	return positions[index], true
+	return array.items[itemType], nil
 }
 
-// GetFirstPosition retrieves the first tracked position for an array/type combination.
-func (ctx *EncodingContext) GetFirstPosition(key string) (int, bool) {
-	if ctx == nil || ctx.Positions == nil {
-		return 0, false
+// FirstItem finds the item that first<itemType> on an array picks.
+func (ctx *EncodingContext) FirstItem(arrayName, itemType string) (TrackedItem, bool) {
+	items, _ := ctx.ItemsOf(arrayName, itemType)
+	if len(items) == 0 {
+		return TrackedItem{}, false
 	}
-
-	positions, ok := ctx.Positions[key]
-	if !ok || len(positions) == 0 {
-		return 0, false
-	}
-
-	return positions[0], true
+	return items[0], true
 }
 
-// GetLastPosition retrieves the last tracked position for an array/type combination.
-func (ctx *EncodingContext) GetLastPosition(key string) (int, bool) {
-	if ctx == nil || ctx.Positions == nil {
-		return 0, false
+// LastItem finds the item that last<itemType> on an array picks.
+func (ctx *EncodingContext) LastItem(arrayName, itemType string) (TrackedItem, bool) {
+	items, _ := ctx.ItemsOf(arrayName, itemType)
+	if len(items) == 0 {
+		return TrackedItem{}, false
 	}
-
-	positions, ok := ctx.Positions[key]
-	if !ok || len(positions) == 0 {
-		return 0, false
-	}
-
-	return positions[len(positions)-1], true
+	return items[len(items)-1], true
 }
 
-// TrackPosition adds a position to the tracking for an array/type combination.
-func (ctx *EncodingContext) TrackPosition(key string, position int) {
-	if ctx == nil {
-		return
-	}
-
-	if ctx.Positions == nil {
-		ctx.Positions = make(map[string][]int)
-	}
-
-	ctx.Positions[key] = append(ctx.Positions[key], position)
-}
-
-// CorrelationIndex tells which item a corresponding<Type> selector on the array
-// arrayFieldName picks for the item of type currentType that is being encoded.
-// Within one array the nth item of a type goes with the nth item of another;
-// between arrays, items with the same index go together.
-func (ctx *EncodingContext) CorrelationIndex(arrayFieldName, currentType string) (int, error) {
+// CorrespondingItem finds the item that corresponding<itemType> on an array picks
+// for the item that is being encoded. Within one array the nth item of a type goes
+// with the nth item of another; between arrays, items with the same index go together.
+func (ctx *EncodingContext) CorrespondingItem(arrayName, itemType string) (TrackedItem, error) {
 	if ctx == nil || ctx.CurrentArray == nil {
-		return 0, fmt.Errorf("corresponding selector on '%s' used outside of an array", arrayFieldName)
+		return TrackedItem{}, fmt.Errorf("corresponding selector on '%s' used outside of an array", arrayName)
 	}
-	if ctx.CurrentArray.FieldName != arrayFieldName {
-		return ctx.CurrentArray.Index, nil
+	var items []TrackedItem
+	index := ctx.CurrentArray.index
+	if array := ctx.arrayNamed(arrayName); array != nil {
+		items = array.items[itemType]
+		if ctx.CurrentArray.array == array {
+			index = ctx.CurrentArray.occurrence
+		}
 	}
-	// The counter went up before the item was encoded
-	occurrences := ctx.GetTypeIndex(arrayFieldName, currentType)
-	if occurrences == 0 {
-		return 0, fmt.Errorf("'%s' has no '%s' yet for a corresponding selector to count", arrayFieldName, currentType)
+	if index >= len(items) {
+		return TrackedItem{}, fmt.Errorf("corresponding<%s> selector: index %d out of bounds ('%s' has %d of them)", itemType, index, arrayName, len(items))
 	}
-	return occurrences - 1, nil
+	return items[index], nil
 }
 
-// GetTypeIndex retrieves the type occurrence index for a discriminated union type.
-// Uses the context-level TypeIndices which is shared across all iterations.
-func (ctx *EncodingContext) GetTypeIndex(arrayFieldName, typeName string) int {
-	if ctx == nil || ctx.TypeIndices == nil {
-		return 0
+// LengthOf tells what a length_of field holds for a value that is not encoded
+// for it: the number of items, or of bytes in a string of that encoding, or an
+// integer itself. A field that is not there has length zero.
+func LengthOf(value interface{}, encoding string) (uint64, error) {
+	v := reflect.ValueOf(value)
+	for {
+		if v.Kind() == reflect.Ptr {
+			if v.IsNil() {
+				return 0, nil
+			}
+			v = v.Elem()
+		} else if v.Kind() == reflect.Struct && v.FieldByName("Value").IsValid() {
+			v = v.FieldByName("Value") // an alias is a struct around what it stands for
+		} else {
+			break
+		}
 	}
-
-	arrayIndices, ok := ctx.TypeIndices[arrayFieldName]
-	if !ok {
-		return 0
+	switch v.Kind() {
+	case reflect.String:
+		return uint64(StringSize(v.String(), encoding)), nil
+	case reflect.Slice, reflect.Array:
+		return uint64(v.Len()), nil
+	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint(), nil
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return uint64(v.Int()), nil
 	}
-
-	return arrayIndices[typeName]
-}
-
-// IncrementTypeIndex increments the type occurrence counter and returns the new value.
-// Uses the context-level TypeIndices which is shared across all iterations.
-func (ctx *EncodingContext) IncrementTypeIndex(arrayFieldName, typeName string) int {
-	if ctx == nil {
-		return 0
-	}
-
-	if ctx.TypeIndices == nil {
-		ctx.TypeIndices = make(map[string]map[string]int)
-	}
-
-	if ctx.TypeIndices[arrayFieldName] == nil {
-		ctx.TypeIndices[arrayFieldName] = make(map[string]int)
-	}
-
-	ctx.TypeIndices[arrayFieldName][typeName]++
-	return ctx.TypeIndices[arrayFieldName][typeName]
-}
-
-// WithByteOffset creates a new context with an updated byte offset.
-func (ctx *EncodingContext) WithByteOffset(offset int) *EncodingContext {
-	if ctx == nil {
-		ctx = NewEncodingContext()
-	}
-
-	return &EncodingContext{
-		Parents:         ctx.Parents,
-		CurrentArray:    ctx.CurrentArray,
-		Positions:       ctx.Positions,
-		TypeIndices:     ctx.TypeIndices,
-		ByteOffset:      offset,
-		CompressionDict: ctx.CompressionDict,
-	}
+	return 0, fmt.Errorf("a %T has no length", value)
 }
 
 // GetCompressionOffset retrieves the byte offset for a serialized value from the compression dictionary.

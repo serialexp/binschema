@@ -23,9 +23,11 @@
 import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
-import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
+import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
+import { unionTypeSwitchExpr } from "./union.js";
+import { arraysNamed, contextReferencedNames, definitionContextNeeds, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
 
 const INT_FIELD_TYPES = new Set([
   "uint8", "uint16", "uint32", "uint64",
@@ -114,161 +116,61 @@ export function parseSelectorTarget(target: string | undefined): SelectorTarget 
   };
 }
 
-/** Does any computed target in the schema use a first/last/corresponding selector? */
-export function schemaHasSelectors(schema: any): boolean {
-  for (const typeDef of Object.values(schema.types || {})) {
-    const seq = (typeDef as any).sequence;
-    if (!Array.isArray(seq)) continue;
-    for (const f of seq) {
-      if (isSelector(f?.computed?.target)) return true;
-    }
-  }
-  return false;
+/** Those of a struct's own arrays that must record their items. */
+export function trackedArrayFields(fields: any[], schema: any): Set<string> {
+  return new Set(arraysNamed(selectedArrays(schema), fields, schema));
 }
 
-/** Does any computed target use a `corresponding<T>` selector specifically? */
-export function schemaHasCorrespondingSelectors(schema: any): boolean {
-  for (const typeDef of Object.values(schema.types || {})) {
-    const seq = (typeDef as any).sequence;
-    if (!Array.isArray(seq)) continue;
-    for (const f of seq) {
-      const t: string | undefined = f?.computed?.target;
-      if (t && t.includes("[corresponding<")) return true;
-    }
-  }
-  return false;
+/** Local var holding the record of a tracked array's items. */
+export function trackedArrayVar(name: string): string {
+  return zigFieldLocal("_items_of_", name);
 }
 
 /**
- * Does the array field named `arrayName` need per-element position tracking,
- * because some computed field selects into it with first/last/corresponding?
- * (Reference equivalent: detectFirstLastTracking / detectCorrespondingTracking.)
+ * The loop that encodes the items of an array. For a tracked array (see
+ * `trackedArrayFields`) it records where each item starts and ends; if a type
+ * inside the items uses `corresponding<T>` it also keeps track of the item it is
+ * at. `before` and `after` are per-item framing, which is not part of the item.
  */
-export function arrayNeedsSelectorTracking(arrayName: string | undefined, schema: any): boolean {
-  if (!arrayName) return false;
-  for (const typeDef of Object.values(schema.types || {})) {
-    const seq = (typeDef as any).sequence;
-    if (!Array.isArray(seq)) continue;
-    for (const f of seq) {
-      const sel = parseSelectorTarget(f?.computed?.target);
-      if (sel && sel.arrayName === arrayName) return true;
-      // `sum_of_type_sizes` sums per-element byte sizes of a `../array`, so the
-      // array must record each element's offset+end+type just like a selector.
-      const c = f?.computed;
-      if (c?.type === "sum_of_type_sizes" && c.target && bareArrayName(c.target) === arrayName) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * The struct type name to record for each element of a homogeneous selector
- * array (so `first<T>` can filter by it). Returns null when the items aren't a
- * named struct type (e.g. a `choice` array — handled by Phase 4 — or a primitive
- * array, which no selector targets).
- */
-export function selectorItemTypeName(field: any, schema: any): string | null {
-  const items = field.items;
-  const itemTypeName = typeof items === "string" ? items : items?.type;
-  if (!itemTypeName || typeof itemTypeName !== "string") return null;
-  if (zigPrimitiveType({ type: itemTypeName }) !== null) return null;
-  const resolved = resolveAlias(schema, itemTypeName);
-  if (classifyTypeDef(resolved) !== "struct") return null;
-  return itemTypeName;
-}
-
-/**
- * Emit the per-element position recording for a selector-target array. Wraps the
- * caller's item-encode lines: capture each element's absolute start offset and
- * record it (with the element's struct type name) before the element is encoded,
- * then mark the array done so first/last selectors can resolve. `itemEncodeLines`
- * are the already-generated encode statements for one element.
- */
-export function emitSelectorArrayRecording(
-  arrayName: string,
-  typeName: string | null,
+export function emitArrayLoop(
+  field: any,
   value: string,
   itemVar: string,
-  itemEncodeLines: string[],
+  item: { before?: string[]; encode: string[]; after?: string[] },
+  ctx: EmitCtx,
   indent: string,
-  /** Optional Zig EXPRESSION yielding the element's runtime type name (a switch
-   *  over a polymorphic union item). Overrides the static `typeName`. */
-  typeExpr?: string | null,
 ): string[] {
-  const offVar = `${itemVar}_seloff`;
-  const endVar = `${itemVar}_selend`;
-  const markVar = `${itemVar}_selmark`;
-  const typeVar = `${itemVar}_seltype`;
-  const lines: string[] = [];
-  // Mark this as the current array so a `corresponding<T>` field inside an element
-  // counts its occurrence within this array (selfOccurrence reads the top).
-  lines.push(`${indent}try ${CTX}.pushCurrentArray("${arrayName}");`);
-  lines.push(`${indent}for (${value}) |${itemVar}| {`);
-  lines.push(`${indent}    const ${offVar} = ${ENC}.byteOffset();`);
-  // Mark the frame history before the element encodes so we can capture the
-  // element's own top frame afterwards (it records its sub-field ranges/lengths,
-  // which length_of/crc32_of selectors over `[sel].subfield` read back).
-  lines.push(`${indent}    const ${markVar} = ${CTX}.frameMark();`);
-  // Determine the element's type BEFORE encoding it: polymorphic (choice/DU)
-  // arrays switch over the active variant; homogeneous arrays use the static
-  // struct name. This type is needed up-front to bump the per-type occurrence
-  // counter so a `corresponding<T>` field inside the element can read its own
-  // 1-based occurrence index during its encode.
-  let typeArg: string | null;
-  if (typeExpr) {
-    lines.push(`${indent}    const ${typeVar} = ${typeExpr};`);
-    typeArg = typeVar;
-  } else {
-    typeArg = typeName === null ? null : `"${typeName}"`;
-  }
-  if (typeArg !== null) {
-    lines.push(`${indent}    _ = try ${CTX}.bumpTypeIndex("${arrayName}", ${typeArg});`);
-  }
-  lines.push(...itemEncodeLines);
-  // The element's end offset; `end - offset` is its encoded byte size, summed by
-  // `sum_of_type_sizes` over all elements of a given type.
-  lines.push(`${indent}    const ${endVar} = ${ENC}.byteOffset();`);
-  lines.push(`${indent}    try ${CTX}.recordPosition("${arrayName}", ${typeArg ?? "null"}, ${offVar}, ${endVar}, ${CTX}.frameAt(${markVar}));`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}${CTX}.popCurrentArray();`);
-  lines.push(`${indent}try ${CTX}.markArrayDone("${arrayName}");`);
-  return lines;
-}
+  const { before = [], encode, after = [] } = item;
+  const tracked = ctx.trackedArrays?.has(field.name) ? trackedArrayVar(field.name) : null;
+  const loop = (body: string[]) => [`${indent}for (${value}) |${itemVar}| {`, ...body, `${indent}}`];
+  if (!tracked && !definitionContextNeeds(field.items, ctx.schema).correlates) return loop([...before, ...encode, ...after]);
 
-/**
- * Emit a plain struct/choice array loop that maintains *only* the cross-array
- * `corresponding<T>` correlation state — `current_array` plus the per-element
- * type-occurrence counter — with no position recording. Used for arrays that no
- * selector targets but whose elements hold a `corresponding<T>` field pointing at
- * a sibling array (the referencing element's occurrence is counted here).
- */
-export function emitCorrelationArrayLoop(
-  arrayName: string,
-  value: string,
-  itemVar: string,
-  itemEncodeLines: string[],
-  typeName: string | null,
-  typeExpr: string | null | undefined,
-  indent: string,
-): string[] {
-  const typeVar = `${itemVar}_corrtype`;
-  const lines: string[] = [];
-  lines.push(`${indent}try ${CTX}.pushCurrentArray("${arrayName}");`);
-  lines.push(`${indent}for (${value}) |${itemVar}| {`);
-  let typeArg: string | null;
-  if (typeExpr) {
-    lines.push(`${indent}    const ${typeVar} = ${typeExpr};`);
-    typeArg = typeVar;
-  } else {
-    typeArg = typeName === null ? null : `"${typeName}"`;
-  }
-  if (typeArg !== null) {
-    lines.push(`${indent}    _ = try ${CTX}.bumpTypeIndex("${arrayName}", ${typeArg});`);
-  }
-  lines.push(...itemEncodeLines);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}${CTX}.popCurrentArray();`);
-  return lines;
+  const inner = indent + "    ";
+  const items = typeof field.items === "string" ? { type: field.items } : field.items;
+  const typeExpr = unionTypeSwitchExpr(items, ctx.schema, itemVar);
+  const typeVar = `${itemVar}_type`;
+  const typeArg = typeExpr ? typeVar : `"${items.type}"`;
+  return [
+    `${indent}try ${CTX}.enterArray(${tracked ?? "null"});`,
+    ...loop([
+      ...before,
+      ...(typeExpr ? [`${inner}const ${typeVar} = ${typeExpr};`] : []),
+      `${inner}${CTX}.nextItem(${typeArg});`,
+      ...(tracked
+        ? [
+            `${inner}const ${itemVar}_start = ${ENC}.byteOffset();`,
+            // The first frame pushed from here on is the item's own
+            `${inner}const ${itemVar}_mark = ${CTX}.frameMark();`,
+          ]
+        : []),
+      ...encode,
+      ...(tracked
+        ? [`${inner}try ${CTX}.trackItem(${tracked}, ${typeArg}, ${itemVar}_start, ${ENC}.byteOffset(), ${CTX}.frameAt(${itemVar}_mark));`]
+        : []),
+      ...after,
+    ]),
+    `${indent}${CTX}.leaveArray();`,
+  ];
 }
 
 /** Local var holding a position/crc placeholder handle for field `name`. */
@@ -287,25 +189,13 @@ export function frameStartVar(name: string): string {
 }
 
 /**
- * Does any type in the schema use a cross-struct parent reference (`../field`
- * or `_root.…`) in a computed target? When true, every struct's encode pushes a
- * parent frame and records its fields' lengths/ranges so children can resolve
- * those references. Schemas without any such ref keep the lean Phase-2 path.
+ * The fields of a struct whose length and place in the output its frame records:
+ * those with a name that some reference in the schema looks up, by `../` or in an
+ * item that a selector picks.
  */
-export function schemaHasParentRefs(schema: any): boolean {
-  for (const typeDef of Object.values(schema.types || {})) {
-    const seq = (typeDef as any).sequence;
-    if (!Array.isArray(seq)) continue;
-    for (const f of seq) {
-      const target: string | undefined = f?.computed?.target;
-      if (target && (target.startsWith("../") || target.startsWith("_root"))) return true;
-      // `sum_of_sizes` carries a `targets` array of `../field` parent refs whose
-      // byte ranges (recorded in the parent frame) it sums — so it needs frames.
-      const targets: string[] | undefined = f?.computed?.targets;
-      if (Array.isArray(targets) && targets.some((t) => t.startsWith("../") || t.startsWith("_root"))) return true;
-    }
-  }
-  return false;
+export function frameFields(fields: any[], schema: any): any[] {
+  const names = [contextReferencedNames(schema), positionedFields(schema), selectedFields(schema)];
+  return fields.filter((field) => names.some((set) => set.has(field.name)));
 }
 
 /**
@@ -416,11 +306,20 @@ function sliceOf(field: any, access: string, schema: any): string {
   return typeof field?.type === "string" && isRecursiveArray(field.type, schema) ? `${access}.value` : access;
 }
 
-/** The `.len` of a string, bytes or array field; 0 for a conditional one that is not written. */
+/** The number of items of an array or bytes value, or of bytes that a string takes in its encoding. */
+function valueLength(field: any, access: string, schema: any): string {
+  const definition = field?.type in schema.types ? resolveAlias(schema, field.type) : field;
+  const encoding = definition?.type === "string" ? definition.encoding ?? "utf8" : "utf8";
+  if (encoding === "latin1") return `(try ${RT}.latin1Length(${access}))`;
+  if (isUtf16Encoding(encoding)) return `(try ${RT}.utf16Length(${access}))`;
+  return `${sliceOf(field, access, schema)}.len`;
+}
+
+/** The length of a string, bytes or array field; 0 for a conditional one that is not written. */
 function lengthOf(field: any, access: string, ctx: EmitCtx): string {
-  if (!field?.conditional) return `${sliceOf(field, access, ctx.schema)}.len`;
+  if (!field?.conditional) return valueLength(field, access, ctx.schema);
   const condition = translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema);
-  const length = `if (${access}) |present| ${sliceOf(field, "present", ctx.schema)}.len else 0`;
+  const length = `if (${access}) |present| ${valueLength(field, "present", ctx.schema)} else 0`;
   return `(if (${condition}) (${length}) else 0)`;
 }
 
@@ -451,11 +350,9 @@ export function fieldEndVar(name: string): string {
 /**
  * Does a same-struct `length_of <target>` need a measure-then-patch (a u32
  * placeholder back-patched with the target's encoded byte span) rather than the
- * synchronous `.len` write? True when the target is a struct or a
- * discriminated_union / choice — none of which expose a Zig `.len`, and whose
- * encoded byte length isn't known until they're written. Slice-shaped targets
- * (string / bytes / array, inline or via alias) keep the `.len` fast path; plain
- * scalars keep their existing behaviour.
+ * synchronous `.len` write? True when the target has a named type, whose length is
+ * its encoded size, or is an inline discriminated_union / choice. Inline strings,
+ * bytes and arrays are measured by their content, which is known up front.
  */
 export function lengthOfNeedsMeasure(target: string, schema: any, fields: any[] | undefined): boolean {
   if (!fields) return false;
@@ -464,9 +361,7 @@ export function lengthOfNeedsMeasure(target: string, schema: any, fields: any[] 
   if (tf.type === "discriminated_union" || tf.type === "choice") return true;
   if (tf.type === "string" || tf.type === "bytes" || tf.type === "array") return false;
   if (zigPrimitiveType(tf) !== null) return false;
-  const resolved = resolveAlias(schema, tf.type);
-  const cls = classifyTypeDef(resolved);
-  return cls === "struct" || cls === "discriminated_union" || cls === "choice";
+  return tf.type in schema.types;
 }
 
 // ---------------------------------------------------------------------------
@@ -592,7 +487,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (sel.subPath?.includes(".")) {
         throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
       }
-      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, ctx.selfTypeName, offset);
+      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, offset);
     }
     const parent = parsePlainParentRef(target);
     if (parent) {
@@ -636,12 +531,12 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     if (sel) {
       // `position_of arr[first<T>|last<T>|corresponding<T>]`: reserve a slot now
       // and defer a selector_position patch. The parent records each element's
-      // offset+type during the array encode (emitSelectorArrayRecording); the
+      // offset+type during the array encode (emitArrayLoop); the
       // resolver picks the matching element once the whole tree is encoded.
       if (sel.subPath) {
         throw new ZigNotImplemented(`position_of selector with sub-path '.${sel.subPath}' (only the element offset is a position)`);
       }
-      return emitSelectorPositionPatch(field, intType, sel, e, indent, computed.alignment || 1, ctx.selfTypeName);
+      return emitSelectorPositionPatch(field, intType, sel, e, indent, computed.alignment || 1);
     }
     if (isParentRef(target)) {
       throw new ZigNotImplemented(`position_of target '${target}' (dotted/_root parent ref, later phase)`);
@@ -667,7 +562,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (sel.subPath.includes(".")) {
         throw new ZigNotImplemented(`crc32_of selector nested sub-path '.${sel.subPath}'`);
       }
-      return emitSelectorFramePatch(field, intType, sel, e, "selector_crc32", indent, ctx.selfTypeName);
+      return emitSelectorFramePatch(field, intType, sel, e, "selector_crc32", indent);
     }
     if (isParentRef(target)) {
       throw new ZigNotImplemented(`crc32_of target '${target}' (dotted/_root parent ref, later phase)`);
@@ -686,12 +581,11 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     if (!elementType) throw new ZigNotImplemented("sum_of_type_sizes without element_type");
     const ph = placeholderVar(field.name);
     const width = PATCH_WIDTH[intType];
-    const arrayName = bareArrayName(target);
     return [
       `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
       `${indent}try ${CTX}.addDeferredPatch(.{ .selector_sum = .{ ` +
         `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
-        `.array_name = "${arrayName}", .element_type = "${elementType}" } });`,
+        `.array = try ${CTX}.trackedArray("${bareArrayName(target)}"), .element_type = "${elementType}" } });`,
     ];
   }
 
@@ -764,68 +658,32 @@ function emitParentDeferredPatch(
   return lines;
 }
 
-/**
- * `corresponding<T>` correlates the N-th element of the *referencing* type to the
- * N-th matching *target* element. N is the referencing element's 1-based
- * occurrence index, captured at encode time via `ctx.typeIndex(array, selfType)`
- * (the array loop bumps the per-type counter before encoding each element). The
- * captured occurrence travels on the deferred patch so the resolver picks the
- * N-th matching target rather than the final aggregate count. `selfTypeName` is
- * the struct's own schema type name (its variant name in the array).
- */
-function emitOccurrenceCapture(
-  field: any,
-  sel: SelectorTarget,
-  selfTypeName: string | undefined,
-  indent: string,
-): { lines: string[]; occ: string } {
-  if (sel.selector !== "corresponding") return { lines: [], occ: "" };
-  if (!selfTypeName) {
-    throw new ZigNotImplemented("corresponding<T> selector outside a named struct");
-  }
-  const occVar = zigFieldLocal("_corr_n_", field.name);
-  return {
-    lines: [`${indent}const ${occVar} = ${CTX}.selfOccurrence("${selfTypeName}", "${sel.arrayName}");`],
-    occ: `, .occurrence = ${occVar}`,
-  };
+/** The item a selector picks, as an expression. The context knows the item that is being encoded, for `corresponding<T>`. */
+function selectedItem(sel: SelectorTarget): string {
+  return `try ${CTX}.selectItem("${sel.arrayName}", .${sel.selector}, "${sel.filterType}")`;
 }
 
 /**
  * Emit a placeholder + a deferred `selector_position` patch for
- * `position_of arr[first<T>|last<T>|corresponding<T>]`. The resolver matches the
- * recorded element positions (see emitSelectorArrayRecording) by `filter_type`
- * and `selector`, returning all ones when nothing matches (e.g. empty array).
+ * `position_of arr[first<T>|last<T>|corresponding<T>]`: where the item starts, or
+ * all ones when first/last find none (e.g. empty array).
  */
-function emitSelectorPositionPatch(
-  field: any,
-  intType: string,
-  sel: SelectorTarget,
-  e: string,
-  indent: string,
-  alignment: number,
-  selfTypeName: string | undefined,
-): string[] {
+function emitSelectorPositionPatch(field: any, intType: string, sel: SelectorTarget, e: string, indent: string, alignment: number): string[] {
   const ph = placeholderVar(field.name);
-  const width = PATCH_WIDTH[intType];
-  const { lines: occLines, occ } = emitOccurrenceCapture(field, sel, selfTypeName, indent);
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
-    ...occLines,
     `${indent}try ${CTX}.addDeferredPatch(.{ .selector_position = .{ ` +
-      `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
-      `.array_name = "${sel.arrayName}", .selector = .${sel.selector}, ` +
-      `.filter_type = "${sel.filterType}", .alignment = ${alignment}${occ} } });`,
+      `.local_offset = ${ph}.offset, .width = .${PATCH_WIDTH[intType]}, .endianness = ${e}, ` +
+      `.item = ${selectedItem(sel)}, .alignment = ${alignment} } });`,
   ];
 }
 
 /**
  * Emit a placeholder + a deferred `selector_length` / `selector_crc32` patch for
- * `length_of`/`crc32_of arr[first<T>|last<T>|corresponding<T>].subfield`. The
- * resolver finds the matching element (see emitSelectorArrayRecording — each
- * element records its top frame), then reads the named sub-field from that
- * frame: its logical length (selector_length) or its encoded byte range, CRC'd
- * (selector_crc32). A length without a sub-field is the element's own encoded
- * size. Both stay deferred until the whole tree is encoded.
+ * `length_of`/`crc32_of arr[first<T>|last<T>|corresponding<T>].subfield`, which
+ * reads the sub-field from the item's frame: its logical length
+ * (selector_length) or its encoded bytes (selector_crc32). A length without a
+ * sub-field is the item's own encoded size.
  */
 function emitSelectorFramePatch(
   field: any,
@@ -834,21 +692,16 @@ function emitSelectorFramePatch(
   e: string,
   op: "selector_length" | "selector_crc32",
   indent: string,
-  selfTypeName: string | undefined,
   offset = 0,
 ): string[] {
   const ph = placeholderVar(field.name);
-  const width = PATCH_WIDTH[intType];
-  const { lines: occLines, occ } = emitOccurrenceCapture(field, sel, selfTypeName, indent);
   const off = offset ? `, .offset = ${offset}` : "";
   const subField = sel.subPath ? `, .sub_field = "${sel.subPath}"` : "";
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
-    ...occLines,
     `${indent}try ${CTX}.addDeferredPatch(.{ .${op} = .{ ` +
-      `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
-      `.array_name = "${sel.arrayName}", .selector = .${sel.selector}, ` +
-      `.filter_type = "${sel.filterType}"${subField}${occ}${off} } });`,
+      `.local_offset = ${ph}.offset, .width = .${PATCH_WIDTH[intType]}, .endianness = ${e}, ` +
+      `.item = ${selectedItem(sel)}${subField}${off} } });`,
   ];
 }
 

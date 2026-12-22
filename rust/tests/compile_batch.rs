@@ -1358,10 +1358,12 @@ fn format_array_alias(
     suffix: &str,
 ) -> String {
     let rust_type = format!("{}_{}", prefix, to_pascal_case(type_name));
+    // The enum of an inline union is named after the field that holds the array
+    let items = Field { name: Some("value".to_string()), ..items.clone() };
     match value {
         serde_json::Value::Array(elements) => {
             let elements: Vec<String> = elements.iter()
-                .map(|v| format_unboxed_value(v, items, schema, prefix, type_name, suffix))
+                .map(|v| format_unboxed_value(v, &items, schema, prefix, type_name, suffix))
                 .collect();
             format!("{} {{ value: vec![{}] }}", rust_type, elements.join(", "))
         }

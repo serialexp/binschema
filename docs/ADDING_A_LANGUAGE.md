@@ -61,13 +61,11 @@ needs them.
 - `parents` — ancestor struct field **values**, for `../field`. (Resolve by
   captured **frame pointer**, never a relative level index — indices are invalid
   after the frame pops. See `POSITION_TRACKING_ARCHITECTURE.md`.)
-- `positions` — recorded byte offsets keyed by (array, type), for
-  `first/last/corresponding` `position_of`/`length_of`/`crc32_of`.
-- `arrayIterations` + per-array `typeIndices` — occurrence counters, for
-  `corresponding<T>`.
-- `current_arrays` — a **stack** of the active array names, so occurrence is
-  counted in the **referencer's own innermost array** (unifies ZIP same-array
-  with sibling-array `../` correlation; see pitfall #2).
+- `arrays` — the tracked arrays of the enclosing structs, closest first: per array
+  its items by type, with their offsets, for `first/last/corresponding`.
+- `current_array` — the innermost array being encoded: the index of its current
+  item and that item's occurrence among those of its type, for `corresponding<T>`
+  (see pitfall #2).
 - `deferred_patches` + `resolveDeferredPatches(encoder)` — the queue of
   position/length/crc32/sum patches resolved *after* the encode pass.
 - `compression_dict` (+ an absolute base offset) — `back_reference` / DNS-label
@@ -147,16 +145,16 @@ to the phase that lands it.
 | **1** | emit-to-buffer used in earnest (nested buffers) | strings (all framings), bytes, nested struct refs, byte-aligned arrays (fixed/eof/null_terminated), `optional` | 2 |
 | **2** | `parents` threading (encode) + `_root`/context param (decode) | field-referenced arrays/strings, **conditional** fields, `count_of`/`length_of` (simple sibling), `../field` parent refs, `_root.a.b` refs, bare ancestor-scope field refs | 2–3a/3b |
 | **3** | placeholder/patch **and** temp-encoder measure-then-splice | `length_prefixed`/`length_prefixed_items` (per-item framing), **`from_after_field`**, `varlength` ints + varlength computed `length_of`/`count_of`, `length_of` over a struct/union target, `sum_of_sizes`/`sum_of_type_sizes`, `byte_length_prefixed` arrays, `compressed` regions, `computed_count` arrays | 3c–3d, 5 |
-| **4** | `positions` recording + `deferred_patches` selector ops + `arrayIterations`/`typeIndices` + `current_arrays` stack | `position_of`/`length_of`/`crc32_of` with `first<T>`/`last<T>`/`corresponding<T>` selectors | 3e (homogeneous), 4 (DU-flavored) |
+| **4** | tracked `arrays` + `current_array` + `deferred_patches` selector ops | `position_of`/`length_of`/`crc32_of` with `first<T>`/`last<T>`/`corresponding<T>` selectors | 3e (homogeneous), 4 (DU-flavored) |
 | **5** | `discriminated_union`/`choice` runtime (tagged union) | `discriminated_union`, `choice`, `byte_budget`, DU/choice-flavored selectors, non-struct DU variants | 4 |
 | **6** | `compression_dict` + absolute base offset + decode `seek` | `back_reference` / DNS-label compression, `variant_terminated`/`terminal_variants` framing | 5 |
 | **7** | decode `seek`/`push`/`pop` + threaded root | `instances` (random access), streaming, array transforms (`delta`) | 5 |
 
 **Non-obvious dependencies worth calling out (each cost real debugging once):**
-- **`first<T>`/`last<T>` are NOT cheap.** They need an encode-time **position
-  pre-pass** that records every matching element's offset *before* any byte is
-  written (TS walks the fields up front; the runtime stores it in `positions`).
-  This is tier 4 machinery, not a tier-0 "just read an index."
+- **`first<T>`/`last<T>` are NOT cheap.** Something that comes before the array can
+  ask where an item starts, so the offsets are either computed *before* any byte is
+  written (TS, Go, Rust) or patched in afterwards (Python, Zig). This is tier 4
+  machinery, not a tier-0 "just read an index."
 - **`corresponding<T>` needs occurrence captured at ENCODE time**, stamped onto
   the deferred patch — reading the aggregate count back at resolution collapses
   every referencer onto the same target (pitfall #1).
@@ -427,11 +425,9 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    referencer onto the same target (the last/total count), so all of them point
    at `target[0]` or `target[N]`. The Nth referencing element must correlate to
    the Nth matching target, and "which N am I" is only knowable *while encoding
-   that element*. Fix: stamp the 1-based occurrence index onto the deferred patch
-   at encode time (Zig: `occurrence: ?usize` on `selector_position`/`_length`/
-   `_crc32`); the resolver consumes it instead of recomputing. (Python solves the
-   same problem differently — it inlines the correlation at the call site rather
-   than deferring; either is fine, but *something* must capture occurrence early.)
+   that element*. Fix: let the context keep the index and the occurrence of the
+   current item, and pick the target at that moment. A deferred patch holds the picked
+   item (`SelectedItem` in Zig and Python), not the path to it.
 
 2. **Occurrence is counted in the referencer's OWN (innermost) array, not the
    target array.** This unifies same-array correlation (ZIP: local file headers
@@ -439,10 +435,11 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    cross-array correlation (sibling arrays via `../`). If you count in the
    target array you get ZIP right and every sibling-array schema wrong (the three
    `sibling_array_cross_reference` / `inner_references_outer_array` /
-   `deep_nesting_cross_reference` suites). Fix: a `current_arrays` stack the array
-   loop push/pops; `selfOccurrence(self_type, fallback)` reads the top of stack.
-   Plain (non-selector-tracked) sibling arrays still need to push their name and
-   bump a per-element type index, hence a correlation-only loop wrapper.
+   `deep_nesting_cross_reference` suites). Fix: a `current_array` that the array loop
+   sets and restores. If it is the array that the selector looks into, the partner is
+   the one with the same occurrence; otherwise the one with the same index. An array
+   that no selector looks into still has to set it when its items hold a
+   `corresponding<T>`.
 
 3. **Deferred patches must capture a frame *pointer/handle*, not a relative
    level index.** Relative indices (`../`, `../../`) are only valid *before* the
@@ -612,6 +609,18 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
 20. **A position field holds its value as much as an ordinary one.** A type that
     reaches itself through `instances` is recursive, for the struct layout and for
     the nesting limit. Suites: `linked_list_positions`, `circular_position_references`.
+
+21. **"The current item" is not the one next to the field.** The first selectors were
+    tested with a reference directly in the item, in a plain array of the root struct.
+    One struct deeper, behind a size prefix, in a named array type or next to an array
+    of the same name further in, each language picked something else, and four of them
+    wrote 0 or 255 without an error. Resolve by the innermost array around the field and
+    the closest array of that name, and put the lookup in the runtime, once, instead of
+    in the generated code. Suites: `corresponding_in_*`, `selector_*`, `position_*` in
+    `cross-struct/corresponding-depth.test.ts`.
+22. **Decide per type what needs a context, not per schema.** One `../` anywhere used to
+    switch tracking on for every type: maps and copies per array item, in types that
+    nothing refers to. `generators/encode-context.ts` answers it for every language.
 
 ### Zig-specific
 

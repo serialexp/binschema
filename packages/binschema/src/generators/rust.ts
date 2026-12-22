@@ -13,7 +13,7 @@ import {
 } from "./rust-common.js";
 import {
   generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
-  generateStructEncoder, generateUnionEncoder,
+  generateStructEncoder, generateUnionEncoder, stringLengthCall,
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
@@ -1154,6 +1154,9 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
           };
         }
       }
+    } else if ((typeDef as any).type === "array") {
+      // A struct with the array in its field "value"
+      visitField({ ...typeDef, name: "value" }, typeName);
     }
   }
 
@@ -1858,12 +1861,8 @@ function generateComputeComputedValue(
       // is purely for inspection.
       lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
     } else if ((targetField.type as string) === "string") {
-      const encoding = (targetField as any).encoding || "utf8";
-      if (encoding === "latin1" || encoding === "ascii") {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "chars().count()", "0", allFields, schema)};`);
-      } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields, schema)};`);
-      }
+      const length = stringLengthCall((targetField as any).encoding);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, length, "0", allFields, schema)};`);
     } else if (schema.types && schema.types[targetField.type as string]) {
       // Composite type — needs encode to measure. Use infallible map for From path.
       const targetTypeName = targetField.type as string;
@@ -2012,15 +2011,11 @@ function generateFieldByteSizeExpr(
 
   switch (t) {
     case "string": {
-      const encoding = fa.encoding || "utf8";
-      let content: string;
-      if (encoding === "latin1" || encoding === "ascii") content = `${accessor}.chars().count()`;
-      else if (encoding === "utf8") content = `${accessor}.len()`;
-      else return null;
+      const content = `${accessor}.${stringLengthCall(fa.encoding)}`;
       switch (fa.kind) {
         case "fixed": return `${fa.length ?? 0}usize`;
         case "length_prefixed": return `${rustLengthPrefixSizeExpr(fa, content)} + ${content}`;
-        case "null_terminated": return `${content} + 1`;
+        case "null_terminated": return `${content} + ${fa.encoding === "utf16" ? 2 : 1}`;
         case "field_referenced": return content;
         default: return null;
       }

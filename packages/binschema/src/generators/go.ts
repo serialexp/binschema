@@ -10,7 +10,9 @@ import { type ScalarType, discriminatorType, peekedType } from "../schema/expres
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
+import { lengthTargetEncoding } from "./string-length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -201,105 +203,6 @@ function parseCorrespondingTarget(target: string): { levelsUp: number; arrayPath
 }
 
 /**
- * Detect which arrays in the schema need position tracking for first/last selectors
- * Returns a map of array field names to the set of types that need tracking
- */
-function detectArraysNeedingPositionTracking(schema: BinarySchema): Map<string, Set<string>> {
-  const result = new Map<string, Set<string>>();
-
-  // Scan all type definitions for position_of fields with first/last selectors
-  for (const typeName in schema.types) {
-    const typeDef = schema.types[typeName];
-    if (!("sequence" in typeDef)) continue;
-
-    for (const field of typeDef.sequence) {
-      const fieldAny = field as any;
-      if (fieldAny.computed?.type !== "position_of") continue;
-
-      const target = fieldAny.computed.target;
-      if (!target) continue;
-
-      const firstLastInfo = parseFirstLastTarget(target);
-      if (firstLastInfo) {
-        const existing = result.get(firstLastInfo.arrayPath) || new Set<string>();
-        existing.add(firstLastInfo.filterType);
-        result.set(firstLastInfo.arrayPath, existing);
-      }
-
-      const correspondingInfo = parseCorrespondingTarget(target);
-      if (correspondingInfo) {
-        const existing = result.get(correspondingInfo.arrayPath) || new Set<string>();
-        existing.add(correspondingInfo.filterType);
-        result.set(correspondingInfo.arrayPath, existing);
-      }
-    }
-  }
-
-  return result;
-}
-
-/**
- * Detect which arrays need corresponding<Type> tracking (not first/last).
- * These arrays need type occurrence indices tracked during encoding.
- * Returns a map of array field names to the set of target types used in corresponding<> selectors.
- */
-function detectArraysNeedingCorrespondingTracking(schema: BinarySchema): Map<string, Set<string>> {
-  const result = new Map<string, Set<string>>();
-
-  // Scan all type definitions for computed fields using corresponding<Type>
-  for (const typeName in schema.types) {
-    const typeDef = schema.types[typeName];
-    if (!("sequence" in typeDef)) continue;
-
-    for (const field of typeDef.sequence) {
-      const fieldAny = field as any;
-      if (!fieldAny.computed) continue;
-
-      const target = fieldAny.computed.target;
-      if (!target) continue;
-
-      const correspondingInfo = parseCorrespondingTarget(target);
-      if (correspondingInfo) {
-        const existing = result.get(correspondingInfo.arrayPath) || new Set<string>();
-        existing.add(correspondingInfo.filterType);
-        result.set(correspondingInfo.arrayPath, existing);
-      }
-    }
-  }
-
-  return result;
-}
-
-/**
- * Detect which types use corresponding selectors in their computed fields.
- * Returns a set of type names that need array iteration context when encoded.
- */
-function detectTypesUsingCorrespondingSelectors(schema: BinarySchema): Set<string> {
-  const result = new Set<string>();
-
-  for (const typeName in schema.types) {
-    const typeDef = schema.types[typeName];
-    if (!("sequence" in typeDef)) continue;
-
-    for (const field of typeDef.sequence) {
-      const fieldAny = field as any;
-      if (!fieldAny.computed) continue;
-
-      const target = fieldAny.computed.target;
-      if (!target) continue;
-
-      const correspondingInfo = parseCorrespondingTarget(target);
-      if (correspondingInfo) {
-        result.add(typeName);
-        break; // Only need to add once per type
-      }
-    }
-  }
-
-  return result;
-}
-
-/**
  * Info about a back_reference variant in a discriminated union.
  */
 interface BackReferenceVariantInfo {
@@ -427,7 +330,6 @@ function getStaticFieldSize(field: Field, schema?: BinarySchema): number {
  * @param indent - Current indentation level
  * @param fieldName - Name of the computed field (for variable naming)
  * @param containingFields - Optional array of all fields in the containing type
- * @param currentFieldIndex - Optional index of the current field in containingFields
  * @param schema - Optional schema for looking up type definitions
  * @returns Either a simple expression (no parent ref) or empty string if parent ref handled specially
  */
@@ -437,7 +339,6 @@ function generateComputedValue(
   indent: string,
   fieldName?: string,
   containingFields?: Field[],
-  currentFieldIndex?: number,
   schema?: BinarySchema
 ): string {
   const computedType = computed.type;
@@ -456,16 +357,9 @@ function generateComputedValue(
 
       // Compute length of target array or string
       // For arrays: len(m.Target)
-      // For strings with encoding: len([]byte(m.Target)) to get byte length
+      // For strings: the bytes the text takes in its encoding
       // For struct types: m.Target.CalculateSize()
       const goFieldName = toGoFieldName(target);
-
-      // Check if this is a string with encoding (need byte length, not character count)
-      if (computed.encoding) {
-        // For UTF-8 encoded strings, we need the byte length
-        const baseExpr = `len([]byte(m.${goFieldName}))`;
-        return baseExpr;
-      }
 
       // Check if target is a discriminated_union (inline, calculates size via variant dispatch)
       if (containingFields) {
@@ -478,13 +372,15 @@ function generateComputedValue(
       }
 
       // A string alias is a plain Go string; every other named type can report its size
-      const targetType = (containingFields?.find(f => f.name === target) as any)?.type;
+      const targetField = containingFields?.find(f => f.name === target) as any;
+      const targetType = targetField?.type;
       const targetTypeDef = schema?.types[targetType] as any;
       if (targetTypeDef) {
         return isStringTypeAlias(targetType, schema!)
           ? goStringSizeExpr(targetTypeDef, `m.${goFieldName}`)
           : `m.${goFieldName}.CalculateSize()`;
       }
+      if (targetType === "string") return goStringBytesExpr(targetField.encoding, `m.${goFieldName}`);
 
       // For arrays, len() gives element count (which equals byte length for uint8 arrays)
       const baseExpr = `len(m.${goFieldName})`;
@@ -511,46 +407,8 @@ function generateComputedValue(
         return `__PARENT_REF__`;
       }
 
-      // For local position_of, we need:
-      // 1. encoder.Position() - the current byte offset (after encoding all fields before this one)
-      // 2. Plus the size of fields from current field to target field
-      //
-      // The target field position = current position + size of fields between current and target
-
-      if (containingFields !== undefined && currentFieldIndex !== undefined) {
-        // Find the target field index
-        const targetFieldIndex = containingFields.findIndex(f => f.name === target);
-
-        if (targetFieldIndex >= 0 && targetFieldIndex > currentFieldIndex) {
-          // Calculate static size of fields from current (inclusive) to target (exclusive)
-          let sizeToTarget = 0;
-          let allStatic = true;
-
-          for (let i = currentFieldIndex; i < targetFieldIndex; i++) {
-            const f = containingFields[i];
-            const fieldSize = getStaticFieldSize(f, schema);
-            if (fieldSize === 0) {
-              // Variable-length field - we can't compute static offset
-              allStatic = false;
-              break;
-            }
-            sizeToTarget += fieldSize;
-          }
-
-          if (allStatic && sizeToTarget > 0) {
-            return `encoder.Position() + ${sizeToTarget}`;
-          } else if (allStatic) {
-            // sizeToTarget is 0, which means position_of field is immediately before target
-            // This shouldn't happen with valid position_of fields (they take space)
-            // But just in case, return current position
-            return `encoder.Position()`;
-          }
-          // Fall through to default if not all static
-        }
-      }
-
-      // Fallback: just use current encoder position (won't be accurate for most cases)
-      return `encoder.Position()`;
+      // The caller declares it
+      return `ctx.ByteOffset + ${goPositionVar(target)}`;
     }
 
     case "crc32_of": {
@@ -583,6 +441,11 @@ function generateComputedValue(
   }
 }
 
+/** The variable with where a field starts within its struct. */
+function goPositionVar(target: string): string {
+  return `${toGoFieldName(target)}_position`;
+}
+
 /**
  * Generates code to write a computed value to the encoder.
  * Helper function used by generateComputedFieldEncoding.
@@ -592,31 +455,109 @@ function generateComputedFieldWrite(field: Field, valueExpr: string, runtimeEndi
   return [goLengthWrite(fieldAny.type, fieldAny.encoding, valueExpr, runtimeEndianness, indent)];
 }
 
-/** Declare `<varName>CorrelationIdx`: which item a corresponding<T> selector on `arrayPath` picks. */
-function goCorrelationIndex(varName: string, arrayPath: string, containingTypeName: string | undefined, indent: string): string[] {
+/** A selector (`first<T>`, `last<T>`, `corresponding<T>`) at the end of a `../` path, or null if there is none. */
+function parseSelector(target: unknown) {
+  if (typeof target !== "string") return null;
+  const corresponding = parseCorrespondingTarget(target);
+  return corresponding ? { ...corresponding, selector: "corresponding" as const } : parseFirstLastTarget(target);
+}
+
+/** Declare `<varName>Item`: the item of an array that a selector picks. */
+function goSelectedItem(varName: string, { selector, arrayPath, filterType }: NonNullable<ReturnType<typeof parseSelector>>, indent: string): string[] {
+  const args = `"${arrayPath}", "${filterType}"`;
+  if (selector === "corresponding") {
+    return [
+      `${indent}${varName}Item, err := ctx.CorrespondingItem(${args})`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, err`,
+      `${indent}}`,
+    ];
+  }
   return [
-    `${indent}${varName}CorrelationIdx, err := ctx.CorrelationIndex("${arrayPath}", "${containingTypeName ?? ""}")`,
-    `${indent}if err != nil {`,
-    `${indent}\treturn nil, err`,
+    `${indent}${varName}Item, ${varName}Ok := ctx.${selector === "first" ? "First" : "Last"}Item(${args})`,
+    `${indent}if !${varName}Ok {`,
+    `${indent}\treturn nil, fmt.Errorf("${selector} ${filterType} not found in '${arrayPath}'")`,
     `${indent}}`,
   ];
 }
 
-/** Declare `<varName>Pos`: the position of the item that `arrayPath[corresponding<filterType>]` picks. */
-function goCorrespondingPosition(
-  varName: string,
-  arrayPath: string,
-  filterType: string,
-  containingTypeName: string | undefined,
-  indent: string
+/** The definition of the field at the end of a path of field names within a type. */
+function fieldAtPath(typeName: string, path: string[], schema: BinarySchema | undefined): any {
+  let type = typeName;
+  let field: any;
+  for (const segment of path) {
+    field = structFields(type, schema).find((candidate) => candidate.name === segment);
+    type = field?.type;
+  }
+  return field;
+}
+
+/** Encoding of a computed field whose target is an item that a selector picks, or a field of it. */
+function generateSelectorEncoding(
+  field: Field,
+  computed: any,
+  selected: NonNullable<ReturnType<typeof parseSelector>>,
+  runtimeEndianness: string,
+  indent: string,
+  schema: BinarySchema | undefined,
 ): string[] {
-  return [
-    ...goCorrelationIndex(varName, arrayPath, containingTypeName, indent),
-    `${indent}${varName}Pos, ${varName}PosOk := ctx.GetPosition("${arrayPath}_${filterType}", ${varName}CorrelationIdx)`,
-    `${indent}if !${varName}PosOk {`,
-    `${indent}\treturn nil, fmt.Errorf("position not found for corresponding<${filterType}> at index %d in ${arrayPath}", ${varName}CorrelationIdx)`,
-    `${indent}}`,
-  ];
+  const { selector, arrayPath, filterType, remainingPath } = selected;
+  const { target } = computed;
+  const variable = `${toGoFieldName(field.name)}_computed`;
+  const lines = [`${indent}// ${computed.type} ${target}`];
+  const write = () => generateComputedFieldWrite(field, variable, runtimeEndianness, indent);
+
+  if (computed.type === "position_of") {
+    if (selector === "corresponding") {
+      return [
+        ...lines,
+        ...goSelectedItem(variable, selected, indent),
+        `${indent}${variable} := uint64(${variable}Item.Position)`,
+        ...write(),
+      ];
+    }
+    return [
+      ...lines,
+      `${indent}var ${variable} uint64 = ${notFoundPosition(field.type)} // Without such an item`,
+      `${indent}if item, ok := ctx.${selector === "first" ? "First" : "Last"}Item("${arrayPath}", "${filterType}"); ok {`,
+      `${indent}\t${variable} = uint64(item.Position)`,
+      `${indent}}`,
+      ...write(),
+    ];
+  }
+
+  lines.push(...goSelectedItem(variable, selected, indent));
+  const path = remainingPath.split(".").filter(Boolean);
+  const value = [`${variable}Item.Value.(*${toGoTypeName(filterType)})`, ...path.map(toGoFieldName)].join(".");
+
+  switch (computed.type) {
+    case "length_of":
+    case "count_of":
+      if (path.length === 0 && computed.type === "length_of") {
+        lines.push(`${indent}${variable} := uint64(${value}.CalculateSize())`);
+      } else {
+        lines.push(
+          `${indent}${variable}, err := runtime.LengthOf(${value}, "${computed.type === "length_of" ? lengthTargetEncoding(field, undefined, schema!) : "utf8"}")`,
+          `${indent}if err != nil {`,
+          `${indent}\treturn nil, fmt.Errorf("${computed.type} ${target}: %w", err)`,
+          `${indent}}`,
+        );
+      }
+      if (computed.type === "length_of") lines.push(...goApplyLengthOffset(variable, computed.offset, indent));
+      return [...lines, ...write()];
+
+    case "crc32_of": {
+      const definition = fieldAtPath(filterType, path, schema);
+      const isBytes = definition?.type === "bytes" || (definition?.type === "array" && definition.items?.type === "uint8");
+      if (!isBytes && definition?.type !== "string") {
+        throw new Error(`Go generator only supports crc32_of a byte array or string field of a selected item: ${target}`);
+      }
+      return [...lines, `${indent}${variable} := uint64(runtime.CRC32(${isBytes ? value : `[]byte(${value})`}))`, ...write()];
+    }
+
+    default:
+      throw new Error(`Go generator does not support ${computed.type} of a selected item: ${target}`);
+  }
 }
 
 /** The condition under which the encoder writes `field`; undefined when it always does. */
@@ -651,8 +592,6 @@ function goApplyLengthOffset(varName: string, offset: number | undefined, indent
  * Generates encoding code for a computed field with parent reference.
  * This generates multiple lines of code that compute the value from parent context
  * and write it to the encoder.
- *
- * @param containingTypeName - The name of the type containing this field (used for corresponding<Type> correlation)
  */
 function generateComputedFieldEncoding(
   field: Field,
@@ -660,7 +599,6 @@ function generateComputedFieldEncoding(
   endianness: string,
   runtimeEndianness: string,
   indent: string,
-  containingTypeName?: string,
   schema?: BinarySchema
 ): string[] {
   const lines: string[] = [];
@@ -670,155 +608,18 @@ function generateComputedFieldEncoding(
   const goType = "uint64";
   const computedVarName = `${toGoFieldName(field.name)}_computed`;
 
-  // Check for first/last/corresponding selectors first - they don't need parent field lookup
+  const selected = parseSelector(target);
+  if (selected) return generateSelectorEncoding(field, computed, selected, runtimeEndianness, indent, schema);
+
   if (computedType === "position_of") {
-    const firstLastInfo = parseFirstLastTarget(target);
-    const correspondingInfo = parseCorrespondingTarget(target);
-
-    if (firstLastInfo) {
-      // first/last selector - look up position directly from context
-      const { arrayPath, filterType, selector } = firstLastInfo;
-      const positionKey = `${arrayPath}_${filterType}`;
-      lines.push(`${indent}// position_of with ${selector}<${filterType}> selector`);
-
-      if (selector === "first") {
-        lines.push(`${indent}${computedVarName}Pos, ${computedVarName}Ok := ctx.GetFirstPosition("${positionKey}")`);
-      } else {
-        lines.push(`${indent}${computedVarName}Pos, ${computedVarName}Ok := ctx.GetLastPosition("${positionKey}")`);
-      }
-
-      // Use sentinel value when position not found (empty array case)
-      const sentinel = notFoundPosition(field.type);
-      lines.push(`${indent}var ${computedVarName} ${goType}`);
-      lines.push(`${indent}if ${computedVarName}Ok {`);
-      lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}Pos)`);
-      lines.push(`${indent}} else {`);
-      lines.push(`${indent}\t${computedVarName} = ${sentinel} // Sentinel: not found`);
-      lines.push(`${indent}}`);
-
-      // Generate the write code
-      return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-    }
-
-    if (correspondingInfo) {
-      // corresponding selector - look up position using type occurrence index
-      // For same-array correlation: Nth instance of CurrentType -> Nth instance of TargetType
-      const { arrayPath, filterType } = correspondingInfo;
-      lines.push(`${indent}// position_of with corresponding<${filterType}> selector`);
-
-      lines.push(...goCorrespondingPosition(computedVarName, arrayPath, filterType, containingTypeName, indent));
-      lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Pos)`);
-
-      // Generate the write code
-      return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-    }
-  }
-
-  // length_of / crc32_of with first<T> / last<T> selector targeting a sub-field
-  // of the chosen array item. position_of is handled above (it just reads a
-  // pre-tracked position from ctx); length_of / crc32_of need the actual value
-  // of the sub-field, so we walk the parent array via reflection and pick the
-  // first or last item whose concrete Go type matches `filterType`.
-  if (computedType === "length_of" || computedType === "crc32_of") {
-    const firstLastInfo = parseFirstLastTarget(target);
-    if (firstLastInfo) {
-      const { levelsUp, arrayPath, filterType, selector, remainingPath } = firstLastInfo;
-      const goFilterType = toGoTypeName(filterType);
-      const remainingPathStripped = remainingPath.startsWith(".") ? remainingPath.slice(1) : remainingPath;
-      const remainingSegments = remainingPathStripped
-        ? remainingPathStripped.split(".").map(toGoFieldName)
-        : [];
-
-      lines.push(`${indent}// ${computedType} with ${selector}<${filterType}> selector → ${arrayPath}${remainingPath}`);
-      lines.push(`${indent}${computedVarName}ArrRaw, ${computedVarName}ArrOk := ctx.GetParentField(${levelsUp}, "${arrayPath}")`);
-      lines.push(`${indent}if !${computedVarName}ArrOk {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("parent field '${arrayPath}' not found in context (${levelsUp} level(s) up)")`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}${computedVarName}ArrV := reflect.ValueOf(${computedVarName}ArrRaw)`);
-      lines.push(`${indent}if ${computedVarName}ArrV.Kind() != reflect.Slice {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("expected slice for ${selector}<${filterType}> selector on '${arrayPath}', got %T", ${computedVarName}ArrRaw)`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}var ${computedVarName}Target interface{}`);
-
-      if (selector === "first") {
-        lines.push(`${indent}for ${computedVarName}I := 0; ${computedVarName}I < ${computedVarName}ArrV.Len(); ${computedVarName}I++ {`);
-      } else {
-        lines.push(`${indent}for ${computedVarName}I := ${computedVarName}ArrV.Len() - 1; ${computedVarName}I >= 0; ${computedVarName}I-- {`);
-      }
-      lines.push(`${indent}\t${computedVarName}It := ${computedVarName}ArrV.Index(${computedVarName}I).Interface()`);
-      // Match the element whether the slice holds *T (choice/DU variants are
-      // stored as interface{} pointers) or T by value (a homogeneous []T array).
-      // Normalize to a pointer so the sub-field walk below (reflect .Elem()) is
-      // uniform. NB: a bare `break` inside the type switch would break the switch,
-      // not the for loop — so the loop break stays in the `if` after the switch.
-      lines.push(`${indent}\tswitch ${computedVarName}Typed := ${computedVarName}It.(type) {`);
-      lines.push(`${indent}\tcase *${goFilterType}:`);
-      lines.push(`${indent}\t\t${computedVarName}Target = ${computedVarName}Typed`);
-      lines.push(`${indent}\tcase ${goFilterType}:`);
-      lines.push(`${indent}\t\t${computedVarName}Copy := ${computedVarName}Typed`);
-      lines.push(`${indent}\t\t${computedVarName}Target = &${computedVarName}Copy`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\tif ${computedVarName}Target != nil {`);
-      lines.push(`${indent}\t\tbreak`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}if ${computedVarName}Target == nil {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("${selector} ${filterType} not found in '${arrayPath}'")`);
-      lines.push(`${indent}}`);
-
-      if (computedType === "length_of" && remainingSegments.length === 0) {
-        // The item as a whole: its encoded size
-        lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Target.(*${goFilterType}).CalculateSize())`);
-        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
-        return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-      }
-
-      // Walk remaining path via reflection (e.g. ".payload" → .FieldByName("Payload"))
-      lines.push(`${indent}${computedVarName}FieldV := reflect.ValueOf(${computedVarName}Target).Elem()`);
-      for (const segment of remainingSegments) {
-        lines.push(`${indent}${computedVarName}FieldV = ${computedVarName}FieldV.FieldByName("${segment}")`);
-        lines.push(`${indent}if !${computedVarName}FieldV.IsValid() {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("field '${segment}' not found on ${filterType}")`);
-        lines.push(`${indent}}`);
-      }
-
-      if (computedType === "length_of") {
-        // Use if/else (not switch case Slice/Array/String) because the Go batch
-        // test prefixer rewrites uppercase identifiers in case expressions,
-        // mangling "reflect.Slice" into "reflect.prefix_Slice".
-        lines.push(`${indent}var ${computedVarName} ${goType}`);
-        lines.push(`${indent}${computedVarName}Kind := ${computedVarName}FieldV.Kind()`);
-        lines.push(`${indent}if ${computedVarName}Kind == reflect.Slice || ${computedVarName}Kind == reflect.Array || ${computedVarName}Kind == reflect.String {`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldV.Len())`);
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("length_of: field has unsupported kind %v for ${selector}<${filterType}>${remainingPath}", ${computedVarName}Kind)`);
-        lines.push(`${indent}}`);
-      } else {
-        // crc32_of
-        lines.push(`${indent}var ${computedVarName}Bytes []byte`);
-        lines.push(`${indent}${computedVarName}Kind := ${computedVarName}FieldV.Kind()`);
-        lines.push(`${indent}if ${computedVarName}Kind == reflect.Slice || ${computedVarName}Kind == reflect.Array {`);
-        lines.push(`${indent}\tif ${computedVarName}AsBytes, ${computedVarName}IsBytes := ${computedVarName}FieldV.Interface().([]byte); ${computedVarName}IsBytes {`);
-        lines.push(`${indent}\t\t${computedVarName}Bytes = ${computedVarName}AsBytes`);
-        lines.push(`${indent}\t} else {`);
-        lines.push(`${indent}\t\t${computedVarName}Bytes = make([]byte, ${computedVarName}FieldV.Len())`);
-        lines.push(`${indent}\t\tfor ${computedVarName}I := 0; ${computedVarName}I < ${computedVarName}FieldV.Len(); ${computedVarName}I++ {`);
-        lines.push(`${indent}\t\t\t${computedVarName}Bytes[${computedVarName}I] = byte(${computedVarName}FieldV.Index(${computedVarName}I).Uint())`);
-        lines.push(`${indent}\t\t}`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}} else if ${computedVarName}Kind == reflect.String {`);
-        lines.push(`${indent}\t${computedVarName}Bytes = []byte(${computedVarName}FieldV.String())`);
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("crc32_of: field has unsupported kind %v for ${selector}<${filterType}>${remainingPath}", ${computedVarName}Kind)`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${computedVarName} := uint32(runtime.CRC32(${computedVarName}Bytes))`);
-      }
-
-      if (computedType === "length_of") {
-        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
-      }
-      return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-    }
+    const { levelsUp, fieldName } = parseParentPath(target)!;
+    return [
+      `${indent}${computedVarName}, err := ctx.GetParentFieldPosition(${levelsUp}, "${fieldName}")`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, fmt.Errorf("position_of ${target}: %w", err)`,
+      `${indent}}`,
+      ...generateComputedFieldWrite(field, `uint64(${computedVarName})`, runtimeEndianness, indent),
+    ];
   }
 
   // Handle sum_of_sizes early - it has its own parent field lookups
@@ -889,133 +690,22 @@ function generateComputedFieldEncoding(
     lines.push(`${indent}// sum_of_type_sizes: Sum encoded sizes of ${elementType} elements in ${target}`);
     lines.push(`${indent}var ${computedVarName} ${goType}`);
 
-    // Parse the parent reference to get the array
     const arrayParentRef = parseParentPath(target);
     if (!arrayParentRef) {
       throw new Error(`sum_of_type_sizes target '${target}' is not a parent reference`);
     }
-
-    const { levelsUp, fieldName: arrayFieldName } = arrayParentRef;
-    const arrayVar = `${toGoFieldName(field.name)}_array_raw`;
-
-    lines.push(`${indent}${arrayVar}, ${arrayVar}Ok := ctx.GetParentField(${levelsUp}, "${arrayFieldName}")`);
-    lines.push(`${indent}if !${arrayVar}Ok {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("parent field '${arrayFieldName}' not found for sum_of_type_sizes")`);
-    lines.push(`${indent}}`);
-
-    // Iterate array and sum sizes of matching elements
-    const rvVar = `${toGoFieldName(field.name)}_rv`;
-    lines.push(`${indent}// Iterate array and sum sizes of ${elementType} elements`);
-    lines.push(`${indent}${rvVar} := reflect.ValueOf(${arrayVar})`);
-    lines.push(`${indent}if ${rvVar}.Kind() == reflect.Slice || ${rvVar}.Kind() == reflect.Array {`);
-    lines.push(`${indent}\tfor ${toGoFieldName(field.name)}_i := 0; ${toGoFieldName(field.name)}_i < ${rvVar}.Len(); ${toGoFieldName(field.name)}_i++ {`);
-    lines.push(`${indent}\t\t${toGoFieldName(field.name)}_elem := ${rvVar}.Index(${toGoFieldName(field.name)}_i).Interface()`);
-    lines.push(`${indent}\t\t// Check if element matches target type`);
-    lines.push(`${indent}\t\tif typed, ok := ${toGoFieldName(field.name)}_elem.(*${goElementType}); ok {`);
-    lines.push(`${indent}\t\t\t${computedVarName} += ${goType}(typed.CalculateSize())`);
-    lines.push(`${indent}\t\t} else if typed, ok := ${toGoFieldName(field.name)}_elem.(${goElementType}); ok {`);
-    lines.push(`${indent}\t\t\t${computedVarName} += ${goType}(typed.CalculateSize())`);
-    lines.push(`${indent}\t\t}`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}}`);
+    const items = `${toGoFieldName(field.name)}_items`;
+    lines.push(
+      `${indent}${items}, err := ctx.ItemsOf("${arrayParentRef.fieldName}", "${elementType}")`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, err`,
+      `${indent}}`,
+      `${indent}for _, item := range ${items} {`,
+      `${indent}\t${computedVarName} += ${goType}(item.Value.(*${goElementType}).CalculateSize())`,
+      `${indent}}`,
+    );
 
     // Generate the write code and return early
-    return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-  }
-
-  // Handle corresponding selectors with field access (e.g., ../blocks[corresponding<DataBlock>].payload),
-  // or without, for the length of the item as a whole
-  const correspondingWithFieldInfo = parseCorrespondingTarget(target);
-  if (correspondingWithFieldInfo && (correspondingWithFieldInfo.remainingPath || computedType === "length_of")) {
-    const { levelsUp, arrayPath, filterType, remainingPath } = correspondingWithFieldInfo;
-    const goFilterType = toGoTypeName(filterType);
-    // Extract field name from remaining path (e.g., ".payload" -> "Payload")
-    const fieldAccess = remainingPath.slice(1); // Remove leading "."
-    const goFieldAccess = toGoFieldName(fieldAccess);
-
-    lines.push(`${indent}// Corresponding correlation with field access: ${target}`);
-    lines.push(`${indent}// Get the corresponding ${filterType} from ${arrayPath}${remainingPath ? `, then access ${remainingPath}` : ""}`);
-
-    lines.push(...goCorrelationIndex(computedVarName, arrayPath, containingTypeName, indent));
-
-    // Get the array from parent context by searching all parents (like TypeScript)
-    lines.push(`${indent}// Find the target array in parent context (search through all parents)`);
-    lines.push(`${indent}${computedVarName}ArrayRaw, ${computedVarName}ArrayOk := ctx.FindParentField("${arrayPath}")`);
-    lines.push(`${indent}if !${computedVarName}ArrayOk {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("array '${arrayPath}' not found in parent context")`);
-    lines.push(`${indent}}`);
-
-    // Iterate array to find the nth occurrence of filterType
-    lines.push(`${indent}${computedVarName}Rv := reflect.ValueOf(${computedVarName}ArrayRaw)`);
-    lines.push(`${indent}var ${computedVarName}TargetItem *${goFilterType}`);
-    lines.push(`${indent}${computedVarName}OccurrenceCount := 0`);
-    lines.push(`${indent}for ${computedVarName}i := 0; ${computedVarName}i < ${computedVarName}Rv.Len(); ${computedVarName}i++ {`);
-    lines.push(`${indent}\t${computedVarName}Elem := ${computedVarName}Rv.Index(${computedVarName}i).Interface()`);
-    // Choice variants are stored as *T, the items of a []T by value
-    lines.push(`${indent}\ttyped, ok := ${computedVarName}Elem.(*${goFilterType})`);
-    lines.push(`${indent}\tif value, isValue := ${computedVarName}Elem.(${goFilterType}); isValue {`);
-    lines.push(`${indent}\t\ttyped, ok = &value, true`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\tif ok {`);
-    lines.push(`${indent}\t\tif ${computedVarName}OccurrenceCount == ${computedVarName}CorrelationIdx {`);
-    lines.push(`${indent}\t\t\t${computedVarName}TargetItem = typed`);
-    lines.push(`${indent}\t\t\tbreak`);
-    lines.push(`${indent}\t\t}`);
-    lines.push(`${indent}\t\t${computedVarName}OccurrenceCount++`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}}`);
-    lines.push(`${indent}if ${computedVarName}TargetItem == nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("corresponding ${filterType} at index %d not found in ${arrayPath}", ${computedVarName}CorrelationIdx)`);
-    lines.push(`${indent}}`);
-
-    if (!remainingPath) {
-      lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}TargetItem.CalculateSize())`);
-      lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
-      return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
-    }
-
-    // Access the field and compute based on type
-    lines.push(`${indent}// Access ${remainingPath} from the target item`);
-    const targetFieldAccess = `${computedVarName}TargetItem.${goFieldAccess}`;
-
-    // Generate code based on computed type
-    switch (computedType) {
-      case "length_of":
-        lines.push(`${indent}var ${computedVarName} ${goType}`);
-        lines.push(`${indent}${computedVarName}FieldRv := reflect.ValueOf(${targetFieldAccess})`);
-        lines.push(`${indent}if ${computedVarName}FieldRv.Kind() == reflect.Slice || ${computedVarName}FieldRv.Kind() == reflect.Array {`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Len())`);
-        lines.push(`${indent}} else if ${computedVarName}FieldRv.Kind() == reflect.String {`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Len())`);
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}\t// Handle scalar types`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Uint())`);
-        lines.push(`${indent}}`);
-        lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
-        break;
-
-      case "count_of":
-        lines.push(`${indent}var ${computedVarName} ${goType}`);
-        lines.push(`${indent}${computedVarName}FieldRv := reflect.ValueOf(${targetFieldAccess})`);
-        lines.push(`${indent}if ${computedVarName}FieldRv.Kind() == reflect.Slice || ${computedVarName}FieldRv.Kind() == reflect.Array {`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Len())`);
-        lines.push(`${indent}} else {`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(${computedVarName}FieldRv.Uint())`);
-        lines.push(`${indent}}`);
-        break;
-
-      case "crc32_of":
-        // CRC32 of the field value from the corresponding item
-        if (!isFieldByteArray(filterType, fieldAccess, schema)) {
-          throw new Error(`Go generator only supports crc32_of a byte array field of a corresponding item: ${target}`);
-        }
-        lines.push(`${indent}${computedVarName} := ${goType}(runtime.CRC32(${targetFieldAccess}))`);
-        break;
-
-      default:
-        throw new Error(`Go generator does not support ${computedType} of a corresponding item's field: ${target}`);
-    }
-
     return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
   }
 
@@ -1039,50 +729,12 @@ function generateComputedFieldEncoding(
   // Generate code based on computed type
   switch (computedType) {
     case "length_of": {
-      // For length_of, we need to get the length of the parent field
-      // The parent field could be an array, string, or scalar value
-      lines.push(`${indent}var ${computedVarName} ${goType}`);
-      lines.push(`${indent}switch v := ${computedVarName}Raw.(type) {`);
-
-      if (computed.encoding) {
-        // String with encoding - get byte length
-        lines.push(`${indent}case string:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(len([]byte(v)))`);
-        lines.push(`${indent}case []byte:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(len(v))`);
-      } else {
-        // Handle scalar values (copy the value) and slices (get length)
-        lines.push(`${indent}case uint8:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case uint16:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case uint32:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case uint64:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case int8:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case int16:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case int32:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case int64:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
-        lines.push(`${indent}case []byte:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(len(v))`);
-        lines.push(`${indent}case string:`);
-        lines.push(`${indent}\t${computedVarName} = ${goType}(len(v))`);
-      }
-
-      lines.push(`${indent}default:`);
-      lines.push(`${indent}\t// For other slice types, use reflection to get length`);
-      lines.push(`${indent}\trv := reflect.ValueOf(v)`);
-      lines.push(`${indent}\tif rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {`);
-      lines.push(`${indent}\t\t${computedVarName} = ${goType}(rv.Len())`);
-      lines.push(`${indent}\t} else {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("parent field '${targetFieldName}' has unexpected type %T for length_of", v)`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}}`);
+      lines.push(
+        `${indent}${computedVarName}, err := runtime.LengthOf(${computedVarName}Raw, "${lengthTargetEncoding(field, undefined, schema!)}")`,
+        `${indent}if err != nil {`,
+        `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
+        `${indent}}`,
+      );
       break;
     }
 
@@ -1111,53 +763,6 @@ function generateComputedFieldEncoding(
       lines.push(`${indent}\t\treturn nil, fmt.Errorf("parent field '${targetFieldName}' has unexpected type %T for count_of", v)`);
       lines.push(`${indent}\t}`);
       lines.push(`${indent}}`);
-      break;
-    }
-
-    case "position_of": {
-      // Check if this is a first/last/corresponding selector
-      const firstLastInfo = parseFirstLastTarget(target);
-      const correspondingInfo = parseCorrespondingTarget(target);
-
-      if (firstLastInfo) {
-        // first/last selector - look up position from context
-        const { arrayPath, filterType, selector } = firstLastInfo;
-        const positionKey = `${arrayPath}_${filterType}`;
-        lines.push(`${indent}// position_of with ${selector} selector - looking up from context`);
-        lines.push(`${indent}_ = ${computedVarName}Raw // Using context for position lookup`);
-
-        if (selector === "first") {
-          lines.push(`${indent}${computedVarName}Pos, ${computedVarName}Ok := ctx.GetFirstPosition("${positionKey}")`);
-        } else {
-          lines.push(`${indent}${computedVarName}Pos, ${computedVarName}Ok := ctx.GetLastPosition("${positionKey}")`);
-        }
-        lines.push(`${indent}if !${computedVarName}Ok {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("position not found for ${selector}<${filterType}> in ${arrayPath}")`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Pos)`);
-      } else if (correspondingInfo) {
-        // corresponding selector - look up position using type occurrence index
-        const { arrayPath, filterType } = correspondingInfo;
-        lines.push(`${indent}// position_of with corresponding selector - looking up from context`);
-        lines.push(`${indent}_ = ${computedVarName}Raw // Using context for position lookup`);
-
-        lines.push(...goCorrespondingPosition(computedVarName, arrayPath, filterType, containingTypeName, indent));
-        lines.push(`${indent}${computedVarName} := ${goType}(${computedVarName}Pos)`);
-      } else {
-        // Regular parent reference - position is current position + size of current field
-        // The target field starts right after this struct in the parent, so we need:
-        // current position + remaining bytes in this struct (which is just this field's size)
-        const fieldSize = getStaticFieldSize(field);
-        lines.push(`${indent}// position_of with parent reference - target starts after this field`);
-        lines.push(`${indent}_ = ${computedVarName}Raw // Target field position computed from current offset`);
-        if (fieldSize > 0) {
-          lines.push(`${indent}${computedVarName} := ${goType}(encoder.Position() + ${fieldSize})`);
-        } else {
-          // Variable-size field - this shouldn't normally happen for position_of, but handle gracefully
-          lines.push(`${indent}// WARNING: position_of with variable-size field - using current position`);
-          lines.push(`${indent}${computedVarName} := ${goType}(encoder.Position())`);
-        }
-      }
       break;
     }
 
@@ -1224,54 +829,21 @@ function collectChoiceTypes(schema: BinarySchema): Map<string, { choices: Array<
   const choiceTypes = new Map<string, { choices: Array<{ type: string }>, discriminatorType: string, discriminatorEndianness: string }>();
   const globalEndianness = schema.config?.endianness || "big_endian";
 
-  for (const [typeName, typeDef] of Object.entries(schema.types)) {
-    if ("sequence" in typeDef) {
-      for (const field of typeDef.sequence) {
-        if (field.type === "array" && (field as any).items?.type === "choice") {
-          const items = (field as any).items;
-          const choices = items.choices || [];
+  for (const [typeName, typeDef] of Object.entries(schema.types) as [string, any][]) {
+    // A named array is a struct with the array in its field "value".
+    const fields: any[] = typeDef.sequence ?? (typeDef.type === "array" ? [{ ...typeDef, name: "value" }] : []);
+    for (const field of fields) {
+      const union = field.type === "array" ? field.items : field;
+      if (union?.type !== "choice") continue;
+      const choices = union.choices || [];
 
-          // Generate a unique name for this choice interface based on type and field
-          const fieldName = toGoFieldName(field.name);
-          const choiceName = `${typeName}_${fieldName}_Choice`;
-
-          // Auto-detect discriminator from first choice type
-          let discriminatorType = "uint8";
-          let discriminatorEndianness = globalEndianness;
-
-          if (choices.length > 0) {
-            const firstChoiceType = schema.types[choices[0].type];
-            if (firstChoiceType && 'sequence' in firstChoiceType && firstChoiceType.sequence.length > 0) {
-              const firstField = firstChoiceType.sequence[0];
-              discriminatorType = firstField.type;
-              discriminatorEndianness = (firstField as any).endianness || globalEndianness;
-            }
-          }
-
-          choiceTypes.set(choiceName, { choices, discriminatorType, discriminatorEndianness });
-        }
-
-        // Also collect inline choice fields (direct sequence fields, not inside arrays)
-        if (field.type === "choice") {
-          const choices = (field as any).choices || [];
-          const fieldName = toGoFieldName(field.name);
-          const choiceName = `${typeName}_${fieldName}_Choice`;
-
-          let discriminatorType = "uint8";
-          let discriminatorEndianness = globalEndianness;
-
-          if (choices.length > 0) {
-            const firstChoiceType = schema.types[choices[0].type];
-            if (firstChoiceType && 'sequence' in firstChoiceType && firstChoiceType.sequence.length > 0) {
-              const firstField = firstChoiceType.sequence[0];
-              discriminatorType = firstField.type;
-              discriminatorEndianness = (firstField as any).endianness || globalEndianness;
-            }
-          }
-
-          choiceTypes.set(choiceName, { choices, discriminatorType, discriminatorEndianness });
-        }
-      }
+      // The discriminator is the first field of the first choice.
+      const firstField = structFields(choices[0]?.type, schema)[0] as any;
+      choiceTypes.set(`${typeName}_${toGoFieldName(field.name)}_Choice`, {
+        choices,
+        discriminatorType: firstField?.type ?? "uint8",
+        discriminatorEndianness: firstField?.endianness || globalEndianness,
+      });
     }
   }
 
@@ -1570,11 +1142,12 @@ function generateTypeAlias(name: string, typeDef: any, defaultEndianness: string
   const field: Field = {
     name: "value",
     type: typeDef.type,
-    ...typeDef
+    ...typeDef,
+    isAliasValue: true,
   };
 
   lines.push(...generateStruct(name, [field], undefined, schema));
-  lines.push(...generateEncodeMethod(name, [field], defaultEndianness, defaultBitOrder, schema));
+  lines.push(...generateEncodeMethod(name, [field], defaultEndianness, defaultBitOrder, schema, true));
   lines.push(...generateCalculateSizeMethod(name, [field], schema));
   lines.push(...generateDecodeFunction(name, [field], defaultEndianness, schema, defaultBitOrder));
 
@@ -1877,13 +1450,10 @@ function hasFromAfterField(field: Field): boolean {
 }
 
 /**
- * Generate content-first encoding for from_after_field computed fields
- * This encodes all fields after the specified field to a temp buffer first,
- * then writes the length prefix, then the buffered content.
- *
- * @param targetEncoder - The encoder to write the computed length and content to.
- *                        For top-level, this is "encoder". For nested calls, this is
- *                        the outer tempEncoder variable name.
+ * Generate content-first encoding for from_after_field computed fields: all fields
+ * after the specified one are encoded by themselves first, then comes the length
+ * prefix, then that content. The content has an `encoder` of its own, in a scope of
+ * its own, so the code for its fields is the same as anywhere else.
  */
 function generateFromAfterFieldEncoding(
   fields: Field[],
@@ -1894,182 +1464,135 @@ function generateFromAfterFieldEncoding(
   defaultBitOrder: string,
   indent: string,
   schema: BinarySchema | undefined,
-  containingTypeName: string,
-  nestingLevel: number = 0,
-  targetEncoder: string = "encoder"
+  containingTypeName: string
 ): string[] {
-  const lines: string[] = [];
-  const fieldAny = computedField as any;
-  const fromAfterFieldName = fieldAny.computed.from_after_field;
-  const runtimeBitOrder = mapBitOrder(defaultBitOrder);
-
-  // Use unique variable names for nested from_after_field contexts
-  const tempEncoderVar = nestingLevel === 0 ? "tempEncoder" : `tempEncoder${nestingLevel}`;
-  const contentBytesVar = nestingLevel === 0 ? "contentBytes" : `contentBytes${nestingLevel}`;
-
-  lines.push(`${indent}// Content-first encoding for from_after_field: compute size of fields after '${fromAfterFieldName}'`);
-  lines.push(`${indent}${tempEncoderVar} := runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder})`);
-  lines.push(``);
-
-  // Find all fields after from_after_field (excluding the computed field itself)
-  const fieldsAfter = fields.slice(fromAfterFieldIndex + 1);
-
-  // Keep track of fields to skip (already encoded)
-  const encodedFieldIndices = new Set<number>();
-
-  for (let i = 0; i < fieldsAfter.length; i++) {
-    const afterField = fieldsAfter[i];
-    const afterFieldAny = afterField as any;
-    const actualIndex = fromAfterFieldIndex + 1 + i;
-
-    // Skip the computed field itself
-    if (actualIndex === computedFieldIndex) {
-      continue;
-    }
-
-    // Skip if this is a nested from_after_field - it will handle its own remaining fields
-    if (hasFromAfterField(afterField)) {
-      // Mark all remaining fields as handled by this nested from_after_field
-      for (let j = i; j < fieldsAfter.length; j++) {
-        encodedFieldIndices.add(fromAfterFieldIndex + 1 + j);
-      }
-      // Generate recursive from_after_field encoding
-      // Pass the current tempEncoderVar as the target encoder for the nested call
-      const nestedFromAfterIndex = fields.findIndex(f => f.name === afterFieldAny.computed.from_after_field);
+  const { type, encoding, endianness, computed } = computedField as any;
+  const lines = [
+    `${indent}// The fields after '${computed.from_after_field}', whose size goes first`,
+    `${indent}contentBytes, err := func() ([]byte, error) {`,
+    `${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(defaultBitOrder)})`,
+  ];
+  for (let i = fromAfterFieldIndex + 1; i < fields.length; i++) {
+    if (i === computedFieldIndex) continue;
+    if (hasFromAfterField(fields[i])) {
+      // This one takes care of the fields that are left
+      const nestedFromAfterIndex = fields.findIndex((f) => f.name === (fields[i] as any).computed.from_after_field);
       lines.push(...generateFromAfterFieldEncoding(
-        fields,
-        nestedFromAfterIndex,
-        actualIndex,
-        afterField,
-        defaultEndianness,
-        defaultBitOrder,
-        indent,
-        schema,
-        containingTypeName,
-        nestingLevel + 1,
-        tempEncoderVar  // Nested from_after_field writes to outer tempEncoder
+        fields, nestedFromAfterIndex, i, fields[i], defaultEndianness, defaultBitOrder, indent + "\t", schema, containingTypeName,
       ));
       break;
     }
-
-    encodedFieldIndices.add(actualIndex);
-
-    // Generate encoding for this field to the temp encoder
-    // Replace 'encoder' with the temp encoder variable name
-    const fieldLines = generateEncodeField(afterField, defaultEndianness, indent, fields, actualIndex, schema, containingTypeName);
-    for (const line of fieldLines) {
-      lines.push(line.replace(/\bencoder\./g, `${tempEncoderVar}.`));
-    }
+    lines.push(...generateEncodeField(fields[i], defaultEndianness, indent + "\t", fields, schema, containingTypeName));
   }
+  return [
+    ...lines,
+    `${indent}\treturn encoder.Finish(), nil`,
+    `${indent}}()`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, err`,
+    `${indent}}`,
+    goLengthWrite(type, encoding, `len(contentBytes)`, mapEndianness(endianness || defaultEndianness), indent),
+    `${indent}encoder.WriteBytes(contentBytes)`,
+    ``,
+  ];
+}
 
-  lines.push(``);
-  lines.push(`${indent}// Get the encoded content bytes`);
-  lines.push(`${indent}${contentBytesVar} := ${tempEncoderVar}.Finish()`);
-  lines.push(``);
-
-  lines.push(`${indent}// Write the computed length to ${targetEncoder}`);
-  lines.push(goLengthWrite(fieldAny.type, fieldAny.encoding, `len(${contentBytesVar})`, mapEndianness(fieldAny.endianness || defaultEndianness), indent)
-    .replace(/\bencoder\./g, `${targetEncoder}.`));
-  lines.push(``);
-
-  lines.push(`${indent}// Write the buffered content to ${targetEncoder}`);
-  lines.push(`${indent}${targetEncoder}.WriteBytes(${contentBytesVar})`);
-  lines.push(``);
-
-  return lines;
+/** The types an array of a union can hold, or undefined if its items are all of one type. */
+function goUnionTypes(items: any, schema: BinarySchema): string[] | undefined {
+  const union = isBuiltinFieldType(items.type) ? items : schema.types[items.type];
+  const members = union?.type === "choice" ? union.choices : union?.type === "discriminated_union" ? union.variants : undefined;
+  return members && [...new Set<string>(members.map((member: any) => member.type))];
 }
 
 /**
- * Returns true if any type in `schema` reads from `EncodingContext` during
- * encoding (parent `../` refs, `first<T>`/`last<T>`/`corresponding<T>`
- * selectors, or `back_reference` compression dictionaries). Schemas that don't
- * use any of those skip `parentFields` map + `EncodingContext` allocations.
+ * Code that lists the items of the array field at `index` in `childCtx`, by type and
+ * with where they start if anything asks for that, for the selectors that pick one.
  */
-function schemaNeedsEncodeContext(schema?: BinarySchema): boolean {
-  if (!schema || !schema.types) return true;
-  const hasCtxRef = (s: unknown): boolean =>
-    typeof s === "string" && (s.includes("../") || s.includes("<") || s.includes("["));
-  const scanNode = (node: any): boolean => {
-    if (!node || typeof node !== "object") return false;
-    if (node.type === "back_reference") return true;
-    if (node.computed) {
-      if (hasCtxRef(node.computed.target)) return true;
-      if (Array.isArray(node.computed.targets) && node.computed.targets.some(hasCtxRef)) return true;
+function goTrackItems(fields: Field[], index: number, containingTypeName: string, schema: BinarySchema, indent: string): string[] {
+  if (arraysNamed(selectedArrays(schema), [fields[index]], schema).length === 0) return [];
+  const array = { ...arrayDefinition(fields[index], schema.types), name: fields[index].name, conditional: (fields[index] as any).conditional };
+  const { items } = array;
+  const unionTypes = goUnionTypes(items, schema);
+  if (!unionTypes && isBuiltinFieldType(items.type)) return []; // a selector names a type of the schema
+
+  const written = goWrittenCondition(fields[index], containingTypeName, schema);
+  const valueExpr = `m.${toGoFieldName(array.name)}${".Value".repeat(arrayAliasDepth(fields[index].type, schema))}`;
+  const body = indent + "\t";
+  const hasPositions = positionedArrays(schema).has(array.name);
+  const position = hasPositions ? "childCtx.ByteOffset + offset" : "0";
+  const itemPrefix = array.kind === "length_prefixed_items" ? fixedWidthOf(array.item_length_type || "uint32")! : 0;
+
+  const before: string[] = [];
+  if (hasPositions) {
+    if (mustEncodeToMeasure([{ name: array.name, ...items }], schema)) {
+      throw new Error(
+        `Go generator: cannot tell the positions of the items of '${array.name}' in '${containingTypeName}', `
+        + `because the size of an item is only known once it is encoded`,
+      );
     }
-    if (hasCtxRef(node.length_field) || hasCtxRef(node.count_field)) return true;
-    if (typeof node.conditional === "string" && node.conditional.includes("../")) return true;
-    if (Array.isArray(node.sequence) && node.sequence.some(scanNode)) return true;
-    if (node.items && scanNode(node.items)) return true;
-    if (node.value_type && typeof node.value_type === "object" && scanNode(node.value_type)) return true;
-    if (Array.isArray(node.variants) && node.variants.some(scanNode)) return true;
-    if (Array.isArray(node.choices) && node.choices.some(scanNode)) return true;
-    return false;
-  };
-  for (const typeDef of Object.values(schema.types)) {
-    if (scanNode(typeDef)) return true;
+    before.push(...goFieldsSize("offset", fields, 0, index, containingTypeName, schema, body));
+    if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type || "uint8") === undefined) {
+      before.push(
+        `${body}itemsSize := 0`,
+        ...generateItemsSize(array, items, valueExpr, array.name, schema, body, "itemsSize"),
+        `${body}offset += ${goLengthPrefixSizeExpr(array, "itemsSize")} // Size prefix`,
+      );
+    } else {
+      before.push(...generateArrayHeaderSize(array, `len(${valueExpr})`, array.name, body, "offset"));
+    }
   }
-  return false;
+
+  const loop = body + "\t";
+  return [
+    `${indent}{ // The items of ${array.name}, for the fields that refer to one`,
+    `${body}tracked := childCtx.TrackArray("${array.name}")`,
+    ...before,
+    ...(written ? [`${body}if ${written} {`] : []),
+    `${body}for i := range ${valueExpr} {`,
+    `${loop}item := ${unionTypes ? "" : "&"}${valueExpr}[i]`,
+    ...(hasPositions && itemPrefix ? [`${loop}offset += ${itemPrefix} // Item size prefix`] : []),
+    ...(unionTypes
+      ? [
+          `${loop}switch item.(type) {`,
+          ...unionTypes.flatMap((type) => [`${loop}case *${toGoTypeName(type)}:`, `${loop}\ttracked.Add("${type}", ${position}, item)`]),
+          `${loop}}`,
+        ]
+      : [`${loop}tracked.Add("${items.type}", ${position}, item)`]),
+    ...(hasPositions ? [`${loop}offset += item.CalculateSize()`] : []),
+    `${body}}`,
+    ...(written ? [`${body}}`] : []),
+    `${indent}}`,
+    ``,
+  ];
 }
 
 /**
  * Generates an Encode method for a struct
  */
-function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: string, defaultBitOrder: string = "msb_first", schema?: BinarySchema): string[] {
+function generateEncodeMethod(
+  name: string,
+  fields: Field[],
+  defaultEndianness: string,
+  defaultBitOrder: string = "msb_first",
+  schema?: BinarySchema,
+  isAlias = false,
+): string[] {
   const runtimeBitOrder = mapBitOrder(defaultBitOrder);
   const bodyLines: string[] = [];
   const lines = bodyLines;
 
-  // Add pre-pass for array fields that need position tracking
   if (schema) {
-    for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex++) {
-      const field = fields[fieldIndex];
-      if (field.type !== "array") continue;
-      const fieldAny = field as any;
-      const items = fieldAny.items;
-      if (!items) continue;
-
-      // Check if this array needs position tracking
-      const trackingTypes = detectArraysNeedingPositionTracking(schema);
-      const typesToTrack = trackingTypes.get(field.name);
-      if (!typesToTrack || typesToTrack.size === 0) continue;
-
-      const goFieldName = toGoFieldName(field.name);
-      const isChoiceArray = items.type === "choice";
-
-      lines.push(`\t// Pre-pass: compute positions for ${field.name} array (first/last selectors)`);
-      lines.push(...goFieldsSize(`${field.name}_offset`, fields, 0, fieldIndex, name, schema, "\t"));
-
-      // Account for length prefix if present
-      const kind = fieldAny.kind;
-      if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-        const lengthSize = goLengthPrefixSizeExpr(fieldAny, `len(m.${goFieldName})`);
-        lines.push(`\t${field.name}_offset += ${lengthSize} // Account for length prefix`);
+    for (let i = 0; i < fields.length; i++) {
+      if (!isAlias) lines.push(...goTrackItems(fields, i, name, schema, "\t"));
+      if (!isAlias && positionedFields(schema).has(fields[i].name)) {
+        const variable = goPositionVar(fields[i].name);
+        lines.push(
+          `\t{ // Where ${fields[i].name} starts, for the fields that refer to that`,
+          ...goFieldsSize(variable, fields, 0, i, name, schema, "\t\t"),
+          `\t\tchildCtx.SetFieldPosition("${fields[i].name}", childCtx.ByteOffset+${variable})`,
+          `\t}`,
+        );
       }
-
-      // Loop through array items
-      lines.push(`\tfor _, ${field.name}_prepass_item := range m.${goFieldName} {`);
-
-      if (isChoiceArray) {
-        // For choice arrays, check item type dynamically
-        for (const typeName of typesToTrack) {
-          const goTypeName = toGoTypeName(typeName);
-          lines.push(`\t\tif _, ok := ${field.name}_prepass_item.(*${goTypeName}); ok {`);
-          lines.push(`\t\t\tchildCtx.TrackPosition("${field.name}_${typeName}", ${field.name}_offset)`);
-          lines.push(`\t\t}`);
-        }
-      } else {
-        // For single-type arrays, all items are the same type
-        const itemTypeName = items.type;
-        if (typesToTrack.has(itemTypeName)) {
-          lines.push(`\t\tchildCtx.TrackPosition("${field.name}_${itemTypeName}", ${field.name}_offset)`);
-        }
-      }
-
-      // Measure size by encoding to temp or using CalculateSize
-      lines.push(`\t\t// Advance offset by item size`);
-      lines.push(`\t\t${field.name}_offset += ${field.name}_prepass_item.CalculateSize()`);
-      lines.push(`\t}`);
-      lines.push(``);
     }
   }
 
@@ -2123,7 +1646,7 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
       continue;
     }
 
-    lines.push(...generateEncodeField(field, defaultEndianness, "\t", fields, i, schema, name));
+    lines.push(...generateEncodeField(field, defaultEndianness, "\t", fields, schema, name));
   }
 
   bodyLines.push(``);
@@ -2148,20 +1671,23 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
   // Context-aware encoding method
   out.push(...generateGoEncodeWithContext(`*${name}`, runtimeBitOrder));
 
+  if (usesCtx && schema && !needsEncodeContext(name, schema)) {
+    throw new Error(`Go generator: '${name}' reads the encoding context, which encodeContextNeeds() does not tell`);
+  }
   if (usesChildCtx) {
-    out.push(`\t// Build parent context for nested struct encoding`);
-    out.push(`\tparentFields := map[string]interface{}{`);
-    for (const field of fields) {
-      // Skip padding fields - they don't exist in the struct
-      if (field.type === "padding") continue;
-      // Skip computed fields - they don't exist in the struct
-      if ((field as any).computed) continue;
-      const goFieldName = toGoFieldName(field.name);
-      out.push(`\t\t"${field.name}": m.${goFieldName},`);
+    // Computed and padding fields don't exist in the struct
+    const offered = fields.filter((field) => schema && contextReferencedNames(schema).has(field.name)
+      && field.type !== "padding" && !(field as any).computed);
+    if (isAlias || (schema && !encodeContextNeeds(name, schema).references)) {
+      out.push(`\tchildCtx := ctx`);
+    } else if (offered.length === 0) {
+      out.push(`\tchildCtx := ctx.ExtendWithParent(nil)`);
+    } else {
+      out.push(`\t// What nested types can refer to`);
+      out.push(`\tchildCtx := ctx.ExtendWithParent(map[string]interface{}{`);
+      for (const field of offered) out.push(`\t\t"${field.name}": m.${toGoFieldName(field.name)},`);
+      out.push(`\t})`);
     }
-    out.push(`\t}`);
-    out.push(`\tchildCtx := ctx.ExtendWithParent(parentFields)`);
-    out.push(`\t_ = childCtx // Used by nested struct encoding`);
     out.push(``);
   }
 
@@ -2221,20 +1747,6 @@ function foldConstantSizeLinesGo(
   }
 
   return { lines: out, sole };
-}
-
-/**
- * A byte_length_prefixed array whose items are encoded inline and have no fixed
- * width (strings, nested arrays, varlengths, bits, ...): neither their count nor
- * a method on the item gives the byte length, so the items have to be encoded.
- */
-function isInlineByteFramedArray(field: any, schema: BinarySchema | undefined): boolean {
-  if (field.type !== "array" || field.kind !== "byte_length_prefixed") return false;
-  const itemType = field.items?.type;
-  if (schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema)) return true;
-  return isBuiltinFieldType(itemType)
-    && itemType !== "choice" && itemType !== "discriminated_union"
-    && getPrimitiveSize(itemType) === 0;
 }
 
 /** The CalculateSize() method of a struct, or of the struct that wraps an alias. */
@@ -2330,7 +1842,7 @@ function generateUnconditionalFieldSize(
     const width = fixedWidthOf(field.type);
     if (width !== undefined) return [`${indent}size += ${width} // ${name} (computed)`];
     // Only the length of a sibling is left, see mustEncodeToMeasure.
-    const length = generateComputedValue(field.computed, field.type, indent, field.name, containingFields, undefined, schema);
+    const length = generateComputedValue(field.computed, field.type, indent, field.name, containingFields, schema);
     const offset = field.computed.offset ? ` + ${field.computed.offset}` : "";
     const written = goWrittenCondition(containingFields.find(f => f.name === field.computed.target), containingTypeName, schema);
     if (written) {
@@ -2466,13 +1978,21 @@ function generateValueSize(
   }
 }
 
+/** Go int expression for the bytes that the text of a string takes in its encoding. */
+function goStringBytesExpr(encoding: string | undefined, valueExpr: string): string {
+  switch (encoding) {
+    case "utf16": return `runtime.UTF16Size(${valueExpr})`;
+    case "latin1":
+    case "ascii": return `utf8.RuneCountInString(${valueExpr})`;
+    default: return `len(${valueExpr})`;
+  }
+}
+
 /** Go int expression for the encoded size of a string, with its prefix or terminator. */
 function goStringSizeExpr(definition: any, valueExpr: string): string {
   if (definition.kind === "fixed") return String(definition.length);
   const { encoding } = definition;
-  const byteLength = encoding === "utf16" ? `runtime.UTF16Size(${valueExpr})`
-    : encoding === "latin1" || encoding === "ascii" ? `utf8.RuneCountInString(${valueExpr})`
-    : `len(${valueExpr})`;
+  const byteLength = goStringBytesExpr(encoding, valueExpr);
   switch (definition.kind) {
     case "length_prefixed": return `${byteLength} + ${goLengthPrefixSizeExpr(definition, byteLength)}`;
     case "null_terminated": return `${byteLength} + ${encoding === "utf16" ? 2 : 1}`;
@@ -2502,7 +2022,16 @@ function generateArraySize(
     ];
   }
 
-  const lines = generateItemsSize(array, items, valueExpr, name, schema, indent, total);
+  return [
+    ...generateItemsSize(array, items, valueExpr, name, schema, indent, total),
+    ...generateArrayHeaderSize(array, count, name, indent, total),
+    ...(array.kind === "null_terminated" ? [`${indent}${total} += 1 // ${name} terminator`] : []),
+  ];
+}
+
+/** Code that adds what an array writes before its items to `total`. */
+function generateArrayHeaderSize(array: any, count: string, name: string, indent: string, total: string): string[] {
+  const lines: string[] = [];
   switch (array.kind) {
     case "length_prefixed":
     case "length_prefixed_items":
@@ -2517,9 +2046,6 @@ function generateArraySize(
         `${indent}\t${total} += runtime.VarlengthLEB128Size(uint64(${count})) // ${name} packed count`,
         `${indent}}`,
       );
-      break;
-    case "null_terminated":
-      lines.push(`${indent}${total} += 1 // ${name} terminator`);
       break;
   }
   return lines;
@@ -2825,7 +2351,6 @@ function goNestingGuard(): string[] {
  * @param defaultEndianness - Default endianness from schema
  * @param indent - Current indentation
  * @param containingFields - Optional: all fields in the containing type (for position_of)
- * @param currentFieldIndex - Optional: index of this field in containingFields
  * @param schema - Optional: schema for type lookups
  */
 function generateEncodeField(
@@ -2833,7 +2358,6 @@ function generateEncodeField(
   defaultEndianness: string,
   indent: string,
   containingFields?: Field[],
-  currentFieldIndex?: number,
   schema?: BinarySchema,
   containingTypeName?: string
 ): string[] {
@@ -2861,7 +2385,7 @@ function generateEncodeField(
     const { conditional, ...unconditional } = fieldAny;
     return [
       `${indent}if ${convertConditionalToGo(conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName)} {`,
-      ...generateEncodeField(unconditional, defaultEndianness, indent + "\t", containingFields, currentFieldIndex, schema, containingTypeName),
+      ...generateEncodeField(unconditional, defaultEndianness, indent + "\t", containingFields, schema, containingTypeName),
       `${indent}}`,
     ];
   }
@@ -2929,7 +2453,7 @@ function generateEncodeField(
 
     if (hasParentRef || computed.type === "sum_of_sizes" || computed.type === "sum_of_type_sizes") {
       // Parent reference or sum_of computed - use special encoding that accesses context
-      return generateComputedFieldEncoding(field, computed, endianness, runtimeEndianness, indent, containingTypeName, schema);
+      return generateComputedFieldEncoding(field, computed, endianness, runtimeEndianness, indent, schema);
     }
 
     const computedValue = generateComputedValue(
@@ -2938,11 +2462,15 @@ function generateEncodeField(
       indent,
       field.name,
       containingFields,
-      currentFieldIndex,
       schema
     );
 
-    const written = goWrittenCondition(containingFields?.find(f => f.name === computed.target), containingTypeName, schema);
+    const targetIndex = containingFields?.findIndex((f) => f.name === target) ?? -1;
+    if (computed.type === "position_of") {
+      if (targetIndex < 0 || !schema || !containingTypeName) throw new Error(`Go generator: position_of '${target}': no such field`);
+      lines.push(...goFieldsSize(goPositionVar(target), containingFields!, 0, targetIndex, containingTypeName, schema, indent));
+    }
+    const written = goWrittenCondition(containingFields?.[targetIndex], containingTypeName, schema);
 
     // Checksums are full-width values of the field's own type
     if (computed.type === "crc32_of" && written) {
@@ -3005,142 +2533,7 @@ function generateEncodeField(
     return generateEncodeOptional(field as any, fieldName, endianness, runtimeEndianness, indent, schema);
   }
 
-  // Handle choice arrays that need corresponding tracking
-  // These arrays need array iteration context with type occurrence indices
-  if (field.type === "array" && schema) {
-    const items = (field as any).items;
-    if (items?.type === "choice") {
-      const correspondingArrays = detectArraysNeedingCorrespondingTracking(schema);
-      if (correspondingArrays.has(field.name)) {
-        return generateEncodeArrayWithCorresponding(field as any, fieldName, endianness, runtimeEndianness, indent, schema);
-      }
-    }
-
-    // Also handle non-choice arrays whose items use corresponding selectors (cross-array references)
-    const typesUsingCorresponding = detectTypesUsingCorrespondingSelectors(schema);
-    const itemType = items?.type;
-    if (itemType && !itemType.includes('.') && schema.types[itemType] && typesUsingCorresponding.has(itemType)) {
-      return generateEncodeArrayWithIterationContext(field as any, fieldName, endianness, runtimeEndianness, indent, itemType);
-    }
-
-    // Handle arrays of discriminated unions with back_reference variants (DNS compression style)
-    if (itemType && !itemType.includes('.') && schema.types[itemType]) {
-      const backRefInfo = getDiscriminatedUnionBackRefInfo(itemType, schema);
-      if (backRefInfo) {
-        return generateEncodeArrayWithBackReference(field as any, fieldName, endianness, runtimeEndianness, indent, schema, backRefInfo);
-      }
-    }
-  }
-
   return generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent, schema);
-}
-
-/**
- * Generates encoding code for choice arrays that need corresponding<Type> tracking.
- * This generates special loop code with array iteration context extension and type occurrence tracking.
- * Also handles compression dictionary recording for string types that can be referenced by back_references.
- */
-function generateEncodeArrayWithCorresponding(
-  field: any,
-  fieldName: string,
-  endianness: string,
-  runtimeEndianness: string,
-  indent: string,
-  schema: BinarySchema
-): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const items = field.items;
-  const choices = items.choices || [];
-  const arrName = field.name;
-  const itemVar = `${arrName}_item`;
-  const idxVar = `${arrName}_idx`;
-
-  // Write length prefix for length_prefixed arrays
-  if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
-  }
-
-  lines.push(`${indent}// Encode choice array with corresponding<Type> tracking`);
-  lines.push(`${indent}for ${idxVar}, ${itemVar} := range ${fieldName} {`);
-
-  // Extend context with array iteration
-  // The context extension needs to happen at each iteration with the current index
-  lines.push(`${indent}\t// Extend context with array iteration state`);
-  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${idxVar})`);
-
-  // Determine item type and increment type counter
-  lines.push(`${indent}\t// Increment type occurrence counter for the item type`);
-  lines.push(`${indent}\tswitch v := ${itemVar}.(type) {`);
-
-  for (const choice of choices) {
-    const goTypeName = toGoTypeName(choice.type);
-    const choiceTypeDef = schema.types[choice.type];
-    const isBackReference = choiceTypeDef && (choiceTypeDef as any).type === "back_reference";
-    const isStringType = choiceTypeDef && (choiceTypeDef as any).type === "string";
-
-    lines.push(`${indent}\tcase *${goTypeName}:`);
-    lines.push(`${indent}\t\t${arrName}_iterCtx.IncrementTypeIndex("${arrName}", "${choice.type}")`);
-
-    // For string types (not back_references), record the value in compression dictionary
-    // before encoding so that back_reference types can reference them later
-    if (!isBackReference && isStringType) {
-      lines.push(`${indent}\t\t// Record string value in compression dictionary for back_reference support`);
-      lines.push(`${indent}\t\t${arrName}_iterCtx.SetCompressionOffset(v.Value, ctx.ByteOffset + encoder.Position())`);
-    }
-
-    lines.push(...generateNestedEncode("v", `${itemVar}_nested`, `${arrName}_iterCtx`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${choice.type}: %w", err)`));
-  }
-
-  lines.push(`${indent}\tdefault:`);
-  lines.push(`${indent}\t\treturn nil, fmt.Errorf("unknown choice type in ${arrName}: %T", ${itemVar})`);
-  lines.push(`${indent}\t}`);
-  lines.push(`${indent}}`);
-
-  // Handle null terminator for null_terminated arrays
-  if (kind === "null_terminated") {
-    lines.push(`${indent}encoder.WriteUint8(0)`);
-  }
-
-  return lines;
-}
-
-/**
- * Generates encoding code for non-choice arrays whose items use corresponding selectors.
- * This sets up iteration context so cross-array correlation can find the current array index.
- */
-function generateEncodeArrayWithIterationContext(
-  field: any,
-  fieldName: string,
-  endianness: string,
-  runtimeEndianness: string,
-  indent: string,
-  itemType: string
-): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const arrName = field.name;
-  const itemVar = `${arrName}_item`;
-  const idxVar = `${arrName}_idx`;
-  const goItemType = toGoTypeName(itemType);
-
-  // Write length prefix for length_prefixed arrays
-  if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
-  }
-
-  lines.push(`${indent}// Encode array with iteration context for cross-array correlation`);
-  lines.push(`${indent}for ${idxVar}, ${itemVar} := range ${fieldName} {`);
-
-  // Extend context with array iteration
-  lines.push(`${indent}\t// Extend context with array iteration state for cross-array references`);
-  lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${idxVar})`);
-
-  // Encode item with context
-  lines.push(...generateNestedEncode(itemVar, `${itemVar}_nested`, `${arrName}_iterCtx`, `${indent}\t`, `fmt.Errorf("failed to encode ${itemType}: %w", err)`));
-  lines.push(`${indent}}`);
-
-  return lines;
 }
 
 /**
@@ -3155,20 +2548,21 @@ function generateEncodeArrayWithBackReference(
   runtimeEndianness: string,
   indent: string,
   schema: BinarySchema,
-  backRefInfo: DiscriminatedUnionBackRefInfo
+  backRefInfo: DiscriminatedUnionBackRefInfo,
+  nextItem: string[]
 ): string[] {
   const lines: string[] = [];
   const kind = field.kind;
   const items = field.items;
   const arrName = field.name;
-  const itemVar = `${arrName}_item`;
+  const itemVar = goItemVar(fieldName);
 
   // Get all variants from the discriminated union
   const itemTypeDef = schema.types[items.type] as any;
   const variants = itemTypeDef.variants || [];
 
   // Write length prefix for length_prefixed arrays
-  if (kind === "length_prefixed" || kind === "length_prefixed_items") {
+  if (kind === "length_prefixed") {
     lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
   }
 
@@ -3188,6 +2582,7 @@ function generateEncodeArrayWithBackReference(
 
   lines.push(`${indent}// Encode array with back_reference compression support`);
   lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
+  lines.push(...nextItem.map((line) => `${indent}\t${line}`));
   lines.push(`${indent}\tswitch v := ${itemVar}.(type) {`);
 
   for (const variantTypeName of new Set<string>(variants.map((variant: any) => variant.type))) {
@@ -3208,7 +2603,7 @@ function generateEncodeArrayWithBackReference(
 
         // The value in a back_reference struct is the target type value
         lines.push(`${indent}\t\t// Check compression dictionary for back_reference`);
-        lines.push(`${indent}\t\tif existingOffset, found := ctx.GetCompressionOffset(v.Value.Value); found {`);
+        lines.push(`${indent}\t\tif existingOffset, found := childCtx.GetCompressionOffset(v.Value.Value); found {`);
         lines.push(`${indent}\t\t\t// Write compression pointer`);
 
         // Generate compression pointer with top bits set
@@ -3222,18 +2617,18 @@ function generateEncodeArrayWithBackReference(
 
         lines.push(`${indent}\t\t} else {`);
         lines.push(`${indent}\t\t\t// First occurrence - record position and encode full value`);
-        lines.push(`${indent}\t\t\tctx.SetCompressionOffset(v.Value.Value, ctx.ByteOffset + encoder.Position())`);
-        lines.push(...generateNestedEncode("v.Value", `${itemVar}_nested`, "childCtx", `${indent}\t\t\t`, `fmt.Errorf("failed to encode ${variantTypeName} target: %w", err)`));
+        lines.push(`${indent}\t\t\tchildCtx.SetCompressionOffset(v.Value.Value, childCtx.ByteOffset + encoder.Position())`);
+        lines.push(...generateNestedEncode(backRefVariant.targetType, schema, "v.Value", `${itemVar}_nested`, `${indent}\t\t\t`, `fmt.Errorf("failed to encode ${variantTypeName} target: %w", err)`));
         lines.push(`${indent}\t\t}`);
       }
     } else if (variantTypeDefAny.type === "string") {
       // String type variant - record in compression dictionary before encoding
       lines.push(`${indent}\t\t// Record string value in compression dictionary`);
-      lines.push(`${indent}\t\tctx.SetCompressionOffset(v.Value, ctx.ByteOffset + encoder.Position())`);
-      lines.push(...generateNestedEncode("v", `${itemVar}_nested`, "childCtx", `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
+      lines.push(`${indent}\t\tchildCtx.SetCompressionOffset(v.Value, childCtx.ByteOffset + encoder.Position())`);
+      lines.push(...generateNestedEncode(variantTypeName, schema, "v", `${itemVar}_nested`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
     } else {
       // Other variant types - just encode normally
-      lines.push(...generateNestedEncode("v", `${itemVar}_nested`, "childCtx", `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
+      lines.push(...generateNestedEncode(variantTypeName, schema, "v", `${itemVar}_nested`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
     }
 
     // Check for terminal variants
@@ -3398,7 +2793,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
 
     case "back_reference":
       // Back reference - encode the target type value
-      lines.push(...generateEncodeBackReferenceImpl(field as any, fieldName, endianness, runtimeEndianness, indent));
+      lines.push(...generateEncodeBackReferenceImpl(field as any, fieldName, indent, schema));
       break;
 
     case "compressed":
@@ -3619,9 +3014,48 @@ function generateEncodeString(field: any, fieldName: string, endianness: string,
  * Generates encoding code for array field
  */
 function generateEncodeArray(field: any, fieldName: string, endianness: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
+  const { items, name } = field;
+  const isFrame = field.kind === "byte_length_prefixed";
+  // The items of a frame are encoded by a call of this function for the array inside it
+  if (isFrame || !schema || !name || !definitionContextNeeds(items, schema).correlates) {
+    return generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent, [], schema);
+  }
+  return [
+    `${indent}{ // corresponding<T> selectors in the items need to know which one they are in`,
+    `${indent}\tchildCtx := childCtx.EnterArray(${field.isAliasValue ? "childCtx.ArrayName" : `"${name}"`})`,
+    ...generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent + "\t", [
+      `childCtx.CurrentArray.NextItem(${goUnionTypes(items, schema) ? goItemVar(fieldName) : "nil"})`,
+    ], schema),
+    `${indent}}`,
+  ];
+}
+
+/** The name of the loop variable for the items of the array at `fieldName`. */
+function goItemVar(fieldName: string): string {
+  return `${localNameOf(fieldName.replace(/\W/g, "_").replace(/^m_/, ""))}_item`;
+}
+
+/** The array, with the lines `nextItem` at the start of the loop over its items. */
+function generateEncodeArrayItems(
+  field: any,
+  fieldName: string,
+  endianness: string,
+  runtimeEndianness: string,
+  indent: string,
+  nextItem: string[],
+  schema?: BinarySchema
+): string[] {
   const lines: string[] = [];
   const kind = field.kind;
   const items = field.items;
+
+  // Items that can point back at an earlier one (DNS compression style)
+  if (schema?.types[items.type] && kind !== "byte_length_prefixed" && kind !== "length_prefixed_items") {
+    const backRefInfo = getDiscriminatedUnionBackRefInfo(items.type, schema);
+    if (backRefInfo) {
+      return generateEncodeArrayWithBackReference(field, fieldName, endianness, runtimeEndianness, indent, schema, backRefInfo, nextItem);
+    }
+  }
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
@@ -3641,19 +3075,22 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     lines.push(`${indent}}`);
   }
 
-  // Write byte length prefix for byte_length_prefixed arrays
-  // For primitive types, byte length = len(arr) * item_size
   if (kind === "byte_length_prefixed") {
-    const itemType = items.type;
-    let byteLengthExpr = "";
-    let inlineBodyVar = "";
-
-    // Calculate byte length based on item type
-    if (isInlineByteFramedArray(field, schema)) {
+    const itemSize = isPrimitiveType(items.type) ? getPrimitiveSize(items.type) : 0;
+    if (itemSize > 0) {
+      lines.push(goLengthPrefixWrite(field, `len(${fieldName}) * ${itemSize}`, runtimeEndianness, indent));
+    } else {
       // Encode the items once, into a body of their own; its size is the prefix.
-      inlineBodyVar = `${fieldName.replace(/\./g, "_")}_body`;
+      const bodyVar = `${fieldName.replace(/\W/g, "_")}_body`;
       const bitOrder = mapBitOrder(schema?.config?.bit_order || "msb_first");
-      lines.push(`${indent}${inlineBodyVar}, err := func() ([]byte, error) {`);
+      lines.push(`${indent}${bodyVar}, err := func() ([]byte, error) {`);
+      if (schema && definitionContextNeeds(items, schema).offsets) {
+        const prefixWidth = fixedWidthOf(field.length_type || "uint8");
+        if (prefixWidth === undefined) {
+          throw new Error(`Go generator: cannot tell where the items of '${field.name}' are: the width of its size prefix depends on its items`);
+        }
+        lines.push(`${indent}\tchildCtx := childCtx.WithByteOffset(childCtx.ByteOffset + encoder.Position() + ${prefixWidth})`);
+      }
       lines.push(`${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${bitOrder})`);
       lines.push(...generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, runtimeEndianness, indent + "\t", schema));
       lines.push(`${indent}\tif _, err := encoder.WholeByteLength(); err != nil {`);
@@ -3664,33 +3101,8 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}if err != nil {`);
       lines.push(`${indent}\treturn nil, err`);
       lines.push(`${indent}}`);
-      byteLengthExpr = `len(${inlineBodyVar})`;
-    } else if (isPrimitiveType(itemType)) {
-      const primitiveSize = getPrimitiveSize(itemType);
-      byteLengthExpr = `len(${fieldName}) * ${primitiveSize}`;
-    } else {
-      // For complex types, we need to calculate size - use CalculateSize if available
-      // For now, encode to temp buffer and measure
-      const tempEncoderVar = `${fieldName.replace(/\./g, "_")}_tempEncoder`;
-      const byteLengthVar = `${fieldName.replace(/\./g, "_")}_byteLength`;
-      lines.push(`${indent}// Calculate byte length by encoding to temp buffer`);
-      lines.push(`${indent}${tempEncoderVar} := runtime.NewBitStreamEncoder(runtime.MSBFirst)`);
-      lines.push(`${indent}for _, item := range ${fieldName} {`);
-      lines.push(...generateNestedEncode("item", "itemNested", schemaNeedsEncodeContext(schema) ? "childCtx" : undefined, `${indent}\t`)
-        .map((line) => line.replace(/\bencoder\./g, `${tempEncoderVar}.`)));
-      lines.push(`${indent}}`);
-      lines.push(`${indent}${byteLengthVar}, err := ${tempEncoderVar}.WholeByteLength()`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, err`);
-      lines.push(`${indent}}`);
-      byteLengthExpr = byteLengthVar;
-    }
-
-    // Write the byte length prefix
-    lines.push(goLengthPrefixWrite(field, byteLengthExpr, runtimeEndianness, indent));
-
-    if (inlineBodyVar) {
-      lines.push(`${indent}encoder.WriteBytes(${inlineBodyVar})`);
+      lines.push(goLengthPrefixWrite(field, `len(${bodyVar})`, runtimeEndianness, indent));
+      lines.push(`${indent}encoder.WriteBytes(${bodyVar})`);
       return lines;
     }
   }
@@ -3701,7 +3113,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
   }
 
   // Generate loop variable name
-  const itemVar = `${localNameOf(fieldName.replace(/\./g, "_").replace(/^m_/, ""))}_item`;
+  const itemVar = goItemVar(fieldName);
 
   // Handle eof_terminated arrays (no length prefix, no terminator - just encode all items)
   if (kind === "eof_terminated") {
@@ -3714,6 +3126,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     const itemType = items.type;
 
     lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
+    lines.push(...nextItem.map((line) => `${indent}\t${line}`));
 
     // Check if item type is a string type alias — treat as primitive (inline encoding)
     const isItemStringAlias = schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema);
@@ -3753,12 +3166,8 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       // For struct types, encode to bytes first
       // Update context with current absolute position for compression dictionary support
       const itemBytesVar = `${itemVar}_bytes`;
-      if (schemaNeedsEncodeContext(schema)) {
-        lines.push(`${indent}\t${itemVar}_ctx := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
-        lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(${itemVar}_ctx)`);
-      } else {
-        lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(nil)`);
-      }
+      const itemStart = `encoder.Position() + ${fixedWidthOf(itemLengthType)}`;
+      lines.push(`${indent}\t${itemBytesVar}, err := ${itemVar}.EncodeWithContext(${goNestedContext(items, itemStart, schema)})`);
       lines.push(`${indent}\tif err != nil {`);
       lines.push(`${indent}\t\treturn nil, err`);
       lines.push(`${indent}\t}`);
@@ -3801,6 +3210,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
     } else {
       lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
     }
+    lines.push(...nextItem.map((line) => `${indent}\t${line}`));
 
     // For string type aliases, inline the encoding config
     let itemField: Field;
@@ -3879,13 +3289,24 @@ function generateGoEncodeWithContext(receiver: string, runtimeBitOrder: string):
   ];
 }
 
-/**
- * Write a value with the encodeContent of its type, from the bit the encoder is
- * at. `contextVar` is the context to encode it in, if the schema needs one; the
- * value gets a copy that knows where it starts, for the compression dictionary.
- */
-function generateNestedEncode(valueExpr: string, nestedVar: string, contextVar: string | undefined, indent: string, errorExpr: string = "err"): string[] {
-  const context = contextVar === undefined ? "nil" : `${contextVar}.WithByteOffset(ctx.ByteOffset + encoder.CompletedBytes())`;
+/** The context argument for encoding a value of this definition, `offset` bytes into the encoder. */
+function goNestedContext(definition: unknown, offset: string, schema?: BinarySchema): string {
+  if (!schema) return "nil";
+  const { references, offsets } = definitionContextNeeds(definition, schema);
+  if (offsets) return `childCtx.WithByteOffset(childCtx.ByteOffset + ${offset})`;
+  return references ? "childCtx" : "nil";
+}
+
+/** Write a value with the encodeContent of its type, from the bit the encoder is at. */
+function generateNestedEncode(
+  typeName: string,
+  schema: BinarySchema | undefined,
+  valueExpr: string,
+  nestedVar: string,
+  indent: string,
+  errorExpr: string = "err",
+  context: string = goNestedContext({ type: typeName }, "encoder.CompletedBytes()", schema),
+): string[] {
   return [
     `${indent}${nestedVar}, err := ${valueExpr}.encodeContent(encoder.BeginNested(), ${context})`,
     `${indent}if err != nil {`,
@@ -3907,7 +3328,12 @@ function generateEncodeNestedStruct(field: Field, fieldName: string, indent: str
   // If fieldName starts with * (dereference), wrap in parens for method call
   // e.g., *m.Name.Encode() parses as *(m.Name.Encode()) but we need (*m.Name).Encode()
   const encodeTarget = fieldName.startsWith("*") ? `(${fieldName})` : fieldName;
-  return generateNestedEncode(encodeTarget, nestedVar, schemaNeedsEncodeContext(schema) ? "childCtx" : undefined, indent);
+  let context = goNestedContext({ type: field.type }, "encoder.CompletedBytes()", schema);
+  // The items of an array with a type of its own are encoded by a method that does not know the field
+  if (schema && definitionContextNeeds({ type: field.type }, schema).correlates && arraysNamed(selectedArrays(schema), [field], schema).length > 0) {
+    context += `.WithArrayName("${field.name}")`;
+  }
+  return generateNestedEncode(field.type, schema, encodeTarget, nestedVar, indent, "err", context);
 }
 
 /**
@@ -5901,7 +5327,6 @@ function generateEncodeInlineDiscriminatedUnion(
 ): string[] {
   const lines: string[] = [];
   const variants = field.variants || [];
-  const ctxVar = schemaNeedsEncodeContext(schema) ? "childCtx" : undefined;
 
   // For encoding, we use type assertion to determine variant type
   lines.push(`${indent}// Encode discriminated union variant`);
@@ -5909,7 +5334,7 @@ function generateEncodeInlineDiscriminatedUnion(
 
   for (const variantType of new Set<string>(variants.map((variant: any) => variant.type))) {
     lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
-    lines.push(...generateNestedEncode("v", "variantNested", ctxVar, `${indent}\t`, `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`));
+    lines.push(...generateNestedEncode(variantType, schema, "v", "variantNested", `${indent}\t`, `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`));
   }
 
   lines.push(`${indent}default:`);
@@ -5930,7 +5355,6 @@ function generateEncodeInlineChoice(
 ): string[] {
   const lines: string[] = [];
   const choices = field.choices || [];
-  const ctxVar = schemaNeedsEncodeContext(schema) ? "childCtx" : undefined;
 
   // For encoding, use type assertion to determine variant type (same as discriminated_union)
   lines.push(`${indent}// Encode choice variant`);
@@ -5939,7 +5363,7 @@ function generateEncodeInlineChoice(
   for (const choice of choices) {
     const variantTypeName = toGoTypeName(choice.type);
     lines.push(`${indent}case *${variantTypeName}:`);
-    lines.push(...generateNestedEncode("v", "variantNested", ctxVar, `${indent}\t`, `fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`));
+    lines.push(...generateNestedEncode(choice.type, schema, "v", "variantNested", `${indent}\t`, `fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`));
   }
 
   lines.push(`${indent}default:`);
@@ -5955,9 +5379,8 @@ function generateEncodeInlineChoice(
 function generateEncodeBackReferenceImpl(
   field: any,
   fieldName: string,
-  endianness: string,
-  runtimeEndianness: string,
-  indent: string
+  indent: string,
+  schema?: BinarySchema
 ): string[] {
   const lines: string[] = [];
   const targetType = field.target_type;
@@ -5966,7 +5389,7 @@ function generateEncodeBackReferenceImpl(
   // For encoding, we just encode the target value directly
   // (full compression dictionary support would require more complex state tracking)
   lines.push(`${indent}// Encode back_reference target value`);
-  lines.push(...generateNestedEncode(fieldName, "targetNested", "childCtx", indent, `fmt.Errorf("failed to encode back_reference target: %w", err)`));
+  lines.push(...generateNestedEncode(targetType, schema, fieldName, "targetNested", indent, `fmt.Errorf("failed to encode back_reference target: %w", err)`));
 
   return lines;
 }

@@ -36,18 +36,32 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **Computed fields of a named number type** (`{ type: "VLQ", computed: … }`) are
   rejected by the TypeScript generator ("unsupported type").
 
-- **`length_of` a string in another encoding than UTF-8**: Python measures UTF-8
-  bytes whatever the encoding is, TypeScript looks at characters. Needs a suite
-  with latin1 and utf16 targets.
-
 - **The Parquet example cannot be decoded as a whole**: the footer of
   `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.
 
 - **Go skips the `item_length` of `length_prefixed_items` with primitive items**:
   it reads the length and does not compare it with the size of the item.
 
-- **The strict `tsc` baseline** still has the generated code of `example_parquet`
-  and `example_zip`, among 91 suites.
+- **`length_of ../field` of a named string or array type** counts the text or the
+  items in some generators, and next to the field it is the encoded size of the
+  type. Needs a suite, and one rule for both.
+
+- **`from_after_field` content does not know its absolute offset** in Go, Python,
+  Zig and TypeScript when the length before it is a `varlength`. A position inside
+  it is a generation error or refused at run time.
+
+- **Go writes the strings of back-reference unions in a `length_prefixed_items`
+  array uncompressed.** The bytes are valid, but longer than those of the others.
+
+- **`position_of` targets that are not supported everywhere**: a dotted path
+  (`../a.b`) throws at generation in Rust and TypeScript, and a field that comes
+  earlier in the same struct does in Rust. Selectors do not see the items of an
+  array inside an `optional`.
+
+- **Rust measures nested types that need their parents at every level**: 2^depth.
+
+- **The TypeScript decoders look up `nestingTypes(schema)` by the sanitized type
+  name**, which misses a recursive type with a reserved name.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -123,10 +137,10 @@ cases). Work through in order; each item is one commit.
   - [ ] `crc32_of` a whole selected item (no sub-field) works in Python only. Rust
     and Zig refuse it at generation, Go at run time, and TS passes the item object
     to `crc32`. Implement it or refuse it in the validator.
-  - [ ] TS and Python tell item types apart by the item's `type` key, so an array
-    of one struct that has a field called `type` never matches a selector.
-  - [ ] The nine new suites are baselined in `typecheck-baseline.json`, for the
-    same strict-tsc errors as the existing selector suites.
+  - [x] TS and Python tell item types apart by the item's `type` key, so an array
+    of one struct that has a field called `type` never matches a selector. (C16)
+  - [x] The nine new suites are baselined in `typecheck-baseline.json`, for the
+    same strict-tsc errors as the existing selector suites. (C16)
 - [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
   read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
   Needs a cross-language error identity in the corpus (decision pending).
@@ -155,16 +169,16 @@ cases). Work through in order; each item is one commit.
   - [ ] Python leaves a deferred patch that never resolves as a zero.
   - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
     marker, so it is an encode error there.
-  - [ ] The schema accepts a non-integer computed `offset`.
+  - [x] The schema accepts a non-integer computed `offset`.
   - [x] Go `generateFieldSizeCalculation` ignores bit fields and padding, and
     sizes computed/const varlengths from a struct field that does not exist
     (fixed with C9).
   - [ ] `length_of ../field` on a negative signed scalar wraps to a uint64 in Go;
     Zig fails.
-  - [ ] A `length_of` over a latin1 or utf16 string uses the UTF-8 length in Zig
-    (from reading the generator, not tested).
-  - [ ] Six of the new suites are baselined in `typecheck-baseline.json`, for the
-    same strict-tsc errors as the existing selector and parent-reference suites.
+  - [x] A `length_of` over a latin1 or utf16 string used the UTF-8 length in Zig,
+    Python and Go, and the number of characters in TypeScript. (C16)
+  - [x] Six of the new suites are baselined in `typecheck-baseline.json`, for the
+    same strict-tsc errors as the existing selector and parent-reference suites. (C16)
 - [x] **T12 Go allocates slices directly from untrusted counts.** Every count read
   from the input now goes through a checked `CheckItemCount` before the slice is
   allocated, against a lower bound on the item's wire size shared by all five
@@ -376,19 +390,16 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   Conditional `const` and computed fields now work in all five languages, and a
   `length_of`/`crc32_of` counts a conditional target only when it is written.
   Follow-ups, found by reading the generators; none has a suite yet:
-  - [ ] `position_of <sibling>` is wrong when a variable-size field lies between it
-    and its target: Go falls back to the current position (`generateComputedValue`).
-    It can use `goFieldsSize`. (Rust is fixed.)
-  - [ ] `position_of ../field` in Go is only right when the header struct comes first
-    and the field is the header's last.
+  - [x] `position_of <sibling>` and `../field` in Go were wrong with a variable-size
+    field in between, or a header that does not come first. (C16)
   - [ ] TS `from_after_field` content (`generateFieldEncodingToBytesCore`) is a
     partial copy of the field encoder: strings without prefix or terminator, and it
     throws for most array kinds, bool, optional and unions. Rust had the same copy
     and now uses the normal encoder (`generateContentWithLength`).
   - [ ] Go encodes `from_after_field` content without the containing type name, so the
     nil check for required recursive pointers is missing there.
-  - [ ] Go's position pre-pass does not count the prefix of `byte_length_prefixed`
-    and `packed_count` arrays, nor the item prefixes of `length_prefixed_items`.
+  - [x] Go's position pre-pass did not count the prefix of `byte_length_prefixed`
+    and `packed_count` arrays, nor the item prefixes of `length_prefixed_items`. (C16)
   - [ ] Zig has no codegen for a content-first struct (varlength length of a struct,
     or `from_after_field`) that also has a parent reference, `position_of` or
     `crc32_of`. It fails at generation time (`ZigNotImplemented`).
@@ -468,16 +479,13 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     - [ ] A named type that is a `choice` does not work in Go (pointer mismatch in
       the field) and Python (the encoder is missing). Go and Python need the case
       next to the one of a named `discriminated_union`.
-    - [ ] Go encodes arrays whose items use a selector separately
-      (`generateEncodeArrayWithIterationContext`, `...WithCorresponding`): some
-      array kinds lose their framing, conditional arrays bypass it, and choice
-      items that select from a sibling array get no iteration context.
-    - [ ] The offset of a back reference in a `length_prefixed_items` array leaves
-      out the item's length prefix in TypeScript. The positions of the items leave
-      it out in every language.
-    - [ ] Every generator but Rust ignores the number of `../`s before an array
-      in `corresponding<T>`: `../../items` works where only `../items` exists.
-      Rust ignores it for `position_of`. The validator should check the path.
+    - [x] Go encoded arrays whose items use a selector separately. (C16)
+    - [x] The offset of a back reference in a `length_prefixed_items` array left
+      out the item's length prefix in TypeScript, and the positions of the items
+      left it out in every language. (C16)
+    - [ ] Selectors look for the closest array of that name and ignore the number of
+      `../`s before it: `../../items` works where only `../items` exists. Only
+      Rust's `length_of` counts them. The validator should check the path.
     - [ ] `sum_of_sizes` of an array: TypeScript guesses the width of each item from
       its value (1 and 2 count as one byte each in a `uint16` array), Go and Rust
       add the items, and Python and Zig also count the length prefix. A number as
@@ -486,14 +494,14 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
       every level: 2^depth for nested ones, in TypeScript and Rust.
     - [ ] Back references: an offset that does not fit `offset_mask` is cut off
       silently, and the encoders ignore `offset_from: current_position`.
-    - [ ] `position_of` in a nested struct counts from the start of the message in
-      Rust, and from the start of the struct in TypeScript (from reading, to verify).
-    - [ ] A Rust alias of an array of an inline `choice` gets no enum for it.
+    - [x] `position_of` in a nested struct counted from the start of the message in
+      Rust, and from the start of the struct in TypeScript. (C16)
+    - [x] A Rust alias of an array of an inline `choice` got no enum for it. (C16)
     - [ ] Rust does not check the length of a fixed array on encode.
   - [ ] A `../` target that is conditional: a nested `count_of`/`length_of`
     does not know whether the parent writes it.
-  - [ ] The generated TypeScript of `count_of` with `../` does not pass strict
-    `tsc`, like the other parent references in `typecheck-baseline.json`.
+  - [x] The generated TypeScript of `count_of` with `../` does not pass strict
+    `tsc`, like the other parent references in `typecheck-baseline.json`. (C16)
   - [ ] `makeUniqueComputedVar` puts the time and a random string into the
     generated TypeScript, so its output differs on every run.
 - [x] **C14 Clean `npm pack` tarball omits bundled runtimes.**
@@ -526,13 +534,16 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - Rust decoded an array of inline unions selected by a field as whatever variant
     fitted first; Rust and Go could not decode one of a named union.
   - Rust did not compile a type that contains itself through a position field.
-- [ ] **C16 Per-type context elision & Python $O(n^2)$ `corresponding<T>` lookup.**
-  `go.ts:2215`, `:4318`; `python.ts:687`, `:1687`: one context-dependent type
-  still enables tracking schema-wide in Python and per-item offset contexts on
-  ordinary Go struct arrays; Python's `corresponding<T>` rescans the target
-  array from index 0 on every lookup (quadratic on correlated arrays). Scope
-  context requirements per type/call-site and index Python positions by variant
-  and occurrence.
+- [x] **C16 Per-type context elision & Python $O(n^2)$ `corresponding<T>` lookup.**
+  One analysis (`generators/encode-context.ts`) tells which types need a context
+  and which arrays and fields something refers to; all other types are encoded
+  without one, and only those arrays and fields are recorded. Items are indexed by
+  type and occurrence. Every `position_of` counts from the start of the message, and
+  a selector looks in the closest enclosing struct with an array of that name. Suites:
+  `corresponding_*` in `cross-struct/corresponding-depth.test.ts`.
+  Also fixed: big-endian `choice` tags of 16 and 32 bits were read as little-endian
+  in TypeScript, `sum_of_type_sizes` skipped items with a field called `type` there,
+  and the generated TypeScript of every suite now passes strict `tsc`.
 - [x] **C17 Small runtime bugs & hot-loop allocations.** All fixed. Also found on the
   way: TypeScript dropped a byte order mark at the start of UTF-8 text, `openFile`
   returned a reader that could not read, and `seekableDecoderFromFile` never closed

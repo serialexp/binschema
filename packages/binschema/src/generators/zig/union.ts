@@ -143,9 +143,9 @@ export function collectUnionTypes(schema: any): Array<{ name: string; body: stri
     if (Array.isArray(seq)) {
       for (const f of seq) visitFieldShape(f);
     }
-    // A top-level named choice/DU type itself.
+    // A top-level named choice/DU type itself, or a named array of one.
     const cls = classifyTypeDef(typeDef);
-    if (cls === "choice" || cls === "discriminated_union") visitFieldShape(typeDef);
+    if (cls === "choice" || cls === "discriminated_union" || (typeDef as any)?.type === "array") visitFieldShape(typeDef);
   }
 
   return Array.from(seen, ([name, body]) => ({ name, body }));

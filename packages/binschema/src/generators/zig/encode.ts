@@ -18,11 +18,7 @@ import {
   emitComputedEncode,
   emitConditionalPlaceholder,
   isBackpatched,
-  arrayNeedsSelectorTracking,
-  selectorItemTypeName,
-  emitSelectorArrayRecording,
-  schemaHasCorrespondingSelectors,
-  emitCorrelationArrayLoop,
+  emitArrayLoop,
   emitFieldIdDeltaEncode,
   PLACEHOLDER_SUFFIX,
   emitIntWrite,
@@ -30,10 +26,11 @@ import {
 import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
 import { emitOptionalEncode } from "./optional.js";
-import { emitChoiceEncode, emitDuEncode, unionTypeSwitchExpr } from "./union.js";
+import { emitChoiceEncode, emitDuEncode } from "./union.js";
 import { emitCompressedEncode } from "./compression.js";
 import { aliasFunctionName, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
+import { definitionContextNeeds } from "../encode-context.js";
 
 /** Thrown when a field shape isn't handled yet by the Zig generator. */
 export class ZigNotImplemented extends Error {
@@ -51,10 +48,11 @@ export interface EmitCtx {
   selfPath: string;
   /** The sibling field list of the struct being emitted (for target lookups). */
   fields?: any[];
-  /** The schema type name of the struct being emitted (for corresponding<T>'s
-   *  self-variant occurrence: the N-th element of this type correlates to the
-   *  N-th matching target). Undefined outside a named struct (alias functions). */
+  /** The schema type name of the struct being emitted. Undefined outside a named
+   *  struct (alias functions). */
   selfTypeName?: string;
+  /** The struct's arrays whose items are recorded for selectors. */
+  trackedArrays?: ReadonlySet<string>;
   /** The Zig type name of the schema's entry (root) type. A `_root.a.b` decode
    *  reference resolves against this type by casting the threaded `root` pointer.
    *  Only set when the schema actually uses `_root` (decode-side). */
@@ -229,7 +227,7 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
     case "bytes":
       return emitBytesEncode(resolved, value, ctx, indent);
     case "array":
-      return emitArrayEncode(resolved, value, ctx, indent);
+      return emitArrayEncode({ ...resolved, name: field.name }, value, ctx, indent);
     case "varlength":
       return [`${indent}try ${ENC}.${varlengthWriteMethod(resolved)}(@intCast(${value}));`];
     case "enum":
@@ -453,11 +451,14 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   // byte_length_prefixed: a length prefix counting the encoded BYTES of the
   // elements (not the element count).
   if (kind === "byte_length_prefixed") {
-    const itemLoop = emitArrayEncode({ ...field, kind: "eof_terminated", name: undefined }, value, ctx, indent);
+    const itemLoop = emitArrayEncode({ ...field, kind: "eof_terminated" }, value, ctx, indent);
     // A varlength (DER/LEB128) byte-length prefix has no fixed width, so it can't
     // be reserved-and-patched. Encode the items into a temp encoder, measure the
     // span, write the varlength prefix, then splice the bytes (content-first).
     if ((field.length_type || "uint8") === "varlength") {
+      if (ctx.trackedArrays?.has(field.name) || definitionContextNeeds(items, ctx.schema).references) {
+        throw new ZigNotImplemented(`'${field.name}': values that depend on what is around them, behind a size prefix of variable width,`);
+      }
       const lenField = { type: "varlength", encoding: field.length_encoding };
       const store = uniqueVar("_blp_store");
       const tmp = uniqueVar("_blp_enc");
@@ -502,15 +503,19 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
     const prevVar = uniqueVar("_delta_prev");
     const deltaVar = uniqueVar("_delta");
     lines.push(`${indent}var ${prevVar}: ${itemType} = 0;`);
-    lines.push(`${indent}for (${value}) |${itemVar}| {`);
-    lines.push(`${indent}    const ${deltaVar}: ${itemType} = ${itemVar} -% ${prevVar};`);
-    lines.push(`${indent}    ${prevVar} = ${itemVar};`);
-    lines.push(...emitEncodeValue(itemField, deltaVar, ctx, indent + "    "));
-    lines.push(`${indent}}`);
+    lines.push(
+      ...emitArrayLoop(field, value, itemVar, {
+        before: [
+          `${indent}    const ${deltaVar}: ${itemType} = ${itemVar} -% ${prevVar};`,
+          `${indent}    ${prevVar} = ${itemVar};`,
+        ],
+        encode: emitEncodeValue(itemField, deltaVar, ctx, indent + "    "),
+      }, ctx, indent),
+    );
     return lines;
   }
 
-  const itemEncode = emitEncodeValue(itemField, itemVar, ctx, indent + "    ");
+  const itemLoop = emitArrayLoop(field, value, itemVar, { encode: emitEncodeValue(itemField, itemVar, ctx, indent + "    ") }, ctx, indent);
 
   // null_terminated: write every item, then a terminator byte. With
   // `terminal_variants` (DNS label pointers), the chain may instead end
@@ -519,9 +524,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   if (kind === "null_terminated") {
     const term = field.terminator !== undefined ? field.terminator : 0;
     const terminals: string[] = field.terminal_variants || [];
-    lines.push(`${indent}for (${value}) |${itemVar}| {`);
-    lines.push(...itemEncode);
-    lines.push(`${indent}}`);
+    lines.push(...itemLoop);
     if (terminals.length === 0) {
       lines.push(`${indent}try ${ENC}.writeUint8(${term});`);
     } else {
@@ -545,39 +548,11 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
     lines.push(`${indent}    try ${ENC}.writeUint8(0xF0 | ${tag});`);
     lines.push(`${indent}    try ${ENC}.writeVarlengthLeb128(@intCast(${value}.len));`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}for (${value}) |${itemVar}| {`);
-    lines.push(...itemEncode);
-    lines.push(`${indent}}`);
+    lines.push(...itemLoop);
     return lines;
   }
 
-  // If a computed field selects into this array (first/last/corresponding), the
-  // parent records each element's absolute start offset + type as it encodes,
-  // so a deferred selector_position patch can resolve the matching element. For a
-  // polymorphic (choice/DU) array, the element type is the union's active variant
-  // — recorded via a runtime switch — rather than a single static struct type.
-  if (field.name && arrayNeedsSelectorTracking(field.name, ctx.schema)) {
-    const typeName = selectorItemTypeName(field, ctx.schema);
-    const typeExpr = unionTypeSwitchExpr(itemField, ctx.schema, itemVar);
-    lines.push(...emitSelectorArrayRecording(field.name, typeName, value, itemVar, itemEncode, indent, typeExpr));
-    return lines;
-  }
-
-  // An array no selector targets, but whose elements hold a cross-array
-  // `corresponding<T>` field, still needs current_array + per-element occurrence
-  // tracking so the referencing element can count its index within THIS array.
-  if (field.name && schemaHasCorrespondingSelectors(ctx.schema)) {
-    const typeName = selectorItemTypeName(field, ctx.schema);
-    const typeExpr = unionTypeSwitchExpr(itemField, ctx.schema, itemVar);
-    if (typeName !== null || typeExpr) {
-      lines.push(...emitCorrelationArrayLoop(field.name, value, itemVar, itemEncode, typeName, typeExpr, indent));
-      return lines;
-    }
-  }
-
-  lines.push(`${indent}for (${value}) |${itemVar}| {`);
-  lines.push(...itemEncode);
-  lines.push(`${indent}}`);
+  lines.push(...itemLoop);
   return lines;
 }
 
@@ -594,16 +569,18 @@ function emitLengthPrefixedItemsEncode(field: any, value: string, ctx: EmitCtx, 
   const itemVar = uniqueVar("_item");
   const itemField = typeof field.items === "string" ? { type: field.items } : { ...field.items };
   delete (itemField as any).name;
-  const itemEncode = emitEncodeValue(itemField, itemVar, ctx, indent + "    ");
-
   const ph = uniqueVar("_iph");
   const start = uniqueVar("_istart");
-  lines.push(`${indent}for (${value}) |${itemVar}| {`);
-  lines.push(`${indent}    const ${ph} = try ${ENC}.placeholder${suffix}();`);
-  lines.push(`${indent}    const ${start} = ${ENC}.byteOffset();`);
-  lines.push(...itemEncode);
-  lines.push(`${indent}    try ${ENC}.patch(${ph}, ${ENC}.byteOffset() - ${start}, ${e});`);
-  lines.push(`${indent}}`);
+  lines.push(
+    ...emitArrayLoop(field, value, itemVar, {
+      before: [
+        `${indent}    const ${ph} = try ${ENC}.placeholder${suffix}();`,
+        `${indent}    const ${start} = ${ENC}.byteOffset();`,
+      ],
+      encode: emitEncodeValue(itemField, itemVar, ctx, indent + "    "),
+      after: [`${indent}    try ${ENC}.patch(${ph}, ${ENC}.byteOffset() - ${start}, ${e});`],
+    }, ctx, indent),
+  );
   return lines;
 }
 

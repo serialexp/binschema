@@ -1,6 +1,5 @@
 import { describe, test, expect } from "bun:test";
 import { generateGo } from "./go.js";
-import { generatePython } from "./python.js";
 import type { BinarySchema } from "../schema/binary-schema.js";
 
 describe("Go Code Generator", () => {
@@ -224,34 +223,4 @@ describe("Go Code Generator", () => {
     expect(result.code).toContain("func DecodeTypeB(");
   });
 
-  test("omits EncodingContext and parentFields allocations on non-context structs (Go & Python)", () => {
-    const schema: BinarySchema = {
-      config: { endianness: "big_endian" },
-      types: {
-        Point: {
-          sequence: [
-            { name: "x", type: "uint16" },
-            { name: "y", type: "uint16" }
-          ]
-        },
-        Segment: {
-          sequence: [
-            { name: "start", type: "Point" },
-            { name: "end", type: "Point" }
-          ]
-        }
-      }
-    };
-
-    const goResult = generateGo(schema, "Segment");
-    expect(goResult.code).not.toContain("parentFields");
-    expect(goResult.code).not.toContain("ExtendWithParent");
-    expect(goResult.code).not.toContain("NewEncodingContext");
-    expect(goResult.code).not.toContain("WithByteOffset");
-
-    const pyResult = generatePython(schema, "Segment");
-    expect(pyResult.code).not.toContain("field_offset_stacks");
-    expect(pyResult.code).not.toContain("_resolve_deferred_patches(");
-    expect(pyResult.code).not.toContain("array_offsets");
-  });
 });

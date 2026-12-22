@@ -58,6 +58,31 @@ impl BitStreamEncoder {
         self.base_offset = base_offset;
     }
 
+    /// An empty encoder that goes on where this one is, also in the middle of a byte. For
+    /// finding out where values will go, by writing them there first.
+    pub fn continued(&self) -> Self {
+        Self {
+            buffer: Vec::new(),
+            current_byte: self.current_byte,
+            bit_position: self.bit_position,
+            bit_order: self.bit_order,
+            base_offset: self.byte_offset(),
+        }
+    }
+
+    /// Go on `bytes` further, without writing them.
+    #[inline]
+    pub fn skip(&mut self, bytes: usize) {
+        self.base_offset += bytes;
+    }
+
+    /// Drop the bytes written so far, when only the offset matters.
+    #[inline]
+    pub fn forget_written(&mut self) {
+        self.base_offset += self.buffer.len();
+        self.buffer.clear();
+    }
+
     /// Reset the encoder for reuse without deallocating the internal buffer.
     #[inline]
     pub fn clear(&mut self) {

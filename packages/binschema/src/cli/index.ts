@@ -207,6 +207,8 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
         // code only when it uses one, but copied unconditionally so the import
         // always resolves when present.
         "expr-helpers.ts",
+        // What array selectors and ../ positions look up, copied for the same reason
+        "encode-context.ts",
       ];
       // The codec registry (and its vendored fflate source) is only needed when
       // the schema actually uses a `compressed` region — the generated code

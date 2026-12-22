@@ -5,7 +5,7 @@ import { type BinarySchema, type Field, isSignedVarlengthEncoding } from "../sch
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import {
-  isFieldConditional, itemField, optionalValue, rustLengthPrefixSizeExpr,
+  isFieldConditional, itemField, optionalValue,
 } from "./rust-common.js";
 import {
   combineNeeds, contextNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, unionMembers,
@@ -132,6 +132,10 @@ interface EncodeScope {
   base: string;
   /** The context for nested types, as an argument. */
   context: string;
+  /** What the array being encoded is called in the context, when that is not its field's name. */
+  arrayName?: string;
+  /** Whether to add where the items of the array start to the variable `positions`. */
+  recordsPositions?: boolean;
 }
 
 function encodeScope(fields: Field[], typeName: string, schema: BinarySchema): EncodeScope {
@@ -144,6 +148,8 @@ function encodeScope(fields: Field[], typeName: string, schema: BinarySchema): E
     bitOrder: mapBitOrder(schema.config?.bit_order || "msb_first"),
     base: "self",
     context: framed ? "&child_ctx" : "ctx",
+    // A named array goes by the field that holds it
+    ...(definition?.sequence === undefined ? { arrayName: "ctx.array_name()" } : {}),
   };
 }
 
@@ -203,7 +209,7 @@ function encodeFunctions(needs: ContextNeeds, schema: BinarySchema, body: string
 
 /** What encoding a type with these fields needs. */
 function fieldNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
-  return combineNeeds([ownNeeds(fields), ...fields.map((field) => contextNeeds(field, schema))]);
+  return combineNeeds([ownNeeds(fields, schema), ...fields.map((field) => contextNeeds(field, schema))]);
 }
 
 /** The encoding functions of a struct, or of the struct around what an alias stands for. */
@@ -221,7 +227,7 @@ export function generateStringNewtypeEncoder(definition: any, typeName: string, 
 /** The encoding functions of an enum of numbers. */
 export function generateNumberEnumEncoder(repr: string, rustRepr: string, schema: BinarySchema): string[] {
   const endianness = mapEndianness(schema.config?.endianness || "big_endian");
-  return encodeFunctions(ownNeeds([]), schema, [`        ${emitEncoderWrite(repr, `*self as ${rustRepr}`, endianness, false)}`]);
+  return encodeFunctions(ownNeeds([], schema), schema, [`        ${emitEncoderWrite(repr, `*self as ${rustRepr}`, endianness, false)}`]);
 }
 
 /** The encoding functions of the enum `enumName` of a union, plus the name of the type it holds. */
@@ -301,8 +307,8 @@ export function generateFromAfterContentHelpers(fields: Field[], typeName: strin
 function encodeBody(indices: number[], scope: EncodeScope, indent: string): string[] {
   const statements = encodeFields(indices, scope, indent);
   return [
-    ...(mentions(statements, "child_ctx") ? [...parentFrame(scope, indent), ...positionPrepass(scope, indent)] : []),
     ...fieldIdAccumulator(statements, indent),
+    ...(mentions(statements, "child_ctx") ? [...parentFrame(scope, indent), ...positionPrepass(scope, indent)] : []),
     ...statements,
   ];
 }
@@ -353,14 +359,26 @@ function encodeField(field: Field, aligned: boolean, scope: EncodeScope, indent:
       : encodeLengthAndContent(field, contentIndices(scope.fields, field, fromAfter), scope, inner)));
   }
 
+  const valueScope = { ...scope, context: contextFor(field, scope) };
+  return onValue(field, scope, indent, (place, inner) => encodeValue(field, place, valueScope, inner, aligned));
+}
+
+/** The statements of `emit` on the value of a field, if it is there. */
+function onValue(field: Field, scope: EncodeScope, indent: string, emit: (place: string, indent: string) => string[]): string[] {
   const path = `${scope.base}.${toRustFieldName(field.name)}`;
-  if (!isFieldConditional(field)) return encodeValue(field, path, scope, indent, aligned);
+  if (!isFieldConditional(field)) return emit(path, indent);
   const inner = deeper(indent);
   return onlyIfPresent(field, scope, indent, () => [
     `${inner}if let Some(value) = &${path} {`,
-    ...encodeValue(field, "*value", scope, deeper(inner), aligned),
+    ...emit("*value", deeper(inner)),
     `${inner}}`,
   ]);
+}
+
+/** The context for the value of a field, as an argument. A named array is told which field it is. */
+function contextFor(field: Field, { schema, context, arrayName }: EncodeScope): string {
+  if (arrayName !== undefined || arrayAliasDepth(field.type, schema) === 0 || !contextNeeds(field, schema).correlation) return context;
+  return `&${context.replace(/^&/, "")}.with_array_name("${field.name}")`;
 }
 
 /** The statements of `emit`, under the condition of the field if it has one. */
@@ -558,14 +576,19 @@ function encodeValue(field: any, place: string, scope: EncodeScope, indent: stri
   }
 }
 
+/** The call on a string that gives the number of bytes it takes in an encoding. */
+export function stringLengthCall(encoding: string | undefined): string {
+  switch (encoding) {
+    case "utf16": return "encode_utf16().count() * 2";
+    case "latin1":
+    case "ascii": return "chars().count()";
+    default: return "len()";
+  }
+}
+
 /** The number of bytes that `text` takes without its framing. */
 function stringLength(encoding: string | undefined, text: string): string {
-  switch (encoding) {
-    case "utf16": return `${text}.encode_utf16().count() * 2`;
-    case "latin1":
-    case "ascii": return `${text}.chars().count()`;
-    default: return `${text}.len()`;
-  }
+  return `${text}.${stringLengthCall(encoding)}`;
 }
 
 /** `text` is what string methods are called on. */
@@ -670,7 +693,7 @@ function arrayStatements(field: any, place: string, scope: EncodeScope, indent: 
       const needs = contextNeeds(items, schema);
       return encodeFramed({
         lengthType: field.length_type || "uint8",
-        dependsOnOffset: needs.dictionary || needs.offset,
+        dependsOnOffset: needs.dictionary || needs.offset || scope.recordsPositions === true,
         content: (inner) => encodeItems(field, place, scope, inner, aligned),
         writeLength: (inner) => [`${inner}${emitLengthPrefixWrite(field, "framed_length", rustEndianness)}`],
       }, scope, indent);
@@ -701,16 +724,24 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
   const inner = deeper(indent);
   const isDelta = field.transform === "delta";
   const itemLengthType = field.kind === "length_prefixed_items" ? field.item_length_type : undefined;
-  if (items.type === "uint8" && !isDelta && !itemLengthType) return [`${indent}encoder.write_slice(${borrow(place)});`];
+  if (items.type === "uint8" && !isDelta && !itemLengthType && !scope.recordsPositions) return [`${indent}encoder.write_slice(${borrow(place)});`];
 
   const before: string[] = [];
   const perItem: string[] = [];
-  let itemScope = scope;
+  let itemScope: EncodeScope = { ...scope, recordsPositions: false };
   let itemPlace = "*item";
+  if (scope.recordsPositions) {
+    const prefix = itemLengthType ? LENGTH_WIDTHS[itemLengthType] : 0;
+    if (prefix === undefined) throw new Error(`Rust generator does not support positions in '${field.name}', whose items have a ${itemLengthType} size in front`);
+    // Content may be written once to measure it and once more where it ends up
+    before.push(`${indent}positions = ${BY_TYPE}::new();`);
+    if (field.kind !== "byte_length_prefixed") perItem.push(`${inner}encoder.forget_written();`);
+    perItem.push(`${inner}positions.push(${itemTypeName(items, "item", schema)}, encoder.byte_offset()${prefix ? ` + ${prefix}` : ""});`);
+  }
   if (contextNeeds(items, schema).correlation) {
-    before.push(`${indent}let mut array_ctx = ${scope.context.replace(/^&/, "")}.iterate("${field.name}");`);
+    before.push(`${indent}let mut array_ctx = ${scope.context.replace(/^&/, "")}.iterate(${scope.arrayName ?? `"${field.name}"`});`);
     perItem.push(`${inner}let item_ctx = array_ctx.next_item(${itemTypeName(items, "item", schema)});`);
-    itemScope = { ...scope, context: "item_ctx" };
+    itemScope = { ...itemScope, context: "item_ctx" };
   }
   if (isDelta) {
     // Each item is written as what it adds to the one before it
@@ -828,6 +859,24 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   }));
 }
 
+/** Whether the field is an array, or of a type that names one. */
+function holdsArray(field: Field, schema: BinarySchema): boolean {
+  return field.type === "array" || arrayAliasDepth(field.type, schema) > 0;
+}
+
+/** The array itself, for a field that `holdsArray`, and where it is: a type that names one is a struct around it. */
+function arrayAt(field: any, place: string, scope: EncodeScope): { field: any; place: string; scope: EncodeScope } {
+  let array = field;
+  let typeName = scope.typeName;
+  let path = place;
+  while (array.type !== "array") {
+    typeName = array.type;
+    array = { ...scope.schema.types[typeName], name: "value" };
+    path = `${receiver(path)}.value`;
+  }
+  return { field: array, place: path, scope: { ...scope, typeName, arrayName: `"${field.name}"` } };
+}
+
 /** The number of elements of an array. An alias is a struct around what it stands for. */
 function itemCount(array: any, place: string, { schema }: EncodeScope): string {
   return `${receiver(place)}.${"value.".repeat(arrayAliasDepth(array.type, schema))}len()`;
@@ -839,7 +888,7 @@ function targetLength(target: any, place: string, scope: EncodeScope): string {
   if (target.type === "array" || target.type === "bytes") return `${receiver(place)}.len()`;
   if (!hasEncoder(target)) throw new Error(`Rust generator does not support length_of a '${target.type}' field ('${target.name}')`);
   return takesContext(contextNeeds(target, scope.schema))
-    ? `${receiver(place)}.encode_with_context(&${scope.context.replace(/^&/, "")}.as_measuring())?.len()`
+    ? `${receiver(place)}.encode_with_context(&${contextFor(target, scope).replace(/^&/, "")}.as_measuring())?.len()`
     : `${receiver(place)}.encode_measuring()?.len()`;
 }
 
@@ -856,7 +905,7 @@ function checksummedBytes(target: any, place: string, scope: EncodeScope): strin
   const needs = contextNeeds(target, scope.schema);
   if (needs.dictionary) return null;
   return takesContext(needs)
-    ? `&${receiver(place)}.encode_with_context(${scope.context})?`
+    ? `&${receiver(place)}.encode_with_context(${contextFor(target, scope)})?`
     : `&${receiver(place)}.encode()?`;
 }
 
@@ -870,7 +919,7 @@ function selectedValue(computedType: string, selector: SelectorTarget, call: str
   const pick = corresponding ? `get(${variable}_index)` : `${selector.selector}()`;
   const missing = missingTarget(`${selector.selector}<${filterType}> selector found no item in '${arrayPath}'`);
   return [
-    ...(corresponding ? [`${indent}let ${variable}_index = ctx.correlation_index("${arrayPath}")?;`] : []),
+    ...(corresponding ? [`${indent}let ${variable}_index = ctx.correlation_index(${levelsUp}, "${arrayPath}")?;`] : []),
     `${indent}let ${variable} = match ctx`,
     `${indent}    .get_parent_field(${levelsUp}, "${arrayPath}")`,
     `${indent}    .and_then(|array| array.items_of_type("${filterType}").${pick})`,
@@ -887,12 +936,17 @@ function selectedPosition(field: Field, { arrayPath, filterType, selector }: Sel
   return `ctx.${selector}_position("${arrayPath}", "${filterType}").unwrap_or(${notFoundPosition(field.type)})`;
 }
 
-/** The offset of a field that follows this one, or of what follows it in an enclosing struct. */
+/** The offset of a field that follows this one, or of one of an enclosing struct. */
 function targetPosition(field: Field, target: string, scope: EncodeScope, indent: string): string {
   const { fields } = scope;
+  const parent = parseParentPath(target);
+  if (parent) {
+    if (!/^\w+$/.test(parent.fieldName)) throw new Error(`Rust generator does not support the target '${target}' of position_of field '${field.name}'`);
+    const missing = missingTarget(`Parent field '${parent.fieldName}' not found at level ${parent.levelsUp}`);
+    return `match ctx.field_position(${parent.levelsUp}, "${parent.fieldName}") { Some(position) => position, None => ${missing} }`;
+  }
   const size = staticFieldSize({ ...field, conditional: undefined } as Field);
   if (size === null) throw new Error(`Rust generator needs a fixed-width type for the position_of field '${field.name}'`);
-  if (parseParentPath(target)) return `encoder.byte_offset() + ${size}`;
 
   const ownIndex = fields.findIndex((f) => f.name === field.name);
   const targetIndex = fields.findIndex((f) => f.name === target);
@@ -900,31 +954,28 @@ function targetPosition(field: Field, target: string, scope: EncodeScope, indent
     throw new Error(`Rust generator does not support the target '${target}' of position_of field '${field.name}', which does not follow it`);
   }
   const between = fields.flatMap((_, index) => (index > ownIndex && index < targetIndex ? [index] : []));
-  return offsetAfter(between, "encoder.byte_offset()", size, scope, indent);
-}
+  const sizes = between.map((index) => staticFieldSize(fields[index]));
+  if (sizes.every((size) => size !== null)) return `encoder.byte_offset() + ${sizes.reduce<number>((sum, size) => sum + size!, size)}`;
 
-/** The offset after the fields at `indices`, the first of which starts at `base` + `start`. */
-function offsetAfter(indices: number[], base: string | null, start: number, scope: EncodeScope, indent: string): string {
-  const sizes = indices.map((index) => staticFieldSize(scope.fields[index]));
-  if (sizes.every((size) => size !== null)) {
-    const total = sizes.reduce<number>((sum, size) => sum + size!, start);
-    return base === null ? `${total}` : `${base} + ${total}`;
-  }
   const inner = deeper(indent);
-  const lines = indices.flatMap((index) => measureField(index, scope, deeper(inner)));
+  const lines = [`${inner}encoder.skip(${size});`, ...passFields(between, scope, inner)];
   return [
     `{`,
     ...measuringContexts(lines, scope, inner),
-    `${inner}let mut scratch = ${newEncoder(scope)};`,
-    `${inner}scratch.restart_at(${base === null ? start : `${base} + ${start}`});`,
-    `${inner}{`,
-    `${inner}    let encoder = &mut scratch;`,
-    ...(base === null ? fieldIdAccumulator(lines, deeper(inner)) : []),
+    `${inner}let mut scratch = encoder.continued();`,
+    `${inner}let encoder = &mut scratch;`,
     ...lines,
-    `${inner}}`,
-    `${inner}scratch.byte_offset()`,
+    `${inner}encoder.byte_offset()`,
     `${indent}}`,
   ].join("\n");
+}
+
+/** The statements that move `encoder` past the fields at `indices`. */
+function passFields(indices: number[], scope: EncodeScope, indent: string): string[] {
+  return indices.flatMap((index) => {
+    const size = staticFieldSize(scope.fields[index]);
+    return size === null ? measureField(index, scope, indent) : [`${indent}encoder.skip(${size});`];
+  });
 }
 
 /** The statements that write as many bytes as the field at `index` takes by itself. */
@@ -962,13 +1013,18 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
   const measured: string[] = [];
   for (const field of fields.filter(isInput)) {
     const name = field.name!;
-    const itemReads = field.type === "array" ? reads.items.get(name) : undefined;
+    const itemReads = holdsArray(field, schema) ? reads.items.get(name) : undefined;
     const entries = contextNeeds(field, schema).parents ? measured : known;
     const add = (aspect: Aspect, emit: (place: string, indent: string) => string) => {
       entries.push(`("${aspectName(name, aspect)}", ${parentField(field, scope, deeper(indent), aspect, emit)})`);
     };
     // The items are also a value: they have a count
-    if (itemReads) add("value", (place, inner) => arrayItems(field, place, itemReads, "&measuring_ctx", scope, inner));
+    if (itemReads) {
+      add("value", (place, inner) => {
+        const array = arrayAt(field, place, scope);
+        return arrayItems(array.field, array.place, itemReads, "&measuring_ctx", array.scope, inner);
+      });
+    }
     for (const aspect of reads.fields.get(name) ?? []) {
       if (aspect === "value" && itemReads) continue;
       add(aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
@@ -1120,57 +1176,50 @@ function arrayItems(field: any, place: string, read: ItemReads, context: string,
   ].join("\n");
 }
 
-// ===== Positions of array items =====
+// ===== Positions of fields and array items =====
 
-/** Adds the offsets of the items of arrays to `child_ctx`, for position_of with a selector. */
+/**
+ * Adds to `child_ctx` where the fields and array items of this struct start that a position_of
+ * in a nested type can point to. That takes writing the fields up to the last of those first.
+ */
 function positionPrepass(scope: EncodeScope, indent: string): string[] {
-  const { positions } = outerReads(scope.schema);
-  return scope.fields.flatMap((field, index) => {
-    if (field.type !== "array" || !isInput(field) || !positions.has(field.name!)) return [];
-    return itemPositions(field, index, scope, indent);
-  });
-}
-
-function itemPositions(field: any, index: number, scope: EncodeScope, indent: string): string[] {
-  const { schema } = scope;
-  const items = itemField(field);
+  const { schema, fields } = scope;
+  const { positions, fieldPositions, positionsVaryInSize } = outerReads(schema);
   const inner = deeper(indent);
-  const innermost = deeper(inner);
-  const path = `${scope.base}.${toRustFieldName(field.name)}`;
-  const lead = offsetAfter(scope.fields.flatMap((_, i) => (i < index ? [i] : [])), null, 0, scope, inner);
-
-  const correlates = contextNeeds(items, schema).correlation;
-  const itemScope = { ...scope, context: correlates ? "item_ctx" : "&child_ctx" };
-  const isByteLengthPrefixed = field.kind === "byte_length_prefixed";
-  const typeName = itemTypeName(items, "item", schema);
-  const encodeItem = encodeValue(items, "*item", itemScope, innermost, false);
+  const lines: string[] = [];
+  let pending: number[] = [];
+  fields.forEach((field, index) => {
+    const tracksItems = positions.has(field.name!) && isInput(field) && holdsArray(field, schema);
+    if (!tracksItems && !fieldPositions.has(field.name!)) {
+      pending.push(index);
+      return;
+    }
+    lines.push(...passFields(pending, scope, inner));
+    pending = tracksItems ? [] : [index];
+    if (fieldPositions.has(field.name!)) {
+      lines.push(`${inner}positioned = positioned.with_field_position("${field.name}", encoder.byte_offset());`);
+    }
+    if (!tracksItems) return;
+    lines.push(
+      `${inner}let mut positions = ${BY_TYPE}::new();`,
+      ...onValue(field, scope, inner, (place, at) => {
+        const array = arrayAt(field, place, scope);
+        return encodeArray(array.field, array.place, { ...array.scope, recordsPositions: true }, at, false);
+      }),
+      `${inner}positioned = positioned.with_positions("${field.name}", positions);`,
+    );
+  });
+  if (lines.length === 0) return [];
   return [
-    `${indent}// Where the items of '${field.name}' start, for the fields that hold their positions`,
-    `${indent}let positions = {`,
-    ...(mentions(encodeItem, "child_ctx") || correlates ? [`${inner}let child_ctx = child_ctx.as_measuring();`] : []),
-    `${inner}let items = ${isFieldConditional(field)
-      ? `match &${path} { Some(items) if ${conditionOf(field, scope)} => items.as_slice(), _ => &[] }`
-      : `${path}.as_slice()`};`,
-    `${inner}let mut scratch = ${newEncoder(scope)};`,
-    `${inner}scratch.restart_at(${lead});`,
+    `${indent}// Where fields and items start, for those that hold their positions`,
+    // Measuring gives the same size without them
+    `${indent}let child_ctx = ${positionsVaryInSize ? "" : "if ctx.is_measuring() { child_ctx } else "}{`,
+    `${inner}let mut positioned = child_ctx.clone();`,
+    ...measuringContexts(lines, scope, inner),
+    `${inner}let mut scratch = encoder.continued();`,
     `${inner}let encoder = &mut scratch;`,
-    ...encodeItemCount(field, "items", scope, inner),
-    ...(isByteLengthPrefixed ? [`${inner}let items_start = encoder.byte_offset();`] : []),
-    `${inner}let mut positions = ${BY_TYPE}::new();`,
-    ...(correlates ? [`${inner}let mut array_ctx = child_ctx.iterate("${field.name}");`] : []),
-    `${inner}for item in items.iter() {`,
-    `${innermost}// Only the offset matters, so the bytes before it are dropped`,
-    `${innermost}let start = encoder.byte_offset();`,
-    `${innermost}encoder.restart_at(start);`,
-    `${innermost}positions.push(${typeName}, start);`,
-    ...(correlates ? [`${innermost}let item_ctx = array_ctx.next_item(${typeName});`] : []),
-    ...encodeItem,
-    `${inner}}`,
-    ...(isByteLengthPrefixed
-      ? [`${inner}positions.shift(${rustLengthPrefixSizeExpr(field, "encoder.byte_offset() - items_start")});`]
-      : []),
-    `${inner}positions`,
+    ...lines,
+    `${inner}positioned`,
     `${indent}};`,
-    `${indent}let child_ctx = child_ctx.with_positions("${field.name}", positions);`,
   ];
 }

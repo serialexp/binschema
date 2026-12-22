@@ -1,0 +1,203 @@
+/**
+ * The context that generated encoders hand to the encoders of nested values: what those
+ * refer to outside of themselves. `../encode-context.ts` tells which types take one, and
+ * `runtime/encode-context.ts` has the lookups.
+ */
+
+import { type BinarySchema, type Field, isEnumType } from "../../schema/binary-schema.js";
+import { isBuiltinFieldType } from "../../schema/field-types.js";
+import {
+  arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences,
+  needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
+} from "../encode-context.js";
+import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
+import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
+import { generateArrayHeaderSize, generateFieldsSize, generateValueSize } from "./size-calculation.js";
+import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
+
+/** The local that holds the context for what is inside a struct. */
+const NESTED_CONTEXT = "nestedContext";
+
+/** The type of the fields with this name in the values that encoders take. */
+function parentFieldType(name: string, schema: BinarySchema): string {
+  const types = new Set(
+    Object.values(schema.types).flatMap((typeDef) => getTypeFields(typeDef))
+      .filter((field) => field.name === name && !(field as any).computed)
+      .map((field) => inputType(field, schema))
+  );
+  return types.size === 1 ? [...types][0] : "any";
+}
+
+function inputType(field: any, schema: BinarySchema): string {
+  switch (field.type) {
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "int8":
+    case "int16":
+    case "int32":
+      return "number";
+    case "uint64":
+    case "int64":
+      return "bigint";
+    case "string":
+      return "string";
+    case "array": {
+      const item = inputType(field.items ?? {}, schema);
+      return item === "any" ? "any[]" : `${item}[]`;
+    }
+  }
+  const typeDef = schema.types[field.type];
+  if (!typeDef) return "any";
+  return isEnumType(typeDef) ? sanitizeTypeName(field.type) : valueTypeName(field.type, true);
+}
+
+/** The EncodingContext interface, or nothing if no type of the schema takes a context. */
+export function generateContextInterface(schema: BinarySchema): string {
+  const names = Object.keys(schema.types);
+  if (!names.some((name) => needsEncodeContext(name, schema))) return "";
+
+  const members: string[] = [];
+  const empty: string[] = [];
+  const parents = [...contextReferencedNames(schema)].sort();
+  if (parents.length > 0) {
+    members.push(
+      "/** The structs around the value, outermost first */",
+      `parents: ReadonlyArray<{ ${parents.map((name) => `${name}?: ${parentFieldType(name, schema)}`).join("; ")} }>;`
+    );
+    empty.push("parents: []");
+  }
+  if (positionedFields(schema).size > 0) {
+    members.push("/** Where fields of those structs start in the message */", "parentPositions: ReadonlyArray<Record<string, number>>;");
+    empty.push("parentPositions: []");
+  }
+  if (selectedArrays(schema).size > 0) {
+    members.push(
+      "/** The arrays of those structs that selectors look into, the closest first */",
+      "arrays?: __bs.TrackedArray;",
+      "/** The item that is being encoded of the closest array around the value */",
+      "currentItem?: __bs.ArrayIteration;"
+    );
+  }
+  if (names.some((name) => encodeContextNeeds(name, schema).offsets)) {
+    members.push("/** Where the encoder that takes this started in the message */", "byteOffset: number;");
+    empty.push("byteOffset: 0");
+  }
+  if (hasBackReferences(schema)) {
+    members.push("/** Where values start that a back_reference can point to, shared by all encoders of a message */", "compressionDict: Map<string, number>;");
+    empty.push("compressionDict: new Map()");
+  }
+
+  // A top-level encode starts from a new one each time: what encoders record in it
+  // means nothing to the next encode.
+  return `interface EncodingContext {\n${members.map((line) => `  ${line}\n`).join("")}}\n\n`
+    + `const emptyContext = (): EncodingContext => ({${empty.length > 0 ? ` ${empty.join(", ")} ` : ""}});\n\n`;
+}
+
+/** The variable with the context for what is inside a value of a struct type. */
+export function nestedContextVar(typeName: string, schema: BinarySchema): string {
+  return encodeContextNeeds(typeName, schema).references ? NESTED_CONTEXT : "context";
+}
+
+/** The context argument for measuring a value of a type, or nothing if that takes none. */
+export function contextArgument(typeName: string, contextVar: string, schema: BinarySchema): string {
+  return needsEncodeContext(typeName, schema) ? `, ${contextVar}` : "";
+}
+
+/** The context argument for encoding a value of a type at the place where this encoder is. */
+export function nestedContextArgument(typeName: string, contextVar: string, schema: BinarySchema): string {
+  if (!needsEncodeContext(typeName, schema)) return "";
+  return encodeContextNeeds(typeName, schema).offsets
+    ? `, { ...${contextVar}, byteOffset: ${contextVar}.byteOffset + this.byteOffset }`
+    : `, ${contextVar}`;
+}
+
+/**
+ * Whether these items are of a union, and if so how the value of a variant is reached.
+ * The items of other arrays are all of the declared type, also when they have a field
+ * called `type`.
+ */
+export function unionItems(items: any, schema: BinarySchema): { types: string[]; payload: string } | undefined {
+  const union: any = isBuiltinFieldType(items.type) ? items : schema.types[items.type];
+  switch (union?.type) {
+    case "choice": return { types: unionPayloadTypes(union.choices), payload: "" };
+    case "discriminated_union": return { types: unionPayloadTypes(union.variants), payload: ".value" };
+    default: return undefined;
+  }
+}
+
+/**
+ * Code that declares the context for what is inside a struct. It goes in front of the
+ * code for the fields, which may refer to an array or a field after them.
+ */
+export function generateNestedContext(typeName: string, fields: Field[], schema: BinarySchema, indent: string): string {
+  const parents = contextReferencedNames(schema);
+  const positioned = fields.filter((field) => positionedFields(schema).has(field.name));
+
+  let code = "";
+  const members = ["...context"];
+  if (parents.size > 0) {
+    const offers = fields.some((field) => parents.has(field.name) && !(field as any).computed);
+    members.push(`parents: [...context.parents, ${offers ? "value" : "{}"}]`);
+  }
+  if (positionedFields(schema).size > 0) {
+    for (const field of positioned) {
+      code += `${indent}let position_${field.name} = context.byteOffset;\n`;
+      code += generateFieldsSize(`position_${field.name}`, fields, 0, fields.indexOf(field), typeName, schema, indent);
+    }
+    const positions = positioned.map((field) => `${field.name}: position_${field.name}`).join(", ");
+    members.push(`parentPositions: [...context.parentPositions, {${positions ? ` ${positions} ` : ""}}]`);
+  }
+  code += `${indent}// For what is inside this struct\n`;
+  code += `${indent}const ${NESTED_CONTEXT}: EncodingContext = { ${members.join(", ")} };\n`;
+  for (let i = 0; i < fields.length; i++) code += generateTrackedArray(typeName, fields, i, schema, indent);
+  return code + "\n";
+}
+
+/** Code that lists the items of the array field at `index`, if there is a selector that may pick one. */
+function generateTrackedArray(typeName: string, fields: Field[], index: number, schema: BinarySchema, indent: string): string {
+  const field = fields[index];
+  if (arraysNamed(selectedArrays(schema), [field], schema).length === 0) return "";
+  const array = arrayDefinition(field, schema.types);
+  const { items } = array;
+  const union = unionItems(items, schema);
+  if (!union && isBuiltinFieldType(items.type)) return ""; // a selector names a type of the schema
+
+  const { name } = field;
+  const valueExpr = `value.${name}`;
+  const hasPositions = positionedArrays(schema).has(name);
+  if (hasPositions && mustEncodeToMeasure([{ name, ...items }], schema)) {
+    throw new Error(
+      `TypeScript generator: cannot tell the positions of the items of '${name}' in '${typeName}', `
+      + `because the size of an item is only known once it is encoded`
+    );
+  }
+
+  const inner = indent + "  ";
+  let code = `${indent}{ // The items of ${name}, for the fields that refer to one\n`;
+  code += `${inner}const tracked = ${NESTED_CONTEXT}.arrays = new __bs.TrackedArray("${name}", ${NESTED_CONTEXT}.arrays);\n`;
+  if (hasPositions) {
+    code += `${inner}let position = context.byteOffset;\n`;
+    code += generateFieldsSize("position", fields, 0, index, typeName, schema, inner);
+  }
+
+  let body = inner;
+  if (isFieldConditional(field)) {
+    code += `${inner}if (${convertConditionalToTypeScript((field as any).conditional, "value", { fields, schema })} && ${valueExpr} !== undefined) {\n`;
+    body += "  ";
+  }
+  if (hasPositions) code += generateArrayHeaderSize(array, items, valueExpr, name, schema, body, "position");
+  const ownEncoder = hasPositions && !isBuiltinFieldType(items.type);
+  if (ownEncoder) code += `${body}const encoder = new ${encoderClassName(items.type)}();\n`;
+  code += `${body}for (const item of ${valueExpr}) {\n`;
+  if (hasPositions && array.kind === "length_prefixed_items") {
+    code += `${body}  position += ${fixedWidthOf(array.item_length_type)}; // its size prefix\n`;
+  }
+  const type = union ? "item.type" : `"${items.type}"`;
+  code += `${body}  tracked.add(${type}, item${union?.payload ?? ""}${hasPositions ? ", position" : ""});\n`;
+  if (ownEncoder) code += `${body}  position += encoder.calculateSize(item);\n`;
+  else if (hasPositions) code += generateValueSize(items, "item", "item", schema, body + "  ", "position");
+  code += `${body}}\n`;
+  if (body !== inner) code += `${inner}}\n`;
+  return code + `${indent}}\n`;
+}

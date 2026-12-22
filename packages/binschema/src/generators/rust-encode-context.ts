@@ -96,19 +96,23 @@ function referencedTypes(shape: any, schema: BinarySchema): string[] {
   }
 }
 
-function writesOffset(field: Field): boolean {
+/** Whether encoding the field, or telling the types nested next to it where it is, takes the current offset. */
+function usesOffset(field: Field, schema: BinarySchema): boolean {
   const { computed } = field as any;
-  return field.type === "padding" || (computed?.type === "position_of" && parseSelector(computed.target) === null);
+  if (field.type === "padding") return true;
+  if (computed?.type === "position_of") return parseParentPath(computed.target) === null;
+  const { positions, fieldPositions } = outerReads(schema);
+  return positions.has(field.name) || fieldPositions.has(field.name);
 }
 
 /** What the fields of a struct themselves need, besides the types they refer to. */
-export function ownNeeds(fields: Field[]): ContextNeeds {
+export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
   const targets = fields.flatMap((field) => computedTargets((field as any).computed));
   return {
     parents: targets.some((target) => parseParentPath(target) !== null),
     dictionary: false,
     correlation: targets.some((target) => parseSelector(target)?.selector === "corresponding"),
-    offset: fields.some(writesOffset),
+    offset: fields.some((field) => usesOffset(field, schema)),
   };
 }
 
@@ -121,7 +125,7 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   const definition = schema.types[typeName] as any;
   if (definition.sequence) {
     return {
-      own: ownNeeds(definition.sequence),
+      own: ownNeeds(definition.sequence, schema),
       references: definition.sequence.flatMap((field: Field) => referencedTypes(field, schema)),
     };
   }
@@ -210,8 +214,12 @@ export interface OuterReads {
   fields: Map<string, FieldReads>;
   /** Of the items of an array of an enclosing struct, by the name of the array. */
   items: Map<string, ItemReads>;
-  /** The types whose items in an array have to have their positions known, by the name of the array. */
-  positions: Map<string, Set<string>>;
+  /** The arrays whose items have to have their positions known. */
+  positions: Set<string>;
+  /** The fields that have to have their own position known. */
+  fieldPositions: Set<string>;
+  /** Whether the size of some position depends on its value. */
+  positionsVaryInSize: boolean;
 }
 
 function entry<V>(map: Map<string, V>, key: string, create: () => V): V {
@@ -230,25 +238,28 @@ export function outerReads(schema: BinarySchema): OuterReads {
   const cached = readsCache.get(schema);
   if (cached) return cached;
 
-  const reads: OuterReads = { fields: new Map(), items: new Map(), positions: new Map() };
+  const reads: OuterReads = { fields: new Map(), items: new Map(), positions: new Set(), fieldPositions: new Set(), positionsVaryInSize: false };
   const readField = (fields: Map<string, FieldReads>, name: string, computedType: string) => {
     entry(fields, name, () => new Set()).add(aspectOf(computedType));
   };
   const itemReads = (array: string) => entry(reads.items, array, () => ({ size: false, fields: new Map() }));
 
   for (const definition of Object.values(schema.types) as any[]) {
-    for (const { computed } of definition.sequence ?? []) {
+    for (const { type, computed } of definition.sequence ?? []) {
+      if (computed?.type === "position_of" && type === "varlength") reads.positionsVaryInSize = true;
       for (const target of computedTargets(computed)) {
         const selector = parseSelector(target);
         const parent = parseParentPath(target);
         if (selector) {
-          const { arrayPath, filterType, itemField } = selector;
-          if (computed.type === "position_of") entry(reads.positions, arrayPath, () => new Set()).add(filterType);
+          const { arrayPath, itemField } = selector;
+          if (computed.type === "position_of") reads.positions.add(arrayPath);
           else if (computed.type === "sum_of_type_sizes" || !itemField) itemReads(arrayPath).size = true;
           else readField(itemReads(arrayPath).fields, itemField, computed.type);
         } else if (parent && computed.type === "sum_of_type_sizes") {
           itemReads(parent.fieldName).size = true;
-        } else if (parent && computed.type !== "position_of") {
+        } else if (parent && computed.type === "position_of") {
+          reads.fieldPositions.add(parent.fieldName);
+        } else if (parent) {
           readField(reads.fields, parent.fieldName, computed.type);
         }
       }

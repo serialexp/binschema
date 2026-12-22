@@ -8,7 +8,10 @@ import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
+import { lengthTargetEncoding } from "./string-length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -250,7 +253,7 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
   if (!isBuiltinFieldType(fieldType)) {
     // Type reference - delegate to that type's encoder
     if (fieldType && schema.types[fieldType]) {
-      code += generateTypeRefEncode(field, fieldAccess, indent, endianness, schema, bitOrder, valuePath);
+      code += generateTypeRefEncode(field, fieldAccess, indent, endianness, schema, bitOrder);
     } else {
       throw new Error(`Python generator: unsupported field type '${fieldType}' on field '${field.name}'`);
     }
@@ -520,87 +523,97 @@ function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, inde
   }
 }
 
-/**
- * Emit Python lines that record each array item's (byte_offset, item) into
- * _ctx["array_offsets"][arrname] and bump iteration state in
- * _ctx["array_iterations"][arrname]. Used by computed-field selectors
- * (first<T>/last<T>/corresponding<T>) and parent-ref resolution to look up
- * encoded positions and iteration indices at back-patch time.
- *
- * Emits nothing when arrName is empty (anonymous/inline arrays — those can't
- * be the target of a named selector anyway).
- */
-/**
- * Returns true if any type in `schema` reads from `_ctx` during encoding
- * (parent `../` refs, `first<T>`/`last<T>`/`corresponding<T>` selectors, or
- * `back_reference` compression dictionaries). Schemas without those skip all
- * per-call `_ctx` dict and per-field offset-dict allocations.
- */
-function schemaNeedsEncodeContext(schema?: BinarySchema): boolean {
-  if (!schema || !schema.types) return true;
-  const hasCtxRef = (s: unknown): boolean =>
-    typeof s === "string" && (s.includes("../") || s.includes("<") || s.includes("["));
-  const scanNode = (node: any): boolean => {
-    if (!node || typeof node !== "object") return false;
-    if (node.type === "back_reference") return true;
-    if (node.computed) {
-      if (hasCtxRef(node.computed.target)) return true;
-      if (Array.isArray(node.computed.targets) && node.computed.targets.some(hasCtxRef)) return true;
-    }
-    if (hasCtxRef(node.length_field) || hasCtxRef(node.count_field)) return true;
-    if (typeof node.conditional === "string" && node.conditional.includes("../")) return true;
-    if (Array.isArray(node.sequence) && node.sequence.some(scanNode)) return true;
-    if (node.items && scanNode(node.items)) return true;
-    if (node.value_type && typeof node.value_type === "object" && scanNode(node.value_type)) return true;
-    if (Array.isArray(node.variants) && node.variants.some(scanNode)) return true;
-    if (Array.isArray(node.choices) && node.choices.some(scanNode)) return true;
-    return false;
-  };
-  for (const typeDef of Object.values(schema.types)) {
-    if (scanNode(typeDef)) return true;
+/** The type of an array's item, as a Python expression: unions carry it, other items are all the same. */
+function arrayItemTypeExpr(items: any, itemVar: string, schema: BinarySchema): string {
+  let definition = typeof items === "string" ? { type: items } : items;
+  let name: string = definition.type;
+  while (schema.types[definition.type]) {
+    name = definition.type;
+    definition = schema.types[name];
   }
-  return false;
+  return definition.type === "choice" || definition.type === "discriminated_union" ? `${itemVar}["type"]` : JSON.stringify(name);
 }
 
-function generateArrayIterationTracking(arrName: string | undefined, itemVar: string, indent: string, idxVar: string, needsCtx: boolean): string {
-  if (!arrName || !needsCtx) return '';
-  let c = '';
-  c += `${indent}_ctx["array_offsets"]["${arrName}"].append((encoder.byte_offset, ${itemVar}))\n`;
-  c += `${indent}_ctx["array_iterations"]["${arrName}"]["index"] = ${idxVar}\n`;
-  c += `${indent}_it_t = ${itemVar}.get("type") if isinstance(${itemVar}, dict) else None\n`;
-  c += `${indent}if _it_t is not None:\n`;
-  c += `${indent}    _ctx["array_iterations"]["${arrName}"]["typeIndices"][_it_t] = _ctx["array_iterations"]["${arrName}"]["typeIndices"].get(_it_t, 0) + 1\n`;
-  return c;
+/**
+ * What an array does for the selectors (`first<T>`, `last<T>`, `corresponding<T>`)
+ * in the types around it and inside its items: it records where its items start if
+ * one looks them up, and which item it is at if one needs to know. All empty for
+ * other arrays, and those without a name, which no selector can point to.
+ * `encoder` is what the items are written to, which starts where the context says.
+ */
+function arrayTracking(
+  field: any,
+  itemVar: string,
+  indexVar: string,
+  uid: number,
+  schema: BinarySchema,
+  encoder = "encoder"
+): { enter: string; item: string; leave: string } {
+  const selected = selectedArrays(schema).has(field.name);
+  if (!field.name || !(selected || definitionContextNeeds(field.items, schema).correlates)) return { enter: "", item: "", leave: "" };
+  const outer = `_outer_array_${uid}`;
+  const array = `_array_${uid}`;
+  return {
+    enter: `${outer} = _ctx.enter_array(${selected ? `_ctx.tracked_array("${field.name}")` : ""})\n${array} = _ctx.current_array\n`,
+    item:
+      `${array}.index = ${indexVar}\n` +
+      (selected ? `${array}.start_item(${arrayItemTypeExpr(field.items, itemVar, schema)}, _ctx.absolute_byte_offset + ${encoder}.byte_offset)\n` : ""),
+    leave: `_ctx.leave_array(${outer})\n`,
+  };
 }
 
-/** Reset the named array's tracking buckets in _ctx (called before the loop). */
-function generateArrayIterationInit(arrName: string | undefined, indent: string, needsCtx: boolean): string {
-  if (!arrName || !needsCtx) return '';
-  let c = '';
-  c += `${indent}_ctx["array_offsets"]["${arrName}"] = []\n`;
-  c += `${indent}_ctx["array_iterations"]["${arrName}"] = {"index": 0, "typeIndices": {}, "done": False}\n`;
-  // Save/restore the current_array marker so cross-array corresponding<T>
-  // resolution can ask "what array am I in right now?"
-  c += `${indent}_prev_curr_arr_${arrName} = _ctx.get("current_array")\n`;
-  c += `${indent}_ctx["current_array"] = "${arrName}"\n`;
-  return c;
+/**
+ * Around the fields of a struct: the structs inside can ask for the struct itself,
+ * its fields and its arrays.
+ */
+function structScope(name: string, fields: any[], valueVar: string, schema: BinarySchema): { enter: string; leave: string } {
+  if (!encodeContextNeeds(name, schema).references) return { enter: "", leave: "" };
+  const arrays = arraysNamed(selectedArrays(schema), fields, schema);
+  const tracked = arrays.map((array) => {
+    const field = fields.find((candidate) => candidate.name === array);
+    const { items } = arrayDefinition(field, schema.types);
+    // The items of a discriminated union have their fields one level down
+    let definition = items;
+    while (schema.types[definition.type]) definition = schema.types[definition.type];
+    const item = definition.type === "discriminated_union" ? `_i["value"]` : "_i";
+    const written = field.conditional ? ` if ${convertConditionalToPython(field.conditional, valueVar, { fields, schema })} else []` : "";
+    return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written})\n`;
+  });
+  return {
+    enter: `_ctx.parents.append(${valueVar})\n_ctx.field_offset_stacks.append({})\n` + tracked.join(""),
+    leave: (arrays.length > 0 ? `_ctx.untrack_arrays(${arrays.length})\n` : "") + `_ctx.parents.pop()\n_ctx.field_offset_stacks.pop()\n`,
+  };
 }
 
-/** Mark the named array as fully encoded (called right after the loop). */
-function generateArrayIterationDone(arrName: string | undefined, indent: string, needsCtx: boolean): string {
-  if (!arrName || !needsCtx) return '';
-  let c = '';
-  c += `${indent}_ctx["array_iterations"]["${arrName}"]["done"] = True\n`;
-  c += `${indent}_ctx["current_array"] = _prev_curr_arr_${arrName}\n`;
-  return c;
+/**
+ * What to do around content of a field that is encoded into an encoder of its own,
+ * behind its size: `before` it is encoded and `after` the size is written. The
+ * context has to know where the content starts, and the values in it that are filled
+ * in later have to follow.
+ */
+function framedContent(field: any, prefixType: string, uid: number, schema: BinarySchema): { before: string; after: string } {
+  const { references, offsets } = definitionContextNeeds(field.items, schema);
+  let before = "";
+  let after = "";
+  if (references) {
+    before += `_first_patch_${uid} = len(_ctx.deferred_patches)\n`;
+    after += `_ctx.move_patches(_first_patch_${uid}, encoder, encoder.byte_offset)\n`;
+  }
+  if (offsets || positionedArrays(schema).has(field.name)) {
+    const width = fixedWidthOf(prefixType);
+    if (width === undefined) {
+      throw new Error(`Python generator: cannot tell where the items of '${field.name}' are: the width of their size prefix depends on them`);
+    }
+    before += `_ctx.absolute_byte_offset += encoder.byte_offset + ${width}\n`;
+    after += `_ctx.absolute_byte_offset -= encoder.byte_offset\n`;
+  }
+  return { before, after };
 }
 
 function generateArrayEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
   let code = '';
   const items = field.items;
-  const needsCtx = schemaNeedsEncodeContext(schema);
   const kind = field.kind;
-  const arrName = field.name;
 
   // Length prefix based on kind
   if (kind === "length_prefixed") {
@@ -626,19 +639,27 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     const framedBytes = `_framed_bytes_${uid}`;
     const framedPrev = `_framed_prev_${uid}`;
     const isDelta = field.transform === "delta";
+    const framedIndex = `_framed_index_${uid}`;
+    const tracking = arrayTracking(field, framedItem, framedIndex, uid, schema, framedEncoder);
+    const patches = framedContent(field, lengthType, uid, schema);
+    code += indentLines(patches.before + tracking.enter, indent);
     code += `${indent}${framedEncoder} = BitStreamEncoder("${bitOrder}")\n`;
     if (isDelta) {
       code += `${indent}${framedPrev} = 0\n`;
     }
-    code += `${indent}for ${framedItem} in ${fieldAccess}:\n`;
+    code += tracking.item
+      ? `${indent}for ${framedIndex}, ${framedItem} in enumerate(${fieldAccess}):\n` + indentLines(tracking.item, indent + '    ')
+      : `${indent}for ${framedItem} in ${fieldAccess}:\n`;
     const itemCode = generateArrayItemEncode(items, isDelta ? `(${wrapToItem(items, `${framedItem} - ${framedPrev}`)})` : framedItem, indent + '    ', endianness, schema, bitOrder);
     code += itemCode.replace(/\bencoder\b/g, framedEncoder);
     if (isDelta) {
       code += `${indent}    ${framedPrev} = ${framedItem}\n`;
     }
+    code += indentLines(tracking.leave, indent);
     code += `${indent}${framedEncoder}.whole_byte_length()\n`;
     code += `${indent}${framedBytes} = ${framedEncoder}.finish()\n`;
     code += generateLengthPrefixEncode(lengthType, `len(${framedBytes})`, indent, endianness);
+    code += indentLines(patches.after, indent);
     code += `${indent}encoder.write_bytes(${framedBytes})\n`;
     return code;
   } else if (kind === "length_prefixed_items") {
@@ -647,17 +668,25 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
 
     // Each item gets its own byte-length prefix
     const itemLengthType = field.item_length_type || "uint32";
-    code += `${indent}for _item in ${fieldAccess}:\n`;
+    const uid = _varCounter++;
+    const [item, itemEncoder, itemBytes, index] = ["item", "item_encoder", "item_bytes", "index"].map((name) => `_framed_${name}_${uid}`);
+    const inner = indent + '    ';
+    const tracking = arrayTracking(field, item, index, uid, schema, itemEncoder);
+    const patches = framedContent(field, itemLengthType, uid, schema);
+    code += indentLines(tracking.enter, indent);
+    code += tracking.item
+      ? `${indent}for ${index}, ${item} in enumerate(${fieldAccess}):\n`
+      : `${indent}for ${item} in ${fieldAccess}:\n`;
     // Encode item to temp buffer to measure byte length
-    code += `${indent}    _item_encoder = BitStreamEncoder("${bitOrder}")\n`;
-    if (items && typeof items === 'object' && items.type) {
-      const itemEncCode = generateFieldEncode({ ...items, name: undefined }, '_item', indent + '    ', endianness, schema, bitOrder);
-      code += itemEncCode.replace(/\bencoder\b/g, '_item_encoder');
-    }
-    code += `${indent}    _item_bytes = _item_encoder.finish()\n`;
-    code += generateLengthPrefixEncode(itemLengthType, 'len(_item_bytes)', indent + '    ', endianness);
-    code += `${indent}    encoder.write_bytes(_item_bytes)\n`;
-    return code;
+    code += indentLines(patches.before, inner);
+    code += `${inner}${itemEncoder} = BitStreamEncoder("${bitOrder}")\n`;
+    code += indentLines(tracking.item, inner);
+    code += generateArrayItemEncode(items, item, inner, endianness, schema, bitOrder).replace(/\bencoder\b/g, itemEncoder);
+    code += `${inner}${itemBytes} = ${itemEncoder}.finish()\n`;
+    code += generateLengthPrefixEncode(itemLengthType, `len(${itemBytes})`, inner, endianness);
+    code += indentLines(patches.after, inner);
+    code += `${inner}encoder.write_bytes(${itemBytes})\n`;
+    return code + indentLines(tracking.leave, indent);
   }
 
   // Use unique variable names for array iteration
@@ -665,32 +694,22 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
   const encItemVar = `_item_${encUid}`;
 
   const idxVar = `_i_${encUid}`;
+  const tracking = arrayTracking(field, encItemVar, idxVar, encUid, schema);
+  const enter = indentLines(tracking.enter, indent);
+  const trackItem = indentLines(tracking.item, indent + '    ');
+  const leave = indentLines(tracking.leave, indent);
+  const loop = tracking.item
+    ? `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`
+    : `${indent}for ${encItemVar} in ${fieldAccess}:\n`;
 
-  // Variant-terminated arrays: write all items including terminal variant
-  if (kind === "variant_terminated") {
-    code += generateArrayIterationInit(arrName, indent, needsCtx);
-    code += `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`;
-    code += generateArrayIterationTracking(arrName, encItemVar, indent + '    ', idxVar, needsCtx);
-    code += generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder);
-    code += generateArrayIterationDone(arrName, indent, needsCtx);
-    return code;
-  }
-
-  // Signature-terminated arrays: write items until signature
-  if (kind === "signature_terminated") {
-    code += generateArrayIterationInit(arrName, indent, needsCtx);
-    code += `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`;
-    code += generateArrayIterationTracking(arrName, encItemVar, indent + '    ', idxVar, needsCtx);
-    code += generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder);
-    code += generateArrayIterationDone(arrName, indent, needsCtx);
-    return code;
+  // Variant- and signature-terminated arrays: whatever ends them is an item, or written by another field
+  if (kind === "variant_terminated" || kind === "signature_terminated") {
+    return code + enter + loop + trackItem + generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder) + leave;
   }
 
   // Null-terminated arrays write a terminator after all items
   if (kind === "null_terminated") {
-    code += generateArrayIterationInit(arrName, indent, needsCtx);
-    code += `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`;
-    code += generateArrayIterationTracking(arrName, encItemVar, indent + '    ', idxVar, needsCtx);
+    code += enter + loop + trackItem;
     code += generateArrayItemEncode(items, encItemVar, indent + '    ', endianness, schema, bitOrder);
     const terminator = field.terminator !== undefined ? field.terminator : 0;
     // `terminal_variants`: when the LAST element of the array has a variant type
@@ -707,8 +726,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     } else {
       code += `${indent}encoder.write_uint8(${terminator})\n`;
     }
-    code += generateArrayIterationDone(arrName, indent, needsCtx);
-    return code;
+    return code + leave;
   }
 
   // Delta transform: loop-local accumulator holding the previous absolute value.
@@ -718,12 +736,11 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
   const deltaPrevVar = `_delta_prev_${encUid}`;
 
   // Iterate over elements
-  code += generateArrayIterationInit(arrName, indent, needsCtx);
+  code += enter;
   if (isDeltaTransform) {
     code += `${indent}${deltaPrevVar} = 0\n`;
   }
-  code += `${indent}for ${idxVar}, ${encItemVar} in enumerate(${fieldAccess}):\n`;
-  code += generateArrayIterationTracking(arrName, encItemVar, indent + '    ', idxVar, needsCtx);
+  code += loop + trackItem;
   let encItemForItem = encItemVar;
   if (isDeltaTransform) {
     const deltaVar = `_delta_${encUid}`;
@@ -732,9 +749,23 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     encItemForItem = deltaVar;
   }
   code += generateArrayItemEncode(items, encItemForItem, indent + '    ', endianness, schema, bitOrder);
-  code += generateArrayIterationDone(arrName, indent, needsCtx);
 
-  return code;
+  return code + leave;
+}
+
+function indentLines(code: string, indent: string): string {
+  return code.replace(/^(?=.)/gm, indent);
+}
+
+/** Record where a field starts and ends, if a `../` path in the schema can ask for it. */
+function fieldExtentRecording(field: any, structName: string, schema: BinarySchema): { start: string; end: string } {
+  if (!field.name || !encodeContextNeeds(structName, schema).references || !(contextReferencedNames(schema).has(field.name) || positionedFields(schema).has(field.name))) return { start: "", end: "" };
+  const extents = `_ctx.field_offset_stacks[-1]`;
+  const position = positionedFields(schema).has(field.name) ? `, "position": _ctx.absolute_byte_offset + encoder.byte_offset` : "";
+  return {
+    start: `${extents}["${field.name}"] = {"encoder": encoder, "start": encoder.byte_offset${position}}\n`,
+    end: `${extents}["${field.name}"]["end"] = encoder.byte_offset\n`,
+  };
 }
 
 function generateArrayItemEncode(items: any, itemVarName: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
@@ -785,25 +816,14 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
 
     // Encode the variant value
     if (schema.types[variant.type]) {
-      const needsCtx = schemaNeedsEncodeContext(schema);
       code += `${indent}    _variant_data = ${fieldAccess}["value"]\n`;
-      if (needsCtx) {
-        // Compression-dict tracking: when the variant target is a string-typed
-        // standalone definition (DNS-style Label) reachable by a sibling
-        // back_reference variant, record this value's absolute offset BEFORE
-        // encoding so that a later pointer can resolve to it.
-        const vTypeDef = schema.types[variant.type] as any;
-        const isBackRef = vTypeDef && vTypeDef.type === 'back_reference';
-        const isStringType = vTypeDef && vTypeDef.type === 'string';
-        if (!isBackRef && isStringType) {
-          code += `${indent}    if "compression_dict" not in _ctx:\n`;
-          code += `${indent}        _ctx["compression_dict"] = {}\n`;
-          code += `${indent}    _cd_key = __import__("json").dumps(_variant_data, sort_keys=True, default=str)\n`;
-          code += `${indent}    _cd_abs = _ctx.get("absolute_byte_offset", 0) + encoder.byte_offset\n`;
-          code += `${indent}    _ctx["compression_dict"][_cd_key] = _cd_abs\n`;
-        }
+      // A back_reference elsewhere can point to a string (a DNS label, say):
+      // record where this one starts
+      if (definitionContextNeeds(field, schema).offsets && (schema.types[variant.type] as any).type === "string") {
+        code += `${indent}    _cd_key = __import__("json").dumps(_variant_data, sort_keys=True, default=str)\n`;
+        code += `${indent}    _ctx.compression_dict[_cd_key] = _ctx.absolute_byte_offset + encoder.byte_offset\n`;
       }
-      code += generateNestedEncode(variant.type, "_variant_data", "value", needsCtx, indent + "    ");
+      code += generateNestedEncode(variant.type, "_variant_data", schema, indent + "    ");
     }
   }
 
@@ -829,30 +849,16 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
     } else if (schema.types[choice.type]) {
       const typeDef = schema.types[choice.type];
       if ('sequence' in typeDef) {
-        const needsCtx = schemaNeedsEncodeContext(schema);
-        if (needsCtx) {
-          // Make the current variant's type name available for corresponding<T>
-          // resolution inside computed fields emitted in this arm.
-          code += `${indent}    _self_variant_type = "${choice.type}"\n`;
-          // Push the arm value as a logical "self" frame so `../` from inside
-          // the variant resolves to the enclosing struct rather than skipping it.
-          code += `${indent}    _ctx["parents"].append(${fieldAccess})\n`;
-          code += `${indent}    _ctx["field_offset_stacks"].append({})\n`;
-        }
+        // A struct of its own, so that `../` in it starts from the struct around the choice
+        const scope = structScope(choice.type, typeDef.sequence, fieldAccess, schema);
+        code += indentLines(scope.enter, indent + '    ');
         for (const subfield of typeDef.sequence) {
-          const sfAny = subfield as any;
-          if (needsCtx && sfAny.name) {
-            code += `${indent}    _ctx["field_offset_stacks"][-1]["${sfAny.name}"] = {"start": encoder.byte_offset}\n`;
-          }
+          const extent = fieldExtentRecording(subfield, choice.type, schema);
+          code += indentLines(extent.start, indent + '    ');
           code += generateFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
-          if (needsCtx && sfAny.name) {
-            code += `${indent}    _ctx["field_offset_stacks"][-1]["${sfAny.name}"]["end"] = encoder.byte_offset\n`;
-          }
+          code += indentLines(extent.end, indent + '    ');
         }
-        if (needsCtx) {
-          code += `${indent}    _ctx["parents"].pop()\n`;
-          code += `${indent}    _ctx["field_offset_stacks"].pop()\n`;
-        }
+        code += indentLines(scope.leave, indent + '    ');
       }
     }
   }
@@ -900,7 +906,6 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
   let code = '';
   const typeName = toPascalCase(field.type);
   const typeDef = schema.types[field.type];
-  const parentPath = valuePath || 'value';
 
   if (isEnumType(typeDef)) {
     // Enum type - encode directly
@@ -917,8 +922,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
         break;
     }
   } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice' || nestingTypes(schema).has(field.type)) {
-    const needsCtx = schemaNeedsEncodeContext(schema);
-    code += generateNestedEncode(field.type, fieldAccess, parentPath, needsCtx, indent);
+    code += generateNestedEncode(field.type, fieldAccess, schema, indent);
   } else if ((typeDef as any).type === 'string') {
     // String type alias
     code += generateStringEncode(typeDef as any, fieldAccess, indent, endianness);
@@ -927,7 +931,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
     code += generateVarlengthEncode(typeDef as any, fieldAccess, indent);
   } else if ((typeDef as any).type === 'array') {
     // Array type alias
-    code += generateArrayEncode(typeDef as any, fieldAccess, indent, endianness, schema, bitOrder);
+    code += generateArrayEncode({ ...(typeDef as any), name: field.name }, fieldAccess, indent, endianness, schema, bitOrder);
   } else if (typeof (typeDef as any).type === 'string' && schema.types[(typeDef as any).type]) {
     // Alias: typeDef is { type: "OtherType" } - recurse with target type
     code += generateTypeRefEncode({ ...field, type: (typeDef as any).type }, fieldAccess, indent, endianness, schema, bitOrder, valuePath);
@@ -1060,21 +1064,8 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       return code;
     }
 
-    // Check for first/last selector: ../arr[first<T>].subfield
-    const flInfo = parseFirstLastTarget(target);
-    if (flInfo) {
-      code += `${indent}# Computed: length_of ${target}\n`;
-      code += generateSelectorLength(field, flInfo, target, valuePath, indent, e);
-      return code;
-    }
-
-    // Check for corresponding<T> selector: ../arr[corresponding<T>].subfield
-    const corrInfo = parseCorrespondingTarget(target);
-    if (corrInfo) {
-      code += `${indent}# Computed: length_of ${target}\n`;
-      code += generateCorrespondingLength(field, corrInfo, indent, e);
-      return code;
-    }
+    const selected = parseSelector(target);
+    if (selected) return code + generateSelectorLength(field, selected, indent, e, schema);
 
     // Calculate length by trial encoding the target field
     const targetAccess = resolveComputedTarget(target, valuePath);
@@ -1082,16 +1073,9 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     code += generateLengthCalculation(field, target, targetAccess, valuePath, indent, bitOrder, e, schema, parentFields);
   } else if (computed.type === "crc32_of") {
     const target = computed.target;
-    const flInfo = parseFirstLastTarget(target);
-    const corrInfo = parseCorrespondingTarget(target);
-    if (flInfo || corrInfo) {
-      // Selector-target CRC: look up the matching item from array_offsets, pull
-      // the relevant sub-field from its Python value, and compute CRC32 over
-      // its serialized bytes. This is synchronous at the call site — the array
-      // must have been encoded before this point (Container encodes items
-      // before summary).
-      code += `${indent}# CRC32 of selector target ${target}\n`;
-      code += generateSelectorCrc32(field, flInfo || corrInfo, !!corrInfo, valuePath, indent, e, schema);
+    const selected = parseSelector(target);
+    if (selected) {
+      code += generateSelectorCrc32(field, selected, indent, e);
     } else {
       code += `${indent}# CRC32 computed field - write placeholder, back-patch later\n`;
       code += `${indent}_crc_pos_${field.name} = encoder.byte_offset\n`;
@@ -1103,66 +1087,56 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         let levels = 0;
         while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
         const fieldName = rem;
-        code += `${indent}_ctx["deferred_patches"].append({` +
+        code += `${indent}_ctx.deferred_patches.append({` +
           `"local_offset": _crc_pos_${field.name}, ` +
           `"patch_type": "${field.type}", ` +
           `"endianness": "${e}", ` +
-          `"alignment": 1, ` +
           `"operation": "crc32", ` +
           `"owner_encoder": encoder, ` +
-          `"parent_field_dict": _ctx["field_offset_stacks"][${-(levels + 1)}], ` +
+          `"parent_field_dict": _ctx.field_offset_stacks[${-(levels + 1)}], ` +
           `"parent_field_name": ${JSON.stringify(fieldName)}` +
           `})\n`;
       }
     }
   } else if (computed.type === "position_of") {
     const target = computed.target;
-    // corresponding<T> refers to an already-encoded same-array peer, so resolve
-    // synchronously via _ctx["array_offsets"]. No deferred patch needed.
-    const corrInfo = target ? parseCorrespondingTarget(target) : null;
-    if (corrInfo) {
-      code += `${indent}# Position: ${target} (corresponding resolved inline)\n`;
-      code += generateCorrespondingPositionOf(field, corrInfo, indent, e);
-    } else {
-      code += `${indent}# Position computed field - write placeholder, back-patch later\n`;
-      code += `${indent}_pos_${field.name} = encoder.byte_offset\n`;
-      code += generatePlaceholderWrite(field.type, indent, e);
-      // first<T>/last<T> may reference forward (not yet encoded) elements, so
-      // defer. The struct-level back-patch loop only fires for non-inlined
-      // struct encodes; choice/DU inliners skip that loop, so we register
-      // inline to cover both paths. The struct-level loop has been updated
-      // to do the same registration — duplicate is harmless because the
-      // resolver only finalizes once it can resolve a target.
-      if (target && (target.includes('[first<') || target.includes('[last<'))) {
-        const alignment = computed.alignment || 1;
-        code += `${indent}_ctx["deferred_patches"].append({` +
-          `"local_offset": _pos_${field.name}, ` +
-          `"patch_type": "${field.type}", ` +
-          `"endianness": "${e}", ` +
-          `"alignment": ${alignment}, ` +
-          `"owner_encoder": encoder, ` +
-          `"target_spec": ${JSON.stringify(target)}` +
-          `})\n`;
-      } else if (target && target.startsWith('../')) {
-        // Plain parent-ref position_of: capture the target parent's field-offset
-        // dict by reference. Resolution kicks in when the parent encodes that
-        // field (records the offset in the captured dict) and the resolver
-        // runs at the parent's end-of-encode.
-        let rem = target;
-        let levels = 0;
-        while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
-        const fieldName = rem;
-        const alignment = computed.alignment || 1;
-        code += `${indent}_ctx["deferred_patches"].append({` +
-          `"local_offset": _pos_${field.name}, ` +
-          `"patch_type": "${field.type}", ` +
-          `"endianness": "${e}", ` +
-          `"alignment": ${alignment}, ` +
-          `"owner_encoder": encoder, ` +
-          `"parent_field_dict": _ctx["field_offset_stacks"][${-(levels + 1)}], ` +
-          `"parent_field_name": ${JSON.stringify(fieldName)}` +
-          `})\n`;
+    code += `${indent}# Position computed field - write placeholder, back-patch later\n`;
+    code += `${indent}_pos_${field.name} = encoder.byte_offset\n`;
+    code += generatePlaceholderWrite(field.type, indent, e);
+    // The target may come later: the patch waits until it is written
+    const selected = target ? parseSelector(target) : null;
+    if (selected) {
+      code += `${indent}_selected_${field.name} = ${selectedItem(selected)}\n`;
+      // For first<T> and last<T>, "no such item" has a value of its own
+      if (selected.selector === "corresponding") {
+        code += `${indent}if _selected_${field.name} is None and not _ctx.trial_mode:\n` + selectorMissing(field, selected, `${indent}    `);
       }
+      code += `${indent}_ctx.deferred_patches.append({` +
+        `"local_offset": _pos_${field.name}, ` +
+        `"patch_type": "${field.type}", ` +
+        `"endianness": "${e}", ` +
+        `"operation": "selector_position", ` +
+        `"owner_encoder": encoder, ` +
+        `"selected": _selected_${field.name}` +
+        `})\n`;
+    } else if (target && target.startsWith('../')) {
+      // Plain parent-ref position_of: capture the target parent's field-offset
+      // dict by reference. Resolution kicks in when the parent encodes that
+      // field (records the offset in the captured dict) and the resolver
+      // runs at the parent's end-of-encode.
+      let rem = target;
+      let levels = 0;
+      while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
+      const fieldName = rem;
+      code += `${indent}_ctx.deferred_patches.append({` +
+        `"local_offset": _pos_${field.name}, ` +
+        `"patch_type": "${field.type}", ` +
+        `"endianness": "${e}", ` +
+        `"operation": "position", ` +
+        `"owner_encoder": encoder, ` +
+        `"parent_field_dict": _ctx.field_offset_stacks[${-(levels + 1)}], ` +
+        `"parent_field_name": ${JSON.stringify(fieldName)}` +
+        `})\n`;
     }
   } else if (computed.type === "sum_of_field_sizes" || computed.type === "sum_of_sizes") {
     const targets = computed.targets || [];
@@ -1179,13 +1153,12 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         let rem = t;
         let levels = 0;
         while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
-        tuples.push(`(_ctx["field_offset_stacks"][${-(levels + 1)}], ${JSON.stringify(rem)})`);
+        tuples.push(`(_ctx.field_offset_stacks[${-(levels + 1)}], ${JSON.stringify(rem)})`);
       }
-      code += `${indent}_ctx["deferred_patches"].append({` +
+      code += `${indent}_ctx.deferred_patches.append({` +
         `"local_offset": _sum_pos_${field.name}, ` +
         `"patch_type": "${field.type}", ` +
         `"endianness": "${e}", ` +
-        `"alignment": 1, ` +
         `"operation": "sum_of_sizes", ` +
         `"owner_encoder": encoder, ` +
         `"parent_field_targets": [${tuples.join(', ')}]` +
@@ -1194,7 +1167,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       code += `${indent}# Computed: sum_of_field_sizes\n`;
       const terms = targets.map((t: string) => {
         const tAccess = resolveComputedTarget(t, valuePath);
-        return `len(${toPascalCase(getTargetFieldType(t, schema, valuePath))}Encoder().encode(${tAccess}, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))`;
+        return `len(${toPascalCase(getTargetFieldType(t, schema, valuePath))}Encoder().encode(${tAccess}, EncodeContext(trial_mode=True)))`;
       });
       if (terms.length > 0) {
         code += generateComputedWrite(field, terms.join(' + '), indent, e);
@@ -1206,22 +1179,16 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     // Sum encoded sizes of array items matching element_type
     const target = computed.target;
     const elementType = computed.element_type;
-    const arrAccess = resolveComputedTarget(target, valuePath);
+    const arrayName = target.replace(/^(\.\.\/)+/, "");
     const sumVar = `_computed_sum_${field.name}`;
     code += `${indent}# Computed: sum_of_type_sizes ${target} (type=${elementType})\n`;
-    code += `${indent}${sumVar} = 0\n`;
-    code += `${indent}for _sot_item in (${arrAccess} or []):\n`;
-    // Items may have a discriminator type tag (.type) for choice/DU arrays.
-    // If the item has no type tag, treat the array as homogeneous and match all.
-    code += `${indent}    _sot_item_type = _sot_item.get("type") if isinstance(_sot_item, dict) else None\n`;
-    code += `${indent}    if _sot_item_type is None or _sot_item_type == "${elementType}":\n`;
     if (!schema.types[elementType]) {
       throw new Error(`Python generator: sum_of_type_sizes of unknown element_type '${elementType}' on field '${field.name}'`);
-    } else {
-      // Items may be wrapped { type, value } for choice arrays — unwrap.
-      code += `${indent}        _sot_payload = _sot_item.get("value", _sot_item) if isinstance(_sot_item, dict) else _sot_item\n`;
-      code += `${indent}        ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_sot_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
     }
+    code += `${indent}${sumVar} = 0\n`;
+    code += `${indent}_array_${field.name} = _ctx.tracked_array("${arrayName}")\n`;
+    code += `${indent}for _item in _array_${field.name}.of_type("${elementType}") if _array_${field.name} else ():\n`;
+    code += `${indent}    ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_item, EncodeContext(trial_mode=True)))\n`;
     const offset = computed.offset || 0;
     if (offset) code += `${indent}${sumVar} += ${offset}\n`;
     code += generateComputedWrite(field, sumVar, indent, e);
@@ -1233,7 +1200,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
 function resolveComputedTarget(target: string, valuePath: string): string {
   if (target.startsWith('../')) {
     // Parent reference - count levels and resolve via the parents stack in _ctx.
-    // _ctx["parents"][-1] is `value` (self); [-2] is the direct parent, etc.
+    // _ctx.parents[-1] is `value` (self); [-2] is the direct parent, etc.
     let remaining = target;
     let levels = 0;
     while (remaining.startsWith('../')) {
@@ -1243,7 +1210,7 @@ function resolveComputedTarget(target: string, valuePath: string): string {
     // Walk dotted path segments: foo.bar.baz → ["foo"]["bar"]["baz"]
     const parts = remaining.split('.').filter(p => p);
     const stackIdx = -(levels + 1);
-    let access = `_ctx["parents"][${stackIdx}]`;
+    let access = `_ctx.parents[${stackIdx}]`;
     for (const p of parts) {
       access += `["${p}"]`;
     }
@@ -1342,318 +1309,92 @@ function generateFromAfterFieldEncode(
   return lines;
 }
 
-/**
- * Parse `[first<T>]` / `[last<T>]` selector syntax from a target path.
- *   "../items[first<DataChunk>].payload" → { arrayPath: "items", parents: 1,
- *     selector: "first", filterType: "DataChunk", remainingPath: ".payload" }
- *   "../items[first<DataChunk>]"          → ditto with remainingPath = ""
- *   Returns null if the target doesn't use the selector syntax.
- */
-/**
- * Parse `[corresponding<T>]` correlation syntax.
- *   "../entries[corresponding<DataBlock>]" → { arrayPath: "entries",
- *     parents: 1, filterType: "DataBlock", remainingPath: "" }
- */
-function parseCorrespondingTarget(target: string): {
+/** What a selector (`../items[first<Chunk>].payload`) picks, and the path from there. */
+interface SelectorTarget {
   arrayPath: string;
-  parents: number;
+  selector: "first" | "last" | "corresponding";
   filterType: string;
-  remainingPath: string;
-} | null {
-  if (typeof target !== "string") return null;
-  const m = target.match(/^((?:\.\.\/)*)([^[]+)\[corresponding<(\w+)>\](.*)$/);
-  if (!m) return null;
-  return {
-    parents: (m[1].match(/\.\.\//g) || []).length,
-    arrayPath: m[2],
-    filterType: m[3],
-    remainingPath: m[4] || "",
-  };
+  path: string[];
 }
 
-function parseFirstLastTarget(target: string): {
-  arrayPath: string;
-  parents: number;
-  selector: "first" | "last";
-  filterType: string;
-  remainingPath: string;
-} | null {
+/** Returns null for a target without a selector. */
+function parseSelector(target: unknown): SelectorTarget | null {
   if (typeof target !== "string") return null;
-  const m = target.match(/^((?:\.\.\/)*)([^[]+)\[(first|last)<(\w+)>\](.*)$/);
-  if (!m) return null;
-  return {
-    parents: (m[1].match(/\.\.\//g) || []).length,
-    arrayPath: m[2],
-    selector: m[3] as "first" | "last",
-    filterType: m[4],
-    remainingPath: m[5] || "",
-  };
+  const m = target.match(/^(?:\.\.\/)*([^[]+)\[(first|last|corresponding)<(\w+)>\](?:\.(.+))?$/);
+  return m && { arrayPath: m[1], selector: m[2] as SelectorTarget["selector"], filterType: m[3], path: m[4]?.split(".") ?? [] };
 }
 
-/** The array a first/last selector looks through: N levels up the parents stack, or a sibling. */
-function selectorArrayAccess(info: { arrayPath: string; parents: number }, valuePath: string): string {
-  return info.parents > 0
-    ? `_ctx["parents"][${-(info.parents + 1)}]["${info.arrayPath}"]`
-    : `${valuePath}["${info.arrayPath}"]`;
+/** An expression for the item a selector picks, or None. */
+function selectedItem({ arrayPath, selector, filterType }: SelectorTarget): string {
+  return `_ctx.select("${arrayPath}", "${selector}", "${filterType}")`;
+}
+
+/** The statement for a selector that found no item: there is no value to write. */
+function selectorMissing(field: any, { arrayPath, selector, filterType }: SelectorTarget, indent: string): string {
+  const message = `Field '${field.name}': ${field.computed.type} found no ${selector}<${filterType}> in '${arrayPath}'`;
+  return `${indent}raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(message)})\n`;
 }
 
 /**
- * Statements for a selector that found no item: nothing was measured, so there is no
- * value to write. A trial encode only sizes the output and may run before the array
- * is known, so it carries on with a placeholder.
+ * Statements that set `resultVar` from the item a selector picks, with `fromItem` for
+ * that item. A trial encode only sizes the output and may run without the struct that
+ * has the array, so it carries on with 0.
  */
-function selectorMissing(field: any, resultVar: string, selector: string, arrayPath: string, indent: string): string {
-  const message = `Field '${field.name}': ${field.computed.type} found no ${selector} in '${arrayPath}'`;
+function generateFromSelected(field: any, selected: SelectorTarget, resultVar: string, fromItem: string, indent: string): string {
+  const itemVar = `_selected_${field.name}`;
   return (
-    `${indent}if not _ctx.get("trial_mode"):\n` +
-    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(message)})\n` +
-    `${indent}${resultVar} = 0\n`
+    `${indent}${itemVar} = ${selectedItem(selected)}\n` +
+    `${indent}if ${itemVar} is not None:\n` +
+    `${indent}    ${resultVar} = ${fromItem}\n` +
+    `${indent}elif _ctx.trial_mode:\n` +
+    `${indent}    ${resultVar} = 0\n` +
+    `${indent}else:\n` +
+    selectorMissing(field, selected, `${indent}    `)
   );
 }
 
-/**
- * Generate code that looks up the first/last array item matching a type,
- * then sets `_computed_length_<field>` to the byte length of the addressed
- * sub-value. The array is fetched from `_parent_value` for `../` references
- * or `value` for same-scope references. A selector that matches no item fails
- * the encode (see selectorMissing).
- */
-function generateSelectorLength(
-  field: any,
-  flInfo: ReturnType<typeof parseFirstLastTarget>,
-  target: string,
-  valuePath: string,
-  indent: string,
-  endianness: string
-): string {
-  if (!flInfo) return '';
-  let code = '';
-  const { arrayPath, selector, filterType, remainingPath } = flInfo;
+/** An expression for the value of a selected item, or of a field in it. */
+function selectedValue(field: any, { path }: SelectorTarget): string {
+  return `_selected_${field.name}.value` + path.map((name) => `["${name}"]`).join("");
+}
+
+function encodedSelectedItem(field: any, selected: SelectorTarget): string {
+  return `${toPascalCase(selected.filterType)}Encoder().encode(${selectedValue(field, selected)}, EncodeContext(trial_mode=True))`;
+}
+
+/** Python's name for the encoding in which a length_of field counts the bytes of a string. */
+function lengthTargetPyEncoding(field: any, parentFields: any[] | undefined, schema: BinarySchema): string {
+  // The length is the same for both byte orders, but "utf-16" itself would add a byte order mark
+  return pyEncodingName(lengthTargetEncoding(field, parentFields, schema), "big_endian");
+}
+
+/** length_of a selected item, or of a field in it. */
+function generateSelectorLength(field: any, selected: SelectorTarget, indent: string, endianness: string, schema: BinarySchema): string {
   const lengthVar = `_computed_length_${field.name}`;
-  code += `${indent}_sel_arr_${field.name} = ${selectorArrayAccess(flInfo, valuePath)} or []\n`;
-  code += `${indent}_sel_target_${field.name} = None\n`;
-  const iter = selector === "first"
-    ? `_sel_arr_${field.name}`
-    : `reversed(_sel_arr_${field.name})`;
-  code += `${indent}for _sel_item in ${iter}:\n`;
-  code += `${indent}    _sel_t = _sel_item.get("type") if isinstance(_sel_item, dict) else None\n`;
-  code += `${indent}    if _sel_t is None or _sel_t == "${filterType}":\n`;
-  code += `${indent}        _sel_target_${field.name} = _sel_item\n`;
-  code += `${indent}        break\n`;
-  code += `${indent}if _sel_target_${field.name} is None:\n`;
-  code += selectorMissing(field, lengthVar, `${selector}<${filterType}>`, arrayPath, `${indent}    `);
-  code += `${indent}else:\n`;
-  // Resolve remainingPath (e.g. ".payload" → ["payload"])
-  // Unwrap choice/DU `{type, value}` wrapping first if remainingPath traverses
-  // into the variant.
-  if (remainingPath) {
-    const parts = remainingPath.split('.').filter(p => p);
-    code += `${indent}    _sel_v = _sel_target_${field.name}\n`;
-    code += `${indent}    if isinstance(_sel_v, dict) and "value" in _sel_v and "type" in _sel_v:\n`;
-    code += `${indent}        _sel_v = _sel_v["value"]\n`;
-    for (const p of parts) {
-      code += `${indent}    _sel_v = _sel_v["${p}"]\n`;
-    }
-    // For lists/strs/bytes use len; numerics use the value itself.
-    code += `${indent}    if isinstance(_sel_v, (list, bytes, bytearray)):\n`;
-    code += `${indent}        ${lengthVar} = len(_sel_v)\n`;
-    code += `${indent}    elif isinstance(_sel_v, str):\n`;
-    code += `${indent}        ${lengthVar} = len(_sel_v.encode("utf-8"))\n`;
-    code += `${indent}    else:\n`;
-    code += `${indent}        ${lengthVar} = int(_sel_v)\n`;
-  } else {
-    // No sub-path: measure the whole item by trial-encoding via its type encoder.
-    code += `${indent}    _sel_v = _sel_target_${field.name}\n`;
-    code += `${indent}    _sel_payload = _sel_v.get("value", _sel_v) if isinstance(_sel_v, dict) else _sel_v\n`;
-    code += `${indent}    ${lengthVar} = len(${toPascalCase(filterType)}Encoder().encode(_sel_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
-  }
-  if (field.computed.offset) {
-    code += `${indent}    ${lengthVar} += ${field.computed.offset}\n`;
-  }
-  code += generateComputedWrite(field, lengthVar, indent, endianness);
-  return code;
+  const encoding = lengthTargetPyEncoding(field, undefined, schema);
+  const length = selected.path.length > 0 ? `_logical_length(${selectedValue(field, selected)}, ${JSON.stringify(encoding)})` : `len(${encodedSelectedItem(field, selected)})`;
+  const { offset } = field.computed;
+  return (
+    generateFromSelected(field, selected, lengthVar, length + (offset ? ` + ${offset}` : ""), indent) +
+    generateComputedWrite(field, lengthVar, indent, endianness)
+  );
 }
 
-/**
- * Generate inline length_of for a corresponding<T> selector.
- * Same-array same-index correlation: look up array_offsets[arr], find the Nth
- * T where N = current iteration's typeIndices[T]. If a remainingPath is given
- * (e.g. ".payload"), traverse it on the matched item; otherwise measure the
- * whole item by trial-encoding.
- */
-function generateCorrespondingLength(
-  field: any,
-  corrInfo: ReturnType<typeof parseCorrespondingTarget>,
-  indent: string,
-  endianness: string
-): string {
-  if (!corrInfo) return '';
-  const { arrayPath, filterType, remainingPath } = corrInfo;
-  const lengthVar = `_computed_length_${field.name}`;
-  let code = '';
-  code += `${indent}_corr_arr_${field.name} = _ctx["array_offsets"].get("${arrayPath}", [])\n`;
-  // Same-array: use self-variant occurrence index. Cross-array: use the
-  // current outer array's iteration index (1-based).
-  code += `${indent}if _ctx.get("current_array") == "${arrayPath}":\n`;
-  code += `${indent}    _corr_n_${field.name} = _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get(_self_variant_type, _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get("${filterType}", 0))\n`;
-  code += `${indent}else:\n`;
-  code += `${indent}    _corr_n_${field.name} = _ctx["array_iterations"].get(_ctx.get("current_array") or "", {}).get("index", 0) + 1\n`;
-  code += `${indent}_corr_seen_${field.name} = 0\n`;
-  code += `${indent}_corr_target_${field.name} = None\n`;
-  code += `${indent}for _coff, _citem in _corr_arr_${field.name}:\n`;
-  code += `${indent}    _ct = _citem.get("type") if isinstance(_citem, dict) else None\n`;
-  code += `${indent}    if _ct == "${filterType}" or _ct is None:\n`;
-  code += `${indent}        _corr_seen_${field.name} += 1\n`;
-  code += `${indent}        if _corr_seen_${field.name} == _corr_n_${field.name}:\n`;
-  code += `${indent}            _corr_target_${field.name} = _citem\n`;
-  code += `${indent}            break\n`;
-  code += `${indent}if _corr_target_${field.name} is None:\n`;
-  code += selectorMissing(field, lengthVar, `corresponding<${filterType}>`, arrayPath, `${indent}    `);
-  code += `${indent}if _corr_target_${field.name} is not None:\n`;
-  if (remainingPath) {
-    const parts = remainingPath.split('.').filter(p => p);
-    code += `${indent}    _corr_v = _corr_target_${field.name}\n`;
-    code += `${indent}    if isinstance(_corr_v, dict) and "value" in _corr_v and "type" in _corr_v and isinstance(_corr_v.get("value"), dict):\n`;
-    code += `${indent}        _corr_v = _corr_v["value"]\n`;
-    for (const p of parts) {
-      code += `${indent}    _corr_v = _corr_v["${p}"]\n`;
-    }
-    code += `${indent}    if isinstance(_corr_v, (list, bytes, bytearray)):\n`;
-    code += `${indent}        ${lengthVar} = len(_corr_v)\n`;
-    code += `${indent}    elif isinstance(_corr_v, str):\n`;
-    code += `${indent}        ${lengthVar} = len(_corr_v.encode("utf-8"))\n`;
-    code += `${indent}    else:\n`;
-    code += `${indent}        ${lengthVar} = int(_corr_v)\n`;
-  } else {
-    code += `${indent}    _corr_payload = _corr_target_${field.name}.get("value", _corr_target_${field.name}) if isinstance(_corr_target_${field.name}, dict) else _corr_target_${field.name}\n`;
-    code += `${indent}    ${lengthVar} = len(${toPascalCase(filterType)}Encoder().encode(_corr_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
-  }
-  if (field.computed.offset) {
-    code += `${indent}    ${lengthVar} += ${field.computed.offset}\n`;
-  }
-  code += generateComputedWrite(field, lengthVar, indent, endianness);
-  return code;
-}
-
-/**
- * Generate inline position_of for a corresponding<T> selector.
- * Resolution: look up the Nth T in array_offsets[arr] (N = current
- * typeIndices[T]), then write its byte offset directly to the field.
- */
-function generateCorrespondingPositionOf(
-  field: any,
-  corrInfo: ReturnType<typeof parseCorrespondingTarget>,
-  indent: string,
-  endianness: string
-): string {
-  if (!corrInfo) return '';
-  const { arrayPath, filterType } = corrInfo;
-  const posVar = `_corr_pos_${field.name}`;
-  let code = '';
-  code += `${indent}_corr_arr_${field.name} = _ctx["array_offsets"].get("${arrayPath}", [])\n`;
-  code += `${indent}if _ctx.get("current_array") == "${arrayPath}":\n`;
-  code += `${indent}    _corr_n_${field.name} = _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get(_self_variant_type, _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get("${filterType}", 0))\n`;
-  code += `${indent}else:\n`;
-  code += `${indent}    _corr_n_${field.name} = _ctx["array_iterations"].get(_ctx.get("current_array") or "", {}).get("index", 0) + 1\n`;
-  code += `${indent}_corr_seen_${field.name} = 0\n`;
-  code += `${indent}${posVar} = 0\n`;
-  code += `${indent}_corr_found_${field.name} = False\n`;
-  code += `${indent}for _coff, _citem in _corr_arr_${field.name}:\n`;
-  code += `${indent}    _ct = _citem.get("type") if isinstance(_citem, dict) else None\n`;
-  code += `${indent}    if _ct == "${filterType}" or _ct is None:\n`;
-  code += `${indent}        _corr_seen_${field.name} += 1\n`;
-  code += `${indent}        if _corr_seen_${field.name} == _corr_n_${field.name}:\n`;
-  code += `${indent}            ${posVar} = _coff\n`;
-  code += `${indent}            _corr_found_${field.name} = True\n`;
-  code += `${indent}            break\n`;
-  code += `${indent}if not _corr_found_${field.name} and not _ctx.get("trial_mode"):\n`;
-  code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${field.name}': position_of found no corresponding<${filterType}> in '${arrayPath}'")\n`;
-  const alignment = field.computed?.alignment || 1;
-  if (alignment > 1) {
-    code += `${indent}${posVar} = ${posVar} // ${alignment}\n`;
-  }
-  code += generateComputedWrite(field, posVar, indent, endianness);
-  return code;
-}
-
-/**
- * Generate inline CRC32 for a first<T>/last<T>/corresponding<T> selector.
- * Resolves the target array item (via _ctx[array_offsets] for corresponding<T>,
- * in the array itself for first/last, which may be encoded later), traverses any
- * remainingPath, serializes (or coerces) to bytes, and writes CRC32 directly.
- */
-function generateSelectorCrc32(
-  field: any,
-  info: any,
-  isCorresponding: boolean,
-  valuePath: string,
-  indent: string,
-  endianness: string,
-  schema: BinarySchema
-): string {
-  if (!info) return '';
-  let code = '';
-  const { arrayPath, filterType, remainingPath } = info;
-  const itemVar = `_crc_item_${field.name}`;
-  code += `${indent}${itemVar} = None\n`;
-  if (isCorresponding) {
-    code += `${indent}_crc_arr_${field.name} = _ctx["array_offsets"].get("${arrayPath}", [])\n`;
-    code += `${indent}if _ctx.get("current_array") == "${arrayPath}":\n`;
-    code += `${indent}    _crc_n_${field.name} = _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get(_self_variant_type, _ctx["array_iterations"].get("${arrayPath}", {}).get("typeIndices", {}).get("${filterType}", 0))\n`;
-    code += `${indent}else:\n`;
-    code += `${indent}    _crc_n_${field.name} = _ctx["array_iterations"].get(_ctx.get("current_array") or "", {}).get("index", 0) + 1\n`;
-    code += `${indent}_crc_seen_${field.name} = 0\n`;
-    code += `${indent}for _coff, _citem in _crc_arr_${field.name}:\n`;
-    code += `${indent}    _ct = _citem.get("type") if isinstance(_citem, dict) else None\n`;
-    code += `${indent}    if _ct == "${filterType}" or _ct is None:\n`;
-    code += `${indent}        _crc_seen_${field.name} += 1\n`;
-    code += `${indent}        if _crc_seen_${field.name} == _crc_n_${field.name}:\n`;
-    code += `${indent}            ${itemVar} = _citem\n`;
-    code += `${indent}            break\n`;
-  } else {
-    const sel = info.selector;
-    const iter = sel === "first" ? `_crc_arr_${field.name}` : `reversed(_crc_arr_${field.name})`;
-    code += `${indent}_crc_arr_${field.name} = ${selectorArrayAccess(info, valuePath)} or []\n`;
-    code += `${indent}for _citem in ${iter}:\n`;
-    code += `${indent}    _ct = _citem.get("type") if isinstance(_citem, dict) else None\n`;
-    code += `${indent}    if _ct == "${filterType}" or _ct is None:\n`;
-    code += `${indent}        ${itemVar} = _citem\n`;
-    code += `${indent}        break\n`;
-  }
-  code += `${indent}if ${itemVar} is None:\n`;
-  code += selectorMissing(field, `_crc_val_${field.name}`, `${isCorresponding ? "corresponding" : info.selector}<${filterType}>`, arrayPath, `${indent}    `);
-  code += `${indent}else:\n`;
-  // Traverse remainingPath if any
-  if (remainingPath) {
-    const parts = remainingPath.split('.').filter((p: string) => p);
-    code += `${indent}    _crc_v = ${itemVar}\n`;
-    code += `${indent}    if isinstance(_crc_v, dict) and "value" in _crc_v and "type" in _crc_v and isinstance(_crc_v.get("value"), dict):\n`;
-    code += `${indent}        _crc_v = _crc_v["value"]\n`;
-    for (const p of parts) {
-      code += `${indent}    _crc_v = _crc_v["${p}"]\n`;
-    }
-    code += `${indent}    if isinstance(_crc_v, (bytes, bytearray)):\n`;
-    code += `${indent}        _crc_bytes = bytes(_crc_v)\n`;
-    code += `${indent}    elif isinstance(_crc_v, list):\n`;
-    code += `${indent}        _crc_bytes = bytes(_crc_v)\n`;
-    code += `${indent}    elif isinstance(_crc_v, str):\n`;
-    code += `${indent}        _crc_bytes = _crc_v.encode("utf-8")\n`;
-    code += `${indent}    else:\n`;
-    code += `${indent}        _crc_bytes = bytes([int(_crc_v)])\n`;
-    code += `${indent}    _crc_val_${field.name} = compute_crc32(_crc_bytes)\n`;
-  } else {
-    // No sub-path: CRC the whole item by trial-encoding via its type encoder
-    code += `${indent}    _crc_payload = ${itemVar}.get("value", ${itemVar}) if isinstance(${itemVar}, dict) else ${itemVar}\n`;
-    code += `${indent}    _crc_val_${field.name} = compute_crc32(${toPascalCase(filterType)}Encoder().encode(_crc_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
-  }
-  code += generateComputedWrite(field, `_crc_val_${field.name}`, indent, endianness);
-  return code;
+/** crc32_of a selected item, or of the bytes of a field in it. */
+function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: string, endianness: string): string {
+  const crcVar = `_crc_val_${field.name}`;
+  const value = selected.path.length > 0 ? `_as_bytes(${selectedValue(field, selected)})` : encodedSelectedItem(field, selected);
+  return (
+    generateFromSelected(field, selected, crcVar, `compute_crc32(${value})`, indent) +
+    generateComputedWrite(field, crcVar, indent, endianness)
+  );
 }
 
 function generateLengthCalculation(field: any, target: string, targetAccess: string, valuePath: string, indent: string, bitOrder: string, endianness: string, schema: BinarySchema, parentFields?: any[]): string {
   let code = '';
   const outerIndent = indent;
   const lengthVar = `_computed_length_${field.name}`;
+  const encoding = JSON.stringify(lengthTargetPyEncoding(field, parentFields, schema));
   const offset = field.computed.offset || 0;
 
   // Look up the target field's static type AND full field def in the parent
@@ -1711,12 +1452,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
   if (resolvedType && schema.types[resolvedType]) {
     // Schema-typed target — trial-encode via the dedicated encoder.
     const encClass = `${toPascalCase(resolvedType)}Encoder`;
-    code += `${indent}if isinstance(_target_val_${field.name}, (list, bytes, bytearray)):\n`;
-    code += `${indent}    ${lengthVar} = len(_target_val_${field.name})\n`;
-    code += `${indent}elif isinstance(_target_val_${field.name}, str):\n`;
-    code += `${indent}    ${lengthVar} = len(_target_val_${field.name}.encode("utf-8"))\n`;
-    code += `${indent}else:\n`;
-    code += `${indent}    ${lengthVar} = len(${encClass}().encode(_target_val_${field.name}))\n`;
+    code += `${indent}${lengthVar} = len(${encClass}().encode(_target_val_${field.name}))\n`;
   } else if (isInlineComposite) {
     // Inline DU/choice/array/string: trial-encode the target field def against
     // a temp encoder and measure. Pass valuePath as-is so the generated code
@@ -1730,7 +1466,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += `${indent}if isinstance(_target_val_${field.name}, (list, bytes, bytearray)):\n`;
     code += `${indent}    ${lengthVar} = len(_target_val_${field.name})\n`;
     code += `${indent}elif isinstance(_target_val_${field.name}, str):\n`;
-    code += `${indent}    ${lengthVar} = len(_target_val_${field.name}.encode("utf-8"))\n`;
+    code += `${indent}    ${lengthVar} = len(_target_val_${field.name}.encode(${encoding}))\n`;
     code += `${indent}elif isinstance(_target_val_${field.name}, (int, float)):\n`;
     code += `${indent}    ${lengthVar} = int(_target_val_${field.name})\n`;
     // A parent's field that was not written
@@ -2562,7 +2298,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, _resolve_deferred_patches, BinSchemaError, ErrorCode, _decode_text, _until_zero${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _as_bytes, _decode_text, _logical_length, _until_zero${codecImport}`);
   lines.push(``);
   lines.push(``);
 
@@ -2614,17 +2350,13 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder));
-  if (needsCtx) {
-    lines.push(`        if _ctx is None:`);
-    lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": []}`);
-    lines.push(`        if "field_offset_stacks" not in _ctx:`);
-    lines.push(`            _ctx["field_offset_stacks"] = []`);
-    lines.push(`        _ctx["parents"].append(value)`);
-    lines.push(`        _ctx["field_offset_stacks"].append({})`);
-    lines.push(`        _self_variant_type = "${className}"`);
+  const { references } = encodeContextNeeds(name, schema);
+  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder, needsEncodeContext(name, schema)));
+  if (references) {
+    lines.push(`        _first_patch = len(_ctx.deferred_patches)`);
   }
+  const scope = structScope(name, fields, "value", schema);
+  if (scope.enter) lines.push(indentLines(scope.enter, "        ").trimEnd());
 
   // Validate: error if user provides computed fields
   const computedFields = fields.filter((f: any) => f.computed);
@@ -2679,12 +2411,8 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     if (needsFieldTracking && fieldAny.name) {
       lines.push(`        _field_offset_${fieldAny.name} = encoder.byte_offset`);
     }
-    // Record this field's start offset in the parents' field-extents dict so
-    // children can resolve `../<fieldname>` parent-ref position_of / crc32_of
-    // via deferred patches. End offset is recorded after the field is written.
-    if (needsCtx && fieldAny.name) {
-      lines.push(`        _ctx["field_offset_stacks"][-1]["${fieldAny.name}"] = {"start": encoder.byte_offset}`);
-    }
+    const extent = fieldExtentRecording(field, name, schema);
+    if (extent.start) lines.push(indentLines(extent.start, '        ').trimEnd());
 
     // Handle from_after_field length computed fields specially
     if (fieldAny.computed?.type === "length_of" && fieldAny.computed.from_after_field) {
@@ -2693,10 +2421,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     }
 
     lines.push(generateFieldEncode(field, 'value', '        ', endianness, schema, bitOrder, fields));
-    // Update end offset post-write so crc32_of ../<fieldname> can range over it.
-    if (needsCtx && fieldAny.name) {
-      lines.push(`        _ctx["field_offset_stacks"][-1]["${fieldAny.name}"]["end"] = encoder.byte_offset`);
-    }
+    if (extent.end) lines.push(indentLines(extent.end, '        ').trimEnd());
   }
 
   // Mark end of encoding for field offset tracking
@@ -2721,57 +2446,13 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     const pfAny = pf as any;
     const target = pfAny.computed.target;
     const e = pfAny.endianness || endianness;
-    const alignment = pfAny.computed.alignment || 1;
 
-    // Check for selector-style targets: ../arr[first<T>] / ../arr[last<T>] /
-    // ../arr[corresponding<T>] — these resolve against _ctx["array_offsets"]
-    // which the parent encoder populated as it walked the named array.
-    const flInfo = parseFirstLastTarget(target);
-    const corrInfo = parseCorrespondingTarget(target);
-
-    // corresponding<T> is handled synchronously inline (no _pos_<name> var),
-    // so don't try to register a deferred patch for it here.
-    if (corrInfo) return lines;
-    if (flInfo) {
-      // first<T>/last<T> targets may reference array items not yet encoded
-      // (forward reference). Defer the patch — record the placeholder's local
-      // offset along with the target spec. A wrapper around every sub-encoder
-      // call re-bases the offset to absolute in the outer buffer. At the end
-      // of every struct encode, we try to resolve all deferred patches
-      // against the current _ctx["array_offsets"]; the outermost encoder,
-      // with the fullest data, resolves the rest.
-      lines.push(`        # Defer position_of ${target} (selector resolved later)`);
-      const patchEntry: any = {
-        local_offset: `_pos_${pfAny.name}`,
-        patch_type: pfAny.type,
-        endianness: e,
-        alignment,
-        target_spec: target,
-      };
-      lines.push(`        _ctx["deferred_patches"].append({` +
-        `"local_offset": _pos_${pfAny.name}, ` +
-        `"patch_type": "${pfAny.type}", ` +
-        `"endianness": "${e}", ` +
-        `"alignment": ${alignment}, ` +
-        `"owner_encoder": encoder, ` +
-        `"target_spec": ${JSON.stringify(target)}` +
-        `})`);
-      return lines;
-    }
-
-    // Plain ../field parent ref (no selector): try ctx.parents for the parent's
-    // own field offsets. We don't track per-field offsets cross-struct yet, so
-    // this falls back to skipping.
-    if (target.includes('/')) return lines;
+    // Selectors and ../field paths go through the context: generateComputedEncode
+    // looked them up, or left a patch for later.
+    if (target.includes('/') || parseSelector(target)) return lines;
 
     lines.push(`        # Back-patch position_of ${target}`);
-    if (alignment > 1) {
-      lines.push(`        _target_pos = _field_offset_${target}`);
-      lines.push(`        _target_pos = _target_pos + (${alignment} - (_target_pos % ${alignment})) % ${alignment}`);
-    } else {
-      lines.push(`        _target_pos = _field_offset_${target}`);
-    }
-    lines.push(generatePatchCall(pfAny.type, `_pos_${pfAny.name}`, '_target_pos', '        ', e));
+    lines.push(generatePatchCall(pfAny.type, `_pos_${pfAny.name}`, `_ctx.absolute_byte_offset + _field_offset_${target}`, '        ', e));
     return lines;
   };
   for (const pf of positionOfFields) pushPatch(pf, positionPatch(pf));
@@ -2804,13 +2485,11 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   };
   for (const cf of crc32OfFields) pushPatch(cf, crc32Patch(cf));
 
-  if (needsCtx) {
-    // Try to resolve any deferred selector-target position_of patches. Pending
-    // patches that can't yet be resolved (forward refs whose target array
-    // hasn't been encoded yet) propagate up; the outermost encoder finishes.
-    lines.push(`        _ctx["deferred_patches"] = _resolve_deferred_patches(encoder, _ctx["deferred_patches"], _ctx["array_offsets"], _ctx["array_iterations"])`);
-    lines.push(`        _ctx["parents"].pop()`);
-    lines.push(`        _ctx["field_offset_stacks"].pop()`);
+  if (references) {
+    // What still waits (for an array around this struct, say) is left to the
+    // encoder around this one
+    lines.push(indentLines(scope.leave, "        ").trimEnd());
+    lines.push(`        _ctx.resolve_patches(encoder, _first_patch)`);
   }
   lines.push(``);
 
@@ -3010,7 +2689,7 @@ function generateEnumCode(name: string, typeDef: any, endianness: string): strin
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  lines.push(...encodeEntryPoint("int", bitOrder));
+  lines.push(...encodeEntryPoint("int", bitOrder, false));
   switch (repr) {
     case "uint8":
       lines.push(`        encoder.write_uint8(value)`);
@@ -3057,14 +2736,7 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder));
-  if (needsCtx) {
-    lines.push(`        if _ctx is None:`);
-    lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": []}`);
-    lines.push(`        if "field_offset_stacks" not in _ctx:`);
-    lines.push(`            _ctx["field_offset_stacks"] = []`);
-  }
+  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder, needsEncodeContext(name, schema)));
   // No frame of its own: `../` in a variant starts from the struct the union is in
   lines.push(generateDiscriminatedUnionEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
   lines.push(``);
@@ -3114,7 +2786,7 @@ function generateStringTypeCode(name: string, typeDef: any, endianness: string):
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("msb_first")`);
   lines.push(``);
-  lines.push(...encodeEntryPoint("str", "msb_first"));
+  lines.push(...encodeEntryPoint("str", "msb_first", false));
   lines.push(generateStringEncode(typeDef, 'value', '        ', endianness));
   lines.push(``);
 
@@ -3140,15 +2812,17 @@ function generateStringTypeCode(name: string, typeDef: any, endianness: string):
  * `encode`, and the start of `encode_content`, which writes the value without
  * finishing the last byte so that whatever comes next can go on from there.
  */
-function encodeEntryPoint(valueType: string, bitOrder: string): string[] {
+function encodeEntryPoint(valueType: string, bitOrder: string, needsContext: boolean): string[] {
+  const context = needsContext ? ", _ctx: EncodeContext | None = None" : "";
   return [
-    `    def encode(self, value: ${valueType}, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`,
+    `    def encode(self, value: ${valueType}, _ctx: EncodeContext | None = None) -> bytes:`,
     `        encoder = BitStreamEncoder("${bitOrder}")`,
-    `        self.encode_content(encoder, value, _parent_value, _ctx)`,
+    `        self.encode_content(encoder, value${needsContext ? ", _ctx" : ""})`,
     `        return encoder.finish()`,
     ``,
-    `    def encode_content(self, encoder: BitStreamEncoder, value: ${valueType}, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> None:`,
+    `    def encode_content(self, encoder: BitStreamEncoder, value: ${valueType}${context}) -> None:`,
     `        """Write the value to an encoder from begin_nested."""`,
+    ...(needsContext ? [`        if _ctx is None:`, `            _ctx = EncodeContext()`] : []),
   ];
 }
 
@@ -3156,25 +2830,19 @@ function encodeEntryPoint(valueType: string, bitOrder: string): string[] {
  * Write a value with the encoder class of its type, from the bit `encoder` is at.
  * Offsets that were recorded meanwhile are made relative to `encoder`.
  */
-function generateNestedEncode(typeName: string, valueExpr: string, parentExpr: string, needsCtx: boolean, indent: string): string {
-  const encoderClass = `${toPascalCase(typeName)}Encoder`;
-  let code = `${indent}_nested = encoder.begin_nested()\n`;
-  if (!needsCtx) {
-    code += `${indent}${encoderClass}().encode_content(_nested, ${valueExpr})\n`;
-    code += `${indent}encoder.end_nested(_nested)\n`;
-    return code;
+function generateNestedEncode(typeName: string, valueExpr: string, schema: BinarySchema, indent: string): string {
+  const { references, offsets } = encodeContextNeeds(typeName, schema);
+  const context = references || offsets ? ", _ctx" : "";
+  const lines = [`_nested = encoder.begin_nested()`];
+  if (references) lines.push(`_sub_pos_before = encoder.byte_offset`, `_sub_dp_before = len(_ctx.deferred_patches)`);
+  if (offsets) lines.push(`_saved_abs_off = _ctx.absolute_byte_offset`, `_ctx.absolute_byte_offset += encoder.byte_offset`);
+  lines.push(`${toPascalCase(typeName)}Encoder().encode_content(_nested, ${valueExpr}${context})`);
+  if (offsets) lines.push(`_ctx.absolute_byte_offset = _saved_abs_off`);
+  lines.push(`encoder.end_nested(_nested)`);
+  if (references) {
+    lines.push(`_ctx.move_patches(_sub_dp_before, encoder, _sub_pos_before)`);
   }
-  code += `${indent}_sub_pos_before = encoder.byte_offset\n`;
-  code += `${indent}_sub_dp_before = len(_ctx["deferred_patches"])\n`;
-  code += `${indent}_saved_abs_off = _ctx.get("absolute_byte_offset", 0)\n`;
-  code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off + encoder.byte_offset\n`;
-  code += `${indent}${encoderClass}().encode_content(_nested, ${valueExpr}, ${parentExpr}, _ctx)\n`;
-  code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off\n`;
-  code += `${indent}encoder.end_nested(_nested)\n`;
-  code += `${indent}for _dp in _ctx["deferred_patches"][_sub_dp_before:]:\n`;
-  code += `${indent}    _dp["local_offset"] += _sub_pos_before\n`;
-  code += `${indent}    _dp["owner_encoder"] = encoder\n`;
-  return code;
+  return lines.map((line) => `${indent}${line}\n`).join("");
 }
 
 function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
@@ -3185,18 +2853,11 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(...encodeEntryPoint("list", bitOrder));
-  if (needsCtx) {
-    lines.push(`        if _ctx is None:`);
-    lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "compression_dict": {}}`);
-    lines.push(`        if "compression_dict" not in _ctx:`);
-    lines.push(`            _ctx["compression_dict"] = {}`);
-  }
+  const { references } = encodeContextNeeds(name, schema);
+  lines.push(...encodeEntryPoint("list", bitOrder, needsEncodeContext(name, schema)));
+  if (references) lines.push(`        _first_patch = len(_ctx.deferred_patches)`);
   lines.push(generateArrayEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
-  if (needsCtx) {
-    lines.push(`        _ctx["deferred_patches"] = _resolve_deferred_patches(encoder, _ctx["deferred_patches"], _ctx["array_offsets"], _ctx["array_iterations"])`);
-  }
+  if (references) lines.push(`        _ctx.resolve_patches(encoder, _first_patch)`);
   lines.push(``);
 
   // Standalone decode function so DU/choice/instance call sites can use the
@@ -3223,7 +2884,7 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
  * Generate encoder/decoder for a back_reference type (DNS-style label compression).
  *
  * Encode semantics:
- *   - If the value has been seen before (JSON-keyed in _ctx["compression_dict"]),
+ *   - If the value has been seen before (JSON-keyed in _ctx.compression_dict),
  *     emit a pointer: storage | (offset & offset_mask) with the top bits set
  *     (0xC0 / 0xC000 / 0xC0000000 depending on storage width).
  *   - Otherwise record the current absolute offset and encode the target_type
@@ -3261,12 +2922,8 @@ function generateBackReferenceTypeCode(
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  lines.push(...encodeEntryPoint("Any", bitOrder));
-  lines.push(`        if _ctx is None:`);
-  lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "compression_dict": {}}`);
-  lines.push(`        if "compression_dict" not in _ctx:`);
-  lines.push(`            _ctx["compression_dict"] = {}`);
-  lines.push(`        _compression_dict = _ctx["compression_dict"]`);
+  lines.push(...encodeEntryPoint("Any", bitOrder, true));
+  lines.push(`        _compression_dict = _ctx.compression_dict`);
   lines.push(`        _key = __import__("json").dumps(value, sort_keys=True, default=str)`);
   lines.push(`        _existing_off = _compression_dict.get(_key)`);
   lines.push(`        if _existing_off is not None:`);
@@ -3277,10 +2934,10 @@ function generateBackReferenceTypeCode(
     lines.push(`            encoder.write_${storage}(_ref_val, "${fieldEndianness}")`);
   }
   lines.push(`        else:`);
-  lines.push(`            _base_off = _ctx.get("absolute_byte_offset", 0)`);
+  lines.push(`            _base_off = _ctx.absolute_byte_offset`);
   lines.push(`            _current_off = _base_off + encoder.byte_offset`);
   lines.push(`            _compression_dict[_key] = _current_off`);
-  lines.push(generateNestedEncode(targetType, "value", "_parent_value", true, "            ").trimEnd());
+  lines.push(generateNestedEncode(targetType, "value", schema, "            ").trimEnd());
   lines.push(``);
 
   // ---- Decoder ----

@@ -15,5 +15,5 @@
     "sourceMap": true
   },
   "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist", ".generated", "src/examples", "src/generators/go.test.ts"]
+  "exclude": ["node_modules", "dist", ".generated", "src/examples", "src/generators/*.test.ts"]
 }

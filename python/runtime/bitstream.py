@@ -11,7 +11,7 @@ from __future__ import annotations
 import struct
 import math
 import zlib
-from typing import Literal
+from typing import Any, Iterable, Literal, NamedTuple
 from .errors import BinSchemaError, ErrorCode
 # Re-exported so generated code (and the test harness, which rewrites the
 # runtime import to `runtime.bitstream`) can pull the codec registry from a
@@ -24,6 +24,21 @@ Endianness = Literal["big_endian", "little_endian"]
 def compute_crc32(data: bytes | bytearray) -> int:
     """Compute CRC32 checksum, returning unsigned 32-bit value."""
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _logical_length(value: Any, encoding: str) -> int:
+    """What a length_of field holds for a value inside a selected item: the number
+    of items, or of bytes in a string of that encoding, or an integer itself."""
+    if isinstance(value, str):
+        return len(value.encode(encoding))
+    return len(value) if isinstance(value, (list, bytes, bytearray)) else int(value)
+
+
+def _as_bytes(value: Any) -> bytes:
+    """The bytes that a crc32_of field covers, for a value inside a selected item."""
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return bytes(value) if isinstance(value, (list, bytes, bytearray)) else bytes([int(value)])
 
 
 def _until_zero(data: bytes | bytearray, unit: int) -> bytes | bytearray:
@@ -76,144 +91,177 @@ def _not_found_position(length_type: str) -> int:
     return min(0xFFFFFFFF, _MAX_LENGTH[length_type])
 
 
-def _resolve_deferred_patches(encoder, patches, array_offsets, array_iterations):
-    """Try to resolve deferred selector-target position_of patches against
-    the current ctx state. Returns the list of still-unresolved patches.
+class TrackedArray:
+    """An array whose items selectors pick, or one that is being encoded whose items
+    can hold a corresponding<T> selector."""
 
-    Each patch is a dict with:
-      local_offset:  byte position in `encoder._bytes` to patch
-      patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
-      endianness:    "big_endian" | "little_endian"
-      alignment:     1 (default) or higher for aligned positions
-      target_spec:   the unparsed target string, e.g. "../items[first<T>]"
+    __slots__ = ("name", "index", "occurrence", "_items", "_positions")
 
-    Patches that successfully resolve are written into `encoder._bytes` via
-    patch_length, which fails if the field cannot hold the value. Unresolved
-    ones (e.g. target array not yet encoded) are returned so the next outer
-    encoder gets another shot.
-    """
-    import re
-    remaining = []
-    for p in patches:
-        # Skip patches whose local_offset is into a different encoder buffer.
-        # owner_encoder is tagged at registration time and re-pointed when the
-        # sub-encoder bytes get spliced into the parent. We only resolve here
-        # if we are the owner.
-        owner = p.get("owner_encoder")
-        if owner is not None and owner is not encoder:
-            remaining.append(p)
-            continue
-        # Parent-ref patches: look up the field offset in the captured parent
-        # dict by reference. Resolves once the parent records the offset.
-        if p.get("operation") == "sum_of_sizes":
-            total = 0
-            all_done = True
-            for pdict, pname in p.get("parent_field_targets", []):
-                if pname not in pdict:
-                    all_done = False
-                    break
-                start, end = pdict[pname]["start"], pdict[pname].get("end")
-                if end is None:  # still being written
-                    all_done = False
-                    break
-                total += end - start
-            if not all_done:
-                remaining.append(p)
-                continue
-            encoder.patch_length(p["local_offset"], total, p["patch_type"], p["endianness"])
-            continue
-        if "parent_field_dict" in p:
-            pdict = p["parent_field_dict"]
-            pname = p["parent_field_name"]
-            op = p.get("operation", "position")
-            if pname in pdict:
-                start, end = pdict[pname]["start"], pdict[pname].get("end")
-                if op == "crc32":
-                    if end is None:  # still being written
-                        remaining.append(p)
-                        continue
-                    resolved = zlib.crc32(bytes(encoder._bytes[start:end])) & 0xFFFFFFFF
-                else:
-                    resolved = start
-                    alignment = p.get("alignment", 1)
-                    if alignment > 1:
-                        resolved = resolved + ((alignment - (resolved % alignment)) % alignment)
-                encoder.patch_length(p["local_offset"], resolved, p["patch_type"], p["endianness"])
-                continue
-            else:
-                remaining.append(p)
-                continue
-        target = p.get("target_spec", "")
-        resolved = None
-        found = True
-        m_fl = re.match(r"^(?:\.\./)*([^[]+)\[(first|last)<(\w+)>\](.*)$", target)
-        m_co = re.match(r"^(?:\.\./)*([^[]+)\[corresponding<(\w+)>\](.*)$", target)
-        if m_fl:
-            arr_name = m_fl.group(1)
-            selector = m_fl.group(2)
-            filter_type = m_fl.group(3)
-            entries = array_offsets.get(arr_name)
-            iter_state = array_iterations.get(arr_name, {})
-            # If the array hasn't started encoding OR is still mid-iteration,
-            # defer resolution — the outer encoder will retry once the array
-            # is fully encoded.
-            if entries is None or not iter_state.get("done", False):
-                remaining.append(p)
-                continue
-            iterable = entries if selector == "first" else reversed(entries)
-            for off, item in iterable:
-                t = item.get("type") if isinstance(item, dict) else None
-                if t is None or t == filter_type:
-                    resolved = off
-                    break
-            if resolved is None:
-                # Array exists, fully encoded, but no matching item — sentinel.
-                found = False
-                resolved = _not_found_position(p["patch_type"])
-        elif m_co:
-            arr_name = m_co.group(1)
-            filter_type = m_co.group(2)
-            entries = array_offsets.get(arr_name)
-            iter_state = array_iterations.get(arr_name, {})
-            # For corresponding<T>, we can resolve mid-iteration because the
-            # current item's typeIndices counter already reflects its index;
-            # but at minimum the array's first entry must exist.
-            if entries is None:
-                remaining.append(p)
-                continue
-            target_idx = iter_state.get("typeIndices", {}).get(filter_type, 1) - 1
-            count = 0
-            for off, item in entries:
-                t = item.get("type") if isinstance(item, dict) else None
-                if t is None or t == filter_type:
-                    if count == target_idx:
-                        resolved = off
-                        break
-                    count += 1
-            if resolved is None:
-                if not iter_state.get("done", False):
-                    # Target occurrence not yet encoded — try again later.
-                    remaining.append(p)
-                    continue
-                found = False
-                resolved = _not_found_position(p["patch_type"])
+    def __init__(self, name: str = "", items: Iterable[tuple[str, Any]] = ()):
+        self.name = name
+        # The current item, and how many of its type come before it
+        self.index = 0
+        self.occurrence = 0
+        self._items: dict[str, list[Any]] = {}
+        self._positions: dict[str, list[int]] = {}
+        for item_type, item in items:
+            self._items.setdefault(item_type, []).append(item)
+
+    def start_item(self, item_type: str, position: int) -> None:
+        """The next item is about to be written."""
+        positions = self._positions.setdefault(item_type, [])
+        self.occurrence = len(positions)
+        positions.append(position)
+
+    def of_type(self, item_type: str) -> list[Any]:
+        return self._items.get(item_type, [])
+
+    def position(self, item_type: str, nth: int) -> int | None:
+        """Where the nth item of a type starts, once it is written."""
+        positions = self._positions.get(item_type, [])
+        return positions[nth] if nth < len(positions) else None
+
+
+class SelectedItem(NamedTuple):
+    """An item that a first<T>, last<T> or corresponding<T> selector picked."""
+
+    array: TrackedArray
+    item_type: str
+    nth: int
+    value: Any
+
+
+class EncodeContext:
+    """What encoders of nested types get from the encoders around them."""
+
+    __slots__ = (
+        "parents",
+        "field_offset_stacks",
+        "arrays",
+        "current_array",
+        "deferred_patches",
+        "absolute_byte_offset",
+        "compression_dict",
+        "trial_mode",
+    )
+
+    def __init__(self, trial_mode: bool = False):
+        # The structs being encoded, outermost first
+        self.parents: list[dict[str, Any]] = []
+        # For each of them, where the fields that `../` paths name start and end
+        self.field_offset_stacks: list[dict[str, dict[str, int]]] = []
+        # The arrays in those structs that selectors look into, outermost first
+        self.arrays: list[TrackedArray] = []
+        # The innermost array whose items can hold a corresponding<T> selector
+        self.current_array: TrackedArray | None = None
+        self.deferred_patches: list[dict[str, Any]] = []
+        # Where the encoder that is written to starts in the message
+        self.absolute_byte_offset = 0
+        self.compression_dict: dict[str, int] = {}
+        # Whether the output is only measured, possibly before all of it is known
+        self.trial_mode = trial_mode
+
+    def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
+        """Before a struct with an array that selectors look into, given the type and
+        value of its items: whatever comes before the array can refer to it already."""
+        self.arrays.append(TrackedArray(name, items))
+
+    def untrack_arrays(self, count: int) -> None:
+        """The struct with the last `count` of them is written."""
+        del self.arrays[-count:]
+
+    def tracked_array(self, name: str) -> TrackedArray | None:
+        """The array of that name in the closest struct that has one."""
+        for array in reversed(self.arrays):
+            if array.name == name:
+                return array
+        if self.trial_mode:
+            return None
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"No struct around this one has an array '{name}'")
+
+    def enter_array(self, array: TrackedArray | None = None) -> TrackedArray | None:
+        """Start on the items of an array. Returns what leave_array needs."""
+        outer = self.current_array
+        self.current_array = TrackedArray() if array is None else array
+        return outer
+
+    def leave_array(self, outer: TrackedArray | None) -> None:
+        self.current_array = outer
+
+    def select(self, array_name: str, selector: str, item_type: str) -> SelectedItem | None:
+        """The item that `selector`<item_type> on an array picks. For "corresponding",
+        that depends on the item that is being encoded: within one array the nth item
+        of a type goes with the nth of another; between arrays, items with the same
+        index go together."""
+        array = self.tracked_array(array_name)
+        if array is None:
+            return None
+        items = array.of_type(item_type)
+        if selector == "first":
+            nth = 0
+        elif selector == "last":
+            nth = len(items) - 1
+        elif self.current_array is None:
+            return None
         else:
-            # Not a selector target — let the caller handle it (e.g. plain ../field
-            # parent refs which are not deferred-patched).
-            remaining.append(p)
-            continue
+            nth = self.current_array.occurrence if self.current_array is array else self.current_array.index
+        return SelectedItem(array, item_type, nth, items[nth]) if 0 <= nth < len(items) else None
 
-        if resolved is None:
-            remaining.append(p)
-            continue
+    def move_patches(self, first: int, encoder: "BitStreamEncoder", offset: int) -> None:
+        """The bytes with the patches from index `first` on go into `encoder`,
+        where they start at `offset`."""
+        for patch in self.deferred_patches[first:]:
+            patch["local_offset"] += offset
+            patch["owner_encoder"] = encoder
 
-        # Apply alignment.
-        alignment = p.get("alignment", 1)
-        if alignment > 1 and found:
-            resolved = resolved + ((alignment - (resolved % alignment)) % alignment)
+    def resolve_patches(self, encoder: "BitStreamEncoder", first: int) -> None:
+        """Fill in the values that waited for a later part of the output, among
+        the patches from index `first` on: those that were made since the caller
+        began. What is not known yet stays, for the encoder around this one."""
+        waiting = self.deferred_patches[first:]
+        if waiting:
+            self.deferred_patches[first:] = [p for p in waiting if not self._resolve_patch(encoder, p)]
 
-        encoder.patch_length(p["local_offset"], resolved, p["patch_type"], p["endianness"])
-    return remaining
+    def _resolve_patch(self, encoder: "BitStreamEncoder", p: dict[str, Any]) -> bool:
+        """Each patch is a dict with:
+          owner_encoder: the encoder that holds the field; re-pointed when its bytes
+                         are added to those of the encoder around it
+          local_offset:  byte position of the field in that encoder
+          patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
+          endianness:    "big_endian" | "little_endian"
+          operation:     "position" | "crc32" | "sum_of_sizes" | "selector_position"
+        """
+        if p["owner_encoder"] is not encoder:
+            return False
+        operation = p["operation"]
+        if operation == "sum_of_sizes":
+            value = 0
+            for offsets, name in p["parent_field_targets"]:
+                extent = offsets.get(name)
+                if extent is None or "end" not in extent:  # not written yet, or not all of it
+                    return False
+                value += extent["end"] - extent["start"]
+        elif operation == "selector_position":
+            selected = p["selected"]
+            if selected is None:
+                value = _not_found_position(p["patch_type"])
+            else:
+                position = selected.array.position(selected.item_type, selected.nth)
+                if position is None:  # not written yet
+                    return False
+                value = position
+        else:
+            extent = p["parent_field_dict"].get(p["parent_field_name"])
+            if extent is None:
+                return False
+            if operation == "crc32":
+                if "end" not in extent:
+                    return False
+                value = zlib.crc32(bytes(extent["encoder"]._bytes[extent["start"]:extent["end"]])) & 0xFFFFFFFF
+            else:
+                value = extent["position"]
+        encoder.patch_length(p["local_offset"], value, p["patch_type"], p["endianness"])
+        return True
 
 
 BitOrder = Literal["msb_first", "lsb_first"]

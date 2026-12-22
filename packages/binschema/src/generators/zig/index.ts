@@ -50,8 +50,9 @@ import {
   fieldOffVar,
   fieldEndVar,
   frameStartVar,
-  schemaHasParentRefs,
-  schemaHasSelectors,
+  trackedArrayFields,
+  trackedArrayVar,
+  frameFields,
   schemaUsesRootDecode,
   schemaHasAncestorFieldRefs,
   emitFrameLengthRegistration,
@@ -61,6 +62,7 @@ import {
   isSelector,
   FIELD_ID_ACC,
 } from "./computed.js";
+import { encodeContextNeeds } from "../encode-context.js";
 
 export interface GeneratedZigCode {
   code: string;
@@ -193,16 +195,14 @@ function generateStructCode(
   const fields = withBoxes(typeDef.sequence || [], name, schema);
   const bo = zigBitOrder(bitOrder, "msb_first");
 
-  const emit: EmitCtx = { schema, endianness, bitOrder, selfPath: "self", fields, selfTypeName: name, rootTypeName, rootFieldNames };
-  // When the schema uses any `../` parent reference, every struct pushes a
-  // parent frame and records its fields' lengths/ranges so descendant computed
-  // fields can resolve cross-struct references. Schemas with no such ref keep
-  // the lean Phase-2 path (no frames emitted at all).
-  const framesOn = schemaHasParentRefs(schema) && fields.length > 0;
-  // Selectors (first/last/corresponding) register deferred selector_position
-  // patches that must be resolved after the whole tree is encoded — even when
-  // the schema has no `../` parent ref to turn frames on.
-  const needsResolve = framesOn || schemaHasSelectors(schema);
+  const trackedArrays = trackedArrayFields(fields, schema);
+  const emit: EmitCtx = { schema, endianness, bitOrder, selfPath: "self", fields, selfTypeName: name, trackedArrays, rootTypeName, rootFieldNames };
+  // References to a parent count the frames up to it, so every struct with such a
+  // reference somewhere inside it needs one. So does an item that a selector picks
+  // to read one of its fields. Other structs do without.
+  const needsResolve = encodeContextNeeds(name, schema).references;
+  const recorded = frameFields(fields, schema);
+  const framesOn = fields.length > 0 && (needsResolve || recorded.length > 0);
 
   const lines: string[] = [];
   lines.push(`pub const ${typeNameZ} = struct {`);
@@ -251,6 +251,10 @@ function generateStructCode(
   lines.push(`    pub fn encodeInto(self: ${typeNameZ}, ${encodeParams()}) ${ERR}!void {`);
   const { posTargets, crcTargets, lenTargets } = computedTargets(fields, schema);
   const encBody: string[] = [];
+  for (const array of trackedArrays) {
+    encBody.push(`        const ${trackedArrayVar(array)} = try ${CTX}.trackArray("${array}");`);
+    encBody.push(`        defer ${CTX}.untrackArray();`);
+  }
   if (structNeedsContentFirst(fields, schema)) {
     // DER-style content-first encoding. Any varlength length prefix whose value
     // is the byte size of a variable region — a `from_after_field` suffix or a
@@ -280,25 +284,25 @@ function generateStructCode(
     encBody.push(...emitContentFirstBody(fields, emit, ENC, "        "));
   } else {
     if (framesOn) {
-      encBody.push(`        const _frame = try ${CTX}.pushParent();`);
+      encBody.push(`        ${recorded.length > 0 ? "const _frame" : "_"} = try ${CTX}.pushParent();`);
       encBody.push(`        defer ${CTX}.popParent();`);
       // Register fields' length_of values up front so a child's `length_of
       // ../field` (encoded before the field itself) resolves synchronously.
-      encBody.push(...emitFrameLengthRegistration(fields, emit, "_frame", "        "));
+      encBody.push(...emitFrameLengthRegistration(recorded, emit, "_frame", "        "));
     }
     for (const field of fields) {
       const tracked = field.name && (posTargets.has(field.name) || crcTargets.has(field.name) || lenTargets.has(field.name));
       if (tracked) {
         encBody.push(`        const ${fieldOffVar(field.name)} = ${ENC}.byteOffset();`);
       }
-      if (framesOn && field.name) {
+      if (recorded.includes(field)) {
         encBody.push(`        const ${frameStartVar(field.name)} = ${ENC}.byteOffset();`);
       }
       encBody.push(...generateFieldEncode(field, emit));
       if (field.name && (crcTargets.has(field.name) || lenTargets.has(field.name))) {
         encBody.push(`        const ${fieldEndVar(field.name)} = ${ENC}.byteOffset();`);
       }
-      if (framesOn && field.name) {
+      if (recorded.includes(field)) {
         // Record the field's encoded byte range so descendants' position_of /
         // crc32_of `../field` patches can resolve against it.
         encBody.push(
@@ -564,7 +568,7 @@ function generateAliasFunctions(
   lines.push(`    var ${CTX} = ${RT}.EncodeContext.init(${ALLOC});`);
   lines.push(`    defer ${CTX}.deinit();`);
   lines.push(`    try encode${pascal}Into(value, &${ENC}, &${CTX});`);
-  if (schemaHasParentRefs(schema) || schemaHasSelectors(schema)) {
+  if (encodeContextNeeds(name, schema).references) {
     lines.push(`    try ${CTX}.resolveDeferredPatches(&${ENC});`);
   }
   lines.push(`    return ${ENC}.finish();`);

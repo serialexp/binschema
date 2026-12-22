@@ -36,7 +36,8 @@ async function main() {
     .replace(/from "\.\/seekable-bit-stream\.js"/g, `from "${runtimeDir}/seekable-bit-stream.js"`)
     .replace(/from "\.\/binary-reader\.js"/g, `from "${runtimeDir}/binary-reader.js"`)
     .replace(/from "\.\/crc32\.js"/g, `from "${runtimeDir}/crc32.js"`)
-    .replace(/from "\.\/expr-helpers\.js"/g, `from "${runtimeDir}/expr-helpers.js"`);
+    .replace(/from "\.\/expr-helpers\.js"/g, `from "${runtimeDir}/expr-helpers.js"`)
+    .replace(/from "\.\/encode-context\.js"/g, `from "${runtimeDir}/encode-context.js"`);
 
   const genDir = join(process.cwd(), ".generated-bench");
   mkdirSync(genDir, { recursive: true });

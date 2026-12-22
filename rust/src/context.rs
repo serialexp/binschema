@@ -129,17 +129,6 @@ impl<T> ByType<T> {
     }
 }
 
-impl ByType<usize> {
-    /// Move all offsets by `distance`, for what turns out to precede them.
-    pub fn shift(&mut self, distance: usize) {
-        for (_, group) in &mut self.groups {
-            for offset in group {
-                *offset += distance;
-            }
-        }
-    }
-}
-
 /// An array item, as far as a selector such as `../items[first<T>].payload` reads it.
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -168,12 +157,22 @@ struct ParentFrame {
     outer: Option<Rc<ParentFrame>>,
 }
 
-/// Where the items of an array of an enclosing struct start.
+/// Offsets in the output, of a field of an enclosing struct.
 #[derive(Debug)]
-struct ArrayPositions {
-    array: &'static str,
-    positions: ByType<usize>,
-    outer: Option<Rc<ArrayPositions>>,
+enum Offsets {
+    /// Where the field starts.
+    Field(usize),
+    /// Where the items of the array start.
+    Items(ByType<usize>),
+}
+
+#[derive(Debug)]
+struct TrackedOffsets {
+    name: &'static str,
+    /// How many structs are around the value of the field.
+    depth: usize,
+    offsets: Offsets,
+    outer: Option<Rc<TrackedOffsets>>,
 }
 
 /// Encoded values and the offsets they were first written at.
@@ -196,6 +195,8 @@ impl CompressionDictionary {
 #[derive(Debug, Clone, Copy)]
 struct CurrentItem {
     array: &'static str,
+    /// How many structs are around the array.
+    depth: usize,
     index: usize,
     /// How many items of the same type come before it.
     occurrence: usize,
@@ -207,8 +208,11 @@ struct CurrentItem {
 #[derive(Debug, Clone, Default)]
 pub struct EncodeContext {
     parents: Option<Rc<ParentFrame>>,
-    positions: Option<Rc<ArrayPositions>>,
+    depth: usize,
+    tracked: Option<Rc<TrackedOffsets>>,
     current_item: Option<CurrentItem>,
+    /// The field that holds the value, for one that is an array with a type of its own.
+    array_name: &'static str,
     dictionary: Option<Rc<CompressionDictionary>>,
     /// True when the encode only measures the value (its size, or the offsets of what
     /// precedes it) and its bytes are discarded. Selector lookups that cannot resolve yet
@@ -257,6 +261,7 @@ impl EncodeContext {
     pub fn extend_with_parent(&self, fields: Vec<(&'static str, FieldValue)>) -> Self {
         Self {
             parents: Some(Rc::new(ParentFrame { fields, outer: self.parents.clone() })),
+            depth: self.depth + 1,
             ..self.clone()
         }
     }
@@ -271,46 +276,64 @@ impl EncodeContext {
         frame.fields.iter().find(|(name, _)| *name == field_name).map(|(_, value)| value)
     }
 
-    // === Positions for first/last/corresponding selectors ===
+    // === Offsets of the fields and array items of enclosing structs ===
 
-    /// This context with the offsets that the items of the array `array` start at.
-    pub fn with_positions(self, array: &'static str, positions: ByType<usize>) -> Self {
-        let outer = self.positions.clone();
-        Self { positions: Some(Rc::new(ArrayPositions { array, positions, outer })), ..self }
+    /// This context with the offset that the field `name` of the innermost struct starts at.
+    pub fn with_field_position(self, name: &'static str, position: usize) -> Self {
+        self.with_offsets(name, Offsets::Field(position))
     }
 
-    /// The offsets of the items of type `type_name` in the closest array `array`, or
-    /// None if no such array is around this value.
-    fn positions_of(&self, array: &str, type_name: &str) -> Option<&[usize]> {
-        let mut tracked = self.positions.as_ref();
-        while let Some(entry) = tracked {
-            if entry.array == array {
-                return Some(entry.positions.of_type(type_name));
-            }
-            tracked = entry.outer.as_ref();
-        }
-        None
+    /// This context with the offsets that the items of the array `array` of the innermost
+    /// struct start at.
+    pub fn with_positions(self, array: &'static str, positions: ByType<usize>) -> Self {
+        self.with_offsets(array, Offsets::Items(positions))
+    }
+
+    fn with_offsets(self, name: &'static str, offsets: Offsets) -> Self {
+        let entry = TrackedOffsets { name, depth: self.depth, offsets, outer: self.tracked.clone() };
+        Self { tracked: Some(Rc::new(entry)), ..self }
+    }
+
+    fn tracked_offsets(&self) -> impl Iterator<Item = &TrackedOffsets> {
+        std::iter::successors(self.tracked.as_deref(), |entry| entry.outer.as_deref())
+    }
+
+    /// The offset of a field of the struct `levels_up` levels up, where 1 is the one
+    /// directly around the value.
+    pub fn field_position(&self, levels_up: usize, field_name: &str) -> Option<usize> {
+        self.tracked_offsets().find_map(|entry| match entry.offsets {
+            Offsets::Field(position) if entry.name == field_name && entry.depth + levels_up == self.depth + 1 => Some(position),
+            _ => None,
+        })
+    }
+
+    /// The offsets of the items of type `type_name` in the closest array `array`, and how
+    /// many structs are around that. None if no such array is around this value.
+    fn positions_of(&self, array: &str, type_name: &str) -> Option<(&[usize], usize)> {
+        self.tracked_offsets().find_map(|entry| match &entry.offsets {
+            Offsets::Items(positions) if entry.name == array => Some((positions.of_type(type_name), entry.depth)),
+            _ => None,
+        })
     }
 
     /// The offset of the first item of type `type_name`
     pub fn first_position(&self, array: &str, type_name: &str) -> Option<usize> {
-        self.positions_of(array, type_name)?.first().copied()
+        self.positions_of(array, type_name)?.0.first().copied()
     }
 
     /// The offset of the last item of type `type_name`
     pub fn last_position(&self, array: &str, type_name: &str) -> Option<usize> {
-        self.positions_of(array, type_name)?.last().copied()
+        self.positions_of(array, type_name)?.0.last().copied()
     }
 
     /// The offset of the item that corresponding<Type> picks for the current item.
     ///
-    /// Errors when there is none: the value is encoded outside an array holding that
-    /// type, or there are fewer such items. While measuring, positions are not tracked
-    /// yet, so an unresolved lookup yields 0, which fits every field type; the offset has
-    /// a fixed width, so the measured size does not depend on it.
+    /// Errors when there is none: the value is encoded outside an array, or there are
+    /// fewer items of that type. While measuring, positions may not be tracked yet, so
+    /// an unresolved lookup yields 0, which fits every field type.
     pub fn corresponding_position(&self, array: &str, type_name: &str) -> Result<usize> {
-        let index = self.correlation_index(array)?;
-        let positions = self.positions_of(array, type_name).unwrap_or(&[]);
+        let (positions, depth) = self.positions_of(array, type_name).unwrap_or((&[], 0));
+        let index = self.item_index(array, depth)?;
         match positions.get(index) {
             Some(position) => Ok(*position),
             None if self.measuring => Ok(0),
@@ -326,17 +349,33 @@ impl EncodeContext {
 
     // === The current array item, for corresponding<Type> ===
 
-    /// Start encoding the items of the array `array`.
-    pub fn iterate(&self, array: &'static str) -> ArrayContext {
-        ArrayContext { context: self.clone(), array, index: 0, seen: Vec::new() }
+    /// This context for the value of the field `name`, which is an array with a type of its own.
+    pub fn with_array_name(&self, name: &'static str) -> Self {
+        Self { array_name: name, ..self.clone() }
     }
 
-    /// Which item of its type a corresponding<Type> selector on `array` picks. Within
-    /// one array the nth item of a type goes with the nth item of another; between
-    /// arrays, items with the same index go together.
-    pub fn correlation_index(&self, array: &str) -> Result<usize> {
+    /// The field that this value, an array with a type of its own, is in. Empty when it is
+    /// not directly in a field.
+    pub fn array_name(&self) -> &'static str {
+        self.array_name
+    }
+
+    /// Start encoding the items of the array `array` of the innermost struct.
+    pub fn iterate(&self, array: &'static str) -> ArrayContext {
+        ArrayContext { context: self.with_array_name(""), array, index: 0, seen: Vec::new() }
+    }
+
+    /// Which item of its type a corresponding<Type> selector picks from the field `array` of
+    /// the struct `levels_up` levels up. Within one array the nth item of a type goes with the
+    /// nth item of another; between arrays, items with the same index go together.
+    pub fn correlation_index(&self, levels_up: usize, array: &str) -> Result<usize> {
+        self.item_index(array, (self.depth + 1).saturating_sub(levels_up))
+    }
+
+    /// The same for an array with `depth` structs around it.
+    fn item_index(&self, array: &str, depth: usize) -> Result<usize> {
         match self.current_item {
-            Some(item) if item.array == array => Ok(item.occurrence),
+            Some(item) if item.array == array && item.depth == depth => Ok(item.occurrence),
             Some(item) => Ok(item.index),
             None if self.measuring => Ok(0),
             None => Err(BinSchemaError::ContextMissing(format!(
@@ -384,7 +423,12 @@ impl ArrayContext {
             }
         };
         let occurrence = self.seen[group].1;
-        self.context.current_item = Some(CurrentItem { array: self.array, index: self.index, occurrence });
+        self.context.current_item = Some(CurrentItem {
+            array: self.array,
+            depth: self.context.depth,
+            index: self.index,
+            occurrence,
+        });
         self.seen[group].1 += 1;
         self.index += 1;
         &self.context
@@ -439,14 +483,6 @@ mod tests {
     }
 
     #[test]
-    fn offsets_can_be_shifted() {
-        let mut offsets = positions(&[("Data", 7), ("Index", 9), ("Data", 19)]);
-        offsets.shift(3);
-        assert_eq!(offsets.of_type("Data"), [10, 22]);
-        assert_eq!(offsets.of_type("Index"), [12]);
-    }
-
-    #[test]
     fn positions_come_from_the_closest_array_of_that_name() {
         let outer = EncodeContext::new().with_positions("blocks", positions(&[("Data", 7), ("Data", 19)]));
         assert_eq!(outer.first_position("blocks", "Data"), Some(7));
@@ -477,6 +513,35 @@ mod tests {
             other.next_item("Index").corresponding_position("blocks", "Data"),
             Err(BinSchemaError::InvalidValue(_))
         ));
+    }
+
+    #[test]
+    fn an_array_of_the_same_name_further_out_is_another_array() {
+        let outer = EncodeContext::new().extend_with_parent(vec![]);
+        let mut boxes = outer.iterate("items");
+        boxes.next_item("Box");
+        boxes.next_item("Lid");
+        let inner = boxes.next_item("Lid").extend_with_parent(vec![]).with_positions("items", positions(&[("Data", 7), ("Data", 9), ("Data", 12)]));
+        assert_eq!(inner.corresponding_position("items", "Data").unwrap(), 12);
+        assert_eq!(inner.correlation_index(1, "items").unwrap(), 2);
+        assert_eq!(inner.correlation_index(2, "items").unwrap(), 1);
+    }
+
+    #[test]
+    fn field_positions_are_found_by_level() {
+        let outer = EncodeContext::new().extend_with_parent(vec![]).with_field_position("body", 3);
+        let inner = outer.extend_with_parent(vec![]).with_field_position("body", 8);
+        assert_eq!(inner.field_position(1, "body"), Some(8));
+        assert_eq!(inner.field_position(2, "body"), Some(3));
+        assert_eq!(inner.field_position(3, "body"), None);
+        assert_eq!(inner.field_position(1, "other"), None);
+    }
+
+    #[test]
+    fn a_named_array_knows_its_field_but_its_items_do_not() {
+        let ctx = EncodeContext::new().with_array_name("sections");
+        assert_eq!(ctx.array_name(), "sections");
+        assert_eq!(ctx.iterate(ctx.array_name()).next_item("Block").array_name(), "");
     }
 
     #[test]
