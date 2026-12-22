@@ -53,7 +53,6 @@ const RUNTIME_IMPORTS = [
   "binary-reader",
   "crc32",
   "errors",
-  "expression-evaluator",
   "expr-helpers",
   "stream-decoder",
   "codecs",

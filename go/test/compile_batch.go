@@ -1073,6 +1073,12 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 		if valMap, ok := val.(map[string]interface{}); ok {
 			return formatStructValue(valMap, typeDef, types, typePrefix, fieldType)
 		}
+
+		// An alias of a primitive is a struct with a Value field, too
+		if val != nil {
+			goTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
+			return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithType(val, typeDefType))
+		}
 	}
 
 	// For other types, use existing formatValueWithType
@@ -1683,68 +1689,8 @@ func formatStructValue(val map[string]interface{}, typeDef map[string]interface{
 						continue
 					}
 
-					// Check for optional field - wrap value in pointer helper
-					if fieldType == "optional" || fieldType == "compressed" {
-						formattedVal := formatValueWithSchema(fieldVal, field, types, typePrefix, typeName, fieldName)
-						result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formattedVal)
-						continue
-					}
-
-					// Check for type references (field type is a name in types map)
-					if referencedTypeDef, hasTypeDef := types[fieldType].(map[string]interface{}); hasTypeDef {
-						refTypeType, _ := referencedTypeDef["type"].(string)
-
-						// Type reference to string type
-						if refTypeType == "string" {
-							if strVal, ok := fieldVal.(string); ok {
-								if isStringUsedAsVariant(fieldType, types) {
-									goTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
-									result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %q},\n", goFieldName, goTypeName, strVal)
-								} else {
-									result += fmt.Sprintf("\t\t\t\t\t\t%s: %q,\n", goFieldName, strVal)
-								}
-								continue
-							}
-						}
-
-						// Type reference to array type (e.g., CompressedDomain)
-						// Go generator wraps array type aliases in a struct with a Value field
-						if refTypeType == "array" {
-							if arrVal, ok := fieldVal.([]interface{}); ok {
-								goTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
-								arrayVal := formatArrayTypeAliasValue(arrVal, referencedTypeDef, types, typePrefix, fieldType)
-								result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %s},\n", goFieldName, goTypeName, arrayVal)
-								continue
-							}
-						}
-
-						// Type reference to discriminated_union type
-						if refTypeType == "discriminated_union" {
-							if unionVal, ok := fieldVal.(map[string]interface{}); ok {
-								result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatDiscriminatedUnionValue(unionVal, referencedTypeDef, types, typePrefix))
-								continue
-							}
-						}
-
-						// Type alias to another user-defined type (e.g., Realm -> KerberosString)
-						// Go generator wraps these in a struct with a Value field
-						if aliasedTypeDef, hasAliasedType := types[refTypeType].(map[string]interface{}); hasAliasedType {
-							goTypeName := typePrefix + "_" + fieldType
-							if nestedMap, ok := fieldVal.(map[string]interface{}); ok {
-								innerValue := formatStructValue(nestedMap, aliasedTypeDef, types, typePrefix, refTypeType)
-								result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %s},\n", goFieldName, goTypeName, innerValue)
-								continue
-							}
-						}
-
-						// Type reference to struct type (has sequence)
-						if nestedMap, ok := fieldVal.(map[string]interface{}); ok {
-							result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatStructValue(nestedMap, referencedTypeDef, types, typePrefix, fieldType))
-							continue
-						}
-					}
-
-					result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatValueWithType(fieldVal, fieldType))
+					formattedVal := formatValueWithSchema(fieldVal, field, types, typePrefix, typeName, fieldName)
+					result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formattedVal)
 				}
 			}
 		}

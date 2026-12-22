@@ -315,13 +315,7 @@ function setupRuntimeLibrary(): void {
   const errorsDest = join(genDir, 'errors.ts');
   copyFileSync(errorsSource, errorsDest);
 
-  // Copy expression-evaluator.ts
-  const exprEvalSource = join(__dirname, 'runtime/expression-evaluator.ts');
-  const exprEvalDest = join(genDir, 'expression-evaluator.ts');
-  copyFileSync(exprEvalSource, exprEvalDest);
-
-  // Copy expr-helpers.ts (__bs_* safe conditional/expression helpers, imported
-  // by generated code with conditional/expression fields)
+  // Copy expr-helpers.ts (the operators of conditional, when and count_expr)
   copyFileSync(join(__dirname, 'runtime/expr-helpers.ts'), join(genDir, 'expr-helpers.ts'));
 
   // Copy stream-decoder.ts (used by `generate_streaming: true` codegen)

@@ -1,6 +1,7 @@
 // ABOUTME: Field-level decode emission for the Zig generator.
 // ABOUTME: Phase 2: primitives, bit fields, strings, bytes, byte-aligned arrays, struct refs.
 
+import { translateConditional, translateCount } from "./expression.js";
 import { DEC, ALLOC, ROOT, RT } from "./context.js";
 import { zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
@@ -11,7 +12,6 @@ import {
   resolveAlias,
   classifyTypeDef,
   varlengthReadMethod,
-  translateConditional,
   stringNeedsTranscode,
   utf16EndiannessLiteral,
 } from "./types.js";
@@ -619,7 +619,7 @@ function emitArrayDecode(field: any, ctx: EmitCtx, lhs: string, structVar: strin
   } else if (kind === "field_referenced" && (field.length_field || field.count_field)) {
     countExpr = `try ${RT}.checkedUsize(${siblingRef(field.length_field || field.count_field, structVar, ctx.rootTypeName, ctx.fields, ctx.rootFieldNames)})`;
   } else if (kind === "computed_count" && field.count_expr) {
-    countExpr = translateCountExpr(field.count_expr, structVar);
+    countExpr = translateCount(field.count_expr, structVar, ctx.fields, ctx.schema);
   } else {
     throw new ZigNotImplemented(`array kind '${kind}'`);
   }
@@ -724,30 +724,6 @@ function emitLengthPrefixDecode(
  * Cross-struct `../parent` and `_root.` refs need parent/root threading and are
  * handled in a later Phase-3 layer.
  */
-/**
- * Translate a `computed_count` arithmetic expression (e.g. `max - min + 1` or
- * `(max_byte2 - min_byte2 + 1) * (max_byte1 - min_byte1 + 1)`) into a Zig usize
- * expression. Bare identifiers resolve to already-decoded sibling fields; each
- * is widened to `usize` so intermediate products don't overflow the field's
- * narrow storage type. Operators, numbers and parentheses pass through (Zig
- * shares C's +/-/* precedence). The schema guarantees non-negative results.
- */
-function translateCountExpr(expr: string, structVar: string): string {
-  // Reject anything beyond arithmetic on identifiers/dotted paths/numbers so we never emit
-  // an unintended construct.
-  if (!/^[A-Za-z0-9_.+\-*/%()\s]+$/.test(expr)) {
-    throw new ZigNotImplemented(`computed_count expression '${expr}' (unsupported syntax)`);
-  }
-  const translated = expr.replace(
-    /[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g,
-    (path) => {
-      const zigPath = path.split(".").map(zigFieldName).join(".");
-      return `(try ${RT}.checkedUsize(${structVar}.${zigPath}))`;
-    },
-  );
-  return `@as(usize, ${translated})`;
-}
-
 function siblingRef(
   fieldRef: string,
   structVar: string,

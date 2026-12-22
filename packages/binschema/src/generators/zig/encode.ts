@@ -1,6 +1,7 @@
 // ABOUTME: Field-level encode emission for the Zig generator.
 // ABOUTME: Phase 2: primitives, bit fields, strings, bytes, byte-aligned arrays, struct refs.
 
+import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX } from "./context.js";
 import { zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
@@ -9,7 +10,6 @@ import {
   resolveAlias,
   classifyTypeDef,
   varlengthWriteMethod,
-  translateConditional,
   zigDeclaredType,
   stringNeedsTranscode,
   utf16EndiannessLiteral,

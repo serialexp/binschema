@@ -562,6 +562,18 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     pointer to a union that holds the pointer): where the language has no recursive
     type alias, they need a named wrapper. The harness must build the same shapes,
     and its JSON parser has to survive a value 128 levels deep. See `recursive_*`.
+15. **An expression is a tree, not text to substitute names in.** Every generator
+    rewrote `conditional`, `when` and `count_expr` with its own regexes, and every
+    one had other rules: mixed widths that did not compile, `%` and `/` with the
+    host's rounding, panics on zero, truthiness only at the top level.
+    `schema/expression.ts` parses and type-checks them once. A new target lowers
+    that tree: natively when `fitsFieldType` says the field type is exact, and
+    otherwise through a small runtime module (`expr`) in which a value that cannot
+    be evaluated (an absent field, a division by zero, a result beyond 64 bits)
+    makes every comparison false. A count that cannot be evaluated is an error.
+    Fields sit behind wrappers (optionals, alias structs, pointers) that differ by
+    target; `expression_condition_wrapped_fields` goes through them. See
+    `expression_*`.
 
 ### Zig-specific
 

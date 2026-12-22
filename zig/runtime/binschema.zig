@@ -14,6 +14,9 @@ const codecs = @import("codecs.zig");
 const strenc = @import("strenc.zig");
 const decoded = @import("decoded.zig");
 
+// ---- expressions ----
+pub const expr = @import("expr.zig");
+
 // ---- bitstream ----
 pub const BitStreamEncoder = bitstream.BitStreamEncoder;
 pub const BitStreamDecoder = bitstream.BitStreamDecoder;

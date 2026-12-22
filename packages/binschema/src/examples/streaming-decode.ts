@@ -95,7 +95,7 @@ async function loadGenerated(): Promise<any> {
   code = code.replace(/from "\.\/seekable-bit-stream\.js"/g, `from "../packages/binschema/src/runtime/seekable-bit-stream.js"`);
   code = code.replace(/from "\.\/binary-reader\.js"/g, `from "../packages/binschema/src/runtime/binary-reader.js"`);
   code = code.replace(/from "\.\/crc32\.js"/g, `from "../packages/binschema/src/runtime/crc32.js"`);
-  code = code.replace(/from "\.\/expression-evaluator\.js"/g, `from "../packages/binschema/src/runtime/expression-evaluator.js"`);
+  code = code.replace(/from "\.\/expr-helpers\.js"/g, `from "../packages/binschema/src/runtime/expr-helpers.js"`);
   code = code.replace(/from "\.\/stream-decoder\.js"/g, `from "../packages/binschema/src/runtime/stream-decoder.js"`);
   const file = join(tmpDir, "streaming-example.ts");
   writeFileSync(file, code);

@@ -239,7 +239,7 @@ async function benchmarkBinSchema(): Promise<BenchResult> {
     .replace(/from "\.\/seekable-bit-stream\.js"/g, `from "${runtimeDir}/seekable-bit-stream.js"`)
     .replace(/from "\.\/binary-reader\.js"/g, `from "${runtimeDir}/binary-reader.js"`)
     .replace(/from "\.\/crc32\.js"/g, `from "${runtimeDir}/crc32.js"`)
-    .replace(/from "\.\/expression-evaluator\.js"/g, `from "${runtimeDir}/expression-evaluator.js"`);
+    .replace(/from "\.\/expr-helpers\.js"/g, `from "${runtimeDir}/expr-helpers.js"`);
 
   // Write to temp file
   const genDir = join(process.cwd(), ".generated-bench");

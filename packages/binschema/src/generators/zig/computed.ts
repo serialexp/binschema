@@ -20,9 +20,10 @@
 // and `from_after_field` targets throw ZigNotImplemented here and are handled in
 // later Phase-3 layers (they need the threaded EncodeContext, not local vars).
 
+import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldName, uniqueVar } from "./naming.js";
-import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, translateConditional, varlengthWriteMethod } from "./types.js";
+import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 

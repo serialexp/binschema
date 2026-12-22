@@ -377,7 +377,7 @@ const DISCRIMINATED_UNION_VALIDATION_TESTS: DiscriminatedUnionTestCase[] = [
   {
     description: "Discriminated union with unparseable 'when' condition",
     shouldPass: false,
-    expectedErrors: ["when", "invalid", "syntax"],
+    expectedErrors: ["when", "invalid", "incomplete expression"],
     schema: {
       types: {
         "TypeA": {

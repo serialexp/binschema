@@ -12,6 +12,7 @@
 import { BinarySchema, Field, TypeDef, isEnumType } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
+import { type ScalarType, discriminatorType, peekedType, resolveCondition, resolveCount, resolvePath, resolveWhen } from "./expression.js";
 
 export interface ValidationError {
   path: string;
@@ -593,7 +594,7 @@ function validatePositionField(
         message: `Inline discriminated union must have at least one variant`
       });
     } else {
-      validateVariants(inlineUnion.variants, `${path} (${instance.name})`, schema, errors);
+      validateVariants(inlineUnion.variants, whenType(inlineUnion.discriminator, sequenceFields, schema), `${path} (${instance.name})`, schema, errors);
     }
   } else {
     errors.push({
@@ -876,6 +877,48 @@ function stringConstProblem(field: any): string | undefined {
   return undefined;
 }
 
+/** The paths of the fields that a parsed expression names. */
+function expressionPaths(node: any): string[][] {
+  if (node.kind === "path") return [node.path];
+  return [node.terms, node.left, node.right, node.operand].flat().filter(Boolean).flatMap(expressionPaths);
+}
+
+/**
+ * Validate the `conditional` and the `count_expr` of a field in a struct: both can only
+ * use fields that are read before it, and an encoder takes no value for the computed and
+ * constant ones, so it could not tell whether a condition on them holds.
+ */
+function validateExpressions(field: any, path: string, schema: BinarySchema, errors: ValidationError[], typeName: string, fields: Field[]): void {
+  const at = `${path} (${field.name})`;
+  const check = (text: unknown, property: "conditional" | "count_expr", paths: (text: string) => string[][]): void => {
+    if (text === undefined) return;
+    if (typeof text !== "string") {
+      errors.push({ path: at, message: `'${property}' must be a string` });
+      return;
+    }
+    try {
+      for (const reference of paths(text)) {
+        const name = reference.join(".");
+        if (fields.findIndex((f) => f.name === reference[0]) >= fields.indexOf(field)) {
+          errors.push({ path: at, message: `'${property}' uses '${name}', which does not come before this field` });
+        }
+        if (property === "count_expr") continue;
+        const { steps } = resolvePath(reference, fields, schema, typeName);
+        const last = steps[steps.length - 1]!.field as any;
+        if (last.computed !== undefined || last.const !== undefined) {
+          errors.push({ path: at, message: `'${property}' uses '${name}', a ${last.const !== undefined ? "const" : "computed"} field, for which an encoder takes no value` });
+        }
+      }
+    } catch (error) {
+      errors.push({ path: at, message: `${property}: ${(error as Error).message}` });
+    }
+  };
+  check(field.conditional, "conditional", (text) => expressionPaths(resolveCondition(text, fields, schema, typeName)));
+  if (field.kind === "computed_count") {
+    check(field.count_expr, "count_expr", (text) => expressionPaths(resolveCount(text, fields, schema, typeName).count));
+  }
+}
+
 /**
  * Validate a discriminated union
  */
@@ -1016,7 +1059,7 @@ function validateDiscriminatedUnion(
     return;
   }
 
-  validateVariants(field.variants, path, schema, errors);
+  validateVariants(field.variants, whenType(disc, parentFields, schema), path, schema, errors);
 }
 
 /** Check what a discriminator peeks at: its width and byte order. */
@@ -1054,8 +1097,14 @@ function validatePeekDiscriminator(disc: any, path: string, errors: ValidationEr
   }
 }
 
-/** Check the conditions and the types of the variants of a discriminated union. */
-function validateVariants(variants: any[], path: string, schema: BinarySchema, errors: ValidationError[]): void {
+/** The type of `value` in the conditions of a union's variants. */
+function whenType(disc: any, fields: Field[] | undefined, schema: BinarySchema): ScalarType {
+  if (["uint8", "uint16", "uint32"].includes(disc?.peek)) return peekedType(disc.peek);
+  return typeof disc?.field === "string" ? discriminatorType(disc.field, fields, schema) : { kind: "unknown" };
+}
+
+/** Check the conditions, in which `value` is of `type`, and the types of the variants of a discriminated union. */
+function validateVariants(variants: any[], type: ScalarType, path: string, schema: BinarySchema, errors: ValidationError[]): void {
   // Check that at least one variant has a 'when' condition (can't have only fallback)
   const hasNonFallback = variants.some((v: any) => v.when);
   if (!hasNonFallback) {
@@ -1093,13 +1142,10 @@ function validateVariants(variants: any[], path: string, schema: BinarySchema, e
           message: "Variant 'when' condition must be a non-empty string"
         });
       } else {
-        // Basic syntax validation - check for incomplete expressions
-        const trimmed = variant.when.trim();
-        if (trimmed.endsWith('&&') || trimmed.endsWith('||') || trimmed.endsWith('&') || trimmed.endsWith('|')) {
-          errors.push({
-            path: `${path}.variants[${i}]`,
-            message: `Invalid when condition syntax: '${variant.when}' (incomplete expression)`
-          });
+        try {
+          resolveWhen(variant.when, type);
+        } catch (error) {
+          errors.push({ path: `${path}.variants[${i}]`, message: `when: ${(error as Error).message}` });
         }
       }
     }
@@ -1497,6 +1543,10 @@ function validateField(
   const fieldAny = field as any;
   if (fieldAny.computed && typeName && parentFields) {
     validateComputedField(fieldAny, path, schema, errors, typeName, parentFields);
+  }
+
+  if (typeName && parentFields) {
+    validateExpressions(fieldAny, path, schema, errors, typeName, parentFields);
   }
 
   // Check array fields have items defined

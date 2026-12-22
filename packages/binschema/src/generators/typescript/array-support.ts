@@ -8,6 +8,7 @@ import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
 import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
+import { convertCountToTypeScript } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
@@ -609,36 +610,11 @@ export function generateDecodeArray(
     code += countedLoop(lengthVarName);
   } else if (field.kind === "computed_count") {
     // Length is computed from an expression referencing earlier fields
-    const countExpr = field.count_expr;
     const lengthVarName = fieldName.replace(/\./g, "_") + "_length";
-
-    // Generate code to evaluate the expression using already-decoded fields
-    // We need to call the expression evaluator at runtime
-    code += `${indent}// Evaluate computed count expression: ${countExpr}\n`;
-    code += `${indent}const ${lengthVarName}_context: Record<string, number> = {};\n`;
-
-    // Extract field names from the expression and build the context
-    // Field names are identifiers (including dotted notation)
-    const fieldRefs = countExpr.match(/[a-zA-Z_][a-zA-Z0-9_.]*(?![a-zA-Z0-9_(])/g) || [];
-    const uniqueFieldRefs = [...new Set(fieldRefs)];
-
     const isArrayItem = fieldName.endsWith(ARRAY_ITER_SUFFIX) || fieldName.includes(ARRAY_ITER_SUFFIX + ".");
-    const parentPath = fieldName.includes('.') ? fieldName.substring(0, fieldName.lastIndexOf('.')) + '.' : '';
-
-    for (const fieldRef of uniqueFieldRefs) {
-      const fullPath = parentPath + fieldRef;
-      if (isArrayItem) {
-        code += `${indent}${lengthVarName}_context['${fieldRef}'] = Number(${fullPath});\n`;
-      } else {
-        code += `${indent}${lengthVarName}_context['${fieldRef}'] = Number(value.${fullPath});\n`;
-      }
-    }
-
-    code += `${indent}const ${lengthVarName}_result = evaluateExpression('${countExpr}', ${lengthVarName}_context);\n`;
-    code += `${indent}if (!${lengthVarName}_result.success) {\n`;
-    code += `${indent}  throw new Error(\`Failed to evaluate count expression '${countExpr}': \${${lengthVarName}_result.error}\${${lengthVarName}_result.details ? ' (' + ${lengthVarName}_result.details + ')' : ''}\`);\n`;
-    code += `${indent}}\n`;
-    code += `${indent}const ${lengthVarName} = ${lengthVarName}_result.value;\n`;
+    const parentPath = fieldName.includes('.') ? fieldName.substring(0, fieldName.lastIndexOf('.')) : undefined;
+    const objectPath = isArrayItem ? parentPath ?? fieldName : parentPath === undefined ? "value" : `value.${parentPath}`;
+    code += `${indent}const ${lengthVarName} = ${convertCountToTypeScript(field.count_expr, objectPath)};\n`;
     code += countedLoop(lengthVarName);
   } else if (field.kind === "packed_count") {
     // Thrift packed collection header: read one byte, take the high nibble as

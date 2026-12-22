@@ -4,7 +4,9 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
+import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 import { bitWidthOf, fixedWidthOf, mustEncodeToMeasure } from "./measurable-size.js";
@@ -78,7 +80,7 @@ function goValueTarget(field: any, schema: BinarySchema): string | undefined {
  * cycle passes through a field of a struct, so the wrappers generated for
  * aliases can go on holding their value.
  */
-function goFieldIsPointer(containingType: string | undefined, field: Field, schema: BinarySchema | undefined): boolean {
+export function goFieldIsPointer(containingType: string | undefined, field: Field, schema: BinarySchema | undefined): boolean {
   if (!schema || !containingType || !nestingTypes(schema).size) return false;
   if (!(schema.types[containingType] as any)?.sequence) return false;
   const first = goValueTarget(field, schema);
@@ -593,7 +595,7 @@ function goWrittenCondition(
   schema: BinarySchema | undefined
 ): string | undefined {
   if (!field || !(field as any).conditional) return undefined;
-  const condition = convertConditionalToGo((field as any).conditional);
+  const condition = convertConditionalToGo((field as any).conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName);
   return goFieldIsPointer(containingTypeName, field, schema)
     ? `(${condition}) && m.${toGoFieldName(field.name)} != nil`
     : condition;
@@ -1252,49 +1254,9 @@ function mapPrimitiveToGoType(typeName: string): string {
   }
 }
 
-/**
- * Converts a count expression to Go code.
- * E.g., "max - min + 1" becomes "int(result.Max) - int(result.Min) + 1"
- */
-function convertCountExprToGo(countExpr: string): string {
-  // Find all field references (identifiers that are not operators or numbers)
-  // Field names are identifiers like "min", "max", "width", "height"
-  // but not keywords like "int" or operators
-  const operators = new Set(['+', '-', '*', '/', '%', '(', ')', ' ']);
-  const keywords = new Set(['int', 'uint', 'uint8', 'uint16', 'uint32', 'uint64']);
-
-  let result = '';
-  let currentToken = '';
-
-  for (let i = 0; i <= countExpr.length; i++) {
-    const char = countExpr[i] || '';
-
-    if (operators.has(char) || char === '' || /\d/.test(char) && currentToken === '') {
-      // End of token or number starting
-      if (currentToken !== '') {
-        // Check if this is a field reference (not a number or keyword)
-        if (!/^\d+$/.test(currentToken) && !keywords.has(currentToken.toLowerCase())) {
-          // It's a field reference (may be dotted, e.g. header.rows) - convert to Go
-          const goFieldPath = currentToken.split(".").map(toGoFieldName).join(".");
-          result += `int(result.${goFieldPath})`;
-        } else {
-          result += currentToken;
-        }
-        currentToken = '';
-      }
-
-      // Handle numbers that start after operators
-      if (/\d/.test(char)) {
-        currentToken = char;
-      } else {
-        result += char;
-      }
-    } else {
-      currentToken += char;
-    }
-  }
-
-  return result;
+/** The fields of a struct type, none for any other. */
+function structFields(typeName: string | undefined, schema: BinarySchema | undefined): Field[] {
+  return (typeName && (schema?.types[typeName] as any)?.sequence) || [];
 }
 
 /**
@@ -1681,23 +1643,20 @@ function goPeekDiscriminator(
 
 /**
  * An if/else chain over the variants of a union: `emit` gives the code for the first
- * one whose `when` holds for `value`, a Go expression. The fallback, a variant without
- * a `when`, takes what is left; without one that is an error about `unionName`.
+ * one whose `when` holds for `value`, a Go expression of this type. The fallback, a
+ * variant without a `when`, takes what is left; without one that is an error about `unionName`.
  */
 function goVariantChain(
   variants: any[],
   value: string,
+  type: ScalarType,
   indent: string,
   unionName: string,
   emit: (variant: any, indent: string) => string[]
 ): string[] {
   const lines: string[] = [];
   for (const variant of variants.filter((v) => v.when)) {
-    const condition = (variant.when as string)
-      .replace(/\bvalue\b/g, () => value)
-      .replace(/===/g, "==")
-      .replace(/!==/g, "!=")
-      .replace(/'([^']*)'/g, '"$1"');
+    const condition = convertWhenToGo(variant.when, value, type);
     lines.push(`${indent}${lines.length === 0 ? "" : "} else "}if ${condition} {`, ...emit(variant, indent + "\t"));
   }
   const fallback = variants.find((v) => !v.when);
@@ -1753,7 +1712,7 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
 
   if (discriminator.peek) {
     lines.push(...goPeekDiscriminator(discriminator, "decoder", defaultEndianness, "\t"));
-    lines.push(...goVariantChain(variants, "discriminator", "\t", `discriminated union ${name}`, (variant, indent) => [
+    lines.push(...goVariantChain(variants, "discriminator", peekedType(discriminator.peek), "\t", `discriminated union ${name}`, (variant, indent) => [
       `${indent}return decode${toGoTypeName(variant.type)}WithDecoder(decoder)`,
     ]));
   } else if (discriminator.field) {
@@ -1977,7 +1936,8 @@ function generateFromAfterFieldEncoding(
   defaultEndianness: string,
   defaultBitOrder: string,
   indent: string,
-  schema?: BinarySchema,
+  schema: BinarySchema | undefined,
+  containingTypeName: string,
   nestingLevel: number = 0,
   targetEncoder: string = "encoder"
 ): string[] {
@@ -2028,6 +1988,7 @@ function generateFromAfterFieldEncoding(
         defaultBitOrder,
         indent,
         schema,
+        containingTypeName,
         nestingLevel + 1,
         tempEncoderVar  // Nested from_after_field writes to outer tempEncoder
       ));
@@ -2038,7 +1999,7 @@ function generateFromAfterFieldEncoding(
 
     // Generate encoding for this field to the temp encoder
     // Replace 'encoder' with the temp encoder variable name
-    const fieldLines = generateEncodeField(afterField, defaultEndianness, indent, fields, actualIndex, schema);
+    const fieldLines = generateEncodeField(afterField, defaultEndianness, indent, fields, actualIndex, schema, containingTypeName);
     for (const line of fieldLines) {
       lines.push(line.replace(/\bencoder\./g, `${tempEncoderVar}.`));
     }
@@ -2193,7 +2154,8 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
         defaultEndianness,
         defaultBitOrder,
         "\t",
-        schema
+        schema,
+        name
       ));
 
       // Mark all fields after from_after_field as encoded
@@ -2788,7 +2750,7 @@ function generateInstanceFieldDecoding(
 
     // Decode the type at that position
     if (isInlineUnion) {
-      lines.push(...generateInlineDiscriminatedUnionDecode(instance, defaultEndianness, indent + "\t", decodeCall));
+      lines.push(...generateInlineDiscriminatedUnionDecode(instance, rootFields, schema, defaultEndianness, indent + "\t", decodeCall));
     } else {
       lines.push(`${indent}\t${fieldName}Value, err := ${decodeCall(instanceType)}`);
       lines.push(`${indent}\tif err != nil {`);
@@ -2819,6 +2781,8 @@ function generateInstanceFieldDecoding(
  */
 function generateInlineDiscriminatedUnionDecode(
   instance: any,
+  fields: Field[],
+  schema: BinarySchema,
   defaultEndianness: string,
   indent: string,
   decodeCall: (type: string) => string
@@ -2828,9 +2792,10 @@ function generateInlineDiscriminatedUnionDecode(
   // The instances of a type are decoded with the type itself as the root
   const fieldPath: string | undefined = discriminator.field?.replace(/^_root\./, "");
   const value = fieldPath ? `result.${toGoFieldPath(fieldPath)}` : "discriminator";
+  const type = fieldPath ? discriminatorType(fieldPath, fields, schema) : peekedType(discriminator.peek);
   return [
     ...(fieldPath ? [] : goPeekDiscriminator(discriminator, "decoder", defaultEndianness, indent)),
-    ...goVariantChain(variants, value, indent, `instance ${instance.name}`, (variant, inner) => [
+    ...goVariantChain(variants, value, type, indent, `instance ${instance.name}`, (variant, inner) => [
       `${inner}variantValue, err := ${decodeCall(variant.type)}`,
       `${inner}if err != nil {`,
       `${inner}\treturn nil, fmt.Errorf("failed to decode ${variant.type}: %w", err)`,
@@ -2951,7 +2916,7 @@ function generateEncodeField(
   if (fieldAny.conditional && (fieldAny.const !== undefined || fieldAny.computed)) {
     const { conditional, ...unconditional } = fieldAny;
     return [
-      `${indent}if ${convertConditionalToGo(conditional)} {`,
+      `${indent}if ${convertConditionalToGo(conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName)} {`,
       ...generateEncodeField(unconditional, defaultEndianness, indent + "\t", containingFields, currentFieldIndex, schema, containingTypeName),
       `${indent}}`,
     ];
@@ -3078,7 +3043,7 @@ function generateEncodeField(
 
   // Handle conditional fields
   if (fieldAny.conditional) {
-    const condition = convertConditionalToGo(fieldAny.conditional);
+    const condition = convertConditionalToGo(fieldAny.conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName);
     lines.push(`${indent}if ${condition} {`);
     if (goFieldIsPointer(containingTypeName, field, schema)) {
       lines.push(`${indent}\tif ${fieldName} == nil {`);
@@ -4115,130 +4080,6 @@ function generateDecodeCompressed(field: Field, fieldName: string, varName: stri
 }
 
 /**
- * Converts conditional expression to Go syntax
- * @param condition - The condition expression (e.g., "version >= 2")
- * @param prefix - The struct variable prefix (e.g., "m" for encoder, "result" for decoder)
- */
-function splitTopLevelLogicalGo(expr: string, op: "||" | "&&"): string[] | null {
-  const parts: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch === "(") depth++;
-    else if (ch === ")") depth--;
-    else if (depth === 0 && expr.startsWith(op, i)) {
-      parts.push(expr.slice(start, i));
-      i += op.length - 1;
-      start = i + 1;
-    }
-  }
-  if (parts.length === 0) return null;
-  parts.push(expr.slice(start));
-  return parts;
-}
-
-function isWrappedInOuterParensGo(expr: string): boolean {
-  if (!expr.startsWith("(") || !expr.endsWith(")")) return false;
-  let depth = 0;
-  for (let i = 0; i < expr.length; i++) {
-    if (expr[i] === "(") depth++;
-    else if (expr[i] === ")") {
-      depth--;
-      if (depth === 0 && i < expr.length - 1) return false;
-    }
-  }
-  return depth === 0;
-}
-
-function findTopLevelComparisonGo(expr: string): { lhs: string; op: string; rhs: string } | null {
-  const ops = ["==", "!=", ">=", "<=", ">", "<"];
-  let depth = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch === "(") depth++;
-    else if (ch === ")") depth--;
-    else if (depth === 0) {
-      for (const op of ops) {
-        if (expr.startsWith(op, i)) {
-          // Avoid matching `=` inside `==`/`!=`/`>=`/`<=` (handled by op order)
-          return {
-            lhs: expr.slice(0, i).trim(),
-            op,
-            rhs: expr.slice(i + op.length).trim(),
-          };
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function convertConditionalToGo(condition: string, prefix: string = "m"): string {
-  const cond = condition.trim();
-
-  // Helper to convert field path to Go field path
-  const toGoPath = (fieldPath: string): string => {
-    const parts = fieldPath.split(".");
-    return prefix + "." + parts.map(toGoFieldName).join(".");
-  };
-
-  // Convert a non-boolean value operand (identifiers/dotted paths -> Go field paths, keeping numbers & literals intact)
-  const convertValueExpr = (expr: string): string => {
-    const reserved = new Set(["true", "false", "nil"]);
-    return expr.replace(/\b(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+|[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g, (tok) => {
-      if (/^(?:0[xX]|0[bB]|\d)/.test(tok)) return tok;
-      if (reserved.has(tok)) return tok;
-      return toGoPath(tok);
-    });
-  };
-
-  // Compound logical OR (lowest precedence)
-  const orParts = splitTopLevelLogicalGo(cond, "||");
-  if (orParts) {
-    return orParts.map((p) => `(${convertConditionalToGo(p, prefix)})`).join(" || ");
-  }
-
-  // Compound logical AND
-  const andParts = splitTopLevelLogicalGo(cond, "&&");
-  if (andParts) {
-    return andParts.map((p) => `(${convertConditionalToGo(p, prefix)})`).join(" && ");
-  }
-
-  // Outer grouping parentheses
-  if (isWrappedInOuterParensGo(cond)) {
-    return `(${convertConditionalToGo(cond.slice(1, -1), prefix)})`;
-  }
-
-  // Logical NOT: "!has_data" or "!(a == b)"
-  if (cond.startsWith("!") && !cond.startsWith("!=")) {
-    return `!(${convertConditionalToGo(cond.slice(1), prefix)})`;
-  }
-
-  // Comparison: "<lhs> <op> <rhs>" (handles `version >= 2`, `a == b`, `(flags & 0x01) == 1`, etc.)
-  const cmp = findTopLevelComparisonGo(cond);
-  if (cmp) {
-    return `${convertValueExpr(cmp.lhs)} ${cmp.op} ${convertValueExpr(cmp.rhs)}`;
-  }
-
-  // Bitwise AND truthiness check: "flags & 0x01" -> "(m.Flags & 0x01) != 0"
-  const bitwiseAndMatch = cond.match(/^(\w+(?:\.\w+)*)\s*&\s*(.+)$/);
-  if (bitwiseAndMatch) {
-    const [, fieldPath, mask] = bitwiseAndMatch;
-    return `(${toGoPath(fieldPath)} & ${convertValueExpr(mask.trim())}) != 0`;
-  }
-
-  // Bare field name (boolean check): "has_data" -> "m.HasData"
-  const simpleFieldMatch = cond.match(/^(\w+(?:\.\w+)*)$/);
-  if (simpleFieldMatch) {
-    const [, fieldPath] = simpleFieldMatch;
-    return toGoPath(fieldPath);
-  }
-
-  throw new Error(`Could not parse conditional: ${condition}`);
-}
-
-/**
  * Generates decoding code for a single field
  */
 function generateDecodeField(field: Field, defaultEndianness: string, indent: string, schema: BinarySchema, parentTypeName?: string): string[] {
@@ -4267,7 +4108,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
 
   // Handle conditional fields
   if (fieldAny.conditional) {
-    const condition = convertConditionalToGo(fieldAny.conditional, "result");
+    const condition = convertConditionalToGo(fieldAny.conditional, "result", structFields(parentTypeName, schema), schema, parentTypeName);
     lines.push(`${indent}if ${condition} {`);
     const innerLines = generateDecodeFieldImpl(field, fieldName, varName, endianness, runtimeEndianness, indent + "\t", schema, parentTypeName);
     lines.push(...innerLines);
@@ -4381,6 +4222,8 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
           field as any,
           fieldName,
           refTypeDef,
+          structFields(parentTypeName, schema),
+          schema,
           indent,
         ));
         return lines;
@@ -5040,11 +4883,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   } else if (kind === "computed_count") {
     // Length is computed from an expression using other fields
     const countExpr = (field as any).count_expr || "0";
-    const goCountExpr = convertCountExprToGo(countExpr);
     const countVarName = `${varName}Count`;
 
     lines.push(`${indent}// Computed count expression: ${countExpr}`);
-    lines.push(`${indent}${countVarName} := ${goCountExpr}`);
+    lines.push(...goCount(countVarName, countExpr, "result", structFields(parentTypeName, schema), schema!, parentTypeName, indent));
     lines.push(...countedLoop(countVarName));
   } else if (kind === "packed_count") {
     // Thrift packed collection header: high nibble is the count (low nibble is
@@ -5522,7 +5364,7 @@ function isPrimitiveType(typeName: string): boolean {
  * Check if a named type is a string type alias (type: "string", not a sequence struct).
  * Returns false if the type is used as a discriminated union variant (needs struct with methods).
  */
-function isStringTypeAlias(typeName: string, schema: BinarySchema): boolean {
+export function isStringTypeAlias(typeName: string, schema: BinarySchema): boolean {
   const typeDef = schema.types[typeName] as any;
   if (!typeDef || ('sequence' in typeDef) || typeDef.type !== 'string') {
     return false;
@@ -5806,7 +5648,7 @@ function mapFieldToGoType(field: Field, parentTypeName?: string, schema?: Binary
 /**
  * Converts a field name to Go exported field name (PascalCase)
  */
-function toGoFieldName(name: string): string {
+export function toGoFieldName(name: string): string {
   // Convert snake_case or camelCase to PascalCase
   // Handle numbers properly: pattern_5555 → Pattern5555
   return name
@@ -6056,10 +5898,10 @@ function generateDecodeInlineDiscriminatedUnion(
   if (discriminator.peek) {
     // Peek-based discriminator (e.g., DNS compression)
     lines.push(...goPeekDiscriminator(discriminator, decoderVar, endianness || "big_endian", indent));
-    lines.push(...goVariantChain(variants, "discriminator", indent, unionName, generateVariantDecodeCall));
+    lines.push(...goVariantChain(variants, "discriminator", peekedType(discriminator.peek), indent, unionName, generateVariantDecodeCall));
   } else if (discriminator.field) {
     // Field-based discriminator (use previously decoded field value)
-    lines.push(...goVariantChain(variants, `result.${toGoFieldPath(discriminator.field)}`, indent, unionName, generateVariantDecodeCall));
+    lines.push(...goVariantChain(variants, `result.${toGoFieldPath(discriminator.field)}`, discriminatorType(discriminator.field, structFields(parentTypeName, schema), schema!), indent, unionName, generateVariantDecodeCall));
   } else {
     lines.push(`${indent}return nil, runtime.NewError(runtime.ErrorSchemaMismatch, "unsupported discriminator type for ${field.name || 'union'}")`);
   }
@@ -6086,11 +5928,13 @@ function generateDecodeStandaloneDUFieldDiscriminator(
   field: any,
   fieldName: string,
   refTypeDef: any,
+  fields: Field[],
+  schema: BinarySchema,
   indent: string
 ): string[] {
   return [
     ...goVariantChain(
-      refTypeDef.variants, `result.${toGoFieldPath(refTypeDef.discriminator.field)}`, indent, field.name || "union",
+      refTypeDef.variants, `result.${toGoFieldPath(refTypeDef.discriminator.field)}`, discriminatorType(refTypeDef.discriminator.field, fields, schema), indent, field.name || "union",
       (variant, inner) => [
         `${inner}variantValue, err := decode${toGoTypeName(variant.type)}WithDecoder(decoder)`,
         `${inner}if err != nil {`,

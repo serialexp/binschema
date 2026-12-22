@@ -7,7 +7,7 @@ import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
 import { fixedWidthOf } from "./measurable-size.js";
-import { convertConditionalToTypeScript, isFieldConditional } from "./typescript/conditional.js";
+import { convertConditionalToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, isFieldConditional } from "./typescript/conditional.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -94,7 +94,6 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
   code += `import { SeekableBitStreamDecoder } from "./seekable-bit-stream.js";\n`;
   code += `import { createReader } from "./binary-reader.js";\n`;
   code += `import { crc32 } from "./crc32.js";\n`;
-  code += `import { evaluateExpression } from "./expression-evaluator.js";\n`;
   code += `import { BinSchemaError, ErrorCode } from "./errors.js";\n`;
   if (schemaUsesCompression(schema)) {
     code += `import { resolveCodec, decompressRegion } from "./codecs.js";\n`;
@@ -112,11 +111,8 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
     }
   }
   // Build the body first (context interface + types + streaming) so we can
-  // detect which safe-evaluation helpers the generated code actually
-  // references. The helpers (__bs_get/__bs_numeric/__bs_literal/
-  // __bs_checkCondition) live in the runtime and are imported, not injected —
-  // and only when a conditional/expression field actually uses them, so a
-  // plain struct's output carries no dead import.
+  // detect which expression operators the generated code actually references,
+  // so a plain struct's output carries no dead import.
   let body = "";
 
   // Generate context interface if schema requires it
@@ -143,8 +139,7 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
 
   // Import only the expression helpers the body references, keeping the
   // import list minimal so strict-tsc (noUnusedLocals) stays satisfied.
-  const exprHelpers = ["__bs_get", "__bs_literal", "__bs_numeric", "__bs_checkCondition"]
-    .filter((h) => body.includes(`${h}(`));
+  const exprHelpers = EXPRESSION_HELPERS.filter((h) => body.includes(`${h}(`));
   if (exprHelpers.length > 0) {
     code += `import { ${exprHelpers.join(", ")} } from "./expr-helpers.js";\n`;
   }
@@ -457,7 +452,7 @@ function generateInstanceClass(
       }
 
       code += `            let value: any;\n`;
-      code += generateVariantChain(union.variants, "discriminatorValue", "            ", (variant, indent) =>
+      code += generateVariantChain(union.variants, "discriminatorValue", union.discriminator.peek !== undefined, "            ", (variant, indent) =>
         `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n` +
         `${indent}decoder.adoptUsage(this._decoder);\n` +
         `${indent}value = { type: '${variant.type}', value: decoder.decode() };\n` +
@@ -1211,7 +1206,7 @@ function generateEncodeField(
   // value that could be missing, so the condition alone decides.
   if (isFieldConditional(field) && (fieldAny.computed || fieldAny.const !== undefined)) {
     const { conditional, ...unconditional } = fieldAny;
-    return `${indent}if (${convertConditionalToTypeScript(conditional, "value")}) {\n`
+    return `${indent}if (${convertConditionalToTypeScript(conditional, "value", allFields && { fields: allFields, schema })}) {\n`
       + generateEncodeField(unconditional as Field, schema, globalEndianness, indent + "  ", typeName, allFields, baseContextVar, addTraceLogs)
       + `${indent}}\n`;
   }
@@ -1300,7 +1295,7 @@ function generateEncodeFieldCore(
     // Extract parent path from valuePath (e.g., "value.maybe_id.present" -> "value.maybe_id")
     const lastDotIndex = valuePath.lastIndexOf('.');
     const basePath = lastDotIndex > 0 ? valuePath.substring(0, lastDotIndex) : "value";
-    const tsCondition = convertConditionalToTypeScript(condition, basePath);
+    const tsCondition = convertConditionalToTypeScript(condition, basePath, containingFields && { fields: containingFields, schema });
     // Encode field if condition is true AND value is defined
     code += `${indent}if (${tsCondition} && ${valuePath} !== undefined) {\n`;
     code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", undefined, baseContextVar);
@@ -2244,12 +2239,12 @@ function generateDecodeDiscriminatedUnionBody(
     // Peek-based discriminator (DNS compression pattern)
     code += `${indent}const discriminator = ${peekDiscriminatorExpr(discriminator, "this", globalEndianness)};\n`;
     code += readBudget;
-    code += generateVariantChain(variants, "discriminator", indent,
+    code += generateVariantChain(variants, "discriminator", true, indent,
       (variant, vi) => generateVariantDecode(variant, "decodedValue", vi), "Unknown discriminator value");
   } else if (discriminator.field) {
     // Field-based discriminator (SuperChat pattern)
     code += readBudget;
-    code += generateVariantChain(variants, `${getOwnerObjectPath(target)}.${discriminator.field}`, indent,
+    code += generateVariantChain(variants, `${getOwnerObjectPath(target)}.${discriminator.field}`, false, indent,
       (variant, vi) => generateVariantDecode(variant, "payload", vi), "Unknown discriminator value");
   }
 
@@ -2268,19 +2263,21 @@ function peekDiscriminatorExpr(
 
 /**
  * An if/else chain over the variants of a union: `emit` gives the code for the first
- * one whose `when` holds for `value`, a TypeScript expression. The fallback, a variant
- * without a `when`, takes what is left; without one that is an INVALID_VARIANT error.
+ * one whose `when` holds for `value`, a TypeScript expression: a number when it was
+ * peeked at. The fallback, a variant without a `when`, takes what is left; without one
+ * that is an INVALID_VARIANT error.
  */
 function generateVariantChain(
   variants: any[],
   value: string,
+  isPeeked: boolean,
   indent: string,
   emit: (variant: any, indent: string) => string,
   noMatch: string
 ): string {
   let code = indent;
   for (const variant of variants.filter((v) => v.when)) {
-    code += `if (${variant.when.replace(/\bvalue\b/g, () => value)}) {\n${emit(variant, indent + "  ")}${indent}} else `;
+    code += `if (${convertWhenToTypeScript(variant.when, value, isPeeked)}) {\n${emit(variant, indent + "  ")}${indent}} else `;
   }
   const fallback = variants.find((v) => !v.when);
   const rest = fallback

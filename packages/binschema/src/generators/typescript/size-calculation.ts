@@ -65,7 +65,7 @@ function generateFieldSizeCalculation(
   // Same condition as the encoder: a computed or const field has no value that
   // could be missing.
   const suppliedByCaller = !fieldAny.computed && fieldAny.const === undefined && fieldAny.type !== "padding";
-  const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath)
+  const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath, { fields: containingFields, schema })
     + (suppliedByCaller ? ` && ${valueExpr} !== undefined` : "");
   return `${indent}if (${condition}) {\n`
     + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields)
@@ -99,7 +99,7 @@ function generateUnconditionalFieldSize(
       length = `Number(${targetExpr})`;
     }
     if (isFieldConditional(sibling)) {
-      length = `(${convertConditionalToTypeScript(sibling.conditional, objectPath)} && ${targetExpr} !== undefined ? ${length} : 0)`;
+      length = `(${convertConditionalToTypeScript(sibling.conditional, objectPath, { fields: containingFields, schema })} && ${targetExpr} !== undefined ? ${length} : 0)`;
     }
     if (field.computed.offset) length += ` + ${field.computed.offset}`;
     return `${indent}size += ${generateVarlengthSizeExpr(field.encoding || "der", length)}; // ${name} (computed length_of ${field.computed.target})\n`;

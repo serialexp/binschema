@@ -4,6 +4,8 @@
 // field (flat value shape); `discriminated_union` uses an explicit peek/field
 // discriminator (nested `{ type, value }` shape). Variant arms must be structs.
 
+import { discriminatorType, peekedType } from "../../schema/expression.js";
+import { translateWhen } from "./expression.js";
 import { RT, ENC, DEC, CTX, ALLOC, ROOT } from "./context.js";
 import { zigTypeName, zigFieldName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, zigEndianness, resolveAlias, resolveAliasName, classifyTypeDef } from "./types.js";
@@ -319,6 +321,7 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
   // A variant with no `when` (when other variants do have one) is the catch-all
   // fallback — it becomes the final `else` arm rather than a condition.
   const usesWhen = variants.some((v: any) => v.when);
+  const discType = disc.peek ? peekedType(disc.peek) : discriminatorType(disc.field, ctx.fields, ctx.schema);
   const conditioned: any[] = [];
   let catchAll: any = null;
   for (const v of variants) {
@@ -359,7 +362,7 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
     const variant = conditioned[i];
     const cond = i === 0 ? "if" : "else if";
     const test = usesWhen
-      ? translateWhen(variant.when, discExpr)
+      ? translateWhen(variant.when, discExpr, discType)
       : `${discExpr} == ${variant.value !== undefined ? variant.value : i}`;
     lines.push(`${indent}${cond} (${test}) {`);
     lines.push(...decodeLine(variant));
@@ -386,33 +389,4 @@ function siblingDiscRef(fieldRef: string, structVar: string): string {
   }
   const segs = fieldRef.split(".").map((s) => zigFieldName(s));
   return `${structVar}.${segs.join(".")}`;
-}
-
-/**
- * Translate a DU variant `when` expression to a Zig boolean. Supports:
- *   - string equality: `value == 'SIZE'` -> std.mem.eql / negation
- *   - numeric comparisons: `value >= 0xC0 && value <= 0xFF`
- * `value` resolves to the discriminator expression.
- */
-function translateWhen(when: string, discExpr: string): string {
-  const strEq = when.match(/^\s*value\s*(==|!=)\s*'([^']*)'\s*$/);
-  if (strEq) {
-    const eql = `std.mem.eql(u8, ${discExpr}, "${strEq[2]}")`;
-    return strEq[1] === "==" ? eql : `!${eql}`;
-  }
-  // Reject string literals in the AUTHOR's expression — we only translate numeric
-  // comparisons here (string equality is the strEq path above). The check must run
-  // on the raw `when`, not the substituted result: `discExpr` may legitimately
-  // contain quotes when a discriminator field name is a Zig keyword and gets
-  // escaped as `@"type"`, which must not be mistaken for a string literal.
-  if (/['"]/.test(when)) {
-    throw new ZigNotImplemented(`discriminated_union 'when' expression '${when}'`);
-  }
-  const z = when
-    .replace(/\bvalue\b/g, discExpr)
-    .replace(/===/g, "==")
-    .replace(/!==/g, "!=")
-    .replace(/&&/g, " and ")
-    .replace(/\|\|/g, " or ");
-  return z;
 }

@@ -20,7 +20,9 @@ function emitRustVarlengthRead(indent: string, varName: string, encoding: string
   return `${indent}let ${varName} = decoder.${method}("${encoding}")?;`;
 }
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
+import { convertConditionalToRust, convertWhenToRust, rustCount, rustDiscriminator } from "./rust-expression.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 
@@ -2157,22 +2159,6 @@ function peekDispatch(union: any, schema: BinarySchema): PeekDispatch | undefine
   };
 }
 
-/** The constants of an enum by their value. */
-interface RustEnumConstants {
-  typeName: string;
-  names: Map<number, string>;
-}
-
-/** The enum that the discriminator field at `path` has as its type, if it has one. */
-function rustDiscriminatorEnum(path: string, containingTypeName: string, schema: BinarySchema): RustEnumConstants | undefined {
-  const siblings: Field[] = (schema.types[containingTypeName] as any)?.sequence ?? [];
-  const type = siblings.find((field) => field.name === path)?.type as string | undefined;
-  const typeDef = type ? (schema.types[type] as any) : undefined;
-  if (!type || !typeDef || !isEnumType(typeDef)) return undefined;
-  const entries = Object.entries(typeDef.variants as Record<string, number>);
-  return { typeName: toRustTypeName(type), names: new Map(entries.map(([name, value]) => [value, name])) };
-}
-
 /**
  * Binds `varName` to the variant that a decoded field selects: `emit` gives the lines
  * for the first one whose `when` holds for the field at `path`, the last of them its
@@ -2187,20 +2173,10 @@ function generateFieldDispatch(
   schema: BinarySchema,
   emit: (variant: any, indent: string) => string[],
 ): string[] {
-  const path: string = union.discriminator.field;
-  const value = toRustLocalName(path);
-  const constants = rustDiscriminatorEnum(path, containingTypeName, schema);
+  const { value, type } = rustDiscriminator(union.discriminator.field, (schema.types[containingTypeName] as any)?.sequence ?? [], schema);
   const lines: string[] = [];
   for (const variant of union.variants.filter((v: any) => v.when)) {
-    let condition = translateConditionToRust(variant.when)
-      .replace(/\bvalue\b/g, () => value)
-      .replace(/'([^']*)'/g, '"$1"');
-    if (constants) {
-      condition = condition.replace(/(==|!=)\s*(0x[0-9a-fA-F]+|\d+)/g, (comparison: string, operator: string, literal: string) => {
-        const name = constants.names.get(Number(literal));
-        return name === undefined ? comparison : `${operator} ${constants.typeName}::${toRustTypeName(name)}`;
-      });
-    }
+    const condition = convertWhenToRust(variant.when, value, type);
     lines.push(`${indent}${lines.length === 0 ? `let ${varName} =` : "} else"} if ${condition} {`, ...emit(variant, indent + "    "));
   }
   const fallback = union.variants.find((v: any) => !v.when);
@@ -2209,7 +2185,7 @@ function generateFieldDispatch(
     `${indent}} else {`,
     ...(fallback
       ? emit(fallback, indent + "    ")
-      : [`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${value})));`]),
+      : [`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", ${value.code})));`]),
     `${indent}};`,
   ];
 }
@@ -2233,7 +2209,7 @@ function generatePeekDispatch(enumName: string, dispatch: PeekDispatch, schema: 
   const lines = [`        let value = decoder.peek_${dispatch.peek}(${peekArg})?;`];
   for (const arm of dispatch.arms) {
     if (arm.when) {
-      lines.push(`        if ${translateConditionToRust(arm.when)} {`);
+      lines.push(`        if ${convertWhenToRust(arm.when, { code: "value", isOption: false }, peekedType(dispatch.peek))} {`);
       lines.push(`            return ${decodeArm(arm.type)};`);
       lines.push(`        }`);
     }
@@ -2243,20 +2219,6 @@ function generatePeekDispatch(enumName: string, dispatch: PeekDispatch, schema: 
     ? `        ${decodeArm(fallback.type)}`
     : `        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))`);
   return lines;
-}
-
-/**
- * Translates a condition expression from schema format to Rust
- * e.g., "value == 0x01" -> "value == 0x01"
- * e.g., "value >= 0xC0" -> "value >= 0xC0"
- * e.g., "value !== 0xFF" -> "value != 0xFF"
- */
-function translateConditionToRust(condition: string): string {
-  // Replace JavaScript !== with Rust !=
-  let rustCondition = condition.replace(/!==/g, '!=');
-  // Replace JavaScript === with Rust ==
-  rustCondition = rustCondition.replace(/===/g, '==');
-  return rustCondition;
 }
 
 /**
@@ -2272,118 +2234,6 @@ function isFieldConditional(field: Field): boolean {
   // Check for conditional property that is not null/undefined
   // (Rust serde serializes Option::None as null in JSON)
   return 'conditional' in fieldAny && fieldAny.conditional != null;
-}
-
-/**
- * Convert conditional expression to Rust code
- * E.g., "flags & 0x01" -> "self.flags & 0x01 != 0"
- * E.g., "type == 0x01" -> "self.r#type == 0x01"
- * E.g., "header.flags & 0x01" -> "self.header.as_ref().map_or(false, |h| h.flags & 0x01 != 0)"
- *       (when header is a conditional field)
- *
- * For encoding, the base is "self." - accessing struct fields
- * For decoding, the base is just the variable name (empty string)
- *
- * @param condition - The condition expression from the schema
- * @param basePath - The base path prefix ("self." for encoding, "" for decoding)
- * @param allFields - All fields in the struct, to check which are conditional
- */
-function convertConditionalToRust(condition: string | any, basePath: string, allFields?: Field[]): string {
-  // Handle null/undefined conditions
-  if (condition === null || condition === undefined) {
-    return "true"; // Default to always true if no condition
-  }
-
-  // Handle non-string conditions (could be an object or other type)
-  if (typeof condition !== 'string') {
-    // Try to convert to string if possible
-    condition = String(condition);
-  }
-
-  // First, translate JavaScript operators to Rust
-  let rustCondition = translateConditionToRust(condition);
-
-  // Check if this is a bitwise AND expression without comparison (e.g., "flags & 0x01")
-  // In JavaScript, this is truthy if non-zero, but in Rust we need explicit comparison
-  const isBitwiseOnly = /^[\w.]+\s*&\s*0x[0-9a-fA-F]+$/.test(rustCondition.trim()) ||
-                        /^[\w.]+\s*&\s*\d+$/.test(rustCondition.trim());
-
-  // Build a set of conditional field names for quick lookup
-  const conditionalFields = new Set<string>();
-  if (allFields) {
-    for (const field of allFields) {
-      if (field.name && isFieldConditional(field)) {
-        conditionalFields.add(field.name);
-      }
-    }
-  }
-
-  // Replace field references with the base path and escape reserved keywords
-  // Match field paths (including dotted paths like header.flags) as a single unit
-  const withBasePath = rustCondition.replace(
-    /\b([a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*)\b(?!\s*\()/g,
-    (match, fieldPath) => {
-      // Don't replace hex prefixes, logical keywords, or operators
-      if (['0x', 'and', 'or', 'not', 'true', 'false'].includes(fieldPath.toLowerCase())) {
-        return match;
-      }
-
-      // Split the path into components
-      const parts = fieldPath.split('.');
-
-      // While decoding, the leading field is a local variable, not a struct field
-      const escapedParts = parts.map((part: string, i: number) =>
-        i === 0 && basePath === "" ? toRustLocalName(part) : toRustFieldName(part)
-      );
-
-      // Check if the first component is a conditional field (Option type)
-      const firstField = parts[0];
-      if (parts.length > 1 && conditionalFields.has(firstField)) {
-        // Generate Option-safe access: field.as_ref().map_or(false, |f| f.rest_of_path OP VALUE)
-        // For now, we'll mark this for special handling by returning a placeholder
-        // that will be processed later
-        const restPath = escapedParts.slice(1).join('.');
-        const escapedFirst = escapedParts[0];
-        // Return a special marker that we'll process after the full expression is built
-        return `__OPTION_ACCESS__${basePath}${escapedFirst}__SEP__${restPath}__END__`;
-      }
-
-      // Simple path - just add the base path prefix
-      return `${basePath}${escapedParts.join('.')}`;
-    }
-  );
-
-  // Process Option access markers
-  // Pattern: __OPTION_ACCESS__self.header__SEP__flags__END__ & 0x01
-  // Should become: self.header.as_ref().map_or(false, |h| h.flags & 0x01 != 0)
-  const optionAccessPattern = /__OPTION_ACCESS__(.+?)__SEP__(.+?)__END__/;
-  const optionMatch = withBasePath.match(optionAccessPattern);
-
-  if (optionMatch) {
-    const optionField = optionMatch[1]; // e.g., "self.header"
-    const innerPath = optionMatch[2];   // e.g., "flags"
-
-    // Extract the rest of the expression after the option access
-    const afterOption = withBasePath.substring(optionMatch.index! + optionMatch[0].length);
-
-    // Build the inner condition (what goes inside the closure)
-    let innerCondition = `h.${innerPath}${afterOption}`;
-
-    // Add != 0 for bitwise expressions if needed
-    if (isBitwiseOnly) {
-      innerCondition = `${innerCondition} != 0`;
-    }
-
-    // Generate Option-safe access
-    return `${optionField}.as_ref().map_or(false, |h| ${innerCondition})`;
-  }
-
-  // For bitwise-only expressions, add "!= 0" to make it a boolean
-  if (isBitwiseOnly) {
-    return `${withBasePath} != 0`;
-  }
-
-  return withBasePath;
 }
 
 /**
@@ -3730,9 +3580,9 @@ function generateConstFieldExpression(field: Field, defaultEndianness: string): 
  * `call` on the value of the field that a computed field measures. For a
  * conditional one that the encoder does not write, the value is `absent`.
  */
-function callOnTarget(target: Field | undefined, path: string, call: string, absent: string, allFields: Field[]): string {
+function callOnTarget(target: Field | undefined, path: string, call: string, absent: string, allFields: Field[], schema: BinarySchema): string {
   if (!target || !isFieldConditional(target)) return `${path}.${call}`;
-  const condition = convertConditionalToRust((target as any).conditional, path.slice(0, path.lastIndexOf(".") + 1), allFields);
+  const condition = convertConditionalToRust((target as any).conditional, path.slice(0, path.lastIndexOf(".") + 1), allFields, schema);
   return `match &${path} { Some(target) if ${condition} => target.${call}, _ => ${absent} }`;
 }
 
@@ -3804,25 +3654,25 @@ function generateComputeComputedValue(
       // the Output's len field will be 0 — which is wrong, but the subsequent
       // encode() recomputes it correctly via the encoder path. The From path
       // is purely for inspection.
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
     } else if ((targetField.type as string) === "string") {
       const encoding = (targetField as any).encoding || "utf8";
       if (encoding === "latin1" || encoding === "ascii") {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "chars().count()", "0", allFields)};`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "chars().count()", "0", allFields, schema)};`);
       } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields)};`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields, schema)};`);
       }
     } else if (schema.types && schema.types[targetField.type as string]) {
       // Composite type — needs encode to measure. Use infallible map for From path.
       const targetTypeName = targetField.type as string;
       if (typeNeedsInputOutputSuffix(targetTypeName, schema) && selfRef !== "self") {
         // In From<Input> for Output, the input field is an Input type — has encode().
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
       } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
       }
     } else if ((targetField.type as string) === "array") {
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields)};`);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields, schema)};`);
     } else {
       // Primitive — .len() doesn't apply; fall back
       return null;
@@ -3841,7 +3691,7 @@ function generateComputeComputedValue(
     if (!targetField) return null;
     const targetRust = toRustFieldName(target as string);
     return {
-      lines: [`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, `${selfRef}.${targetRust}`, "len()", "0", allFields)};`],
+      lines: [`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, `${selfRef}.${targetRust}`, "len()", "0", allFields, schema)};`],
       valueExpr: computedVarName,
     };
   }
@@ -3858,12 +3708,12 @@ function generateComputeComputedValue(
     if ((targetField.type as string) === "array") {
       const items = (targetField as any).items;
       if (items?.type === "uint8") {
-        lines.push(`${indent}let ${computedVarName}: u32 = ${isFieldConditional(targetField) ? `binschema_runtime::crc32(${callOnTarget(targetField, targetPath, "as_slice()", "&[]", allFields)})` : `binschema_runtime::crc32(&${targetPath})`};`);
+        lines.push(`${indent}let ${computedVarName}: u32 = ${isFieldConditional(targetField) ? `binschema_runtime::crc32(${callOnTarget(targetField, targetPath, "as_slice()", "&[]", allFields, schema)})` : `binschema_runtime::crc32(&${targetPath})`};`);
         return { lines, valueExpr: computedVarName };
       }
     }
     if (schema.types && schema.types[targetField.type as string]) {
-      lines.push(`${indent}let ${computedVarName}: u32 = ${callOnTarget(targetField, targetPath, "encode().map(|b| binschema_runtime::crc32(&b)).unwrap_or(0)", "0", allFields)};`);
+      lines.push(`${indent}let ${computedVarName}: u32 = ${callOnTarget(targetField, targetPath, "encode().map(|b| binschema_runtime::crc32(&b)).unwrap_or(0)", "0", allFields, schema)};`);
       return { lines, valueExpr: computedVarName };
     }
     return null;
@@ -3932,7 +3782,7 @@ function generateFieldByteSizeExpr(
     const hasNoValue = fa.const != null || fa.computed != null;
     const present = generateFieldByteSizeExpr(unconditional, schema, selfRef, allFields, hasNoValue ? accessor : "value");
     if (present === null) return null;
-    const condition = convertConditionalToRust(conditional, `${selfRef}.`, allFields);
+    const condition = convertConditionalToRust(conditional, `${selfRef}.`, allFields, schema);
     if (hasNoValue) return `(if ${condition} { ${present} } else { 0usize })`;
     const binding = /\bvalue\b/.test(present) ? "value" : "_";
     return `(match &${accessor} { Some(${binding}) if ${condition} => ${present}, _ => 0usize })`;
@@ -4068,7 +3918,7 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
     if (!isFieldConditional(field)) continue;
     const presentVar = `${toRustFieldName(field.name!)}_present`;
     presence.set(field.name!, { variable: presentVar, hasInput: fieldAny.const == null && fieldAny.computed == null });
-    lines.push(`        let ${presentVar} = ${convertConditionalToRust(fieldAny.conditional, "i.", fields)};`);
+    lines.push(`        let ${presentVar} = ${convertConditionalToRust(fieldAny.conditional, "i.", fields, schema)};`);
   }
   lines.push(`        Self {`);
   for (const field of outputFields) {
@@ -4703,7 +4553,7 @@ function generateFieldStatements(index: number, byteAligned: boolean, scope: Fie
       const { conditional, ...unconditional } = fieldAny;
       const fieldsWithout = fields.map((f, i) => (i === index ? unconditional : f));
       return [
-        `${indent}if ${convertConditionalToRust(conditional, "self.", fields)} {`,
+        `${indent}if ${convertConditionalToRust(conditional, "self.", fields, schema)} {`,
         ...generateFieldStatements(index, byteAligned, { ...scope, fields: fieldsWithout }, indent + "    "),
         `${indent}}`,
       ];
@@ -4728,7 +4578,7 @@ function generateFieldStatements(index: number, byteAligned: boolean, scope: Fie
 
   // Handle conditional fields - only encode if condition is true AND value is Some
   if (isFieldConditional(field)) {
-    return generateEncodeConditionalField(field, fields, defaultEndianness, indent, byteAligned);
+    return generateEncodeConditionalField(field, fields, schema, defaultEndianness, indent, byteAligned);
   }
 
   // Regular input field - encode from self
@@ -4806,7 +4656,7 @@ function generateLeadingFieldEncode(
     return generateEncodeComputedField(field, fields, defaultEndianness, indent, ctxVar, schema, ctxVar === undefined ? undefined : "ctx");
   }
   if (isFieldConditional(field)) {
-    return generateEncodeConditionalField(field, fields, defaultEndianness, indent);
+    return generateEncodeConditionalField(field, fields, schema, defaultEndianness, indent);
   }
   return generateEncodeField(field, defaultEndianness, indent, schema, hasNestedStructs);
 }
@@ -4855,7 +4705,7 @@ function generateEncodeNestedStructField(field: Field, defaultEndianness: string
  * Generates encoding code for a conditional field
  * The field is Option<T> and only encoded if the condition is true
  */
-function generateEncodeConditionalField(field: Field, allFields: Field[], defaultEndianness: string, indent: string, byteAligned?: boolean): string[] {
+function generateEncodeConditionalField(field: Field, allFields: Field[], schema: BinarySchema, defaultEndianness: string, indent: string, byteAligned?: boolean): string[] {
   const lines: string[] = [];
   const fieldAny = field as any;
   const condition = fieldAny.conditional;
@@ -4863,7 +4713,7 @@ function generateEncodeConditionalField(field: Field, allFields: Field[], defaul
 
   // Convert the condition expression to Rust (with self. prefix for field references)
   // Pass allFields so we can detect conditional parent fields for Option-safe access
-  const rustCondition = convertConditionalToRust(condition, "self.", allFields);
+  const rustCondition = convertConditionalToRust(condition, "self.", allFields, schema);
 
   // Generate: if condition { if let Some(value) = self.field { encode(value) } }
   lines.push(`${indent}if ${rustCondition} {`);
@@ -5018,7 +4868,7 @@ function generateEncodeComputedField(
 
     // Check if target is a string with encoding (byte length) or array/other (element count)
     const targetField = allFields.find(f => f.name === target);
-    const measured = (call: string) => callOnTarget(targetField, targetPath, call, "0", allFields);
+    const measured = (call: string) => callOnTarget(targetField, targetPath, call, "0", allFields, schema!);
     const isString = targetField && targetField.type === "string";
     const stringEncoding = isString ? ((targetField as any).encoding || "utf8") : "utf8";
 
@@ -5072,7 +4922,7 @@ function generateEncodeComputedField(
     const targetPath = `self.${targetRust}`;
 
     lines.push(`${indent}// Computed field '${fieldName}': count_of '${target}'`);
-    lines.push(`${indent}let ${computedVarName} = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "len()", "0", allFields)};`);
+    lines.push(`${indent}let ${computedVarName} = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "len()", "0", allFields, schema!)};`);
 
     // Write the computed value
     lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
@@ -5148,7 +4998,7 @@ function generateEncodeComputedField(
     lines.push(`${indent}// Computed field '${fieldName}': crc32_of '${target}'`);
     // First, we need to encode the target field to bytes, then compute CRC32
     // For arrays of u8, we can use the slice directly
-    lines.push(`${indent}let ${crcInputVar}: Vec<u8> = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "to_vec()", "Vec::new()", allFields)};`);
+    lines.push(`${indent}let ${crcInputVar}: Vec<u8> = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "to_vec()", "Vec::new()", allFields, schema!)};`);
     lines.push(`${indent}let ${computedVarName} = binschema_runtime::crc32(&${crcInputVar});`);
     lines.push(`${indent}encoder.write_uint32(${computedVarName}, Endianness::${rustEndianness});`);
   } else if (computed.type === "position_of") {
@@ -6402,16 +6252,6 @@ function generateEncodeCompressed(field: Field, fieldName: string, defaultEndian
 }
 
 /**
- * Rewrites a `count_expr` so each field reference is widened to i64 before the
- * arithmetic. Integer literals and operators are left as they are.
- */
-function widenCountExpr(countExpr: string): string {
-  return countExpr.replace(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*/g, (path) => {
-    return `(${toRustLocalName(path)} as i64)`;
-  });
-}
-
-/**
  * Generates decoding code for a compressed field, binding `let <varName> = ...`.
  */
 function generateDecodeCompressed(field: Field, varName: string, defaultEndianness: string, indent: string, schema: BinarySchema): string[] {
@@ -6653,7 +6493,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
 
     // Convert condition to Rust - for decoding, we use plain variable names (no self.)
     // Pass allFields so we can detect conditional parent fields for Option-safe access
-    const rustCondition = convertConditionalToRust(condition, "", allFields);
+    const rustCondition = convertConditionalToRust(condition, "", allFields ?? [], schema);
 
     // Generate: let field = if condition { Some(decode_value) } else { None };
     lines.push(`${indent}let ${varName} = if ${rustCondition} {`);
@@ -7557,10 +7397,8 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     lines.push(`${indent}let mut ${varName} = Vec::with_capacity(decoder.capacity_hint(count));`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "computed_count") {
-    // Count is computed from another expression, evaluated in i64 so that
-    // `max - min + 1` over uint8 fields does not wrap at the field width.
-    const countExpr = field.count_expr || "0";
-    lines.push(`${indent}let count = usize::try_from(${widenCountExpr(countExpr)}).map_err(|_| binschema_runtime::BinSchemaError::InvalidValue("computed count is negative".to_string()))?;`);
+    const fields: Field[] = (schema.types[containingTypeName ?? ""] as any)?.sequence ?? [];
+    lines.push(...rustCount("count", field.count_expr || "0", fields, schema, indent));
     lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint("count", items, schema)});`);
     lines.push(`${indent}for _ in 0..count {`);
   } else if (kind === "packed_count") {
@@ -8244,7 +8082,7 @@ function escapeRustIdent(name: string): string {
 /**
  * Converts a field name to Rust field name (snake_case)
  */
-function toRustFieldName(name: string | undefined): string {
+export function toRustFieldName(name: string | undefined): string {
   if (!name) {
     return "_unnamed";
   }
@@ -8290,7 +8128,7 @@ function toRustFieldName(name: string | undefined): string {
  * Generated code never ends a variable of its own in an underscore, so a field called
  * `decoder`, `length` or `ctx` cannot shadow one, nor be shadowed by one.
  */
-function toRustLocalName(name: string | undefined): string {
+export function toRustLocalName(name: string | undefined): string {
   const [head, ...rest] = toRustFieldName(name).split(".");
   return [`${head.replace(/^r#/, "")}_`, ...rest].join(".");
 }

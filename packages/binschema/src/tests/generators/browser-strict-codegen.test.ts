@@ -73,7 +73,6 @@ const RUNTIME_FILES = [
   "node-file.ts",
   "crc32.ts",
   "errors.ts",
-  "expression-evaluator.ts",
   "expr-helpers.ts",
 ];
 

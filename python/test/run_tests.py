@@ -161,11 +161,8 @@ def run_test_suite(suite: dict) -> list[dict]:
                 print(f"  {i:4d} | {line}")
             print("=== End generated code ===")
 
-        # Fix import in generated code: replace binschema_runtime with runtime.bitstream
-        fixed_code = code.replace(
-            "from binschema_runtime import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32",
-            "from runtime.bitstream import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32"
-        )
+        # Fix imports in generated code: the runtime is not installed as binschema_runtime
+        fixed_code = code.replace("from binschema_runtime import", "from runtime import")
         # Also remove duplicate future import
         fixed_code = fixed_code.replace('from __future__ import annotations\n', '', 1)
 

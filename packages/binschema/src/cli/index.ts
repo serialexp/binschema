@@ -261,9 +261,9 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
       const outputPath = join(absoluteOut, "generated.ts");
       writeFileSync(outputPath, code, "utf-8");
 
-      // Copy runtime dependencies. errors.ts and expression-evaluator.ts are
-      // imported unconditionally by the generated code (and bit-stream.ts itself
-      // imports errors.js), so they must always travel with the output.
+      // Copy runtime dependencies. errors.ts is imported
+      // unconditionally by the generated code (and by bit-stream.ts itself), so
+      // it must always travel with the output.
       const runtimeFiles = [
         "bit-stream.ts",
         "seekable-bit-stream.ts",
@@ -275,10 +275,9 @@ async function handleGenerate(command: GenerateCommand): Promise<void> {
         "node-file.ts",
         "crc32.ts",
         "errors.ts",
-        "expression-evaluator.ts",
-        // Safe conditional/expression evaluation helpers (__bs_*). Imported by
-        // generated code only when it has conditional/expression fields, but
-        // copied unconditionally so the import always resolves when present.
+        // The operators of schema expressions (__bs_*). Imported by generated
+        // code only when it uses one, but copied unconditionally so the import
+        // always resolves when present.
         "expr-helpers.ts",
       ];
       // The codec registry (and its vendored fflate source) is only needed when
@@ -511,7 +510,7 @@ async function runRustGenerator(opts: { schema: BinarySchema; typeName: string; 
   mkdirSync(runtimeCrateSrcDir, { recursive: true });
 
   // Copy runtime source files (exclude test_schema.rs which is test-only)
-  const runtimeFiles = ["bitstream.rs", "context.rs", "codecs.rs"];
+  const runtimeFiles = ["bitstream.rs", "context.rs", "codecs.rs", "expr.rs"];
   for (const file of runtimeFiles) {
     copyRuntimeFile(join(runtimeSrcDir, file), join(runtimeCrateSrcDir, file), "rust/src/");
   }

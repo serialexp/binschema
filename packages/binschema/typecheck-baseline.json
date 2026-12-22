@@ -2,7 +2,6 @@
   "knownFailing": [
     "aggregate_size_with_position",
     "array_element_type_size",
-    "conditional_nested_parent",
     "context_corresponding_single_array",
     "context_deep_nesting_cross_reference",
     "context_error_array_index_out_of_bounds",

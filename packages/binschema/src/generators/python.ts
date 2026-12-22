@@ -6,6 +6,7 @@ import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVar
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { constMismatchMessage } from "./const-message.js";
+import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 
@@ -213,59 +214,6 @@ function isFieldConditional(field: any): boolean {
 }
 
 /**
- * Convert conditional expression to Python
- */
-function convertConditionalToPython(condition: string, basePath: string = "value"): string {
-  // Replace logical operators (order matters - do multi-char first)
-  let expr = condition
-    .replace(/&&/g, ' and ')
-    .replace(/\|\|/g, ' or ')
-    .replace(/!==/g, ' != ')
-    .replace(/===/g, ' == ')
-    .replace(/!=/g, ' != ')
-    .replace(/==/g, ' == ')
-    .replace(/\btrue\b/g, 'True')
-    .replace(/\bfalse\b/g, 'False');
-
-  // Replace ! (not) but not != which was already handled
-  expr = expr.replace(/!(?!=)/g, 'not ');
-
-  // Handle hex literals (preserve them)
-  // Replace field references like "header.flags" -> basePath["header"]["flags"]
-  // and simple references like "flags" -> basePath["flags"]
-  const reserved = new Set(['True', 'False', 'None', 'and', 'or', 'not', 'in', 'is', 'if', 'else']);
-  const identifierRegex = /\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g;
-
-  expr = expr.replace(identifierRegex, (match) => {
-    if (reserved.has(match)) return match;
-    if (/^\d/.test(match)) return match;
-    if (match === basePath || match.startsWith(`${basePath}.`)) return match;
-
-    // Convert dotted path to nested dict access. Use .get() chains so that
-    // missing parent fields short-circuit to None (Python truthiness handles
-    // it), letting conditionals like `header.flags & 0x01` evaluate False
-    // when `header` itself is absent.
-    const parts = match.split('.');
-    if (parts.length === 1) {
-      return `${basePath}.get(${JSON.stringify(parts[0])}, 0)`;
-    }
-    let access = basePath;
-    for (let i = 0; i < parts.length; i++) {
-      const part = parts[i];
-      const isLast = i === parts.length - 1;
-      if (isLast) {
-        access = `(${access} or {}).get(${JSON.stringify(part)}, 0)`;
-      } else {
-        access = `(${access} or {}).get(${JSON.stringify(part)})`;
-      }
-    }
-    return access;
-  });
-
-  return expr;
-}
-
-/**
  * Generate Python encode expression for a single field
  */
 function generateFieldEncode(field: any, valuePath: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string, parentFields?: any[]): string {
@@ -273,7 +221,7 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
 
   // Handle conditional fields
   if (field.conditional) {
-    const condition = convertConditionalToPython(field.conditional, valuePath.split('.')[0]);
+    const condition = convertConditionalToPython(field.conditional, valuePath.split('.')[0], parentFields && { fields: parentFields, schema });
     // For conditional fields, we need to check if the field exists
     code += `${indent}if ${condition}:\n`;
     indent += '    ';
@@ -1010,6 +958,9 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
   } else if (typeof (typeDef as any).type === 'string' && schema.types[(typeDef as any).type]) {
     // Alias: typeDef is { type: "OtherType" } - recurse with target type
     code += generateTypeRefEncode({ ...field, type: (typeDef as any).type }, fieldAccess, indent, endianness, schema, bitOrder, valuePath);
+  } else if (isBuiltinFieldType((typeDef as any).type)) {
+    // Alias of a built-in type (e.g. a named uint16)
+    code += generateFieldEncode({ ...typeDef, name: undefined }, fieldAccess, indent, endianness, schema, bitOrder);
   } else {
     throw new Error(`Python generator: unsupported type reference encode for '${field.type}' on field '${field.name}'`);
   }
@@ -1745,7 +1696,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
 
   // Nothing is written for a conditional target whose condition fails
   if (targetFieldDef?.conditional && !target.startsWith("../")) {
-    const written = convertConditionalToPython(targetFieldDef.conditional, valuePath.split('.')[0]);
+    const written = convertConditionalToPython(targetFieldDef.conditional, valuePath.split('.')[0], { fields: parentFields!, schema });
     code += `${indent}_target_val_${field.name} = ${valuePath}.get("${target}") if ${written} else None\n`;
     code += `${indent}if _target_val_${field.name} is None:\n`;
     code += `${indent}    ${lengthVar} = 0\n`;
@@ -2214,14 +2165,7 @@ function generateArrayDecode(field: any, fieldAssign: string, resultPath: string
     const countExpr = field.count_expr;
     const countField = field.count_field || field.length_field;
     if (countExpr) {
-      const intDivExpr = countExpr.replace(/(?<!\/)\/(?!\/)/g, '//');
-      const pyExpr = intDivExpr.replace(/\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g, (match: string) => {
-        if (/^\d/.test(match)) return match;
-        if (['and', 'or', 'not', 'True', 'False', 'None'].includes(match)) return match;
-        const parts = match.split('.');
-        return `${resultPath}${parts.map((p: string) => `[${JSON.stringify(p)}]`).join('')}`;
-      });
-      code += `${indent}${countVar} = ${pyExpr}\n`;
+      code += `${indent}${countVar} = ${convertCountToPython(countExpr, resultPath)}\n`;
     } else if (countField) {
       code += `${indent}${countVar} = ${pyFieldAccessWithRootFallback(countField)}\n`;
     } else {
@@ -2433,7 +2377,7 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
     code += `${indent}_disc_val = ${pyFieldAccessWithRootFallback(discField)}\n`;
   }
 
-  code += pyVariantChain(variants, "_disc_val", indent, (variant, inner) =>
+  code += pyVariantChain(variants, "_disc_val", field.discriminator?.peek !== undefined, indent, (variant, inner) =>
     `${inner}${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`,
     "Unknown discriminator value");
   if (budget) {
@@ -2445,24 +2389,21 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
 
 /**
  * An if/elif chain over the variants of a union: `emit` gives the code for the first
- * one whose `when` holds for `value`, a Python expression. The fallback, a variant
- * without a `when`, takes what is left; without one that is an INVALID_VARIANT error.
+ * one whose `when` holds for `value`, a Python expression: an int when it was peeked at.
+ * The fallback, a variant without a `when`, takes what is left; without one that is an
+ * INVALID_VARIANT error.
  */
 function pyVariantChain(
   variants: any[],
   value: string,
+  isPeeked: boolean,
   indent: string,
   emit: (variant: any, indent: string) => string,
   noMatch: string
 ): string {
   let code = "";
   for (const variant of variants.filter((v) => v.when)) {
-    const condition = variant.when
-      .replace(/\bvalue\b/g, () => value)
-      .replace(/===/g, "==")
-      .replace(/!==/g, "!=")
-      .replace(/\s*&&\s*/g, " and ")
-      .replace(/\s*\|\|\s*/g, " or ");
+    const condition = convertWhenToPython(variant.when, value, isPeeked);
     code += `${indent}${code === "" ? "if" : "elif"} ${condition}:\n${emit(variant, indent + "    ")}`;
   }
   const fallback = variants.find((v) => !v.when);
@@ -2610,6 +2551,9 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
   } else if (typeof (typeDef as any).type === 'string' && schema.types[(typeDef as any).type]) {
     // Alias: typeDef is { type: "OtherType" } - recurse with target type
     code += generateTypeRefDecode({ ...field, type: (typeDef as any).type }, fieldAssign, indent, endianness, schema, bitOrder);
+  } else if (isBuiltinFieldType((typeDef as any).type)) {
+    // Alias of a built-in type (e.g. a named uint16)
+    code += generateFieldDecode({ ...typeDef, name: undefined }, fieldAssign, indent, endianness, schema, bitOrder);
   } else {
     throw new Error(`Python generator: unsupported type reference decode for '${field.type}' on field '${field.name}'`);
   }
@@ -2671,8 +2615,14 @@ export function generatePython(
     lines.push(``);
   }
 
+  let code = lines.join("\n");
+  if (code.includes("_expr.")) {
+    const imports = `from ${runtimeModule} import BitStreamEncoder`;
+    code = code.replace(imports, `from ${runtimeModule} import expr as _expr\n${imports}`);
+  }
+
   return {
-    code: lines.join("\n"),
+    code,
     typeName,
   };
 }
@@ -3033,7 +2983,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
     } else {
       throw new Error(`Inline DU instance '${name}' has no discriminator field/peek`);
     }
-    lines.push(pyVariantChain(union.variants, "_disc", indent, (variant, inner) =>
+    lines.push(pyVariantChain(union.variants, "_disc", union.discriminator.peek !== undefined, indent, (variant, inner) =>
       `${inner}result["${name}"] = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`,
       `Unknown discriminator value for instance '${name}'`).trimEnd());
   } else {

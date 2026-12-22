@@ -7,6 +7,7 @@ from .bitstream import (
     _resolve_deferred_patches,
     set_max_nesting_depth,
 )
+from . import expr
 from .errors import BinSchemaError, ErrorCode
 from .codecs import Codec, decompress_region, register_codec, resolve_codec, set_max_decompressed_size
 
@@ -21,6 +22,7 @@ __all__ = [
     "ErrorCode",
     "Codec",
     "decompress_region",
+    "expr",
     "register_codec",
     "resolve_codec",
     "set_max_decompressed_size",

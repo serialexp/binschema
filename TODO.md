@@ -175,7 +175,8 @@ cases). Work through in order; each item is one commit.
   - [ ] Rust decodes a nested array of a kind other than `length_prefixed` or
     `fixed` as if it were fixed with length 0 (from reading the generator, not
     tested). Go refuses such a schema with an error.
-  - [ ] A negative `computed_count` traps in Zig instead of failing (C12).
+  - [x] A negative `computed_count` traps in Zig instead of failing (fixed with
+    C12).
 - [x] **T13 Decompression has no output cap (all 5 runtimes).** All `compressed`
   regions of one decode share a limit on their declared output (256 MiB, set with
   `setMaxDecompressedSize`), charged before allocating. The built-in codecs stop
@@ -428,15 +429,19 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] A fixed-length string ends at its first zero byte in TS, but only loses its
     trailing zeros in Python and Zig (Go and Rust not checked). `41 00 42` decodes
     differently; pick one rule and add a suite.
-- [ ] **C12 Cross-target expression & conditional semantics divergence.**
-  Python `//` floors while TS truncates toward zero (`python.ts:2340`,
-  `expression-evaluator.ts:179`); Go and Rust emit unguarded division that can
-  panic on zero (`go.ts:1360`, `rust.ts:8231`); Zig casts each operand to
-  `usize` before evaluating, failing on valid expressions with negative
-  intermediates (`zig/decode.ts:778`); Go conditionals fail to compile on
-  mixed-width integer comparisons (`go.ts:4697`); Rust normalizes bitmask
-  truthiness only at top level (`rust.ts:2269`). Parse expressions once, lower
-  with schema types, and use checked arithmetic with a shared rounding rule.
+- [x] **C12 Cross-target expression & conditional semantics divergence.**
+  `schema/expression.ts` parses and type-checks `conditional`, `when` and
+  `count_expr` once; the five generators lower its tree. Integers are exact up to
+  ±(2^64-1), `/` truncates toward zero, and what cannot be evaluated makes a
+  comparison false and a count an error. Covered by `expression_*`. Also fixed on
+  the way: Python could not use an alias of a built-in type (`Level: uint16`).
+  Follow-ups:
+  - [ ] A field that is both `conditional` and `optional`: TypeScript and Zig
+    write no absence marker when the condition holds and there is no value, and
+    the Rust generator refuses it.
+  - [ ] A `conditional` field whose condition holds but that has no value is
+    left out silently by Rust (check the other targets): the bytes no longer
+    decode.
 - [ ] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
   - `packages/binschema/src/schema/binary-schema.ts:1954`, `:2049`: the first
     union arm accepts any `type` string with `.passthrough()`, letting invalid

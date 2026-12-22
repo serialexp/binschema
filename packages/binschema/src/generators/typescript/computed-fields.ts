@@ -54,10 +54,10 @@ function makeUniqueComputedVar(fieldName: string): string {
  * When `target` names a conditional field next to the computed one: the
  * condition under which the encoder writes it. Undefined for any other target.
  */
-function writtenCondition(target: string, targetPath: string, basePath: string, containingFields: Field[] | undefined): string | undefined {
+function writtenCondition(target: string, targetPath: string, basePath: string, containingFields: Field[] | undefined, schema: BinarySchema): string | undefined {
   const sibling = containingFields?.find((field) => (field as any).name === target);
   return sibling && isFieldConditional(sibling)
-    ? `${convertConditionalToTypeScript((sibling as any).conditional, basePath)} && ${targetPath} !== undefined`
+    ? `${convertConditionalToTypeScript((sibling as any).conditional, basePath, { fields: containingFields!, schema })} && ${targetPath} !== undefined`
     : undefined;
 }
 
@@ -143,7 +143,7 @@ function generateFieldEncodingToBytes(
   if ((fieldAny as any).conditional) {
     const condition = (fieldAny as any).conditional;
     // Convert condition to TypeScript
-    const tsCondition = convertConditionalToTypeScript(condition, baseObjectPath);
+    const tsCondition = convertConditionalToTypeScript(condition, baseObjectPath, containingFields && { fields: containingFields, schema });
     // A const field has no value that could be missing
     const present = fieldAny.const === undefined ? ` && ${valuePath} !== undefined` : "";
     code += `${indent}if (${tsCondition}${present}) {\n`;
@@ -1064,7 +1064,7 @@ export function generateEncodeComputedField(
         }
       }
 
-      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields);
+      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields, schema);
       if (written) {
         code += `${indent}if (${written}) {\n`;
         indent += "  ";
@@ -1266,7 +1266,7 @@ export function generateEncodeComputedField(
         }
       }
 
-      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields);
+      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields, schema);
       code += `${indent}const ${computedVar} = ${written ? `${written} ? crc32(${targetPath}) : 0` : `crc32(${targetPath})`};\n`;
     }
 
