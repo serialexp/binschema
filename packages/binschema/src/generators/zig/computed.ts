@@ -22,7 +22,7 @@
 
 import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldName, uniqueVar } from "./naming.js";
-import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
+import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, translateConditional, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 
@@ -390,11 +390,14 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
  * sub-byte) — a child referencing one will fault at runtime rather than silently
  * miscompute.
  */
-function frameLengthCall(field: any, schema: any, selfPath: string, frameVar: string): string | null {
+function frameLengthCall(field: any, ctx: EmitCtx, frameVar: string): string | null {
   if (!field.name || field.computed || field.const !== undefined) return null;
-  const access = `${selfPath}.${zigFieldName(field.name)}`;
-  const setLen = `setLength(${frameVar}, "${field.name}", ${sliceOf(field, access, schema)}.len)`;
-  if (INT_FIELD_TYPES.has(field.type)) return `setScalarLength(${frameVar}, "${field.name}", ${access})`;
+  const { schema } = ctx;
+  const access = `${ctx.selfPath}.${zigFieldName(field.name)}`;
+  const setLen = `setLength(${frameVar}, "${field.name}", ${lengthOf(field, access, ctx)})`;
+  if (INT_FIELD_TYPES.has(field.type)) {
+    return `setScalarLength(${frameVar}, "${field.name}", ${field.conditional ? `(${access} orelse 0)` : access})`;
+  }
   if (field.type === "string" || field.type === "bytes" || field.type === "array") {
     return setLen;
   }
@@ -412,6 +415,14 @@ function sliceOf(field: any, access: string, schema: any): string {
   return typeof field?.type === "string" && isRecursiveArray(field.type, schema) ? `${access}.value` : access;
 }
 
+/** The `.len` of a string, bytes or array field; 0 for a conditional one that is not written. */
+function lengthOf(field: any, access: string, ctx: EmitCtx): string {
+  if (!field?.conditional) return `${sliceOf(field, access, ctx.schema)}.len`;
+  const condition = translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema);
+  const length = `if (${access}) |present| ${sliceOf(field, "present", ctx.schema)}.len else 0`;
+  return `(if (${condition}) (${length}) else 0)`;
+}
+
 /**
  * Emit the eager parent-frame length registrations, run at the top of a struct's
  * encode (before any child is encoded) so `length_of ../field` children can read
@@ -425,7 +436,7 @@ export function emitFrameLengthRegistration(
 ): string[] {
   const lines: string[] = [];
   for (const f of fields) {
-    const call = frameLengthCall(f, ctx.schema, ctx.selfPath, frameVar);
+    const call = frameLengthCall(f, ctx, frameVar);
     if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
   }
   return lines;
@@ -505,6 +516,21 @@ export function emitIntWrite(intType: string, expr: string, e: string, indent: s
   const width = PATCH_WIDTH[intType];
   if (!width) throw new ZigNotImplemented(`length storage type '${intType}'`);
   return [`${indent}try ${ENC}.writeLength(${width}, ${expr}, ${e});`];
+}
+
+/** Whether emitComputedBackpatch fills in this computed field once its struct is written. */
+export function isBackpatched(field: any, ctx: EmitCtx): boolean {
+  const c = field.computed;
+  if (!c?.target || isParentRef(c.target) || isSelector(c.target)) return false;
+  return c.type === "position_of" || c.type === "crc32_of"
+    || (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields));
+}
+
+/** The placeholder of a back-patched field, null when its condition fails. */
+export function emitConditionalPlaceholder(field: any, cond: string, indent: string): string[] {
+  const suffix = PLACEHOLDER_SUFFIX[field.type];
+  if (!suffix) throw new ZigNotImplemented(`back-patched field of type '${field.type}'`);
+  return [`${indent}const ${placeholderVar(field.name)} = if (${cond}) try ${ENC}.placeholder${suffix}() else null;`];
 }
 
 /**
@@ -593,7 +619,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     // Same-struct: string/bytes -> byte length; array -> element count. Both map
     // to the Zig slice `.len`, and the value is known from the input directly.
     const targetField = ctx.fields?.find((f) => f.name === target);
-    return writeValue(`${sliceOf(targetField, `${ctx.selfPath}.${zigFieldName(target)}`, ctx.schema)}.len`);
+    return writeValue(lengthOf(targetField, `${ctx.selfPath}.${zigFieldName(target)}`, ctx));
   }
 
   if (t === "position_of") {
@@ -856,35 +882,37 @@ export function computedTargets(fields: any[], schema?: any): ComputedTargets {
 export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: string): string[] {
   const lines: string[] = [];
   for (const f of fields) {
+    if (!isBackpatched(f, ctx)) continue;
     const c = f.computed;
-    if (!c || !c.target || isParentRef(c.target) || isSelector(c.target)) continue;
     const e = zigEndianness(f.endianness, ctx.endianness);
+    // A conditional field has a placeholder only when its condition held.
+    const inner = f.conditional ? indent + "    " : indent;
+    const placeholder = f.conditional ? "present" : placeholderVar(f.name);
+    if (f.conditional) lines.push(`${indent}if (${placeholderVar(f.name)}) |present| {`);
 
     if (c.type === "position_of") {
       const align = c.alignment || 1;
       if (align > 1) {
         const v = `_pos_${f.name}`;
-        lines.push(`${indent}var ${v}: usize = ${fieldOffVar(c.target)};`);
-        lines.push(`${indent}if (${v} % ${align} != 0) ${v} += ${align} - (${v} % ${align});`);
-        lines.push(`${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ${v}, ${e});`);
+        lines.push(`${inner}var ${v}: usize = ${fieldOffVar(c.target)};`);
+        lines.push(`${inner}if (${v} % ${align} != 0) ${v} += ${align} - (${v} % ${align});`);
+        lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${v}, ${e});`);
       } else {
-        lines.push(`${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ${fieldOffVar(c.target)}, ${e});`);
+        lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${fieldOffVar(c.target)}, ${e});`);
       }
     } else if (c.type === "crc32_of") {
       lines.push(
-        `${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ` +
+        `${inner}try ${ENC}.patch(${placeholder}, ` +
           `${RT}.computeCrc32((try ${ENC}.view())[${fieldOffVar(c.target)}..${fieldEndVar(c.target)}]), ${e});`,
       );
-    } else if (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields)) {
+    } else {
       // Measured byte span: end - start of the target field's encoded bytes,
       // plus any constant `offset` (e.g. a BIT STRING's leading unused-bits byte).
       const span = `${fieldEndVar(c.target)} - ${fieldOffVar(c.target)}`;
       const len = c.offset ? `try ${RT}.offsetLength(${span}, ${c.offset})` : span;
-      lines.push(
-        `${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ` +
-          `${len}, ${e});`,
-      );
+      lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${len}, ${e});`);
     }
+    if (f.conditional) lines.push(`${indent}}`);
   }
   return lines;
 }

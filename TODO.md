@@ -151,9 +151,9 @@ cases). Work through in order; each item is one commit.
   - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
     marker, so it is an encode error there.
   - [ ] The schema accepts a non-integer computed `offset`.
-  - [ ] Go `generateFieldSizeCalculation` ignores bit fields and padding, and
+  - [x] Go `generateFieldSizeCalculation` ignores bit fields and padding, and
     sizes computed/const varlengths from a struct field that does not exist
-    (see C9).
+    (fixed with C9).
   - [ ] `length_of ../field` on a negative signed scalar wraps to a uint64 in Go;
     Zig fails.
   - [ ] A `length_of` over a latin1 or utf16 string uses the UTF-8 length in Zig
@@ -363,17 +363,39 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   returns a `Decoded(T)` that owns an arena, so a failed decode frees everything
   and a successful one can be freed at all; `decodeLeaky` uses the caller's arena.
   The Zig harness decodes with a leak-checking allocator.
-- [ ] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
-  - TS (`typescript/size-calculation.ts:269`) checks `if` instead of `conditional`
-    (Go is fixed) and sizes delta arrays from the absolute values; TS also sizes fixed strings from content
-    instead of wire width, omits null terminators, and omits framing for
-    `packed_count` / `length_prefixed_items` (`:322`, `:639`); Go skips
-    alignment padding (`go.ts:2590`).
-  - TS `calculateSize` accepts `<Name>` (which aliases `<Name>Output`) instead
-    of `<Name>Input` (`size-calculation.ts:826`, `interface-generation.ts:381`),
-    breaking strict `tsc` when callers omit computed fields.
-  - Add tests asserting `calculateSize(input) === encode(input).length` across
-    all framing shapes.
+- [x] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
+  The size methods are rewritten on shared width rules (`measurable-size.ts`), take
+  `<Name>Input` in TS, and encode the value where its size does not follow from the
+  fields alone. The TS and Go harnesses compare them with every encoded length.
+  Conditional `const` and computed fields now work in all five languages, and a
+  `length_of`/`crc32_of` counts a conditional target only when it is written.
+  Follow-ups, found by reading the generators; none has a suite yet:
+  - [ ] `position_of <sibling>` is wrong when a variable-size field lies between it
+    and its target: Go falls back to the current position (`generateComputedValue`),
+    Rust adds only the field's own size. Go can use `goFieldsSize`.
+  - [ ] `position_of ../field` in Go is only right when the header struct comes first
+    and the field is the header's last.
+  - [ ] TS `from_after_field` content (`generateFieldEncodingToBytesCore`) is a
+    partial copy of the field encoder: strings without prefix or terminator, and it
+    throws for most array kinds, bool, optional and unions. Rust had the same copy
+    and now uses the normal encoder (`generateContentWithLength`).
+  - [ ] Go encodes `from_after_field` content without the containing type name, so the
+    nil check for required recursive pointers is missing there.
+  - [ ] Go's position pre-pass does not count the prefix of `byte_length_prefixed`
+    and `packed_count` arrays, nor the item prefixes of `length_prefixed_items`.
+  - [ ] Zig has no codegen for a content-first struct (varlength length of a struct,
+    or `from_after_field`) that also has a parent reference, `position_of` or
+    `crc32_of`. It fails at generation time (`ZigNotImplemented`).
+  - [ ] When a condition holds but the value is missing, TS and Rust encode nothing
+    for it, which cannot be decoded; Zig unwraps it with `.?`, a panic; Go writes a
+    zero value. Python is not checked. It should be an encode error everywhere.
+  - [ ] `length_of ../field` with a conditional parent field still measures the value
+    and ignores the condition.
+  - [ ] A second `encode()` on one generated TS encoder appends to the first output.
+  - [ ] Generated TS names contain a timestamp and a random suffix
+    (`makeUniqueComputedVar`), so the output differs on every run.
+  - [ ] TS varlength sizes are inline BigInt functions; a runtime helper would be
+    smaller and faster.
 - [ ] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
   - `go.ts:3254`, `:6473`: inline instance decoder parses `when` by slicing
     after `==`, turning non-`==` predicates into comments and breaking compound

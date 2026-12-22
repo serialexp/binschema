@@ -1064,8 +1064,13 @@ fn generate_expected_output(
         }
         let rust_field_name = escape_rust_keyword(&to_snake_case(field_name));
 
-        // Const fields are fixed by the schema; the decoded value carries them.
+        // Const fields are fixed by the schema; the decoded value carries them, unless
+        // the condition of a conditional one failed and the case leaves it out.
         if let Some(const_value) = &field.r#const {
+            if field.conditional.is_some() && !value_map.contains_key(field_name) {
+                result.push_str(&format!("                {}: None,\n", rust_field_name));
+                continue;
+            }
             let formatted = format_value_with_field_and_suffix(
                 const_value, field, schema, prefix, current_type_name, "Output",
             );
@@ -1604,8 +1609,13 @@ fn format_nested_struct_with_suffix(
         // Handle const fields - for Output types, include them with their constant values
         if let Some(ref const_val) = field.r#const {
             if suffix == "Output" {
-                // Include const field with its constant value
-                let formatted_value = format_value_simple(const_val);
+                // Include const field with its constant value; a conditional one is an
+                // Option, and None when the case leaves it out.
+                let formatted_value = match (&field.conditional, value_map.get(field_name_lower)) {
+                    (None, _) => format_value_simple(const_val),
+                    (Some(_), Some(_)) => format!("Some({})", format_value_simple(const_val)),
+                    (Some(_), None) => "None".to_string(),
+                };
                 result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
             }
             // For Input types (suffix != "Output"), skip const fields

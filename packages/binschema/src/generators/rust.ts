@@ -3301,28 +3301,6 @@ function generateFromAfterContentHelpers(
     const fromAfterIdx = fields.findIndex((f) => f.name === fromAfter);
     if (fromAfterIdx < 0) continue;
 
-    const subsequent = fields.slice(fromAfterIdx + 1);
-
-    // Replicate the encode pipeline's `fieldsConsumedByFromAfter` logic so
-    // we don't double-emit fields that a *nested* from_after_field claims.
-    // Skip the current field itself — its own from_after relationship is
-    // what defines this helper, not a nested one.
-    const consumedByNested = new Set<string>();
-    for (const sf of subsequent) {
-      if (sf.name === field.name) continue;
-      const sfa: any = sf;
-      if (sfa.computed?.type === "length_of" && sfa.computed.from_after_field) {
-        const innerFromAfter = sfa.computed.from_after_field;
-        const innerFromAfterIdx = fields.findIndex((f) => f.name === innerFromAfter);
-        if (innerFromAfterIdx >= 0) {
-          for (let j = innerFromAfterIdx + 1; j < fields.length; j++) {
-            const nm = fields[j].name;
-            if (nm && nm !== sf.name) consumedByNested.add(nm);
-          }
-        }
-      }
-    }
-
     const helperName = `_post_${toRustFieldName(field.name!)}_bytes`;
     const intoHelperName = `_post_${toRustFieldName(field.name!)}_into`;
 
@@ -3342,22 +3320,9 @@ function generateFromAfterContentHelpers(
     lines.push(``);
     lines.push(`    fn ${intoHelperName}(&self, encoder: &mut BitStreamEncoder) -> Result<()> {`);
 
-    for (const sf of subsequent) {
-      if (!sf.name) continue;
-      if (sf.name === field.name) continue;
-      if (consumedByNested.has(sf.name)) continue;
-
-      const sfa: any = sf;
-      if (sfa.const != null) {
-        lines.push(...generateEncodeConstField(sf, sfa.const, defaultEndianness, "        ", true));
-      } else if (sfa.computed != null) {
-        lines.push(...generateEncodeComputedField(sf, fields, defaultEndianness, "        ", undefined, schema));
-      } else if (isFieldConditional(sf)) {
-        lines.push(...generateEncodeConditionalField(sf, fields, defaultEndianness, "        ", true));
-      } else {
-        lines.push(...generateEncodeField(sf, defaultEndianness, "        ", schema, false, undefined, true));
-      }
-    }
+    lines.push(...generateEncodeFields(contentIndices(fields, field, fromAfterIdx), {
+      fields, schema, defaultEndianness, bitOrder, hasNestedStructs: false, needsContext: false,
+    }, "        "));
 
     lines.push(`        Ok(())`);
     lines.push(`    }`);
@@ -3702,6 +3667,16 @@ function generateConstFieldExpression(field: Field, defaultEndianness: string): 
 }
 
 /**
+ * `call` on the value of the field that a computed field measures. For a
+ * conditional one that the encoder does not write, the value is `absent`.
+ */
+function callOnTarget(target: Field | undefined, path: string, call: string, absent: string, allFields: Field[]): string {
+  if (!target || !isFieldConditional(target)) return `${path}.${call}`;
+  const condition = convertConditionalToRust((target as any).conditional, path.slice(0, path.lastIndexOf(".") + 1), allFields);
+  return `match &${path} { Some(target) if ${condition} => target.${call}, _ => ${absent} }`;
+}
+
+/**
  * Generates pure-compute Rust code for a computed field's value, suitable
  * for use in both encode() (then followed by a write) and From<Input> for
  * Output (then used as the field expression). Returns null when the
@@ -3769,25 +3744,25 @@ function generateComputeComputedValue(
       // the Output's len field will be 0 — which is wrong, but the subsequent
       // encode() recomputes it correctly via the encoder path. The From path
       // is purely for inspection.
-      lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
     } else if ((targetField.type as string) === "string") {
       const encoding = (targetField as any).encoding || "utf8";
       if (encoding === "latin1" || encoding === "ascii") {
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.chars().count();`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "chars().count()", "0", allFields)};`);
       } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.len();`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields)};`);
       }
     } else if (schema.types && schema.types[targetField.type as string]) {
       // Composite type — needs encode to measure. Use infallible map for From path.
       const targetTypeName = targetField.type as string;
       if (typeNeedsInputOutputSuffix(targetTypeName, schema) && selfRef !== "self") {
         // In From<Input> for Output, the input field is an Input type — has encode().
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
       } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.encode_measuring().map(|b| b.len()).unwrap_or(0);`);
+        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields)};`);
       }
     } else if ((targetField.type as string) === "array") {
-      lines.push(`${indent}let ${computedVarName}: usize = ${targetPath}.len();`);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields)};`);
     } else {
       // Primitive — .len() doesn't apply; fall back
       return null;
@@ -3806,7 +3781,7 @@ function generateComputeComputedValue(
     if (!targetField) return null;
     const targetRust = toRustFieldName(target as string);
     return {
-      lines: [`${indent}let ${computedVarName}: usize = ${selfRef}.${targetRust}.len();`],
+      lines: [`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, `${selfRef}.${targetRust}`, "len()", "0", allFields)};`],
       valueExpr: computedVarName,
     };
   }
@@ -3823,12 +3798,12 @@ function generateComputeComputedValue(
     if ((targetField.type as string) === "array") {
       const items = (targetField as any).items;
       if (items?.type === "uint8") {
-        lines.push(`${indent}let ${computedVarName}: u32 = binschema_runtime::crc32(&${targetPath});`);
+        lines.push(`${indent}let ${computedVarName}: u32 = ${isFieldConditional(targetField) ? `binschema_runtime::crc32(${callOnTarget(targetField, targetPath, "as_slice()", "&[]", allFields)})` : `binschema_runtime::crc32(&${targetPath})`};`);
         return { lines, valueExpr: computedVarName };
       }
     }
     if (schema.types && schema.types[targetField.type as string]) {
-      lines.push(`${indent}let ${computedVarName}: u32 = ${targetPath}.encode().map(|b| binschema_runtime::crc32(&b)).unwrap_or(0);`);
+      lines.push(`${indent}let ${computedVarName}: u32 = ${callOnTarget(targetField, targetPath, "encode().map(|b| binschema_runtime::crc32(&b)).unwrap_or(0)", "0", allFields)};`);
       return { lines, valueExpr: computedVarName };
     }
     return null;
@@ -3846,7 +3821,7 @@ function generateComputeComputedValue(
     const sizePieces: string[] = [];
     for (const f of fieldsBefore) {
       if (!f.name) continue;
-      const piece = generateFieldByteSizeExpr(f, schema, selfRef);
+      const piece = generateFieldByteSizeExpr(f, schema, selfRef, allFields);
       if (piece === null) return null; // bail to placeholder
       sizePieces.push(piece);
     }
@@ -3875,11 +3850,11 @@ function generateFieldByteSizeExpr(
   field: Field,
   schema: BinarySchema,
   selfRef: string,
+  allFields: Field[],
+  accessor: string | null = field.name ? `${selfRef}.${toRustFieldName(field.name)}` : null,
 ): string | null {
   const fa: any = field;
   const t = field.type as string;
-  const rustName = field.name ? toRustFieldName(field.name) : null;
-  const accessor = rustName ? `${selfRef}.${rustName}` : null;
 
   const primSize = (tn: string): number | null => {
     switch (tn) {
@@ -3890,6 +3865,18 @@ function generateFieldByteSizeExpr(
     }
     return null;
   };
+
+  // A conditional field may not be on the wire at all.
+  if (isFieldConditional(field)) {
+    const { conditional, ...unconditional } = fa;
+    const hasNoValue = fa.const != null || fa.computed != null;
+    const present = generateFieldByteSizeExpr(unconditional, schema, selfRef, allFields, hasNoValue ? accessor : "value");
+    if (present === null) return null;
+    const condition = convertConditionalToRust(conditional, `${selfRef}.`, allFields);
+    if (hasNoValue) return `(if ${condition} { ${present} } else { 0usize })`;
+    const binding = /\bvalue\b/.test(present) ? "value" : "_";
+    return `(match &${accessor} { Some(${binding}) if ${condition} => ${present}, _ => 0usize })`;
+  }
 
   // Const fields encode their fixed value at their declared primitive size.
   if (fa.const != null) {
@@ -3909,8 +3896,7 @@ function generateFieldByteSizeExpr(
   const ps = primSize(t);
   if (ps != null) return `${ps}usize`;
 
-  // A conditional field is an Option that may not be on the wire at all.
-  if (!accessor || isFieldConditional(field)) return null;
+  if (!accessor) return null;
 
   switch (t) {
     case "string": {
@@ -4013,6 +3999,17 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
   for (const plan of computedPlans.values()) {
     lines.push(...plan.lines);
   }
+  // So are the conditions, since the literal moves fields out of the input. A const
+  // or computed field that is conditional is an Option without an input to copy, and
+  // a value given for a field whose condition fails is not encoded.
+  const presence = new Map<string, { variable: string; hasInput: boolean }>();
+  for (const field of outputFields) {
+    const fieldAny = field as any;
+    if (!isFieldConditional(field)) continue;
+    const presentVar = `${toRustFieldName(field.name!)}_present`;
+    presence.set(field.name!, { variable: presentVar, hasInput: fieldAny.const == null && fieldAny.computed == null });
+    lines.push(`        let ${presentVar} = ${convertConditionalToRust(fieldAny.conditional, "i.", fields)};`);
+  }
   lines.push(`        Self {`);
   for (const field of outputFields) {
     const fieldName = toRustFieldName(field.name!);
@@ -4026,24 +4023,15 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
         // statically. Reconstruct it directly so input.into() matches decode().
         const id = fieldAny.computed.id ?? 0;
         const baseRustType = mapFieldToRustType(field);
-        const idExpr = `${id} as ${baseRustType}`;
-        if (isFieldConditional(field)) {
-          const cond = convertConditionalToRust(fieldAny.conditional, "i.", fields);
-          expr = `if ${cond} { Some(${idExpr}) } else { None }`;
-        } else {
-          expr = idExpr;
-        }
+        expr = `${id} as ${baseRustType}`;
       } else {
         const plan = computedPlans.get(field.name!);
         if (plan) {
           // Cast the usize/u32 binding to the field's actual Rust integer type.
           expr = castComputedExprToFieldType(plan.varName, field);
-          // Conditional computed fields are Option<T> in the Output struct.
-          if (isFieldConditional(field)) expr = `Some(${expr})`;
         } else {
           // Context-dependent computed field — placeholder; encode() recomputes.
-          // Conditional computed fields are Option<T>, so the placeholder is None.
-          expr = isFieldConditional(field) ? "None" : generateComputedFieldPlaceholder(field, schema);
+          expr = generateComputedFieldPlaceholder(field, schema);
         }
       }
     } else {
@@ -4064,6 +4052,8 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
         expr = generateFromFieldConversion(fieldName, schemaTypeName, field, schema).replace(/\bo\./g, "i.");
       }
     }
+    const present = presence.get(field.name!);
+    if (present) expr = `if ${present.variable} { ${present.hasInput ? expr : `Some(${expr})`} } else { None }`;
     lines.push(`            ${fieldName}: ${expr},`);
   }
   lines.push(`        }`);
@@ -4575,29 +4565,6 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
     }
   }
 
-  // Determine which fields are consumed by from_after_field
-  // When a computed field has from_after_field, it encodes ALL subsequent fields itself
-  // So the outer loop must skip them
-  const fieldsConsumedByFromAfter = new Set<string>();
-  for (let i = 0; i < fields.length; i++) {
-    const fieldAny = fields[i] as any;
-    if (fieldAny.computed?.type === "length_of" && fieldAny.computed?.from_after_field) {
-      const fromAfterField = fieldAny.computed.from_after_field;
-      const fromAfterIndex = fields.findIndex(f => f.name === fromAfterField);
-      if (fromAfterIndex !== -1) {
-        // Mark all fields after from_after_field as consumed (except the computed field itself)
-        for (let j = fromAfterIndex + 1; j < fields.length; j++) {
-          if (fields[j].name && fields[j].name !== fields[i].name) {
-            fieldsConsumedByFromAfter.add(fields[j].name!);
-          }
-        }
-      }
-    }
-  }
-
-  // Compute per-field byte-alignment for optimized encode calls
-  const fieldAlignments = computeFieldAlignments(fields);
-
   // Stateful accumulator for field_id_delta computed fields (Thrift-style field-id
   // deltas). One per struct, advances only for fields actually emitted.
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
@@ -4605,81 +4572,9 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
     lines.push(`        let _ = &mut __field_id_acc;`);
   }
 
-  // Generate encoding logic for each field
-  for (let fieldIdx = 0; fieldIdx < fields.length; fieldIdx++) {
-    const field = fields[fieldIdx];
-    const fieldByteAligned = fieldAlignments[fieldIdx];
-    // Skip fields without names
-    if (!field.name) {
-      continue;
-    }
-
-    // Skip fields that are already encoded by from_after_field content-first encoding
-    if (fieldsConsumedByFromAfter.has(field.name)) {
-      continue;
-    }
-
-    const fieldAny = field as any;
-
-    // Handle const fields - write the constant value directly
-    // Note: Use loose equality (!=) to handle both undefined and null
-    // (Rust serde serializes Option::None as null in JSON)
-    if (fieldAny.const != null) {
-      lines.push(...generateEncodeConstField(field, fieldAny.const, defaultEndianness, "        ", fieldByteAligned));
-      continue;
-    }
-
-    // Handle computed fields - compute value and encode it
-    if (fieldAny.computed != null) {
-      // Use child_ctx if we have nested structs (it has parent fields + position tracking),
-      // otherwise use ctx (the raw parameter). Tracking-based selectors need this.
-      const ctxVarForComputed = hasNestedStructs ? "child_ctx" : (needsContext ? "ctx" : undefined);
-      // `../` parent references must resolve against the INCOMING context (`ctx`),
-      // never `child_ctx`. `child_ctx` has THIS struct's own frame pushed on top
-      // (for its nested children), so resolving the struct's own `../foo` against
-      // it would be off by one frame ("Parent field 'foo' not found at level 1").
-      const parentRefCtxVar = ctxVarForComputed === undefined ? undefined : "ctx";
-      lines.push(...generateEncodeComputedField(field, fields, defaultEndianness, "        ", ctxVarForComputed, schema, parentRefCtxVar));
-      continue;
-    }
-
-    // Handle conditional fields - only encode if condition is true AND value is Some
-    if (isFieldConditional(field)) {
-      lines.push(...generateEncodeConditionalField(field, fields, defaultEndianness, "        ", fieldByteAligned));
-      continue;
-    }
-
-    // Regular input field - encode from self
-    // For nested structs, pass context if needed
-    const fieldType = field.type as string;
-    if (hasNestedStructs && schema.types && schema.types[fieldType] && "sequence" in schema.types[fieldType]) {
-      lines.push(...generateEncodeNestedStructField(field, defaultEndianness, "        ", schema));
-    } else {
-      // Determine if this array field needs context for encoding
-      let choiceCtxVarForField: string | undefined;
-      if (fieldType === "array" && schema) {
-        const fieldItems = (field as any).items;
-        if (fieldItems?.type === "choice" || fieldItems?.type === "discriminated_union") {
-          // Check if any variant in this choice needs encode context
-          const choiceTypes: string[] = fieldItems.choices?.map((c: any) => c.type) || fieldItems.types?.map((t: any) => t.type) || [];
-          const anyChoiceVariantNeedsCtx = choiceTypes.some(t => variantTypeNeedsEncodeContext(t, schema));
-          if (anyChoiceVariantNeedsCtx) {
-            const trackingTypes = detectArraysNeedingPositionTracking(schema);
-            const hasTracking = (trackingTypes.get(field.name!)?.size ?? 0) > 0;
-            if (hasTracking || hasNestedStructs) {
-              choiceCtxVarForField = hasNestedStructs ? "child_ctx" : "prepass_ctx";
-            }
-          }
-        } else if (fieldItems?.type && arrayItemsUseCorrespondingSelectors(field as any, schema)) {
-          // Non-choice typed array whose items use corresponding selectors — need iteration tracking
-          if (hasNestedStructs) {
-            choiceCtxVarForField = "child_ctx";
-          }
-        }
-      }
-      lines.push(...generateEncodeField(field, defaultEndianness, "        ", schema, hasNestedStructs, choiceCtxVarForField, fieldByteAligned));
-    }
-  }
+  lines.push(...generateEncodeFields(fields.map((_, index) => index), {
+    fields, schema, defaultEndianness, bitOrder, hasNestedStructs, needsContext,
+  }, "        "));
 
   lines.push(`        Ok(())`);
   lines.push(`    }`);
@@ -4692,6 +4587,141 @@ function generateEncodeMethod(fields: Field[], defaultEndianness: string, defaul
   }
 
   return lines;
+}
+
+/** What the encode statements of a struct's fields need to know about the function they are in. */
+interface FieldEncodeScope {
+  fields: Field[];
+  schema: BinarySchema;
+  defaultEndianness: string;
+  bitOrder: string;
+  /** Whether `child_ctx`, with this struct's own fields, is in scope. */
+  hasNestedStructs: boolean;
+  /** Whether `ctx`, the context the struct was encoded with, is in scope. */
+  needsContext: boolean;
+}
+
+/** Indices of the fields that the from_after_field length `lengthField` covers. */
+function contentIndices(fields: Field[], lengthField: Field, fromAfterIndex: number): number[] {
+  return fields.flatMap((field, index) => index > fromAfterIndex && field !== lengthField ? [index] : []);
+}
+
+/** Index of the field a from_after_field length counts from, or undefined for any other field. */
+function fromAfterIndexOf(field: Field, fields: Field[]): number | undefined {
+  const { computed } = field as any;
+  if (computed?.type !== "length_of" || !computed.from_after_field) return undefined;
+  const index = fields.findIndex(f => f.name === computed.from_after_field);
+  if (index === -1) {
+    throw new Error(`Computed field '${field.name}' references from_after_field '${computed.from_after_field}' which doesn't exist in type`);
+  }
+  return index;
+}
+
+/** The statements that write the fields at `indices` to `encoder`. */
+function generateEncodeFields(indices: number[], scope: FieldEncodeScope, indent: string): string[] {
+  const { fields } = scope;
+  const alignments = computeFieldAlignments(fields);
+  // A from_after_field length writes everything it covers itself.
+  const covered = new Set(indices.flatMap((index) => {
+    const fromAfter = fromAfterIndexOf(fields[index], fields);
+    return fromAfter === undefined ? [] : contentIndices(fields, fields[index], fromAfter);
+  }));
+  return indices.flatMap((index) =>
+    covered.has(index) || !fields[index].name ? [] : generateFieldStatements(index, alignments[index], scope, indent));
+}
+
+function generateFieldStatements(index: number, byteAligned: boolean, scope: FieldEncodeScope, indent: string): string[] {
+  const { fields, schema, defaultEndianness, hasNestedStructs, needsContext } = scope;
+  const field = fields[index];
+  const fieldAny = field as any;
+
+  // Loose equality (!=) handles both undefined and null
+  // (Rust serde serializes Option::None as null in JSON)
+  if (fieldAny.const != null || fieldAny.computed != null) {
+    // These have no value to look for, but can be left out
+    if (isFieldConditional(field)) {
+      const { conditional, ...unconditional } = fieldAny;
+      const fieldsWithout = fields.map((f, i) => (i === index ? unconditional : f));
+      return [
+        `${indent}if ${convertConditionalToRust(conditional, "self.", fields)} {`,
+        ...generateFieldStatements(index, byteAligned, { ...scope, fields: fieldsWithout }, indent + "    "),
+        `${indent}}`,
+      ];
+    }
+    if (fieldAny.const != null) {
+      return generateEncodeConstField(field, fieldAny.const, defaultEndianness, indent, byteAligned);
+    }
+    const fromAfterIndex = fromAfterIndexOf(field, fields);
+    if (fromAfterIndex !== undefined) {
+      return generateContentWithLength(field, contentIndices(fields, field, fromAfterIndex), scope, indent);
+    }
+    // Use child_ctx if we have nested structs (it has parent fields + position tracking),
+    // otherwise use ctx (the raw parameter). Tracking-based selectors need this.
+    const ctxVarForComputed = hasNestedStructs ? "child_ctx" : (needsContext ? "ctx" : undefined);
+    // `../` parent references must resolve against the INCOMING context (`ctx`),
+    // never `child_ctx`. `child_ctx` has THIS struct's own frame pushed on top
+    // (for its nested children), so resolving the struct's own `../foo` against
+    // it would be off by one frame ("Parent field 'foo' not found at level 1").
+    const parentRefCtxVar = ctxVarForComputed === undefined ? undefined : "ctx";
+    return generateEncodeComputedField(field, fields, defaultEndianness, indent, ctxVarForComputed, schema, parentRefCtxVar);
+  }
+
+  // Handle conditional fields - only encode if condition is true AND value is Some
+  if (isFieldConditional(field)) {
+    return generateEncodeConditionalField(field, fields, defaultEndianness, indent, byteAligned);
+  }
+
+  // Regular input field - encode from self
+  // For nested structs, pass context if needed
+  const fieldType = field.type as string;
+  if (hasNestedStructs && schema.types[fieldType] && "sequence" in schema.types[fieldType]) {
+    return generateEncodeNestedStructField(field, defaultEndianness, indent, schema);
+  }
+
+  // Determine if this array field needs context for encoding
+  let choiceCtxVar: string | undefined;
+  if (fieldType === "array") {
+    const { items } = fieldAny;
+    if (items?.type === "choice" || items?.type === "discriminated_union") {
+      const choiceTypes: string[] = (items.choices ?? items.types ?? []).map((choice: any) => choice.type);
+      if (choiceTypes.some(t => variantTypeNeedsEncodeContext(t, schema))) {
+        const hasTracking = (detectArraysNeedingPositionTracking(schema).get(field.name!)?.size ?? 0) > 0;
+        if (hasNestedStructs) choiceCtxVar = "child_ctx";
+        else if (hasTracking) choiceCtxVar = "prepass_ctx";
+      }
+    } else if (hasNestedStructs && items?.type && arrayItemsUseCorrespondingSelectors(fieldAny, schema)) {
+      // Non-choice typed array whose items use corresponding selectors — need iteration tracking
+      choiceCtxVar = "child_ctx";
+    }
+  }
+  return generateEncodeField(field, defaultEndianness, indent, schema, hasNestedStructs, choiceCtxVar, byteAligned);
+}
+
+/** A from_after_field length: the fields it covers go to an encoder of their own first. */
+function generateContentWithLength(field: Field, covered: number[], scope: FieldEncodeScope, indent: string): string[] {
+  const { computed, endianness } = field as any;
+  const lengthVar = `${toRustFieldName(field.name)}_computed`;
+  const contentVar = `${toRustFieldName(field.name)}_content`;
+  const inner = generateEncodeFields(covered, scope, indent + "    ");
+  const content = inner.length === 0
+    ? [`${indent}let ${contentVar}: Vec<u8> = Vec::new();`]
+    : [
+        `${indent}let ${contentVar} = {`,
+        `${indent}    let mut content = BitStreamEncoder::new(BitOrder::${scope.bitOrder});`,
+        `${indent}    let encoder = &mut content;`,
+        ...inner,
+        `${indent}    content.whole_byte_length()?;`,
+        `${indent}    content.finish()`,
+        `${indent}};`,
+      ];
+  return [
+    `${indent}// '${field.name}' holds the length of what follows '${computed.from_after_field}', so that is encoded first`,
+    ...content,
+    `${indent}let ${lengthVar} = ${contentVar}.len();`,
+    ...emitLengthOffset(lengthVar, computed.offset, indent),
+    ...generateComputedFieldWrite(field, lengthVar, mapEndianness(endianness || scope.defaultEndianness), indent),
+    `${indent}for b in &${contentVar} { encoder.write_uint8(*b); }`,
+  ];
 }
 
 /**
@@ -4837,362 +4867,14 @@ function generateEncodeComputedField(
   // fields advance the accumulator.
   if (computed.type === "field_id_delta") {
     const id = computed.id ?? 0;
-    const isConditional = isFieldConditional(field);
-    const innerIndent = isConditional ? indent + "    " : indent;
-    const body: string[] = [];
-    body.push(`${innerIndent}// Computed field '${fieldName}': field_id_delta (id=${id})`);
-    body.push(`${innerIndent}let ${computedVarName} = ${id}i64 - __field_id_acc;`);
-    body.push(`${innerIndent}__field_id_acc = ${id}i64;`);
-    body.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, innerIndent));
-    if (isConditional) {
-      const condition = convertConditionalToRust(fieldAny.conditional, "self.", allFields);
-      lines.push(`${indent}if ${condition} {`);
-      lines.push(...body);
-      lines.push(`${indent}}`);
-    } else {
-      lines.push(...body);
-    }
+    lines.push(`${indent}// Computed field '${fieldName}': field_id_delta (id=${id})`);
+    lines.push(`${indent}let ${computedVarName} = ${id}i64 - __field_id_acc;`);
+    lines.push(`${indent}__field_id_acc = ${id}i64;`);
+    lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
     return lines;
   }
 
   if (computed.type === "length_of") {
-    // Check for from_after_field (ASN.1/DER style length calculation)
-    const fromAfterField = computed.from_after_field;
-    if (fromAfterField) {
-      // Content-first encoding: encode all fields after from_after_field first,
-      // then write the length, then write the encoded content.
-
-      // Find the index of from_after_field in the containing sequence
-      const fromAfterIndex = allFields.findIndex(f => f.name === fromAfterField);
-      if (fromAfterIndex === -1) {
-        throw new Error(`Computed field '${fieldName}' references from_after_field '${fromAfterField}' which doesn't exist in type`);
-      }
-
-      // Get all fields after the from_after_field
-      const fieldsAfter = allFields.slice(fromAfterIndex + 1);
-
-      const piecesVar = `${computedVarName}_pieces`;
-
-      lines.push(`${indent}// Content-first encoding for from_after_field '${fromAfterField}'`);
-      lines.push(`${indent}// Phase 1: Encode all content fields after '${fromAfterField}' to measure total size`);
-      lines.push(`${indent}let mut ${piecesVar}: Vec<Vec<u8>> = Vec::new();`);
-      lines.push(`${indent}let mut ${computedVarName}: usize = 0;`);
-
-      // Track nested from_after_field - if a subsequent field also has from_after_field,
-      // it will handle the remaining fields itself
-      let skipRemainder = false;
-
-      for (const afterField of fieldsAfter) {
-        const afterFieldAny = afterField as any;
-        if (!afterField.name) continue;
-        if (afterField.name === fieldName) continue; // Skip self
-
-        if (skipRemainder) continue;
-
-        // Check if this field has its own from_after_field (nested)
-        if (afterFieldAny.computed?.type === "length_of" && afterFieldAny.computed.from_after_field) {
-          skipRemainder = true; // Nested from_after_field handles remaining fields
-        }
-
-        const afterRustName = toRustFieldName(afterField.name);
-        const afterEndianness = afterFieldAny.endianness || defaultEndianness;
-        const afterRustEndianness = mapEndianness(afterEndianness);
-
-        // Encode field to temporary bytes
-        if (afterFieldAny.const != null) {
-          // Const field - encode the constant value
-          lines.push(`${indent}{`);
-          lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-          const constVal = afterFieldAny.const;
-          switch (afterField.type) {
-            case "uint8":
-              lines.push(`${indent}    temp.write_uint8(${constVal}u8);`);
-              break;
-            case "uint16":
-              lines.push(`${indent}    temp.write_uint16(${constVal}u16, Endianness::${afterRustEndianness});`);
-              break;
-            case "uint32":
-              lines.push(`${indent}    temp.write_uint32(${constVal}u32, Endianness::${afterRustEndianness});`);
-              break;
-            case "uint64":
-              lines.push(`${indent}    temp.write_uint64(${constVal}u64, Endianness::${afterRustEndianness});`);
-              break;
-            default:
-              lines.push(`${indent}    temp.write_uint8(${constVal}u8);`);
-              break;
-          }
-          lines.push(`${indent}    let bytes = temp.finish();`);
-          lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-          lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-          lines.push(`${indent}}`);
-        } else if (afterFieldAny.computed != null) {
-          // Nested computed field within from_after_field content
-          const nestedComputed = afterFieldAny.computed;
-
-          if (nestedComputed.type === "length_of" && nestedComputed.target && !nestedComputed.from_after_field) {
-            // Simple length_of with a target: compute length of target field, write as varlength
-            const targetName = nestedComputed.target;
-            const targetRustName = toRustFieldName(targetName);
-            const targetField = fieldsAfter.find(f => f.name === targetName);
-            const targetTypeDef = targetField && schema && schema.types ? schema.types[targetField.type as string] : null;
-
-            lines.push(`${indent}{`);
-            lines.push(`${indent}    // Computed length_of '${targetName}' — measure target then write length`);
-            lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-
-            if (targetTypeDef) {
-              // Composite target — encode to measure
-              lines.push(`${indent}    let target_bytes = self.${targetRustName}.encode()?;`);
-              lines.push(`${indent}    let target_len = target_bytes.len();`);
-            } else if (targetField && targetField.type === "array") {
-              // Array target — encode elements to measure
-              const items = (targetField as any).items;
-              if (items?.type === "uint8") {
-                lines.push(`${indent}    let target_len = self.${targetRustName}.len();`);
-              } else {
-                lines.push(`${indent}    let mut arr_temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-                lines.push(`${indent}    for item in &self.${targetRustName} { let ib = item.encode()?; for b in ib { arr_temp.write_uint8(b); } }`);
-                lines.push(`${indent}    let target_len = arr_temp.finish().len();`);
-              }
-            } else if (targetField && (targetField.type === "string" || targetField.type === "bytes")) {
-              lines.push(`${indent}    let target_len = self.${targetRustName}.len();`);
-            } else if (targetField && (targetField.type === "uint8" || targetField.type === "int8" || targetField.type === "bool")) {
-              lines.push(`${indent}    let target_len = 1usize;`);
-            } else if (targetField && (targetField.type === "uint16" || targetField.type === "int16")) {
-              lines.push(`${indent}    let target_len = 2usize;`);
-            } else if (targetField && (targetField.type === "uint32" || targetField.type === "int32" || targetField.type === "float32")) {
-              lines.push(`${indent}    let target_len = 4usize;`);
-            } else if (targetField && (targetField.type === "uint64" || targetField.type === "int64" || targetField.type === "float64")) {
-              lines.push(`${indent}    let target_len = 8usize;`);
-            } else {
-              throw new Error(`Rust generator: unsupported target type '${targetField?.type}' for computed length_of '${targetName}'`);
-            }
-
-            lines.push(`${indent}    ${emitLengthWrite(afterField.type as string, afterFieldAny.encoding, "target_len", afterRustEndianness).replace(/^encoder\./, "temp.")}`);
-
-            lines.push(`${indent}    let bytes = temp.finish();`);
-            lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-            lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-            lines.push(`${indent}}`);
-          } else if (schema && schema.types && schema.types[afterField.type as string]) {
-            // Composite computed field — encode the entire sub-struct
-            lines.push(`${indent}{`);
-            lines.push(`${indent}    let bytes = self.${afterRustName}.encode()?;`);
-            lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-            lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-            lines.push(`${indent}}`);
-          } else if (nestedComputed.type === "length_of" && nestedComputed.from_after_field) {
-            // Nested from_after_field — recursively generate content-first encoding
-            // This field measures everything after itself and the outer loop skips those fields
-            const nestedFromAfterField = nestedComputed.from_after_field;
-            const nestedFromAfterIndex = allFields.findIndex(f => f.name === nestedFromAfterField);
-            const nestedFieldsAfter = allFields.slice(nestedFromAfterIndex + 1);
-            const nestedPiecesVar = `${afterRustName}_pieces`;
-            const nestedComputedVar = `${afterRustName}_computed`;
-
-            lines.push(`${indent}// Nested from_after_field '${afterField.name}': content-first encoding`);
-            lines.push(`${indent}{`);
-            lines.push(`${indent}    let mut ${nestedPiecesVar}: Vec<Vec<u8>> = Vec::new();`);
-            lines.push(`${indent}    let mut ${nestedComputedVar}: usize = 0;`);
-
-            for (const nestedAfterField of nestedFieldsAfter) {
-              const nestedAfterFieldAny = nestedAfterField as any;
-              if (!nestedAfterField.name) continue;
-              if (nestedAfterField.name === afterField.name) continue;
-
-              const nAfterRustName = toRustFieldName(nestedAfterField.name);
-              const nAfterEndianness = nestedAfterFieldAny.endianness || defaultEndianness;
-              const nAfterRustEndianness = mapEndianness(nAfterEndianness);
-
-              if (nestedAfterFieldAny.const != null) {
-                lines.push(`${indent}    {`);
-                lines.push(`${indent}        let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-                switch (nestedAfterField.type) {
-                  case "uint8":
-                    lines.push(`${indent}        temp.write_uint8(${nestedAfterFieldAny.const}u8);`);
-                    break;
-                  default:
-                    lines.push(`${indent}        temp.write_uint8(${nestedAfterFieldAny.const}u8);`);
-                }
-                lines.push(`${indent}        let bytes = temp.finish();`);
-                lines.push(`${indent}        ${nestedComputedVar} += bytes.len();`);
-                lines.push(`${indent}        ${nestedPiecesVar}.push(bytes);`);
-                lines.push(`${indent}    }`);
-              } else if (schema && schema.types && schema.types[nestedAfterField.type as string]) {
-                lines.push(`${indent}    {`);
-                lines.push(`${indent}        let bytes = self.${nAfterRustName}.encode()?;`);
-                lines.push(`${indent}        ${nestedComputedVar} += bytes.len();`);
-                lines.push(`${indent}        ${nestedPiecesVar}.push(bytes);`);
-                lines.push(`${indent}    }`);
-              } else if (nestedAfterField.type === "array") {
-                const arrayItems = nestedAfterFieldAny.items;
-                lines.push(`${indent}    {`);
-                lines.push(`${indent}        let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-                if (nestedAfterFieldAny.kind === "byte_length_prefixed" && nestedAfterFieldAny.length_encoding) {
-                  // Byte-length-prefixed array with varlength length
-                  lines.push(`${indent}        let mut arr_content = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-                  if (arrayItems?.type === "uint8") {
-                    lines.push(`${indent}        for item in &self.${nAfterRustName} { arr_content.write_uint8(*item); }`);
-                  } else if (schema && schema.types && schema.types[arrayItems?.type as string]) {
-                    lines.push(`${indent}        for item in &self.${nAfterRustName} { let ib = item.encode()?; for b in ib { arr_content.write_uint8(b); } }`);
-                  }
-                  lines.push(`${indent}        let arr_bytes = arr_content.finish();`);
-                  lines.push(`${indent}        let arr_len = arr_bytes.len();`);
-                  lines.push(`${indent}        temp.write_varlength(arr_len as u64, "${nestedAfterFieldAny.length_encoding || "der"}")?;`);
-                  lines.push(`${indent}        for b in &arr_bytes { temp.write_uint8(*b); }`);
-                } else if (arrayItems?.type === "uint8") {
-                  lines.push(`${indent}        for item in &self.${nAfterRustName} { temp.write_uint8(*item); }`);
-                } else if (schema && schema.types && schema.types[arrayItems?.type as string]) {
-                  lines.push(`${indent}        for item in &self.${nAfterRustName} { let ib = item.encode()?; for b in ib { temp.write_uint8(b); } }`);
-                }
-                lines.push(`${indent}        let bytes = temp.finish();`);
-                lines.push(`${indent}        ${nestedComputedVar} += bytes.len();`);
-                lines.push(`${indent}        ${nestedPiecesVar}.push(bytes);`);
-                lines.push(`${indent}    }`);
-              }
-            }
-
-            // Write the nested length
-            lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-            const nestedEncoding = afterFieldAny.encoding || "der";
-            lines.push(`${indent}    temp.write_varlength(${nestedComputedVar} as u64, "${nestedEncoding}")?;`);
-            lines.push(`${indent}    let len_bytes = temp.finish();`);
-            lines.push(`${indent}    ${computedVarName} += len_bytes.len();`);
-            lines.push(`${indent}    ${piecesVar}.push(len_bytes);`);
-
-            // Write the nested content
-            lines.push(`${indent}    for piece in &${nestedPiecesVar} {`);
-            lines.push(`${indent}        ${computedVarName} += piece.len();`);
-            lines.push(`${indent}        ${piecesVar}.push(piece.clone());`);
-            lines.push(`${indent}    }`);
-            lines.push(`${indent}}`);
-          } else {
-            // Other primitive computed field
-            lines.push(`${indent}// Skipping computed field '${afterField.name}' (type: ${afterField.type}, computed: ${JSON.stringify(nestedComputed)})`);
-          }
-        } else if (schema && schema.types && schema.types[afterField.type as string]) {
-          // Composite type - call encode()
-          lines.push(`${indent}{`);
-          lines.push(`${indent}    let bytes = self.${afterRustName}.encode()?;`);
-          lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-          lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-          lines.push(`${indent}}`);
-        } else if (afterField.type === "string") {
-          // String field
-          const strEncoding = afterFieldAny.encoding || "utf8";
-          const strKind = afterFieldAny.kind;
-          lines.push(`${indent}{`);
-          lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-          if (strEncoding === "latin1" || strEncoding === "ascii") {
-            lines.push(`${indent}    for c in self.${afterRustName}.chars() { temp.write_uint8(c as u8); }`);
-          } else {
-            lines.push(`${indent}    for b in self.${afterRustName}.as_bytes() { temp.write_uint8(*b); }`);
-          }
-          if (strKind === "null_terminated") {
-            lines.push(`${indent}    temp.write_uint8(0);`);
-          }
-          lines.push(`${indent}    let bytes = temp.finish();`);
-          lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-          lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-          lines.push(`${indent}}`);
-        } else if (afterField.type === "array") {
-          // Array field
-          const arrayItems = afterFieldAny.items;
-          lines.push(`${indent}{`);
-          lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-          if (afterFieldAny.kind === "byte_length_prefixed" && afterFieldAny.length_encoding) {
-            // Byte-length-prefixed with varlength: encode content first, write length, then content
-            lines.push(`${indent}    let mut arr_content = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-            if (arrayItems?.type === "uint8") {
-              lines.push(`${indent}    for item in &self.${afterRustName} { arr_content.write_uint8(*item); }`);
-            } else {
-              lines.push(`${indent}    for item in &self.${afterRustName} {`);
-              lines.push(`${indent}        let ib = item.encode()?;`);
-              lines.push(`${indent}        for b in ib { arr_content.write_uint8(b); }`);
-              lines.push(`${indent}    }`);
-            }
-            lines.push(`${indent}    let arr_bytes = arr_content.finish();`);
-            const le = afterFieldAny.length_encoding || "der";
-            lines.push(`${indent}    temp.write_varlength(arr_bytes.len() as u64, "${le}")?;`);
-            lines.push(`${indent}    for b in &arr_bytes { temp.write_uint8(*b); }`);
-          } else if (arrayItems?.type === "uint8") {
-            lines.push(`${indent}    for item in &self.${afterRustName} { temp.write_uint8(*item); }`);
-          } else {
-            lines.push(`${indent}    for item in &self.${afterRustName} {`);
-            lines.push(`${indent}        let ib = item.encode()?;`);
-            lines.push(`${indent}        for b in ib { temp.write_uint8(b); }`);
-            lines.push(`${indent}    }`);
-          }
-          lines.push(`${indent}    let bytes = temp.finish();`);
-          lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-          lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-          lines.push(`${indent}}`);
-        } else {
-          // Primitive field
-          lines.push(`${indent}{`);
-          lines.push(`${indent}    let mut temp = BitStreamEncoder::new(BitOrder::MsbFirst);`);
-          switch (afterField.type) {
-            case "uint8":
-              lines.push(`${indent}    temp.write_uint8(self.${afterRustName});`);
-              break;
-            case "uint16":
-              lines.push(`${indent}    temp.write_uint16(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "uint32":
-              lines.push(`${indent}    temp.write_uint32(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "uint64":
-              lines.push(`${indent}    temp.write_uint64(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "int8":
-              lines.push(`${indent}    temp.write_int8(self.${afterRustName});`);
-              break;
-            case "int16":
-              lines.push(`${indent}    temp.write_int16(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "int32":
-              lines.push(`${indent}    temp.write_int32(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "int64":
-              lines.push(`${indent}    temp.write_int64(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "float32":
-              lines.push(`${indent}    temp.write_float32(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "float64":
-              lines.push(`${indent}    temp.write_float64(self.${afterRustName}, Endianness::${afterRustEndianness});`);
-              break;
-            case "varlength": {
-              const vlEnc = afterFieldAny.encoding || "der";
-              lines.push(`${indent}    temp.write_varlength(self.${afterRustName}, "${vlEnc}")?;`);
-              break;
-            }
-            default:
-              lines.push(`${indent}    // Unknown primitive type: ${afterField.type}`);
-              break;
-          }
-          lines.push(`${indent}    let bytes = temp.finish();`);
-          lines.push(`${indent}    ${computedVarName} += bytes.len();`);
-          lines.push(`${indent}    ${piecesVar}.push(bytes);`);
-          lines.push(`${indent}}`);
-        }
-      }
-
-      // Phase 2: Write the varlength length
-      lines.push(`${indent}// Phase 2: Write the length (now we know the exact size)`);
-      lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
-
-      // Phase 3: Write the collected content
-      lines.push(`${indent}// Phase 3: Write the collected content bytes`);
-      lines.push(`${indent}for piece in &${piecesVar} {`);
-      lines.push(`${indent}    for b in piece {`);
-      lines.push(`${indent}        encoder.write_uint8(*b);`);
-      lines.push(`${indent}    }`);
-      lines.push(`${indent}}`);
-
-      return lines;
-    }
-
     // Compute length of target field
     const target = computed.target as string;
     if (!target) {
@@ -5276,6 +4958,7 @@ function generateEncodeComputedField(
 
     // Check if target is a string with encoding (byte length) or array/other (element count)
     const targetField = allFields.find(f => f.name === target);
+    const measured = (call: string) => callOnTarget(targetField, targetPath, call, "0", allFields);
     const isString = targetField && targetField.type === "string";
     const stringEncoding = isString ? ((targetField as any).encoding || "utf8") : "utf8";
 
@@ -5283,16 +4966,16 @@ function generateEncodeComputedField(
 
     if (targetField && (targetField.type as string) === "discriminated_union") {
       // Discriminated union - encode variant to get byte length
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode_measuring()?.len();`);
+      lines.push(`${indent}let ${computedVarName} = ${measured("encode_measuring()?.len()")};`);
     } else if (isString && (stringEncoding === "latin1" || stringEncoding === "ascii")) {
       // Latin-1/ASCII: char count equals byte count
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.chars().count();`);
+      lines.push(`${indent}let ${computedVarName} = ${measured("chars().count()")};`);
     } else if (targetField && schema && schema.types && schema.types[targetField.type as string]) {
       // Composite type - encode to get byte length
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.encode_measuring()?.len();`);
+      lines.push(`${indent}let ${computedVarName} = ${measured("encode_measuring()?.len()")};`);
     } else {
       // UTF-8 strings: .len() gives byte count; arrays: .len() gives element count
-      lines.push(`${indent}let ${computedVarName} = ${targetPath}.len();`);
+      lines.push(`${indent}let ${computedVarName} = ${measured("len()")};`);
     }
 
     lines.push(...emitLengthOffset(computedVarName, computed.offset, indent));
@@ -5329,7 +5012,7 @@ function generateEncodeComputedField(
     const targetPath = `self.${targetRust}`;
 
     lines.push(`${indent}// Computed field '${fieldName}': count_of '${target}'`);
-    lines.push(`${indent}let ${computedVarName} = ${targetPath}.len();`);
+    lines.push(`${indent}let ${computedVarName} = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "len()", "0", allFields)};`);
 
     // Write the computed value
     lines.push(...generateComputedFieldWrite(field, computedVarName, rustEndianness, indent));
@@ -5405,7 +5088,7 @@ function generateEncodeComputedField(
     lines.push(`${indent}// Computed field '${fieldName}': crc32_of '${target}'`);
     // First, we need to encode the target field to bytes, then compute CRC32
     // For arrays of u8, we can use the slice directly
-    lines.push(`${indent}let ${crcInputVar}: Vec<u8> = ${targetPath}.iter().cloned().collect();`);
+    lines.push(`${indent}let ${crcInputVar}: Vec<u8> = ${callOnTarget(allFields.find(f => f.name === target), targetPath, "to_vec()", "Vec::new()", allFields)};`);
     lines.push(`${indent}let ${computedVarName} = binschema_runtime::crc32(&${crcInputVar});`);
     lines.push(`${indent}encoder.write_uint32(${computedVarName}, Endianness::${rustEndianness});`);
   } else if (computed.type === "position_of") {
@@ -6952,6 +6635,14 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
 
     // Generate: let field = if condition { Some(decode_value) } else { None };
     lines.push(`${indent}let ${varName} = if ${rustCondition} {`);
+
+    // A length that is conditional too is an Option, which this field needs the value of
+    const lengthName = fieldAny.length_field ?? fieldAny.count_field;
+    if (allFields?.some(f => f.name === lengthName && isFieldConditional(f))) {
+      const lengthVar = toRustLocalName(lengthName);
+      lines.push(`${indent}    let ${lengthVar} = ${lengthVar}.ok_or_else(|| binschema_runtime::BinSchemaError::InvalidValue(`);
+      lines.push(`${indent}        "'${field.name}' is present without its length '${lengthName}'".to_string()))?;`);
+    }
 
     // Generate the decode for the inner value
     const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);

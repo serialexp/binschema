@@ -269,7 +269,7 @@ async function testOptionalSizeAccountsForPresenceByte(): Promise<void> {
   const calc = code.slice(code.indexOf("calculateSize(value: Outer"));
   const body = calc.slice(0, calc.indexOf("\n  }"));
 
-  if (!/size \+= 1; \/\/ subject presence indicator/.test(body)) {
+  if (!/size \+= 2; \/\/ lead \+ subject presence indicator/.test(body)) {
     throw new Error(`optional presence byte is not counted:\n${body}`);
   }
   // The value's own 4 bytes must be inside the "is it present" guard, and the

@@ -1797,6 +1797,7 @@ function generateSelectorCrc32(
 
 function generateLengthCalculation(field: any, target: string, targetAccess: string, valuePath: string, indent: string, bitOrder: string, endianness: string, schema: BinarySchema, parentFields?: any[]): string {
   let code = '';
+  const outerIndent = indent;
   const lengthVar = `_computed_length_${field.name}`;
   const offset = field.computed.offset || 0;
 
@@ -1816,7 +1817,17 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     }
   }
 
-  code += `${indent}_target_val_${field.name} = ${targetAccess}\n`;
+  // Nothing is written for a conditional target whose condition fails
+  if (targetFieldDef?.conditional && !target.startsWith("../")) {
+    const written = convertConditionalToPython(targetFieldDef.conditional, valuePath.split('.')[0]);
+    code += `${indent}_target_val_${field.name} = ${valuePath}.get("${target}") if ${written} else None\n`;
+    code += `${indent}if _target_val_${field.name} is None:\n`;
+    code += `${indent}    ${lengthVar} = 0\n`;
+    code += `${indent}else:\n`;
+    indent += "    ";
+  } else {
+    code += `${indent}_target_val_${field.name} = ${targetAccess}\n`;
+  }
 
   // Resolve alias chain: { type: "OtherType" } → follow until we hit a real type
   let resolvedType = targetType;
@@ -1871,6 +1882,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += `${indent}    ${lengthVar} = 0  # unknown target type for length_of\n`;
   }
 
+  indent = outerIndent;
   if (offset) {
     code += `${indent}${lengthVar} += ${offset}\n`;
   }
@@ -2868,6 +2880,11 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     lines.push(`        __field_id_acc = 0`);
   }
 
+  // Placeholders of fields that may be left out, for the back-patches below
+  for (const f of [...positionOfFields, ...crc32OfFields] as any[]) {
+    if (f.conditional) lines.push(`        _${f.computed.type === "position_of" ? "pos" : "crc_pos"}_${f.name} = None`);
+  }
+
   // Generate encoding for each field
   for (const field of fields) {
     const fieldAny = field as any;
@@ -2904,8 +2921,20 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     lines.push(`        _field_offset__end = encoder.byte_offset`);
   }
 
+  // A conditional field has a placeholder only when its condition held
+  const placeholderOf = (f: any) => `_${f.computed.type === "position_of" ? "pos" : "crc_pos"}_${f.name}`;
+  const pushPatch = (f: any, patch: string[]) => {
+    if (patch.length === 0 || !f.conditional) {
+      lines.push(...patch);
+      return;
+    }
+    lines.push(`        if ${placeholderOf(f)} is not None:`);
+    lines.push(...patch.flatMap((chunk) => chunk.split("\n")).filter((line) => line !== "").map((line) => `    ${line}`));
+  };
+
   // Back-patch position_of fields
-  for (const pf of positionOfFields) {
+  const positionPatch = (pf: any): string[] => {
+    const lines: string[] = [];
     const pfAny = pf as any;
     const target = pfAny.computed.target;
     const e = pfAny.endianness || endianness;
@@ -2919,7 +2948,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
 
     // corresponding<T> is handled synchronously inline (no _pos_<name> var),
     // so don't try to register a deferred patch for it here.
-    if (corrInfo) continue;
+    if (corrInfo) return lines;
     if (flInfo) {
       // first<T>/last<T> targets may reference array items not yet encoded
       // (forward reference). Defer the patch — record the placeholder's local
@@ -2944,13 +2973,13 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
         `"owner_encoder": encoder, ` +
         `"target_spec": ${JSON.stringify(target)}` +
         `})`);
-      continue;
+      return lines;
     }
 
     // Plain ../field parent ref (no selector): try ctx.parents for the parent's
     // own field offsets. We don't track per-field offsets cross-struct yet, so
     // this falls back to skipping.
-    if (target.includes('/')) continue;
+    if (target.includes('/')) return lines;
 
     lines.push(`        # Back-patch position_of ${target}`);
     if (alignment > 1) {
@@ -2960,16 +2989,19 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
       lines.push(`        _target_pos = _field_offset_${target}`);
     }
     lines.push(generatePatchCall(pfAny.type, `_pos_${pfAny.name}`, '_target_pos', '        ', e));
-  }
+    return lines;
+  };
+  for (const pf of positionOfFields) pushPatch(pf, positionPatch(pf));
 
   // Back-patch crc32_of fields
-  for (const cf of crc32OfFields) {
+  const crc32Patch = (cf: any): string[] => {
+    const lines: string[] = [];
     const cfAny = cf as any;
     const target = cfAny.computed.target;
     const e = cfAny.endianness || endianness;
 
     // Skip parent references (../field) - these can't be back-patched within this encoder
-    if (target.includes('/')) continue;
+    if (target.includes('/')) return lines;
 
     // Find the field after target to know where target bytes end
     const targetIdx = fields.findIndex((f: any) => f.name === target);
@@ -2985,7 +3017,9 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     lines.push(`        _crc_data = bytes(encoder._bytes[_crc_start:_crc_end])`);
     lines.push(`        _crc_val = compute_crc32(_crc_data)`);
     lines.push(generatePatchCall(cfAny.type, `_crc_pos_${cfAny.name}`, '_crc_val', '        ', e));
-  }
+    return lines;
+  };
+  for (const cf of crc32OfFields) pushPatch(cf, crc32Patch(cf));
 
   if (needsCtx) {
     // Try to resolve any deferred selector-target position_of patches. Pending

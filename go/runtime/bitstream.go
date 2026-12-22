@@ -1405,3 +1405,16 @@ func (d *BitStreamDecoder) ReadVarlengthVLQ() (uint64, error) {
 func CRC32(data []byte) uint32 {
 	return crc32.ChecksumIEEE(data)
 }
+
+// UTF16Size returns the number of bytes s takes in UTF-16, without encoding it.
+func UTF16Size(s string) int {
+	size := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			size += 4 // surrogate pair
+		} else {
+			size += 2
+		}
+	}
+	return size
+}

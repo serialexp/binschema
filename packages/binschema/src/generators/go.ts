@@ -6,6 +6,7 @@ import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
+import { bitWidthOf, fixedWidthOf, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -94,7 +95,7 @@ function goFieldIsPointer(containingType: string | undefined, field: Field, sche
 }
 
 /** Standard packages that generated code may call, by import path. */
-const GO_STANDARD_PACKAGES = ["fmt", "reflect", "unicode/utf16"];
+const GO_STANDARD_PACKAGES = ["fmt", "reflect", "unicode/utf16", "unicode/utf8"];
 
 /**
  * Import paths of the standard packages the generated code calls. Read off the code
@@ -471,47 +472,13 @@ function generateComputedValue(
         }
       }
 
-      // Check if target is a type that has CalculateSize method
-      // This includes: structs (have sequence), string type aliases, type aliases to other structs
-      if (containingFields && schema) {
-        const targetField = containingFields.find(f => f.name === target);
-        if (targetField) {
-          const targetType = (targetField as any).type;
-          // If it's a type reference (not a primitive or array), check if it has CalculateSize
-          if (targetType && !isPrimitiveType(targetType) && targetType !== "array") {
-            const typeDef = schema.types?.[targetType];
-            if (typeDef) {
-              const typeDefType = (typeDef as any).type;
-              // String type alias (type: "string") - compute size inline
-              if (typeDefType === "string") {
-                const strTypeDef = typeDef as any;
-                const kind = strTypeDef.kind || "null_terminated";
-                let baseExpr: string;
-                if (kind === "fixed") {
-                  baseExpr = `${strTypeDef.length || 0}`;
-                } else if (kind === "length_prefixed") {
-                  baseExpr = `${goLengthPrefixSizeExpr(strTypeDef, `len([]byte(m.${goFieldName}))`)} + len([]byte(m.${goFieldName}))`;
-                } else if (kind === "null_terminated") {
-                  baseExpr = `len([]byte(m.${goFieldName})) + 1`;
-                } else {
-                  baseExpr = `len([]byte(m.${goFieldName}))`;
-                }
-                return baseExpr;
-              }
-              // Type alias to another type (type is a type reference)
-              if (typeDefType && !isPrimitiveType(typeDefType) && schema.types?.[typeDefType]) {
-                // It references another type - it has CalculateSize
-                const baseExpr = `m.${goFieldName}.CalculateSize()`;
-                return baseExpr;
-              }
-              // Struct type (has sequence, no type field) - has CalculateSize
-              if (!typeDefType || typeDefType === undefined) {
-                const baseExpr = `m.${goFieldName}.CalculateSize()`;
-                return baseExpr;
-              }
-            }
-          }
-        }
+      // A string alias is a plain Go string; every other named type can report its size
+      const targetType = (containingFields?.find(f => f.name === target) as any)?.type;
+      const targetTypeDef = schema?.types[targetType] as any;
+      if (targetTypeDef) {
+        return isStringTypeAlias(targetType, schema!)
+          ? goStringSizeExpr(targetTypeDef, `m.${goFieldName}`)
+          : `m.${goFieldName}.CalculateSize()`;
       }
 
       // For arrays, len() gives element count (which equals byte length for uint8 arrays)
@@ -616,6 +583,19 @@ function generateComputedValue(
 function generateComputedFieldWrite(field: Field, valueExpr: string, runtimeEndianness: string, indent: string): string[] {
   const fieldAny = field as any;
   return [goLengthWrite(fieldAny.type, fieldAny.encoding, valueExpr, runtimeEndianness, indent)];
+}
+
+/** The condition under which the encoder writes `field`; undefined when it always does. */
+function goWrittenCondition(
+  field: Field | undefined,
+  containingTypeName: string | undefined,
+  schema: BinarySchema | undefined
+): string | undefined {
+  if (!field || !(field as any).conditional) return undefined;
+  const condition = convertConditionalToGo((field as any).conditional);
+  return goFieldIsPointer(containingTypeName, field, schema)
+    ? `(${condition}) && m.${toGoFieldName(field.name)} != nil`
+    : condition;
 }
 
 /**
@@ -2133,27 +2113,8 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
       const goFieldName = toGoFieldName(field.name);
       const isChoiceArray = items.type === "choice";
 
-      // Calculate initial offset as sum of sizes of all fields BEFORE this array field
-      let staticOffset = 0;
-      const variableSizeLines: string[] = [];
-      for (let i = 0; i < fieldIndex; i++) {
-        const fieldSize = getStaticFieldSize(fields[i], schema);
-        if (fieldSize > 0) {
-          staticOffset += fieldSize;
-        } else {
-          variableSizeLines.push(...generateFieldSizeCalculation(fields[i], schema, "\t\t"));
-        }
-      }
-
       lines.push(`\t// Pre-pass: compute positions for ${field.name} array (first/last selectors)`);
-      lines.push(`\t${field.name}_offset := ${staticOffset}`);
-      if (variableSizeLines.length > 0) {
-        lines.push(`\t{`);
-        lines.push(`\t\tsize := 0`);
-        lines.push(...variableSizeLines);
-        lines.push(`\t\t${field.name}_offset += size`);
-        lines.push(`\t}`);
-      }
+      lines.push(...goFieldsSize(`${field.name}_offset`, fields, 0, fieldIndex, name, schema, "\t"));
 
       // Account for length prefix if present
       const kind = fieldAny.kind;
@@ -2287,10 +2248,6 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
 }
 
 /**
- * Generates a CalculateSize method for a struct
- * Used for multi-pass encoding (from_after_field) and buffer pre-allocation
- */
-/**
  * Fold consecutive constant `size += N` lines (Go syntax: no semicolon, tab
  * indent) into a single addend, mirroring the TypeScript generator's pass.
  * A fully-fixed struct collapses to one `size += <sum>`; the caller turns a
@@ -2345,17 +2302,6 @@ function foldConstantSizeLinesGo(
 }
 
 /**
- * A field whose wire size is not a function of its schema alone: a compressed
- * region depends on the codec's output, and a back_reference is either a
- * pointer or the literal target depending on the message's dictionary.
- */
-function fieldHasContextDependentSize(field: Field, schema: BinarySchema): boolean {
-  const fieldAny = field as any;
-  const types = [fieldAny.type, fieldAny.items?.type, fieldAny.value_type?.type];
-  return types.some((t) => t === "compressed" || t === "back_reference") || isInlineByteFramedArray(field, schema);
-}
-
-/**
  * A byte_length_prefixed array whose items are encoded inline and have no fixed
  * width (strings, nested arrays, varlengths, bits, ...): neither their count nor
  * a method on the item gives the byte length, so the items have to be encoded.
@@ -2369,537 +2315,349 @@ function isInlineByteFramedArray(field: any, schema: BinarySchema | undefined): 
     && getPrimitiveSize(itemType) === 0;
 }
 
+/** The CalculateSize() method of a struct, or of the struct that wraps an alias. */
 function generateCalculateSizeMethod(name: string, fields: Field[], schema: BinarySchema): string[] {
-  const lines: string[] = [];
-
-  // Check if this type has any from_after_field computed fields
-  const hasFromAfterField = fields.some(f => {
-    const fieldAny = f as any;
-    return fieldAny.computed?.type === "length_of" && fieldAny.computed?.from_after_field;
-  });
-  const hasContextDependentField = fields.some((f) => fieldHasContextDependentSize(f, schema));
-
-  lines.push(`func (m *${name}) CalculateSize() int {`);
-
-  if (hasFromAfterField || hasContextDependentField) {
-    // Sizes that aren't static (from_after_field, compressed, back_reference)
-    // are measured by encoding the value
-    lines.push(`\t// Size is not static for this type - encode to get exact size`);
-    lines.push(`\tbytes, _ := m.Encode()`);
-    lines.push(`\treturn len(bytes)`);
-  } else {
-    // Generate per-field size lines, then fold constant runs so an all-fixed
-    // struct collapses to a single `size += N` / a bare `return N`.
-    const fieldLines: string[] = [];
-    for (const field of fields) {
-      fieldLines.push(...generateFieldSizeCalculation(field, schema, "\t"));
-    }
-    const { lines: folded, sole } = foldConstantSizeLinesGo(fieldLines);
-
-    if (sole !== null) {
-      const comment = sole.comment ? ` // ${sole.comment}` : "";
-      lines.push(`\treturn ${sole.value}${comment}`);
-      lines.push(`}`);
-      lines.push(``);
-      return lines;
-    }
-
-    lines.push(`\tsize := 0`);
-    lines.push(``);
-    lines.push(...folded);
-
-    lines.push(``);
-    lines.push(`\treturn size`);
+  if (mustEncodeToMeasure(fields, schema)) {
+    return [
+      `// CalculateSize encodes the value, since its size does not follow from the fields alone.`,
+      `func (m *${name}) CalculateSize() int {`,
+      `\tbytes, _ := m.Encode()`,
+      `\treturn len(bytes)`,
+      `}`,
+      ``,
+    ];
   }
 
-  lines.push(`}`);
-  lines.push(``);
-
-  return lines;
+  // Fold constant runs so an all-fixed struct collapses to a bare `return N`.
+  const { lines: folded, sole } = foldConstantSizeLinesGo(
+    fields.flatMap((field) => generateFieldSizeCalculation(field, fields, name, schema, "\t")),
+  );
+  const body = sole !== null
+    ? [`\treturn ${sole.value}${sole.comment ? ` // ${sole.comment}` : ""}`]
+    : [`\tsize := 0`, ``, ...folded, ``, `\treturn size`];
+  return [`func (m *${name}) CalculateSize() int {`, ...body, `}`, ``];
 }
 
 /**
- * Generates size calculation code for a single field
+ * Code that declares `variable` as the bytes that the fields from `from` up to,
+ * not including, `to` take. They have to start on a byte boundary.
  */
-function generateFieldSizeCalculation(field: Field, schema: BinarySchema, indent: string): string[] {
-  const lines: string[] = [];
-  const fieldAny = field as any;
-  const fieldName = toGoFieldName(fieldAny.name);
-
-  // Handle conditional fields
-  if (fieldAny.conditional) {
-    const condition = convertConditionalToGo(fieldAny.conditional, "m");
-    lines.push(`${indent}if ${condition} {`);
-    lines.push(...generateFieldSizeCalculationImpl(field, schema, indent + "\t"));
-    lines.push(`${indent}}`);
-  } else {
-    lines.push(...generateFieldSizeCalculationImpl(field, schema, indent));
-  }
-
-  return lines;
-}
-
-/**
- * Implementation of field size calculation
- */
-function generateFieldSizeCalculationImpl(field: Field, schema: BinarySchema, indent: string): string[] {
-  const lines: string[] = [];
-  const fieldAny = field as any;
-  const fieldName = toGoFieldName(fieldAny.name);
-  const fieldType = field.type;
-
-  // Handle padding fields - compute alignment dynamically
-  if (fieldType === "padding") {
-    const alignTo = fieldAny.align_to || 4;
-    lines.push(`${indent}// ${fieldName} alignment padding (can't calculate statically)`);
-    // Padding size depends on current position which isn't available during size calculation
-    // For now, we skip it - the from_after_field approach will encode to get exact size
-    return lines;
-  }
-
-  // Handle computed fields - they still take up space in the encoded output
-  if (fieldAny.computed) {
-    return generateComputedFieldSize(field, indent);
-  }
-
-  // Handle const fields (fixed size)
-  if (fieldAny.const !== undefined) {
-    if (fieldType === "string" && fieldAny.kind === "fixed") {
-      lines.push(`${indent}size += ${fieldAny.length} // ${fieldName} (string const)`);
-      return lines;
-    }
-    if (fieldType === "array" && Array.isArray(fieldAny.const)) {
-      const itemType = fieldAny.items?.type;
-      const itemSizes: Record<string, number> = {
-        uint8: 1, int8: 1, bool: 1,
-        uint16: 2, int16: 2,
-        uint32: 4, int32: 4, float32: 4,
-        uint64: 8, int64: 8, float64: 8,
-      };
-      const elemSize = itemSizes[itemType];
-      const len = fieldAny.length ?? fieldAny.const.length;
-      if (elemSize !== undefined) {
-        lines.push(`${indent}size += ${len * elemSize} // ${fieldName} (array const)`);
-        return lines;
+function goFieldsSize(
+  variable: string,
+  fields: Field[],
+  from: number,
+  to: number,
+  containingTypeName: string,
+  schema: BinarySchema,
+  indent: string,
+): string[] {
+  const { lines: folded, sole } = foldConstantSizeLinesGo(
+    joinBitRuns(fields.slice(from, to)).flatMap((field) => {
+      if (mustEncodeToMeasure([field], schema)) {
+        throw new Error(
+          `Go generator: cannot tell the position of '${fields[to].name}' in '${containingTypeName}', `
+          + `because the size of '${field.name}' before it is only known once it is encoded`,
+        );
       }
-      throw new Error(`Go generator: unsupported const array item type '${itemType}' for field '${fieldName}'`);
-    }
-    return generatePrimitiveFieldSize(fieldType, fieldName, indent, "(const)");
+      return generateFieldSizeCalculation(field, fields, containingTypeName, schema, indent + "\t");
+    }),
+  );
+  if (folded.length === 0 || sole) {
+    return [`${indent}${variable} := ${sole?.value ?? 0}${sole?.comment ? ` // ${sole.comment}` : ""}`];
   }
+  return [
+    `${indent}${variable} := 0`,
+    `${indent}{`,
+    `${indent}\tsize := 0`,
+    ...folded,
+    `${indent}\t${variable} = size`,
+    `${indent}}`,
+  ];
+}
 
-  // Handle optional fields
-  if (fieldType === "optional") {
-    const vt = fieldAny.value_type;
-    let innerType: string;
-    let innerFieldAny: any;
-    if (typeof vt === "object") {
-      // Inline type object
-      innerType = vt.type;
-      innerFieldAny = vt;
-    } else if (schema && isStringTypeAlias(vt, schema)) {
-      // String type alias — inline the string config
-      const typeDef = schema.types[vt] as any;
-      innerType = "string";
-      innerFieldAny = typeDef;
+/** The fields with each run of adjacent bit fields as one, so runs of whole bytes have a size. */
+function joinBitRuns(fields: Field[]): Field[] {
+  const joined: any[] = [];
+  let previousIsRun = false;
+  for (const field of fields as any[]) {
+    const isBits = !field.conditional && ["bit", "int", "bitfield"].includes(field.type);
+    if (isBits && previousIsRun) {
+      const run = joined[joined.length - 1];
+      joined[joined.length - 1] = { name: `${run.name}_${field.name}`, type: "bit", size: run.size + bitWidthOf(field) };
     } else {
-      innerType = vt || "uint8";
-      innerFieldAny = fieldAny;
+      joined.push(isBits ? { name: field.name, type: "bit", size: bitWidthOf(field) } : field);
     }
-    const presenceType = fieldAny.presence_type || "uint8";
-    lines.push(`${indent}if m.${fieldName} != nil {`);
-    // Size of presence indicator (1 = present)
-    lines.push(...generatePrimitiveFieldSize(presenceType, fieldName, indent + "\t", "(presence)"));
-    // Size of actual value
-    // For primitives and strings, dereference the pointer to get the value (e.g., *m.Name for len())
-    // For composite types (structs, unions), use the pointer directly — Go auto-dereferences for method calls
-    const isPrimitiveOrString = isPrimitiveType(innerType) || innerType === "string";
-    const sizeValueExpr = isPrimitiveOrString ? `*m.${fieldName}` : `m.${fieldName}`;
-    lines.push(...generateFieldSizeForType(innerType, sizeValueExpr, schema, indent + "\t", innerFieldAny));
-    lines.push(`${indent}} else {`);
-    // Size of presence indicator (0 = absent)
-    lines.push(...generatePrimitiveFieldSize(presenceType, fieldName, indent + "\t", "(absence)"));
-    lines.push(`${indent}}`);
-    return lines;
+    previousIsRun = isBits;
+  }
+  return joined;
+}
+
+/** Code that adds the encoded size of one of the `containingFields` of `m` to `size`. */
+function generateFieldSizeCalculation(
+  field: Field,
+  containingFields: Field[],
+  containingTypeName: string,
+  schema: BinarySchema,
+  indent: string,
+): string[] {
+  // The encoder refuses a required pointer that is nil; there is nothing to measure.
+  const written = goWrittenCondition(field, containingTypeName, schema);
+  if (!written) {
+    return generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent);
+  }
+  return [
+    `${indent}if ${written} {`,
+    ...generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent + "\t"),
+    `${indent}}`,
+  ];
+}
+
+function generateUnconditionalFieldSize(
+  field: any,
+  containingFields: Field[],
+  containingTypeName: string | undefined,
+  schema: BinarySchema,
+  indent: string
+): string[] {
+  const name = toGoFieldName(field.name);
+
+  if (field.computed) {
+    const width = fixedWidthOf(field.type);
+    if (width !== undefined) return [`${indent}size += ${width} // ${name} (computed)`];
+    // Only the length of a sibling is left, see mustEncodeToMeasure.
+    const length = generateComputedValue(field.computed, field.type, indent, field.name, containingFields, undefined, schema);
+    const offset = field.computed.offset ? ` + ${field.computed.offset}` : "";
+    const written = goWrittenCondition(containingFields.find(f => f.name === field.computed.target), containingTypeName, schema);
+    if (written) {
+      return [
+        `${indent}{`,
+        `${indent}\tlength := 0 // of ${field.computed.target}`,
+        `${indent}\tif ${written} {`,
+        `${indent}\t\tlength = ${length}`,
+        `${indent}\t}`,
+        `${indent}\tsize += ${goVarlengthSizeExpr(field.encoding, `uint64(length${offset})`)} // ${name} (computed)`,
+        `${indent}}`,
+      ];
+    }
+    return [`${indent}size += ${goVarlengthSizeExpr(field.encoding, `uint64(${length}${offset})`)} // ${name} (computed)`];
   }
 
-  // Handle regular field types
-  lines.push(...generateFieldSizeForType(fieldType, `m.${fieldName}`, schema, indent, fieldAny));
+  if (field.const !== undefined) {
+    const itemWidth = Array.isArray(field.const) ? constantWidthOf(field.items, schema) : undefined;
+    const width = itemWidth !== undefined ? field.const.length * itemWidth : constantWidthOf(field, schema);
+    if (width !== undefined) return [`${indent}size += ${width} // ${name} (const)`];
+    if (field.type === "varlength") {
+      return [`${indent}size += ${goVarlengthSizeExpr(field.encoding, String(field.const))} // ${name} (const)`];
+    }
+    throw new Error(`Go generator: unsupported const for field '${field.name}' of type '${field.type}'`);
+  }
 
-  return lines;
+  return generateValueSize(field, `m.${name}`, name, schema, indent, "size");
+}
+
+/** Encoded bytes of a value that takes the same whole number of them whatever it holds, or undefined. */
+function constantWidthOf(definition: any, schema: BinarySchema): number | undefined {
+  const { type } = definition;
+  if (type === "bit" || type === "int" || type === "bitfield") {
+    // Whole bytes only, see mustEncodeToMeasure.
+    return bitWidthOf(definition) / 8;
+  }
+  if (type === "string") return definition.kind === "fixed" ? definition.length : undefined;
+  if (!isBuiltinFieldType(type) && isStringTypeAlias(type, schema)) return constantWidthOf(schema.types[type], schema);
+  return fixedWidthOf(type, schema);
 }
 
 /**
- * Generate size for computed fields (they still occupy space)
+ * Code that adds the encoded size of the value at `valueExpr` to `total`.
+ * `definition` is a field, or the definition of an array item or optional
+ * value. `name` is for comments and local variables.
  */
-function generateComputedFieldSize(field: Field, indent: string): string[] {
-  const lines: string[] = [];
-  const fieldAny = field as any;
-  const fieldName = toGoFieldName(fieldAny.name);
-  const fieldType = field.type;
+function generateValueSize(
+  definition: any,
+  valueExpr: string,
+  name: string,
+  schema: BinarySchema,
+  indent: string,
+  total: string,
+): string[] {
+  const type: string = definition.type;
+  const width = constantWidthOf(definition, schema);
+  if (width !== undefined) return [`${indent}${total} += ${width} // ${name}`];
 
-  // Computed fields still write their value, so they take up space
-  return generatePrimitiveFieldSize(fieldType, fieldName, indent, "(computed)");
-}
+  if (!isBuiltinFieldType(type)) {
+    if (isStringTypeAlias(type, schema)) {
+      return generateValueSize(schema.types[type], valueExpr, name, schema, indent, total);
+    }
+    const typeDef = schema.types[type] as any;
+    const add = `${total} += ${valueExpr}.CalculateSize() // ${name}`;
+    // A union is an interface, which has no method to call when it is nil.
+    return typeDef.type === "discriminated_union" || typeDef.variants
+      ? [`${indent}if ${valueExpr} != nil {`, `${indent}\t${add}`, `${indent}}`]
+      : [`${indent}${add}`];
+  }
 
-/**
- * Generate size calculation for primitive types
- */
-function generatePrimitiveFieldSize(fieldType: string, fieldName: string, indent: string, comment: string = ""): string[] {
-  const lines: string[] = [];
-  const commentSuffix = comment ? ` // ${fieldName} ${comment}` : ` // ${fieldName}`;
-
-  switch (fieldType) {
-    case "uint8":
-    case "int8":
-    case "bool":
-      lines.push(`${indent}size += 1${commentSuffix}`);
-      break;
-    case "uint16":
-    case "int16":
-      lines.push(`${indent}size += 2${commentSuffix}`);
-      break;
-    case "uint32":
-    case "int32":
-    case "float32":
-      lines.push(`${indent}size += 4${commentSuffix}`);
-      break;
-    case "uint64":
-    case "int64":
-    case "float64":
-      lines.push(`${indent}size += 8${commentSuffix}`);
-      break;
+  switch (type) {
     case "varlength":
-      // const/computed/presence varlength fields are always unsigned (DER-style).
-      lines.push(`${indent}// ${fieldName}: varlength size calculation`);
-      lines.push(`${indent}size += runtime.VarlengthDERSize(m.${fieldName})`);
-      break;
-    default:
-      // Unknown primitive type, assume 1 byte
-      lines.push(`${indent}size += 1 // ${fieldName} (unknown primitive, assuming 1 byte)`);
-      break;
-  }
+      return [`${indent}${total} += ${goVarlengthSizeExpr(definition.encoding, valueExpr)} // ${name}`];
 
-  return lines;
-}
+    case "string":
+      return [`${indent}${total} += ${goStringSizeExpr(definition, valueExpr)} // ${name} (${definition.kind} string)`];
 
-/**
- * Generate size calculation for any field type
- */
-function generateFieldSizeForType(fieldType: string, valueExpr: string, schema: BinarySchema, indent: string, fieldAny: any): string[] {
-  const lines: string[] = [];
-  const fieldName = valueExpr.replace(/^m\./, "").replace(/^\*/, "");
+    case "array":
+      return generateArraySize(definition, definition.items, valueExpr, name, schema, indent, total);
 
-  // User-defined type references resolve here so the switch stays exhaustive
-  // over the built-in keywords (see schema/field-types.ts).
-  if (!isBuiltinFieldType(fieldType)) {
-    lines.push(...generateTypeReferenceSizeCalculation(fieldType, valueExpr, fieldName, schema, indent, fieldAny));
-    return lines;
-  }
+    case "bytes":
+      // Sugar for array<uint8>
+      return generateArraySize(definition, { type: "uint8" }, valueExpr, name, schema, indent, total);
 
-  switch (fieldType) {
-    case "uint8":
-    case "int8":
-    case "bool":
-      lines.push(`${indent}size += 1 // ${fieldName}`);
-      break;
-    case "uint16":
-    case "int16":
-      lines.push(`${indent}size += 2 // ${fieldName}`);
-      break;
-    case "uint32":
-    case "int32":
-    case "float32":
-      lines.push(`${indent}size += 4 // ${fieldName}`);
-      break;
-    case "uint64":
-    case "int64":
-    case "float64":
-      lines.push(`${indent}size += 8 // ${fieldName}`);
-      break;
-    case "bytes": {
-      // Bytes is sugar for array<uint8> - delegate to array size calculation
-      const syntheticArrayField = { ...fieldAny, type: "array", items: { type: "uint8" } };
-      lines.push(...generateArraySizeCalculation(syntheticArrayField, valueExpr, schema, indent));
-      break;
-    }
-    case "bit":
-    case "int": {
-      // Bitfields - size depends on bit count, converted to bytes
-      const bitSize = fieldAny.size || 1;
-      // Bitfields contribute to the byte count but are bit-packed
-      // For size calculation, we round up to the nearest byte
-      // Actually, since bits are packed, we should track bit position
-      // For now, we'll just note this - proper implementation needs bit tracking
-      lines.push(`${indent}// ${fieldName}: ${bitSize} bits (bitfield)`);
-      break;
-    }
-    case "bitfield": {
-      // Bitfield container - sum of all sub-field bits, rounded up to bytes
-      const bitfieldFields = fieldAny.fields || [];
-      let totalBits = 0;
-      for (const subField of bitfieldFields) {
-        totalBits += subField.size || 1;
-      }
-      const byteSize = Math.ceil(totalBits / 8);
-      lines.push(`${indent}size += ${byteSize} // ${fieldName} (bitfield: ${totalBits} bits)`);
-      break;
-    }
-    case "varlength": {
-      lines.push(`${indent}size += ${goVarlengthSizeExpr(fieldAny?.encoding, valueExpr)} // ${fieldName}`);
-      break;
-    }
-    case "string": {
-      const kind = fieldAny.kind || "null_terminated";
-      if (kind === "null_terminated") {
-        lines.push(`${indent}size += len(${valueExpr}) + 1 // ${fieldName} (null-terminated string)`);
-      } else if (kind === "length_prefixed") {
-        const prefixSize = goLengthPrefixSizeExpr(fieldAny, `len(${valueExpr})`);
-        lines.push(`${indent}size += ${prefixSize} + len(${valueExpr}) // ${fieldName} (length-prefixed string)`);
-      } else if (kind === "field_referenced") {
-        lines.push(`${indent}size += len(${valueExpr}) // ${fieldName} (field-referenced string)`);
-      } else if (kind === "fixed") {
-        const fixedLength = fieldAny.length || 0;
-        lines.push(`${indent}size += ${fixedLength} // ${fieldName} (fixed-length string)`);
-      } else {
-        lines.push(`${indent}size += len(${valueExpr}) // ${fieldName} (string)`);
-      }
-      break;
-    }
-    case "array": {
-      lines.push(...generateArraySizeCalculation(fieldAny, valueExpr, schema, indent));
-      break;
-    }
     case "choice":
-    case "discriminated_union": {
-      // Inline choice/discriminated union - use CalculateSize if available, fallback to Encode
-      lines.push(`${indent}// ${fieldName}: inline ${fieldType}`);
-      lines.push(`${indent}if sizable, ok := ${valueExpr}.(interface{ CalculateSize() int }); ok {`);
-      lines.push(`${indent}\tsize += sizable.CalculateSize()`);
-      lines.push(`${indent}} else if ${valueExpr} != nil {`);
-      lines.push(`${indent}\t${fieldName}_bytes, _ := ${valueExpr}.(interface{ Encode() ([]byte, error) }).Encode()`);
-      lines.push(`${indent}\tsize += len(${fieldName}_bytes)`);
-      lines.push(`${indent}}`);
-      break;
-    }
-    case "optional":
+    case "discriminated_union":
+      return [
+        `${indent}if sizable, ok := ${valueExpr}.(interface{ CalculateSize() int }); ok {`,
+        `${indent}\t${total} += sizable.CalculateSize() // ${name}`,
+        `${indent}}`,
+      ];
+
     case "padding":
+      // Relative to the start of the struct, which has an encoder of its own.
+      return [`${indent}${total} += (${definition.align_to} - (${total} % ${definition.align_to})) % ${definition.align_to} // ${name} (alignment padding)`];
+
+    case "optional": {
+      // The presence indicator is written for an absent value too.
+      const valueType = definition.value_type;
+      const value = typeof valueType === "object" ? valueType : { type: valueType };
+      const presence = fixedWidthOf(definition.presence_type || "uint8");
+      return [
+        `${indent}${total} += ${presence} // ${name} presence indicator`,
+        `${indent}if ${valueExpr} != nil {`,
+        ...generateValueSize(value, `(*${valueExpr})`, name, schema, indent + "\t", total),
+        `${indent}}`,
+      ];
+    }
+
     case "back_reference":
     case "compressed":
-      // Handled by generateCalculateSizeMethod, which measures any type with a
-      // context-dependent field by encoding it (fieldHasContextDependentSize),
-      // and `optional`/`padding` by the guards in generateFieldSizeCalculation.
-      // Arriving here means a caller bypassed the encode-measure path.
-      throw new Error(
-        `generateFieldSizeForType: '${fieldType}' is handled by the caller and must not reach the per-type size switch`,
-      );
+      throw new Error(`Go size calculation: '${name}' (${type}) can only be measured by encoding it`);
+
+    case "bit":
+    case "int":
+    case "bitfield":
+    case "uint8":
+    case "uint16":
+    case "uint32":
+    case "uint64":
+    case "int8":
+    case "int16":
+    case "int32":
+    case "int64":
+    case "float32":
+    case "float64":
+    case "bool":
+      throw new Error(`Go size calculation: constantWidthOf has no width for '${type}'`);
 
     default:
       // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
-      return assertNever(fieldType, "Go size calculation");
+      return assertNever(type, "Go size calculation");
   }
-
-  return lines;
 }
 
-/**
- * Size calculation for a reference to a user-defined type.
- *
- * Split out of `generateFieldSizeForType`'s `default:` arm so that arm could be
- * made exhaustive: a `default:` that means both "user type" and "keyword I
- * forgot" silently absorbs the second case (see schema/field-types.ts).
- */
-function generateTypeReferenceSizeCalculation(
-  fieldType: string,
+/** Go int expression for the encoded size of a string, with its prefix or terminator. */
+function goStringSizeExpr(definition: any, valueExpr: string): string {
+  if (definition.kind === "fixed") return String(definition.length);
+  const { encoding } = definition;
+  const byteLength = encoding === "utf16" ? `runtime.UTF16Size(${valueExpr})`
+    : encoding === "latin1" || encoding === "ascii" ? `utf8.RuneCountInString(${valueExpr})`
+    : `len(${valueExpr})`;
+  switch (definition.kind) {
+    case "length_prefixed": return `${byteLength} + ${goLengthPrefixSizeExpr(definition, byteLength)}`;
+    case "null_terminated": return `${byteLength} + ${encoding === "utf16" ? 2 : 1}`;
+    default: return byteLength;
+  }
+}
+
+/** Code that adds the size of an `array`, or of `bytes`, to `total`: its framing and its items. */
+function generateArraySize(
+  array: any,
+  items: any,
   valueExpr: string,
-  fieldName: string,
+  name: string,
   schema: BinarySchema,
   indent: string,
-  fieldAny: any,
+  total: string,
 ): string[] {
-  const lines: string[] = [];
-  if (schema.types[fieldType]) {
-    const typeDef = schema.types[fieldType] as any;
-    // Check if this is a string type alias — inline size calc
-    if (!('sequence' in typeDef) && typeDef.type === 'string') {
-      const syntheticField = { name: fieldType, ...typeDef };
-      return generateFieldSizeForType('string', valueExpr, schema, indent, syntheticField);
-    }
-    // Check if this is an enum type - inline the fixed size
-    if (isEnumType(typeDef)) {
-      const reprSize = typeDef.repr === "uint8" ? 1 : typeDef.repr === "uint16" ? 2 : 4;
-      lines.push(`${indent}size += ${reprSize} // ${fieldName} (enum)`);
-      return lines;
-    }
-    // Check if this is a discriminated union
-    if (typeDef.type === "discriminated_union" || typeDef.variants) {
-      // Discriminated union interface - encode to measure
-      lines.push(`${indent}// ${fieldName}: discriminated union (encode to measure)`);
-      lines.push(`${indent}if ${valueExpr} != nil {`);
-      lines.push(`${indent}\tsize += ${valueExpr}.CalculateSize()`);
-      lines.push(`${indent}}`);
-    } else {
-      lines.push(`${indent}size += ${valueExpr}.CalculateSize() // ${fieldName}`);
-    }
-    return lines;
+  const count = `len(${valueExpr})`;
+
+  if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type) === undefined) {
+    // The width of the prefix depends on the byte length of the items.
+    const itemsVar = `${name}_itemsSize`;
+    return [
+      `${indent}${itemsVar} := 0`,
+      ...generateItemsSize(array, items, valueExpr, name, schema, indent, itemsVar),
+      `${indent}${total} += ${itemsVar} + ${goLengthPrefixSizeExpr(array, itemsVar)} // ${name}`,
+    ];
   }
 
-  // Unknown type - might be interface{} for inline discriminated union
-  // Check if field has variants (inline discriminated union)
-  if (fieldAny.variants) {
-    lines.push(`${indent}// ${fieldName}: inline discriminated union (encode to measure)`);
-    lines.push(`${indent}if ${valueExpr} != nil {`);
-    lines.push(`${indent}\t${fieldName}_bytes, _ := ${valueExpr}.(interface{ Encode() ([]byte, error) }).Encode()`);
-    lines.push(`${indent}\tsize += len(${fieldName}_bytes)`);
-    lines.push(`${indent}}`);
+  const lines = generateItemsSize(array, items, valueExpr, name, schema, indent, total);
+  switch (array.kind) {
+    case "length_prefixed":
+    case "length_prefixed_items":
+    case "byte_length_prefixed":
+      lines.push(`${indent}${total} += ${goLengthPrefixSizeExpr(array, count)} // ${name} length prefix`);
+      break;
+    case "packed_count":
+      // A count of 15 or more does not fit the header's nibble and follows it.
+      lines.push(
+        `${indent}${total} += 1 // ${name} packed header`,
+        `${indent}if ${count} >= 15 {`,
+        `${indent}\t${total} += runtime.VarlengthLEB128Size(uint64(${count})) // ${name} packed count`,
+        `${indent}}`,
+      );
+      break;
+    case "null_terminated":
+      lines.push(`${indent}${total} += 1 // ${name} terminator`);
+      break;
+  }
+  return lines;
+}
+
+function generateItemsSize(
+  array: any,
+  items: any,
+  valueExpr: string,
+  name: string,
+  schema: BinarySchema,
+  indent: string,
+  total: string,
+): string[] {
+  const prefixWidth = array.kind === "length_prefixed_items" ? fixedWidthOf(array.item_length_type || "uint32")! : 0;
+  const itemWidth = constantWidthOf(items, schema);
+  if (itemWidth !== undefined) {
+    const each = itemWidth + prefixWidth;
+    return [`${indent}${total} += len(${valueExpr})${each === 1 ? "" : ` * ${each}`} // ${name} items`];
+  }
+
+  const itemVar = `${name}_item`;
+  const loop = (body: string[]) => [`${indent}for _, ${itemVar} := range ${valueExpr} {`, ...body, `${indent}}`];
+  const lines: string[] = [];
+  if (array.transform === "delta") {
+    // The wire carries the differences, and those are what has a size.
+    const previousVar = `${name}_previous`;
+    const goType = mapFieldToGoType(items, undefined, schema);
+    lines.push(`${indent}var ${previousVar} int64`);
+    lines.push(...loop([
+      ...generateValueSize(items, `${goType}(int64(${itemVar}) - ${previousVar})`, itemVar, schema, indent + "\t", total),
+      `${indent}\t${previousVar} = int64(${itemVar})`,
+    ]));
+  } else if (items.type === "choice") {
+    // The items are of an interface that has the method.
+    lines.push(...loop([`${indent}\t${total} += ${itemVar}.CalculateSize()`]));
   } else {
-    // Try to call CalculateSize anyway
-    lines.push(`${indent}size += ${valueExpr}.CalculateSize() // ${fieldName} (type: ${fieldType})`);
+    lines.push(...loop(generateValueSize(items, itemVar, itemVar, schema, indent + "\t", total)));
+  }
+  if (prefixWidth) {
+    lines.push(`${indent}${total} += len(${valueExpr})${prefixWidth === 1 ? "" : ` * ${prefixWidth}`} // ${name} item length prefixes`);
   }
   return lines;
-}
-
-/**
- * Generate size calculation for array fields
- */
-function generateArraySizeCalculation(fieldAny: any, valueExpr: string, schema: BinarySchema, indent: string): string[] {
-  const lines: string[] = [];
-  const kind = fieldAny.kind || "fixed";
-  const items = fieldAny.items;
-  const fieldName = valueExpr.replace(/^m\./, "");
-
-  // Handle length prefix for length_prefixed arrays
-  if (kind === "length_prefixed" || kind === "length_prefixed_items") {
-    lines.push(`${indent}size += ${goLengthPrefixSizeExpr(fieldAny, `len(${valueExpr})`)} // ${fieldName} length prefix`);
-  }
-
-  // Handle Thrift packed collection header: 1 byte normally, or 1 + LEB128(count)
-  // bytes when count >= 15 (the 0xF nibble escape).
-  if (kind === "packed_count") {
-    lines.push(`${indent}if len(${valueExpr}) < 15 {`);
-    lines.push(`${indent}\tsize += 1 // ${fieldName} packed header`);
-    lines.push(`${indent}} else {`);
-    lines.push(`${indent}\tsize += 1 + runtime.VarlengthLEB128Size(uint64(len(${valueExpr}))) // ${fieldName} packed header + escape count`);
-    lines.push(`${indent}}`);
-  }
-
-  // Handle byte_length_prefixed arrays - need to calculate items size first, then add prefix size
-  if (kind === "byte_length_prefixed") {
-    const lengthType = fieldAny.length_type || "uint8";
-    const lengthEncoding = fieldAny.length_encoding || "der";
-    const itemsSizeVar = `${fieldName.replace(/\./g, "_")}_itemsSize`;
-
-    // Calculate items size first
-    lines.push(`${indent}${itemsSizeVar} := 0`);
-    if (items) {
-      const itemType = items.type;
-      if (isPrimitiveType(itemType)) {
-        const itemSize = getPrimitiveSizeForType(itemType);
-        lines.push(`${indent}${itemsSizeVar} = len(${valueExpr}) * ${itemSize}`);
-      } else if (itemType === "choice" || itemType === "discriminated_union") {
-        const itemVar = fieldName.replace(/\./g, "_") + "_item";
-        lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-        lines.push(`${indent}\t${itemsSizeVar} += ${itemVar}.CalculateSize()`);
-        lines.push(`${indent}}`);
-      } else {
-        // Composite type items
-        const itemVar = fieldName.replace(/\./g, "_") + "_item";
-        lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-        lines.push(`${indent}\t${itemsSizeVar} += ${itemVar}.CalculateSize()`);
-        lines.push(`${indent}}`);
-      }
-    }
-
-    // Add length prefix size based on type
-    if (lengthType === "varlength") {
-      lines.push(`${indent}size += ${goLengthPrefixSizeExpr(fieldAny, itemsSizeVar)} // ${fieldName} byte length prefix (${lengthEncoding})`);
-    } else {
-      const prefixSize = getPrimitiveSizeForType(lengthType);
-      lines.push(`${indent}size += ${prefixSize} // ${fieldName} byte length prefix`);
-    }
-
-    // Add items size
-    lines.push(`${indent}size += ${itemsSizeVar} // ${fieldName} items`);
-
-    return lines;
-  }
-
-  // Calculate item sizes (for non-byte_length_prefixed arrays)
-  if (items) {
-    const itemType = items.type;
-    if (isPrimitiveType(itemType)) {
-      const itemSize = getPrimitiveSizeForType(itemType);
-      lines.push(`${indent}size += len(${valueExpr}) * ${itemSize} // ${fieldName} items`);
-    } else if (itemType === "varlength") {
-      // Variable-length items: each element's wire size depends on its value and
-      // encoding. (For delta arrays this over-counts since the wire stores deltas,
-      // not absolutes; CalculateSize is approximate there and is not used to frame
-      // delta arrays in any current schema.)
-      const itemVar = fieldName.replace(/\./g, "_") + "_item";
-      lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-      lines.push(`${indent}\tsize += ${goVarlengthSizeExpr(items.encoding, itemVar)} // ${fieldName} varlength item`);
-      lines.push(`${indent}}`);
-    } else if (itemType === "array") {
-      // Nested array: every row is an array of its own, prefix and all
-      const itemVar = fieldName.replace(/\./g, "_") + "_item";
-      lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-      lines.push(...generateArraySizeCalculation(items, itemVar, schema, indent + "\t"));
-      lines.push(`${indent}}`);
-    } else if (itemType === "bit" || itemType === "int") {
-      lines.push(`${indent}size += (len(${valueExpr})*${items.size} + 7) / 8 // ${fieldName} items`);
-    } else if (itemType === "choice" || itemType === "discriminated_union") {
-      // Choice or discriminated union items - encode to measure
-      const itemVar = fieldName.replace(/\./g, "_") + "_item";
-      lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-      lines.push(`${indent}\tsize += ${itemVar}.CalculateSize()`);
-      lines.push(`${indent}}`);
-    } else {
-      // Composite type items - call CalculateSize
-      const itemVar = fieldName.replace(/\./g, "_") + "_item";
-      if (schema && typeof itemType === "string" && isStringTypeAlias(itemType, schema)) {
-        // String type alias — inline size calc
-        const typeDef = schema.types[itemType] as any;
-        const syntheticField = { name: itemType, ...typeDef };
-        lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-        lines.push(...generateFieldSizeForType('string', itemVar, schema, indent + "\t", syntheticField));
-        lines.push(`${indent}}`);
-      } else {
-        lines.push(`${indent}for _, ${itemVar} := range ${valueExpr} {`);
-        lines.push(`${indent}\tsize += ${itemVar}.CalculateSize()`);
-        lines.push(`${indent}}`);
-      }
-    }
-  }
-
-  // Handle null terminator
-  if (kind === "null_terminated") {
-    lines.push(`${indent}size += 1 // ${fieldName} null terminator`);
-  }
-
-  return lines;
-}
-
-/**
- * Get the size of a primitive type
- */
-function getPrimitiveSizeForType(typeName: string): number {
-  switch (typeName) {
-    case "uint8":
-    case "int8":
-      return 1;
-    case "uint16":
-    case "int16":
-      return 2;
-    case "uint32":
-    case "int32":
-    case "float32":
-      return 4;
-    case "uint64":
-    case "int64":
-    case "float64":
-      return 8;
-    default:
-      return 1; // Default to 1 byte
-  }
 }
 
 /**
@@ -3236,34 +2994,25 @@ function generateEncodeField(
     return lines;
   }
 
+  // A const or computed field has no value of its own to check, but can be left out
+  if (fieldAny.conditional && (fieldAny.const !== undefined || fieldAny.computed)) {
+    const { conditional, ...unconditional } = fieldAny;
+    return [
+      `${indent}if ${convertConditionalToGo(conditional)} {`,
+      ...generateEncodeField(unconditional, defaultEndianness, indent + "\t", containingFields, currentFieldIndex, schema, containingTypeName),
+      `${indent}}`,
+    ];
+  }
+
   // Handle const fields - write the constant value directly
   if (fieldAny.const !== undefined) {
     const constValue = fieldAny.const;
     if (fieldAny.type === "string") {
-      // For string consts, generate inline byte-writing code using field.name as variable prefix
-      const goStringLiteral = `"${String(constValue).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-      const lines: string[] = [];
-      const encoding = fieldAny.encoding || "utf8";
-      const bytesVar = `${toGoFieldName(field.name)}_const_bytes`;
-      if (encoding === "latin1" || encoding === "ascii") {
-        lines.push(`${indent}${bytesVar} := make([]byte, 0, len(${goStringLiteral}))`);
-        lines.push(`${indent}for _, r := range ${goStringLiteral} {`);
-        lines.push(`${indent}\t${bytesVar} = append(${bytesVar}, byte(r))`);
-        lines.push(`${indent}}`);
-      } else {
-        lines.push(`${indent}${bytesVar} := []byte(${goStringLiteral})`);
-      }
-      if (fieldAny.kind === "fixed") {
-        const fixedLength = fieldAny.length || 0;
-        lines.push(`${indent}for i := 0; i < ${fixedLength}; i++ {`);
-        lines.push(`${indent}\tif i < len(${bytesVar}) {`);
-        lines.push(`${indent}\t\tencoder.WriteUint8(${bytesVar}[i])`);
-        lines.push(`${indent}\t} else {`);
-        lines.push(`${indent}\t\tencoder.WriteUint8(0)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}}`);
-      }
-      return lines;
+      const constVar = `${toGoFieldName(field.name)}_const`;
+      return [
+        `${indent}${constVar} := ${JSON.stringify(constValue)}`,
+        ...generateEncodeString(fieldAny, constVar, endianness, indent),
+      ];
     }
     if (fieldAny.type === "array" && Array.isArray(constValue)) {
       const itemType = fieldAny.items?.type;
@@ -3296,26 +3045,14 @@ function generateEncodeField(
     if (computed.type === "field_id_delta") {
       const id = computed.id ?? 0;
       const computedVarName = `${toGoFieldName(field.name)}_computed`;
-      const body: string[] = [];
-      const innerIndent = fieldAny.conditional ? indent + "\t" : indent;
-      body.push(`${innerIndent}// Computed field '${field.name}': field_id_delta (id=${id})`);
-      if (field.type === "bit" || field.type === "int") {
-        body.push(`${innerIndent}${computedVarName} := ${mapPrimitiveToGoType(field.type)}(${id} - __fieldIdAcc)`);
-        body.push(`${innerIndent}__fieldIdAcc = ${id}`);
-        body.push(...generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, innerIndent, schema));
-      } else {
-        body.push(`${innerIndent}${computedVarName} := ${id} - __fieldIdAcc`);
-        body.push(`${innerIndent}__fieldIdAcc = ${id}`);
-        body.push(...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, innerIndent));
-      }
-      if (fieldAny.conditional) {
-        const condition = convertConditionalToGo(fieldAny.conditional);
-        lines.push(`${indent}if ${condition} {`);
-        lines.push(...body);
-        lines.push(`${indent}}`);
-      } else {
-        lines.push(...body);
-      }
+      lines.push(`${indent}// Computed field '${field.name}': field_id_delta (id=${id})`);
+      const isBits = field.type === "bit" || field.type === "int";
+      const delta = `${id} - __fieldIdAcc`;
+      lines.push(`${indent}${computedVarName} := ${isBits ? `${mapPrimitiveToGoType(field.type)}(${delta})` : delta}`);
+      lines.push(`${indent}__fieldIdAcc = ${id}`);
+      lines.push(...(isBits
+        ? generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, indent, schema)
+        : generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)));
       return lines;
     }
 
@@ -3343,7 +3080,19 @@ function generateEncodeField(
       schema
     );
 
+    const written = goWrittenCondition(containingFields?.find(f => f.name === computed.target), containingTypeName, schema);
+
     // Checksums are full-width values of the field's own type
+    if (computed.type === "crc32_of" && written) {
+      const checksumVar = `${toGoFieldName(field.name)}_computed`;
+      return [
+        `${indent}var ${checksumVar} uint32`,
+        `${indent}if ${written} {`,
+        `${indent}\t${checksumVar} = ${computedValue}`,
+        `${indent}}`,
+        ...generateEncodeFieldImpl(field, checksumVar, endianness, runtimeEndianness, indent, schema),
+      ];
+    }
     if (computed.type !== "length_of" && computed.type !== "count_of" && computed.type !== "position_of") {
       return generateEncodeFieldImpl(field, computedValue, endianness, runtimeEndianness, indent, schema);
     }
@@ -3354,8 +3103,13 @@ function generateEncodeField(
       // A discriminated_union is an interface value: assert that it can report its size
       lines.push(`${indent}// Compute length_of discriminated_union field '${computed.target}'`);
       lines.push(`${indent}var ${computedVarName} uint64`);
-      lines.push(`${indent}if sizable, ok := m.${toGoFieldName(computed.target)}.(interface{ CalculateSize() int }); ok {`);
+      lines.push(`${indent}if sizable, ok := m.${toGoFieldName(computed.target)}.(interface{ CalculateSize() int }); ok${written ? ` && (${written})` : ""} {`);
       lines.push(`${indent}\t${computedVarName} = uint64(sizable.CalculateSize())`);
+      lines.push(`${indent}}`);
+    } else if (written && computed.type !== "position_of") {
+      lines.push(`${indent}var ${computedVarName} uint64`);
+      lines.push(`${indent}if ${written} {`);
+      lines.push(`${indent}\t${computedVarName} = uint64(${computedValue})`);
       lines.push(`${indent}}`);
     } else {
       lines.push(`${indent}${computedVarName} := uint64(${computedValue})`);
@@ -5927,7 +5681,7 @@ function goLengthPrefixSizeExpr(def: any, lenExpr: string): string {
   if (lengthType === "varlength") {
     return goVarlengthSizeExpr(def.length_encoding || "der", `uint64(${lenExpr})`);
   }
-  return `${getPrimitiveSizeForType(lengthType)}`;
+  return `${fixedWidthOf(lengthType)}`;
 }
 
 /**

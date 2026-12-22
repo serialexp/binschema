@@ -6,7 +6,8 @@
 import { BinarySchema, Field, Endianness } from "../../schema/binary-schema.js";
 import { getTypeFields, encoderClassName } from "./type-utils.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
-import { generateFieldSizeCalculation } from "./size-calculation.js";
+import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
+import { nestedContextArgument } from "./context-extension.js";
 
 /**
  * Generate size dispatch code for a discriminated_union target field.
@@ -17,36 +18,22 @@ function generateDiscriminatedUnionSizeDispatch(
   targetFieldDef: any,
   targetPath: string,
   computedVar: string,
-  indent: string
+  indent: string,
+  contextArgument: string = ""
 ): string {
-  if (!targetFieldDef || (targetFieldDef as any).type !== 'discriminated_union') {
+  if (!targetFieldDef || targetFieldDef.type !== 'discriminated_union') {
     return "";
   }
-  const variants = (targetFieldDef as any).variants || [];
+  const types = new Set<string>((targetFieldDef.variants || []).map((variant: any) => variant.type));
   let code = "";
-  for (let i = 0; i < variants.length; i++) {
-    const ifKw = i === 0 ? "if" : "else if";
-    if (variants[i].when) {
-      code += `${indent}${ifKw} (${targetPath}.type === '${variants[i].type}') {\n`;
-    } else {
-      // Fallback variant (no when condition) — use else
-      code += `${indent}else {\n`;
-    }
-    code += `${indent}  const _enc = new ${encoderClassName(variants[i].type)}();\n`;
-    code += `${indent}  ${computedVar} = _enc.calculateSize(${targetPath}.value);\n`;
-    code += `${indent}}`;
-    if (i < variants.length - 1) {
-      code += "\n";
-    }
-  }
-  // If no fallback variant, add error else
-  const hasFallback = variants.some((v: any) => !v.when);
-  if (!hasFallback) {
-    code += ` else {\n`;
-    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown variant type: \${${targetPath}.type}\`);\n`;
+  for (const type of types) {
+    code += `${code === "" ? indent : " else "}if (${targetPath}.type === '${type}') {\n`;
+    code += `${indent}  ${computedVar} = new ${encoderClassName(type)}().calculateSize(${targetPath}.value${contextArgument});\n`;
     code += `${indent}}`;
   }
-  code += "\n";
+  code += ` else {\n`;
+  code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown variant type: \${(${targetPath} as any).type}\`);\n`;
+  code += `${indent}}\n`;
   return code;
 }
 
@@ -59,6 +46,17 @@ function makeUniqueComputedVar(fieldName: string): string {
   // Use timestamp + random string for uniqueness
   const suffix = `_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
   return `${fieldName}_computed${suffix}`;
+}
+
+/**
+ * When `target` names a conditional field next to the computed one: the
+ * condition under which the encoder writes it. Undefined for any other target.
+ */
+function writtenCondition(target: string, targetPath: string, basePath: string, containingFields: Field[] | undefined): string | undefined {
+  const sibling = containingFields?.find((field) => (field as any).name === target);
+  return sibling && isFieldConditional(sibling)
+    ? `${convertConditionalToTypeScript((sibling as any).conditional, basePath)} && ${targetPath} !== undefined`
+    : undefined;
 }
 
 /**
@@ -112,23 +110,6 @@ function notFoundPosition(fieldType: string): string {
     case "uint16": return "0xFFFF";
     default: return "0xFFFFFFFF";
   }
-}
-
-/**
- * Convert conditional expression to TypeScript
- */
-function convertConditionalToTypeScript(condition: any, basePath: string): string {
-  // For now, handle simple field reference conditions
-  // Example: condition might be "field > 0" or just "field"
-  if (typeof condition === 'string') {
-    // Simple field reference - add basePath
-    return `${basePath}.${condition}`;
-  } else if (typeof condition === 'object' && condition !== null) {
-    // Complex condition object - would need full implementation
-    // For now, just convert to string
-    return JSON.stringify(condition);
-  }
-  return String(condition);
 }
 
 /**
@@ -225,7 +206,7 @@ function generateFieldEncodingToBytesCore(
     code += `${indent}// Encode ${fieldName} (composite type: ${typeName})\n`;
     code += `${indent}{\n`;
     code += `${indent}  const ${tempEncoderVar} = new ${encoderClassName(typeName)}();\n`;
-    code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.encode(${valuePath});\n`;
+    code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.encode(${valuePath}${nestedContextArgument(schema, baseObjectPath)});\n`;
     code += `${indent}  ${lengthFieldName}_contentPieces.push(${bytesVar});\n`;
     code += `${indent}  ${computedVar} += ${bytesVar}.length;\n`;
     code += `${indent}}\n\n`;
@@ -255,7 +236,7 @@ function generateFieldEncodingToBytesCore(
 
       if (isItemComposite) {
         code += `${indent}    const itemEncoder = new ${encoderClassName(itemType)}();\n`;
-        code += `${indent}    const itemBytes = itemEncoder.encode(item);\n`;
+        code += `${indent}    const itemBytes = itemEncoder.encode(item${nestedContextArgument(schema, baseObjectPath)});\n`;
         code += `${indent}    arrayTemp.writeBytes(itemBytes);\n`;
       } else if (isItemChoice) {
         // Handle choice items - check item.type and encode accordingly
@@ -266,7 +247,7 @@ function generateFieldEncodingToBytesCore(
           const ifKeyword = i === 0 ? "if" : "} else if";
           code += `${indent}    ${ifKeyword} (item.type === '${choice.type}') {\n`;
           code += `${indent}      const itemEncoder = new ${encoderClassName(choice.type)}();\n`;
-          code += `${indent}      const itemBytes = itemEncoder.encode(item);\n`;
+          code += `${indent}      const itemBytes = itemEncoder.encode(item${nestedContextArgument(schema, baseObjectPath)});\n`;
           code += `${indent}      arrayTemp.writeBytes(itemBytes);\n`;
         }
         if (choices.length > 0) {
@@ -1063,6 +1044,12 @@ export function generateEncodeComputedField(
         }
       }
 
+      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields);
+      if (written) {
+        code += `${indent}if (${written}) {\n`;
+        indent += "  ";
+      }
+
       // Check if encoding is specified (for string byte length)
       if (computed.encoding) {
         // String byte length with specific encoding
@@ -1095,7 +1082,7 @@ export function generateEncodeComputedField(
             const typeName = (targetFieldDef as any).type;
             code += `${indent}{\n`;
             code += `${indent}  const ${fieldName}_encoder = new ${encoderClassName(typeName)}();\n`;
-            code += `${indent}  ${computedVar} = ${fieldName}_encoder.calculateSize(${targetPath});\n`;
+            code += `${indent}  ${computedVar} = ${fieldName}_encoder.calculateSize(${targetPath}${targetField.startsWith('../') ? '' : nestedContextArgument(schema, baseObjectPath)});\n`;
             code += `${indent}}\n`;
           } else {
             // Array element count, string character count, or scalar value
@@ -1104,6 +1091,11 @@ export function generateEncodeComputedField(
           }
         }
 
+      }
+
+      if (written) {
+        indent = indent.slice(2);
+        code += `${indent}} else {\n${indent}  ${computedVar} = 0; // nothing is written for '${targetField}'\n${indent}}\n`;
       }
     }
 
@@ -1254,7 +1246,8 @@ export function generateEncodeComputedField(
         }
       }
 
-      code += `${indent}const ${computedVar} = crc32(${targetPath});\n`;
+      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields);
+      code += `${indent}const ${computedVar} = ${written ? `${written} ? crc32(${targetPath}) : 0` : `crc32(${targetPath})`};\n`;
     }
 
     code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;

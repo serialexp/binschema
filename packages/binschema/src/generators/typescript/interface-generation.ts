@@ -1,14 +1,8 @@
 import { BinarySchema, TypeDef, Field, isEnumType } from "../../schema/binary-schema.js";
 import { arrayTypeOf, getTypeFields, integerType, sanitizeTypeName, valueTypeName } from "./type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./documentation.js";
+import { isFieldConditional } from "./conditional.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
-
-/**
- * Check if field is conditional
- */
-function isFieldConditional(field: Field): boolean {
-  return 'conditional' in field && field.conditional !== undefined;
-}
 
 /**
  * Check if instance type is an inline discriminated union

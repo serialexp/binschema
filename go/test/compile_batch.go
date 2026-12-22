@@ -540,6 +540,11 @@ func main() {
 				harness += "\t\t\t}\n"
 				harness += "\t\t\tresult.EncodedBytes = encoded\n\n"
 
+				harness += "\t\t\tif size := testValue.CalculateSize(); size != len(encoded) {\n"
+				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"CalculateSize() is %d for a value of %d bytes\", size, len(encoded))\n"
+				harness += "\t\t\t\treturn\n"
+				harness += "\t\t\t}\n\n"
+
 				// Compare bytes (skipped for round_trip_only — codec output is not byte-pinned)
 				if !tc.RoundTripOnly {
 					harness += "\t\t\tif !bytes.Equal(encoded, expectedBytes) {\n"

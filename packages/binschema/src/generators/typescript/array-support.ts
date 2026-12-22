@@ -3,53 +3,15 @@
  * Handles all array kinds: length_prefixed, fixed, field_referenced, null_terminated, signature_terminated, eof_terminated, variant_terminated.
  */
 
-import { BinarySchema, Endianness, Field, isSignedVarlengthEncoding } from "../../schema/binary-schema.js";
+import { BinarySchema, Endianness, Field } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { sanitizeVarName, encoderClassName } from "./type-utils.js";
 import { detectCorrespondingTracking, detectFirstLastTracking, generateLengthWrite, getVarlengthReadMethod } from "./computed-fields.js";
 import { ARRAY_ITER_SUFFIX } from "./shared.js";
+import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { generateArrayContextExtension, getContextParam, getContextVarName } from "./context-extension.js";
 import { schemaRequiresContext } from "./context-analysis.js";
-
-/*
- * Delta arithmetic (`transform: "delta"`) wraps around at the item's width, 64
- * bits for a varlength, as fixed-width integers do in the other targets. So a
- * difference that is out of the item's range still decodes to the value it came
- * from. Items up to 32 bits use numbers, wider ones bigints.
- */
-
-function usesBigInt(item: any): boolean {
-  return item.type === "uint64" || item.type === "int64" || item.type === "varlength";
-}
-
-function deltaZero(item: any): string {
-  return usesBigInt(item) ? "0n" : "0";
-}
-
-function deltaOperand(item: any, value: string): string {
-  return item.type === "varlength" ? `BigInt(${value})` : value;
-}
-
-/** Reduce an integer expression to the item's range. */
-function wrapToItem(item: any, expr: string): string {
-  switch (item.type) {
-    case "uint8": return `(${expr}) & 0xff`;
-    case "uint16": return `(${expr}) & 0xffff`;
-    case "uint32": return `(${expr}) >>> 0`;
-    case "int8": return `((${expr}) << 24) >> 24`;
-    case "int16": return `((${expr}) << 16) >> 16`;
-    case "int32": return `(${expr}) | 0`;
-    case "uint64": return `BigInt.asUintN(64, ${expr})`;
-    case "int64": return `BigInt.asIntN(64, ${expr})`;
-    case "varlength": return `BigInt.${isSignedVarlengthEncoding(item.encoding) ? "asIntN" : "asUintN"}(64, ${expr})`;
-    default: throw new Error(`transform 'delta' does not support items of type '${item.type}'`);
-  }
-}
-
-function deltaBetween(item: any, value: string, previous: string): string {
-  return wrapToItem(item, `${deltaOperand(item, value)} - ${previous}`);
-}
 
 /**
  * Calculate the size of a fixed-size primitive type item for length_prefixed_items.

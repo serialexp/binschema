@@ -34,7 +34,7 @@ export function __bs_numeric(value: any): any {
 }
 
 /** Coerce an integer numeric literal to BigInt (non-integers pass through). */
-export function __bs_literal(value: number): number | bigint {
+export function __bs_literal(value: number): any {
   if (Number.isInteger(value)) {
     return BigInt(value);
   }

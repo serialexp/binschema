@@ -43,8 +43,7 @@ export function generateFieldDecode(
   if (field.type === "padding") return emitPaddingDecode(field, indent);
   const fname = zigFieldName(field.name);
   // Conditional field: decode only when the guard (evaluated over already-decoded
-  // siblings in `target`) is true; otherwise the `?T` field is null. computed/
-  // const conditionals are deferred (mirrors the encode side).
+  // siblings in `target`) is true; otherwise the `?T` field is null.
   if (field.conditional) {
     const cond = translateConditional(field.conditional, target, ctx.fields, ctx.schema);
     const lhs = `${target}.${fname}`;
@@ -59,8 +58,6 @@ export function generateFieldDecode(
         `${indent}}`,
       ];
     }
-    if (field.computed) throw new ZigNotImplemented("computed conditional field");
-    if (field.const !== undefined) throw new ZigNotImplemented("const conditional field");
     const inner = emitDecodeValue({ ...field, conditional: undefined }, ctx, lhs, target, indent + "    ");
     return [
       `${indent}if (${cond}) {`,
@@ -776,7 +773,11 @@ function siblingRef(
       throw new ZigNotImplemented(`cross-struct field reference '${fieldRef}' (ancestor scope)`);
     }
   }
-  return `${structVar}.${segs.join(".")}`;
+  // A conditional length is an optional, and absent when its condition failed.
+  const conditional = localFields?.some((f: any) => f?.conditional && f.name && zigFieldName(f.name) === segs[0]);
+  const [head, ...rest] = segs;
+  const access = conditional ? `(${structVar}.${head} orelse return error.InvalidValue)` : `${structVar}.${head}`;
+  return [access, ...rest].join(".");
 }
 
 function cap(t: string): string {

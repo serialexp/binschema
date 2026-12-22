@@ -167,3 +167,20 @@ export function getContextParam(schema: BinarySchema, useExtended: boolean = tru
 
   return useExtended ? ', extendedContext' : ', context';
 }
+
+/**
+ * Get the context argument for a nested type that is encoded, or measured, by an
+ * expression rather than by the field's own encoding code: ", { ... }", or an
+ * empty string when the schema needs no context.
+ */
+export function nestedContextArgument(schema: BinarySchema, parentValue: string): string {
+  if (!schemaRequiresContext(schema)) {
+    return '';
+  }
+  const requirements = analyzeSchemaContextRequirements(schema);
+  const extended = ['...context'];
+  if (requirements.needsParentFields.size > 0) {
+    extended.push(`parents: [...context.parents, ${parentValue}]`);
+  }
+  return `, { ${extended.join(', ')} }`;
+}

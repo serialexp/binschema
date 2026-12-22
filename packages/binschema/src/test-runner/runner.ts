@@ -431,6 +431,7 @@ async function runTestCase(
     try {
       const encoder = new EncoderClass();
       const encoded = encoder.encode(testCase.value);
+      failures.push(...checkCalculatedSize(EncoderClass, testCase, encoded.length));
       const decoder = new DecoderClass(new Uint8Array(encoded));
       const decoded = decoder.decode();
       const expectedDecoded = testCase.decoded_value !== undefined ? testCase.decoded_value : testCase.value;
@@ -479,6 +480,7 @@ async function runTestCase(
         // Byte-level encoding
         encoded = Array.from(encoder.encode(testCase.value));
         expected = testCase.bytes!;
+        failures.push(...checkCalculatedSize(EncoderClass, testCase, encoded.length));
 
         if (debugTest) {
           logger.debug("Expected bytes:", expected);
@@ -547,6 +549,26 @@ async function runTestCase(
     passed: failures.length === 0,
     failures,
   };
+}
+
+/**
+ * `calculateSize(value)` has to be the length of `encode(value)`: computed
+ * lengths and pre-allocated buffers are built on it.
+ */
+function checkCalculatedSize(EncoderClass: any, testCase: TestCase, encodedLength: number): TestFailure[] {
+  const fail = (actual: string): TestFailure[] => [{
+    description: testCase.description,
+    type: "encode",
+    expected: String(encodedLength),
+    actual,
+    message: "calculateSize does not match the encoded length",
+  }];
+  try {
+    const size = new EncoderClass().calculateSize(testCase.value);
+    return size === encodedLength ? [] : fail(String(size));
+  } catch (error) {
+    return fail(`Exception: ${error}`);
+  }
 }
 
 /**

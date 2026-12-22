@@ -16,6 +16,8 @@ import {
 } from "./types.js";
 import {
   emitComputedEncode,
+  emitConditionalPlaceholder,
+  isBackpatched,
   arrayNeedsSelectorTracking,
   selectorItemTypeName,
   emitSelectorArrayRecording,
@@ -70,9 +72,8 @@ export interface EmitCtx {
 export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        "): string[] {
   if (field.if) throw new ZigNotImplemented("if-form conditional fields");
   // Conditional field: emit only when the guard is true. The field is stored as
-  // `?T`, so inside the guard we unwrap the access with `.?`. computed/const
-  // conditionals (e.g. field_id_delta) interact with running accumulators and
-  // are deferred.
+  // `?T`, so inside the guard we unwrap the access with `.?`. A computed or
+  // const field takes nothing from the caller, so there is nothing to unwrap.
   if (field.conditional) {
     const cond = translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema);
     // field_id_delta is the one computed kind that is meaningfully conditional:
@@ -81,10 +82,17 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
       const inner = emitFieldIdDeltaEncode(field, ctx, indent + "    ");
       return [`${indent}if (${cond}) {`, ...inner, `${indent}}`];
     }
-    if (field.computed) throw new ZigNotImplemented("computed conditional field");
-    if (field.const !== undefined) throw new ZigNotImplemented("const conditional field");
+    const unconditional = { ...field, conditional: undefined };
+    if (field.computed) {
+      return isBackpatched(field, ctx)
+        ? emitConditionalPlaceholder(field, cond, indent)
+        : [`${indent}if (${cond}) {`, ...emitComputedEncode(unconditional, ctx, indent + "    "), `${indent}}`];
+    }
+    if (field.const !== undefined) {
+      return [`${indent}if (${cond}) {`, ...emitConstEncode(unconditional, ctx, indent + "    "), `${indent}}`];
+    }
     const value = `${ctx.selfPath}.${zigFieldName(field.name)}.?`;
-    const inner = emitEncodeValue({ ...field, conditional: undefined }, value, ctx, indent + "    ");
+    const inner = emitEncodeValue(unconditional, value, ctx, indent + "    ");
     return [`${indent}if (${cond}) {`, ...inner, `${indent}}`];
   }
   if (field.type === "padding") return emitPaddingEncode(field, indent);

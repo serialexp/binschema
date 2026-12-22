@@ -6,6 +6,8 @@ import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
+import { fixedWidthOf } from "./measurable-size.js";
+import { convertConditionalToTypeScript, isFieldConditional } from "./typescript/conditional.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -17,6 +19,7 @@ import {
   detectFirstLastTracking
 } from "./typescript/computed-fields.js";
 import {
+  generateAliasCalculateSizeMethod,
   generateCalculateSizeMethod
 } from "./typescript/size-calculation.js";
 import {
@@ -259,6 +262,10 @@ function generateEnumTypeCode(
   code += `  encode(value: ${typeName}): Uint8Array {\n`;
   code += generateEnumEncodeBody(repr, "value", "    ", globalEndianness);
   code += `    return this.finish();\n`;
+  code += `  }\n\n`;
+  code += `  /** Calculate the encoded size of a ${typeName} value. */\n`;
+  code += `  calculateSize(_value: ${typeName}): number {\n`;
+  code += `    return ${fixedWidthOf(repr)};\n`;
   code += `  }\n`;
   code += `}\n\n`;
 
@@ -697,8 +704,7 @@ function generateTypeAliasEncoder(
   code += `  }\n`;
 
   // Generate calculateSize method for type alias
-  // Create a pseudo-fields array with just this one field
-  code += generateCalculateSizeMethod(typeName, [pseudoField as Field], schema, globalEndianness, hasContext);
+  code += generateAliasCalculateSizeMethod(typeName, aliasedType, schema, hasContext);
 
   code += `}`;
 
@@ -966,57 +972,6 @@ function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema)
 }
 
 /**
- * Check if field is conditional
- */
-function isFieldConditional(field: Field): boolean {
-  return 'conditional' in field && field.conditional !== undefined;
-}
-
-/**
- * Convert conditional expression to TypeScript code
- * E.g., "flags & 0x01" -> "value.flags & 0x01"
- * E.g., "header.flags & 0x01" -> "value.header.flags & 0x01"
- * E.g., "settings.config.enabled == 1" -> "value.settings.config.enabled == 1"
- * For nested paths, basePath might be "value.maybe_id", so "present == 1" -> "value.maybe_id.present == 1"
- */
-function convertConditionalToTypeScript(condition: string, basePath: string = "value"): string {
-  // First wrap numeric literals so they can be coerced to BigInt when appropriate.
-  const numberLiteralRegex = /(?<![\w$])(-?(?:0x[0-9a-fA-F]+|0b[01]+|0o[0-7]+|\d+(?:\.\d+)?))(?![\w$])/g;
-  let expression = condition.replace(numberLiteralRegex, (match) => `__bs_literal(${match})`);
-
-  const reservedIdentifiers = new Set([
-    "true",
-    "false",
-    "null",
-    "undefined",
-    "BigInt",
-    "Number",
-    "Math",
-    "__bs_literal",
-    "__bs_numeric",
-    "__bs_get",
-    "__bs_checkCondition"
-  ]);
-
-  // Replace field paths (identifier sequences separated by dots) with safe accessors.
-  const identifierRegex = /\b([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)\b/g;
-  expression = expression.replace(identifierRegex, (match) => {
-    if (reservedIdentifiers.has(match)) {
-      return match;
-    }
-    if (/^\d/.test(match)) {
-      return match;
-    }
-    if (match === basePath || match.startsWith(`${basePath}.`)) {
-      return `__bs_numeric(__bs_get(() => ${match}))`;
-    }
-    return `__bs_numeric(__bs_get(() => ${basePath}.${match}))`;
-  });
-
-  return `__bs_checkCondition(() => (${expression}))`;
-}
-
-/**
  * Generate encoder class
  */
 function generateEncoder(
@@ -1261,7 +1216,7 @@ function generateEncoder(
   code += `  }\n`;
 
   // Generate calculateSize method
-  code += generateCalculateSizeMethod(typeName, fields, schema, globalEndianness, hasContext);
+  code += generateCalculateSizeMethod(typeName, fields, schema, hasContext);
 
   code += `}`;
 
@@ -1298,18 +1253,18 @@ function generateEncodeField(
   const fieldAny = field as any;
   const fieldName = field.name;
 
+  // Computed and const fields may be conditional too (e.g. a field_id_delta
+  // header that is only emitted when its optional field is present). They have no
+  // value that could be missing, so the condition alone decides.
+  if (isFieldConditional(field) && (fieldAny.computed || fieldAny.const !== undefined)) {
+    const { conditional, ...unconditional } = fieldAny;
+    return `${indent}if (${convertConditionalToTypeScript(conditional, "value")}) {\n`
+      + generateEncodeField(unconditional as Field, schema, globalEndianness, indent + "  ", typeName, allFields, baseContextVar, addTraceLogs)
+      + `${indent}}\n`;
+  }
+
   // Handle computed fields - generate computation code instead of reading from value
   if (fieldAny.computed) {
-    // A computed field may also be conditional (e.g. a field_id_delta header that
-    // is only emitted when its optional field is present). Wrap accordingly so the
-    // accumulator only advances for emitted fields.
-    if (isFieldConditional(field)) {
-      const tsCondition = convertConditionalToTypeScript(field.conditional!, "value");
-      let code = `${indent}if (${tsCondition}) {\n`;
-      code += generateEncodeComputedField(field, schema, globalEndianness, indent + "  ", undefined, typeName, allFields);
-      code += `${indent}}\n`;
-      return code;
-    }
     return generateEncodeComputedField(field, schema, globalEndianness, indent, undefined, typeName, allFields);
   }
 

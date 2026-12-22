@@ -37,6 +37,13 @@ function collectReferences(node: any, schema: BinarySchema, found: Set<string>):
   }
 }
 
+/** The names of the schema types that a definition refers to directly. */
+export function referencedTypes(node: any, schema: BinarySchema): ReadonlySet<string> {
+  const found = new Set<string>();
+  collectReferences(node, schema, found);
+  return found;
+}
+
 /** The names that can reach themselves by following `edges` (Tarjan's strongly connected components). */
 function namesOnCycles(edges: ReadonlyMap<string, ReadonlySet<string>>): Set<string> {
   const onCycle = new Set<string>();

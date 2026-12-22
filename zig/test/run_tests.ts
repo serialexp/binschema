@@ -420,7 +420,8 @@ function structValue(typeName: string, typeDef: any, value: any, schema: any, al
       if (!emitComputedFields) continue;
       // The decoded struct carries these: a const is its schema value, a computed
       // field is whatever the expected decoded value states.
-      const fv = field.const !== undefined ? field.const : value?.[field.name];
+      // A const that is conditional is only there when the value lists it.
+      const fv = field.const !== undefined && !field.conditional ? field.const : value?.[field.name];
       // A conditional computed field whose condition is false is absent (null), as
       // for any conditional field below.
       if ((fv === undefined || fv === null) && field.conditional) {
