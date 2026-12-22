@@ -14,14 +14,16 @@
  * (no `@types/node`). One Program amortizes lib loading, so ~360 suites check in
  * a few seconds rather than minutes.
  *
- * Ratchet model: most of the corpus does not yet pass strict tsc. Rather than
- * block on fixing all of it at once, we lock the currently-failing suite names
- * into `typecheck-baseline.json` and fail only on:
- *   - a NEW failure (a suite that fails but isn't in the baseline) — a regression
- *   - an UNEXPECTED PASS (a baselined suite that now typechecks) — tighten the
- *     baseline so the win can't silently regress later
- * Run with `--update` to rewrite the baseline after intentionally changing the
- * set of passing suites.
+ * Ratchet model: part of the corpus does not yet pass strict tsc. Rather than
+ * block on fixing all of it at once, `typecheck-baseline.json` records how many
+ * diagnostics of each code a suite has, and the gate fails on:
+ *   - MORE than that, in a new suite or in one that already had some — a regression
+ *   - FEWER than that — tighten the baseline so the win can't silently regress later
+ * Run with `--update` to rewrite the baseline after an intentional change.
+ *
+ * What the gate cannot check is a failure too, never a skip, and has no baseline:
+ * a test file that does not load, a suite whose code cannot be generated, two
+ * suites of one name, and a diagnostic outside the generated files.
  */
 
 import {
@@ -32,7 +34,6 @@ import {
   copyFileSync,
   rmSync,
   readFileSync,
-  existsSync,
 } from "fs";
 import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -66,9 +67,9 @@ interface SuiteDiag {
 export interface TypecheckResult {
   /** All suite names that were generated and checked. */
   checked: string[];
-  /** Suite names that produced at least one diagnostic. */
-  failing: string[];
-  /** code -> count across all failing suites. */
+  /** What kept a suite, or the whole program, from being checked. */
+  problems: string[];
+  /** code -> count across all suites. */
   byCode: Map<number, number>;
   /** code -> one sample message. */
   sampleByCode: Map<number, string>;
@@ -111,34 +112,44 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
 
   const roots: string[] = [];
   const fileToSuite = new Map<string, string>();
-  const seen = new Set<string>();
+  const problems: string[] = [];
+  const paths = new Map<string, string>();
 
   for (const tf of findTestFiles(testsDir)) {
     const rel = "./" + relative(here, tf).replace(/\.ts$/, ".js");
     let mod: any;
     try {
       mod = await import(rel);
-    } catch {
+    } catch (error) {
+      problems.push(`${relative(packageRoot, tf)} does not load: ${error}`);
       continue;
     }
     for (const [key, val] of Object.entries(mod)) {
       if (!key.endsWith("TestSuite") || !val || typeof val !== "object") continue;
       const suite: any = val;
-      if (!suite.schema) continue;
       const name = String(suite.name || key);
-      if (seen.has(name)) continue;
-      seen.add(name);
+      // A schema the validator must reject has no code
+      if (suite.schema_validation_error) continue;
+
+      const safe = name.replace(/[^a-zA-Z0-9_]/g, "_");
+      const outPath = join(workDir, `${safe}.ts`);
+      const where = `${key} in ${relative(packageRoot, tf)}`;
+      if (paths.has(outPath)) {
+        problems.push(`suite '${name}' (${where}) has the name of ${paths.get(outPath)}`);
+        continue;
+      }
+      paths.set(outPath, where);
 
       let code: string;
       try {
-        code = generateTypeScript(suite.schema);
-      } catch {
-        // Generator throwing is a separate failure mode from a type error; the
-        // existing test suites already cover generation, so skip here.
+        const cases = suite.test_cases ?? suite.tests ?? [];
+        code = generateTypeScript(suite.schema, {
+          generate_streaming: cases.some((testCase: any) => testCase.chunkSizes),
+        });
+      } catch (error) {
+        problems.push(`no code for suite '${name}' (${where}): ${error}`);
         continue;
       }
-      const safe = name.replace(/[^a-zA-Z0-9_]/g, "_");
-      const outPath = join(workDir, `${safe}.ts`);
       writeFileSync(outPath, rewriteRuntimeImports(code));
       roots.push(outPath);
       fileToSuite.set(outPath, name);
@@ -157,6 +168,8 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
   });
 
   const diagnostics = [
+    ...program.getConfigFileParsingDiagnostics(),
+    ...program.getOptionsDiagnostics(),
     ...program.getSemanticDiagnostics(),
     ...program.getSyntacticDiagnostics(),
     ...program.getGlobalDiagnostics(),
@@ -167,13 +180,14 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
   const diagsBySuite = new Map<string, SuiteDiag[]>();
 
   for (const d of diagnostics) {
-    if (!d.file) continue;
-    const fileName = d.file.fileName;
-    if (!fileName.startsWith(workDir)) continue;
-    const suite = fileName.includes("/_runtime/") ? "_runtime" : fileToSuite.get(fileName);
-    if (!suite) continue;
-
     const message = ts.flattenDiagnosticMessageText(d.messageText, "\n");
+    const fileName = d.file?.fileName;
+    const suite = fileName?.startsWith(join(workDir, "_runtime")) ? "_runtime" : fileToSuite.get(fileName ?? "");
+    if (!suite) {
+      problems.push(`${fileName ?? "tsc"}: TS${d.code} ${message}`);
+      continue;
+    }
+
     byCode.set(d.code, (byCode.get(d.code) || 0) + 1);
     if (!sampleByCode.has(d.code)) sampleByCode.set(d.code, message.slice(0, 100));
     const list = diagsBySuite.get(suite) || [];
@@ -183,30 +197,51 @@ export async function typecheckGeneratedOutput(workDir: string): Promise<Typeche
 
   return {
     checked: roots.map((r) => fileToSuite.get(r)!).sort(),
-    failing: [...diagsBySuite.keys()].sort(),
+    problems,
     byCode,
     sampleByCode,
     diagsBySuite,
   };
 }
 
+/** suite name -> diagnostic code (`TS2322`) -> how many of them it has. */
+type Counts = Record<string, Record<string, number>>;
+
 interface Baseline {
-  /**
-   * Suite names known to NOT pass strict browser tsc yet. The gate fails on any
-   * failing suite NOT in this list (regression) and on any listed suite that now
-   * passes (unexpected win — tighten the baseline). Keep sorted.
-   */
-  knownFailing: string[];
+  /** The diagnostics known to exist. Sorted, so that a change of it reads well. */
+  knownDiagnostics: Counts;
 }
 
-function readBaseline(): Baseline {
-  if (!existsSync(baselinePath)) return { knownFailing: [] };
-  return JSON.parse(readFileSync(baselinePath, "utf-8"));
+/** The diagnostics per suite and code, both sorted. */
+export function countDiagnostics(diagsBySuite: Map<string, SuiteDiag[]>): Counts {
+  const counts: Counts = {};
+  for (const suite of [...diagsBySuite.keys()].sort()) {
+    const codes = diagsBySuite.get(suite)!.map((d) => d.code).sort((a, b) => a - b);
+    const byCode: Record<string, number> = {};
+    for (const code of codes) byCode[`TS${code}`] = (byCode[`TS${code}`] ?? 0) + 1;
+    counts[suite] = byCode;
+  }
+  return counts;
 }
 
-function writeBaseline(failing: string[]): void {
-  const baseline: Baseline = { knownFailing: [...failing].sort() };
-  writeFileSync(baselinePath, JSON.stringify(baseline, null, 2) + "\n", "utf-8");
+/** Where the counts differ from the baseline, one line per suite and code. */
+export function compareCounts(known: Counts, found: Counts): { worse: string[]; better: string[] } {
+  const worse: string[] = [];
+  const better: string[] = [];
+  for (const suite of [...new Set([...Object.keys(known), ...Object.keys(found)])].sort()) {
+    const before = known[suite] ?? {};
+    const after = found[suite] ?? {};
+    for (const code of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
+      const was = before[code] ?? 0;
+      const is = after[code] ?? 0;
+      if (is !== was) (is > was ? worse : better).push(`${suite}: ${code} ${was} → ${is}`);
+    }
+  }
+  return { worse, better };
+}
+
+function total(counts: Counts): number {
+  return Object.values(counts).reduce((sum, codes) => sum + Object.values(codes).reduce((a, b) => a + b, 0), 0);
 }
 
 async function main(): Promise<void> {
@@ -217,25 +252,26 @@ async function main(): Promise<void> {
   const result = await typecheckGeneratedOutput(workDir);
   rmSync(workDir, { recursive: true, force: true });
 
+  if (result.problems.length > 0) {
+    console.error(`❌ ${result.problems.length} problem(s) kept the gate from checking everything:`);
+    for (const problem of result.problems) console.error(`   • ${problem}`);
+    process.exit(1);
+  }
+
+  const found = countDiagnostics(result.diagsBySuite);
+  const summary =
+    `${result.checked.length} suites checked, ${Object.keys(found).length} of them with ` +
+    `${total(found)} diagnostics`;
+
   if (update) {
-    writeBaseline(result.failing);
-    console.log(
-      `Updated baseline: ${result.failing.length} known-failing suite(s) of ${result.checked.length} checked.`
-    );
+    const baseline: Baseline = { knownDiagnostics: found };
+    writeFileSync(baselinePath, JSON.stringify(baseline, null, 2) + "\n", "utf-8");
+    console.log(`Updated baseline: ${summary}.`);
     return;
   }
 
-  const baseline = readBaseline();
-  const known = new Set(baseline.knownFailing);
-  const failing = new Set(result.failing);
-
-  const newFailures = result.failing.filter((s) => !known.has(s));
-  const unexpectedPasses = baseline.knownFailing.filter((s) => !failing.has(s));
-
-  console.log(
-    `Generated-output tsc gate: ${result.checked.length} suites checked, ` +
-      `${result.failing.length} failing (${baseline.knownFailing.length} baselined).`
-  );
+  const { knownDiagnostics } = JSON.parse(readFileSync(baselinePath, "utf-8")) as Baseline;
+  console.log(`Generated-output tsc gate: ${summary} (${total(knownDiagnostics)} baselined).`);
 
   if (verbose && result.byCode.size > 0) {
     console.log("\nby error code:");
@@ -244,41 +280,25 @@ async function main(): Promise<void> {
     }
   }
 
-  let failed = false;
-
-  if (newFailures.length > 0) {
-    failed = true;
-    console.error(
-      `\n❌ ${newFailures.length} NEW suite(s) fail strict tsc (regression — not in baseline):`
-    );
-    for (const s of newFailures) {
-      const diags = result.diagsBySuite.get(s) || [];
-      const codes = [...new Set(diags.map((d) => `TS${d.code}`))].join(", ");
-      console.error(`   • ${s} (${codes})`);
-      console.error(`     ${diags[0]?.message?.slice(0, 120)}`);
+  const { worse, better } = compareCounts(knownDiagnostics, found);
+  if (worse.length > 0) {
+    console.error(`\n❌ New strict-tsc diagnostics in generated output (code, baseline → now):`);
+    for (const line of worse) {
+      console.error(`   • ${line}`);
+      const [suite, code] = line.split(/: (TS\d+) /);
+      const sample = result.diagsBySuite.get(suite)!.find((d) => `TS${d.code}` === code)!;
+      console.error(`     ${sample.message.slice(0, 160)}`);
     }
-    console.error(
-      `\nFix the generated output for these suites, or — if intentional — run ` +
-        `\`just test-ts-tsc-update\` to re-baseline.`
-    );
+    console.error(`\nFix the generated output, or, if intentional, run \`just test-ts-tsc-update\`.`);
   }
-
-  if (unexpectedPasses.length > 0) {
-    // Not a hard failure by default would let wins silently rot; make it fail so
-    // the baseline is forced tighter the moment a suite starts passing.
-    failed = true;
-    console.error(
-      `\n⚠️  ${unexpectedPasses.length} baselined suite(s) now PASS — tighten the baseline:`
-    );
-    for (const s of unexpectedPasses) console.error(`   • ${s}`);
+  if (better.length > 0) {
+    // A failure as well, so that the baseline is tightened the moment it can be
+    console.error(`\n⚠️  Fewer diagnostics than the baseline has (code, baseline → now):`);
+    for (const line of better) console.error(`   • ${line}`);
     console.error(`\nRun \`just test-ts-tsc-update\` to record these wins.`);
   }
-
-  if (!failed) {
-    console.log("✅ No new strict-tsc regressions in generated output.");
-  } else {
-    process.exit(1);
-  }
+  if (worse.length + better.length > 0) process.exit(1);
+  console.log("✅ No new strict-tsc regressions in generated output.");
 }
 
 // Run as a script (not when imported by a test).

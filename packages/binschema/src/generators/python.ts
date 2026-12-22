@@ -743,7 +743,7 @@ function generateArrayItemEncode(items: any, itemVarName: string, indent: string
   } else if (typeof items === 'string') {
     return generateFieldEncode({ type: items }, itemVarName, indent, endianness, schema, bitOrder);
   }
-  return `${indent}pass  # unknown item type\n`;
+  throw new Error(`Python generator: array items without a type: ${JSON.stringify(items)}`);
 }
 
 function generateBitfieldEncode(field: any, fieldAccess: string, indent: string, bitOrder: string): string {
@@ -1215,12 +1215,12 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     // If the item has no type tag, treat the array as homogeneous and match all.
     code += `${indent}    _sot_item_type = _sot_item.get("type") if isinstance(_sot_item, dict) else None\n`;
     code += `${indent}    if _sot_item_type is None or _sot_item_type == "${elementType}":\n`;
-    if (schema.types[elementType]) {
+    if (!schema.types[elementType]) {
+      throw new Error(`Python generator: sum_of_type_sizes of unknown element_type '${elementType}' on field '${field.name}'`);
+    } else {
       // Items may be wrapped { type, value } for choice arrays — unwrap.
       code += `${indent}        _sot_payload = _sot_item.get("value", _sot_item) if isinstance(_sot_item, dict) else _sot_item\n`;
       code += `${indent}        ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_sot_payload, None, {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "trial_mode": True}))\n`;
-    } else {
-      code += `${indent}        ${sumVar} += 0  # unknown element_type ${elementType}\n`;
     }
     const offset = computed.offset || 0;
     if (offset) code += `${indent}${sumVar} += ${offset}\n`;
@@ -1733,8 +1733,11 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += `${indent}    ${lengthVar} = len(_target_val_${field.name}.encode("utf-8"))\n`;
     code += `${indent}elif isinstance(_target_val_${field.name}, (int, float)):\n`;
     code += `${indent}    ${lengthVar} = int(_target_val_${field.name})\n`;
+    // A parent's field that was not written
+    code += `${indent}elif _target_val_${field.name} is None:\n`;
+    code += `${indent}    ${lengthVar} = 0\n`;
     code += `${indent}else:\n`;
-    code += `${indent}    ${lengthVar} = 0  # unknown target type for length_of\n`;
+    code += `${indent}    raise TypeError(f"length_of '${target}': no length for a {type(_target_val_${field.name}).__name__}")\n`;
   }
 
   indent = outerIndent;

@@ -273,8 +273,7 @@ function generateFieldEncodingToBytesCore(
           code += `${indent}    }\n`;
         }
       } else {
-        code += `${indent}    // Primitive item type ${itemType} - not yet implemented for arrays in from_after_field\n`;
-        code += `${indent}    throw new Error("Primitive array items in from_after_field not yet supported");\n`;
+        throw new Error(`Array '${fieldName}' after from_after_field has items of type '${itemType}', which is not supported yet`);
       }
 
       code += `${indent}  }\n`;
@@ -289,13 +288,12 @@ function generateFieldEncodingToBytesCore(
         const lengthMethod = getVarlengthWriteMethod(lengthEncoding);
         code += `${indent}  ${tempEncoderVar}.${lengthMethod}(arrayLength);\n`;
       } else {
-        code += `${indent}  // Fixed-size length type ${lengthType}\n`;
-        code += `${indent}  throw new Error("Fixed-size length types in arrays not yet supported in from_after_field");\n`;
+        throw new Error(`Array '${fieldName}' after from_after_field has a '${lengthType}' length, which is not supported yet`);
       }
 
       code += `${indent}  ${tempEncoderVar}.writeBytes(arrayBytes);\n`;
     } else {
-      code += `${indent}  throw new Error("Array kind '${fieldAny.kind}' not yet supported in from_after_field");\n`;
+      throw new Error(`Array '${fieldName}' after from_after_field has kind '${fieldAny.kind}', which is not supported yet`);
     }
 
     code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.finish();\n`;

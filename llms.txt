@@ -719,10 +719,10 @@ BinSchema generates code for five languages from a single schema:
 | Language | Generator | Runtime | Status |
 |----------|-----------|---------|--------|
 | TypeScript | `packages/binschema/src/generators/typescript.ts` | `packages/binschema/src/runtime/bit-stream.ts` | Reference implementation, full feature support |
-| Python | `packages/binschema/src/generators/python.ts` | `python/runtime/` | Full feature parity (100% test pass rate); dict-based encode/decode |
-| Go | `packages/binschema/src/generators/go.ts` | `go/runtime/bitstream.go` | Full feature parity (100% test pass rate) |
-| Rust | `packages/binschema/src/generators/rust.ts` | `rust/src/` | Full feature parity (100% test pass rate); Input/Output split + zero-copy `encode_into` |
-| Zig | `packages/binschema/src/generators/zig/` | `zig/runtime/` | Full feature parity (100% test pass rate); two-pass content-first encoding |
+| Python | `packages/binschema/src/generators/python.ts` | `python/runtime/` | Passes the shared test corpus; known gaps in `GAPS.md`; dict-based encode/decode |
+| Go | `packages/binschema/src/generators/go.ts` | `go/runtime/bitstream.go` | Passes the shared test corpus; known gaps in `GAPS.md` |
+| Rust | `packages/binschema/src/generators/rust.ts` | `rust/src/` | Passes the shared test corpus; known gaps in `GAPS.md`; Input/Output split + zero-copy `encode_into` |
+| Zig | `packages/binschema/src/generators/zig/` | `zig/runtime/` | Passes the shared test corpus; known gaps in `GAPS.md`; two-pass content-first encoding |
 
 ### Go Generated Code
 

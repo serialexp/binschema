@@ -1,7 +1,8 @@
 /**
- * Guard test: no generator may contain `TODO: unsupported` or emit `TODO:` comments
- * into generated code. Silent placeholder comments hide missing codegen features
- * and cause generated encoders/decoders to silently skip fields or corrupt wire output.
+ * Guard test: no generator may contain `TODO: unsupported` or emit comments into
+ * generated code that stand in for something it cannot generate (`TODO`,
+ * `unknown item type`, `not implemented`, ...). Such a stub silently skips a field
+ * or writes a wrong value. What a generator cannot generate must throw instead.
  */
 
 import { readdirSync, readFileSync, statSync } from "fs";
@@ -32,6 +33,13 @@ function collectGeneratorFiles(dir: string): string[] {
   return files.sort();
 }
 
+/**
+ * An emitted comment that admits to a gap. The comment marker must follow the
+ * start of a string literal on the same line, which is how the generators emit.
+ */
+const EMITTED_STUB =
+  /["'`][^"'`]*(?:\/\/|#)[^"'`]*\b(?:TODO|FIXME|XXX|stub|unsupported|unknown|unhandled|not (?:yet |fully |yet fully )?(?:implemented|supported|handled))\b/i;
+
 export function runNoTodoCodegenTests(): {
   passed: number;
   failed: number;
@@ -47,7 +55,7 @@ export function runNoTodoCodegenTests(): {
   });
 
   const unsupportedMatches: string[] = [];
-  const emittedTodoMatches: string[] = [];
+  const emittedStubMatches: string[] = [];
 
   for (const file of files) {
     const rel = relative(GENERATORS_DIR, file);
@@ -61,13 +69,11 @@ export function runNoTodoCodegenTests(): {
         unsupportedMatches.push(`${rel}:${lineNo}: ${line.trim()}`);
       }
 
-      // Catch emitted TODO comments inside string/template literals pushed to generated output
-      // (e.g., `code += "... // TODO: ..."`, `lines.push("... # TODO: ...")`, `return "... // TODO: ..."`).
       const trimmed = line.trim();
       const isSourceComment =
         trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*");
-      if (!isSourceComment && /["'`][^"'`]*(?:\/\/|#)\s*TODO\b/i.test(line)) {
-        emittedTodoMatches.push(`${rel}:${lineNo}: ${trimmed}`);
+      if (!isSourceComment && EMITTED_STUB.test(line)) {
+        emittedStubMatches.push(`${rel}:${lineNo}: ${trimmed}`);
       }
     }
   }
@@ -82,12 +88,34 @@ export function runNoTodoCodegenTests(): {
   });
 
   checks.push({
-    description: "No generator emits TODO comments into generated code",
-    passed: emittedTodoMatches.length === 0,
+    description: "No generator emits a stub comment into generated code",
+    passed: emittedStubMatches.length === 0,
     message:
-      emittedTodoMatches.length === 0
+      emittedStubMatches.length === 0
         ? undefined
-        : `Found ${emittedTodoMatches.length} emitted TODO comment(s):\n  ${emittedTodoMatches.join("\n  ")}`,
+        : `Found ${emittedStubMatches.length} emitted stub comment(s):\n  ${emittedStubMatches.join("\n  ")}`,
+  });
+
+  // The scan itself, on lines that were once in a generator
+  const stubs = [
+    "  return `${indent}pass  # unknown item type\\n`;",
+    "        lines.push(`${indent}\\t// Unsupported primitive type: ${itemType}`);",
+    '    code += "  // TODO: write the field\\n";',
+  ];
+  const legitimate = [
+    "  code += `${indent}pass  # Field not present - omit from result\\n`;",
+    "  throw new Error(`Go generator: unsupported length type '${lengthType}'`);",
+    '    default: return "uint32"; // Default for other types',
+  ];
+  const missed = stubs.filter((line) => !EMITTED_STUB.test(line));
+  const wrong = legitimate.filter((line) => EMITTED_STUB.test(line));
+  checks.push({
+    description: "The scan tells stubs from ordinary output",
+    passed: missed.length === 0 && wrong.length === 0,
+    message:
+      missed.length + wrong.length === 0
+        ? undefined
+        : `missed: ${JSON.stringify(missed)}, wrongly reported: ${JSON.stringify(wrong)}`,
   });
 
   const passed = checks.filter((c) => c.passed).length;

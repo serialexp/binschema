@@ -18,6 +18,7 @@ type TestSuite struct {
 	Name                  string                 `json:"name"`
 	Description           string                 `json:"description"`
 	Schema                map[string]interface{} `json:"schema"`
+	ValueSchema           map[string]interface{} `json:"value_schema,omitempty"` // Schema to build values from, where it differs
 	TestType              string                 `json:"test_type"`
 	TestCases             []TestCase             `json:"test_cases"` // Primary field name
 	Tests                 []TestCase             `json:"tests"`      // Alternative field name (both are accepted)

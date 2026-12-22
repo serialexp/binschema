@@ -23,14 +23,31 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   methods. Either generate wrapper structs for string types used as
   `test_type`, or special-case string aliases in the harness.
 
-- **Go: standalone `discriminated_union` with field-based discriminator.**
-  The parent's decoder calls the DU's plain `Decode...` directly, but the
-  generated DU is an interface and the caller writes `*p` which fails
-  (`cannot indirect p (variable of interface type)`). Rust inlines the
-  dispatch at the parent's call site (see `generateDecodeField` default
-  branch in `packages/binschema/src/generators/rust.ts`); Go should do the
-  same. Repro: `packages/binschema/src/tests/composite/standalone-du-field-discriminator.test.ts`.
+- **`_root.` lengths fail outside instances (TypeScript, Go, Rust).** A
+  `length_field: "_root.width"` in a struct that is an ordinary field, array item
+  or union variant is reported missing on decode; Python and Zig work. Rust
+  passes such values in a `HashMap` that it fills per union or instance, and
+  counts a dotted path like `header.count` as one. A `position` of an instance
+  cannot use `_root.` at all in a nested type (rejected by the validator).
 
+- **`field_id_delta` on a `bit` field** is not decoded in Go and Python (the
+  short form of Thrift field headers has 4-bit deltas).
+
+- **Computed fields of a named number type** (`{ type: "VLQ", computed: … }`) are
+  rejected by the TypeScript generator ("unsupported type").
+
+- **`length_of` a string in another encoding than UTF-8**: Python measures UTF-8
+  bytes whatever the encoding is, TypeScript looks at characters. Needs a suite
+  with latin1 and utf16 targets.
+
+- **The Parquet example cannot be decoded as a whole**: the footer of
+  `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.
+
+- **Go skips the `item_length` of `length_prefixed_items` with primitive items**:
+  it reads the length and does not compare it with the size of the item.
+
+- **The strict `tsc` baseline** still has the generated code of `example_parquet`
+  and `example_zip`, among 91 suites.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -491,19 +508,24 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
 
 ### Low severity, performance & coverage
 
-- [ ] **C15 Test/CI gate blind spots (`typecheck-output.ts`, `no-todo-codegen.test.ts`, `examples-matrix.test.ts`).**
-  - `packages/binschema/src/test-runner/typecheck-output.ts:117`, `:160`, `:229`:
-    skips failed imports, discards fileless diagnostics, and baselines only by
-    suite name (allowing new errors inside any of the 121 baselined suites).
-    Fail on discovery/global errors, track checked suite count, and ratchet
-    per-suite diagnostics.
-  - `no-todo-codegen.test.ts:64` & `python.ts:862`: Python emits silent
-    `pass # unknown item type` without the word `TODO`. Replace with a
-    generation error and broaden stub detection.
-  - `examples-matrix.test.ts:59`, `:94`, `:203`: Rust output gets no compile or
-    syntax check, and missing Go/Python/Zig binaries silently pass; qualify the
-    100% parity claims in `GAPS.md:123` and `llms.txt:719` accordingly and
-    compile representative emitted examples in each language's CI job.
+- [x] **C15 Test/CI gate blind spots.** The `tsc` gate fails on what it cannot load or
+  place and compares the diagnostics per suite and code. The stub check looks for
+  any emitted comment that admits a gap, and Python raises instead of emitting
+  `pass`. Every example schema has a suite, so all five harnesses compile and run
+  it. Two blind spots that were not on the list: a suite exported under a name that
+  does not end in `TestSuite` never ran (17 of them; it is an error now), and
+  `error_message` of a suite that expects a schema error was not compared.
+  Found that way, and fixed:
+  - The DNS and MIDI examples wrote a length twice, and the sensornet example
+    listed wrong bytes. `length_field` with a kind that ignores it is now a
+    validation error.
+  - Fields of a named number type (`Count: { type: "uint8" }`) did not work as
+    lengths in Go and Rust. There they now have the type of the number itself.
+  - Go and Rust did not compile arrays of `bytes` and `optional`, nor Go those of
+    `varlength`.
+  - Rust decoded an array of inline unions selected by a field as whatever variant
+    fitted first; Rust and Go could not decode one of a named union.
+  - Rust did not compile a type that contains itself through a position field.
 - [ ] **C16 Per-type context elision & Python $O(n^2)$ `corresponding<T>` lookup.**
   `go.ts:2215`, `:4318`; `python.ts:687`, `:1687`: one context-dependent type
   still enables tracking schema-wide in Python and per-item offset contexts on

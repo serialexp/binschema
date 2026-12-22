@@ -102,6 +102,11 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 			return nil, fmt.Errorf("failed to write generated code: %w", err)
 		}
 
+		// The values follow the types that the generator made
+		if suite.ValueSchema != nil {
+			suite.Schema = suite.ValueSchema
+		}
+
 		// Track successful generation
 		successfulSuites = append(successfulSuites, suite)
 		typeNamePrefixes = append(typeNamePrefixes, prefix)
@@ -1180,6 +1185,24 @@ func isStringUsedAsVariant(typeName string, types map[string]interface{}) bool {
 	return false
 }
 
+// optionalGoType returns the Go type an optional points at
+func optionalGoType(optional map[string]interface{}, types map[string]interface{}, typePrefix string) string {
+	valueType, _ := optional["value_type"].(string)
+	if inline, ok := optional["value_type"].(map[string]interface{}); ok {
+		valueType, _ = inline["type"].(string)
+	}
+	if valueType == "bytes" {
+		return "[]byte"
+	}
+	if typeDef, ok := types[valueType].(map[string]interface{}); ok {
+		if typeDef["type"] == "string" && !isStringUsedAsVariant(valueType, types) {
+			return "string"
+		}
+		return typePrefix + "_" + capitalizeFirst(valueType)
+	}
+	return mapPrimitiveType(valueType)
+}
+
 // formatArrayWithSchema formats an array using schema info (handles choice types)
 // schemaTypeName is the name of the containing type in the schema (e.g., "EncryptedData")
 // fieldName is the name of the array field (e.g., "fields")
@@ -1212,6 +1235,19 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 			}
 		}
 		return fmt.Sprintf("[]%s{%s}", rowType, strings.Join(rows, ", "))
+	}
+
+	// Byte strings and optional values are formatted as a field of that type is.
+	if itemType == "bytes" || itemType == "optional" {
+		goElemType := "[]byte"
+		if itemType == "optional" {
+			goElemType = "*" + optionalGoType(items, types, typePrefix)
+		}
+		elements := make([]string, 0, len(arr))
+		for _, elem := range arr {
+			elements = append(elements, formatValueWithSchema(elem, items, types, typePrefix, schemaTypeName, fieldName))
+		}
+		return fmt.Sprintf("[]%s{%s}", goElemType, strings.Join(elements, ", "))
 	}
 
 	// Handle type references

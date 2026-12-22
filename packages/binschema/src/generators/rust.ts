@@ -3,6 +3,7 @@
 
 import { type BinarySchema, type Field, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { inlineNumbers } from "../schema/inline-numbers.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
@@ -115,7 +116,7 @@ export function generateRust(
 
   // Pre-pass: monomorphize parameterized templates (e.g. Optional<T>) into
   // concrete types so the rest of the generator only deals with plain names.
-  const schema = monomorphizeTemplates(schemaInput);
+  const schema = inlineNumbers(monomorphizeTemplates(schemaInput));
 
   // Verify the requested type exists
   if (!schema.types[typeName]) {
@@ -299,6 +300,13 @@ function collectRigidFieldTargets(field: Field, schema: BinarySchema): Set<strin
   return targets;
 }
 
+/** An instance as the field that holds it: its type is a name or an inline union. */
+function instanceAsField(instance: any): Field {
+  return typeof instance.type === "object"
+    ? { ...instance.type, type: "discriminated_union", name: instance.name }
+    : { name: instance.name, type: instance.type };
+}
+
 /**
  * Collect all rigid outgoing edges (target type names) for a schema type.
  */
@@ -309,7 +317,7 @@ function collectRigidOutgoingEdges(typeName: string, schema: BinarySchema): Set<
 
   if ("sequence" in def) {
     const seq = (def as any).sequence as Field[];
-    for (const field of seq) {
+    for (const field of [...seq, ...((def as any).instances ?? []).map(instanceAsField)]) {
       for (const t of collectRigidFieldTargets(field, schema)) targets.add(t);
     }
     return targets;
@@ -961,9 +969,9 @@ function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDe
   if (discriminator.peek) {
     lines.push(...generatePeekDispatch(name, peekDispatch(unionDef, schema)!, schema));
   } else if (discriminator.field) {
-    // Field-based discriminator - would need context from parent
-    lines.push(`        // Field-based discriminator not yet fully supported`);
-    lines.push(`        Err(binschema_runtime::BinSchemaError::NotImplemented("field-based discriminator".to_string()))`);
+    // The field belongs to the struct around the union, which decodes the variants
+    // itself. This entry point has no such struct.
+    lines.push(generateUnionNeedsField());
   }
 
   guardNesting(lines, bodyStart, unionTypeName, schema);
@@ -1023,6 +1031,27 @@ function generateFieldDispatch(
   ];
 }
 
+/** Decodes a union that a field of the containing struct selects, into `varName`. */
+function generateFieldUnionDecode(
+  union: any,
+  enumName: string,
+  varName: string,
+  indent: string,
+  containingTypeName: string,
+  schema: BinarySchema,
+): string[] {
+  return generateFieldDispatch(union, varName, indent, containingTypeName, schema, (variant, inner) => {
+    const variantName = toRustTypeName(variant.type);
+    const decodeName = typeNeedsInputOutputSuffix(variant.type, schema) ? `${variantName}Output` : variantName;
+    return [`${inner}${enumName}::${variantName}(${decodeName}::decode_with_decoder(decoder)?)`];
+  });
+}
+
+/** The body of a decode function for a union that a field of the struct around it selects. */
+function generateUnionNeedsField(): string {
+  return `        Err(binschema_runtime::BinSchemaError::NotImplemented("field-based discriminator".to_string()))`;
+}
+
 /**
  * Generates the body of a union enum's decode function: peek the discriminator
  * and decode the one variant it selects.
@@ -1057,8 +1086,10 @@ function generatePeekDispatch(enumName: string, dispatch: PeekDispatch, schema: 
 
 interface InlineUnion {
   variantTypes: string[];
-  /** Absent when the bytes themselves do not say which variant follows. */
+  /** Absent when the first bytes do not say which variant follows. */
   dispatch?: PeekDispatch;
+  /** A field of the struct around the union says which variant follows. */
+  byField?: boolean;
 }
 
 /**
@@ -1097,7 +1128,7 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
     if (field.type === "discriminated_union" && field.variants) {
       const variantTypes = unionMembers(field);
       const enumName = inlineEnumName(parentTypeName, field.name || "");
-      unionEnums[enumName] = { variantTypes, dispatch: peekDispatch(field, schema) };
+      unionEnums[enumName] = { variantTypes, dispatch: peekDispatch(field, schema), byField: !!field.discriminator?.field };
     }
 
     // Recurse into array items — use the array field's name for the enum name
@@ -1119,6 +1150,7 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
           unionEnums[inlineEnumName(typeName, instance.name)] = {
             variantTypes: unionMembers(instance.type),
             dispatch: peekDispatch(instance.type, schema),
+            byField: !!instance.type.discriminator?.field,
           };
         }
       }
@@ -1133,7 +1165,7 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
  * Uses Output types for variants since these are created during decoding
  */
 function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
-  const { variantTypes, dispatch } = union;
+  const { variantTypes, dispatch, byField } = union;
   const lines: string[] = [];
   const bitOrder = mapBitOrder(defaultBitOrder);
 
@@ -1177,8 +1209,8 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
     // Context-aware version
     lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
   }
-  if (dispatch) {
-    lines.push(...generatePeekDispatch(enumName, dispatch, schema));
+  if (dispatch || byField) {
+    lines.push(...(dispatch ? generatePeekDispatch(enumName, dispatch, schema) : [generateUnionNeedsField()]));
     lines.push(`    }`);
     lines.push(`}`);
     lines.push(``);
@@ -1401,7 +1433,7 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
     for (const instance of instances) {
       const fieldName = toRustFieldName(instance.name);
       const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
-      lines.push(`    pub ${fieldName}: ${rustType},`);
+      lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, instanceAsField(instance), schema)},`);
     }
   }
 
@@ -1453,7 +1485,7 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
     for (const instance of instances) {
       const fieldName = toRustFieldName(instance.name);
       const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
-      lines.push(`    pub ${fieldName}: ${rustType},`);
+      lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, instanceAsField(instance), schema)},`);
     }
   }
 
@@ -2330,7 +2362,9 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
   // Include instance fields in the struct
   if (hasInstances) {
     for (const instance of instances!) {
-      lines.push(`            ${toRustFieldName(instance.name)}: ${toRustLocalName(instance.name)},`);
+      const localName = toRustLocalName(instance.name);
+      const boxed = fieldIsRecursive(schemaTypeName, instanceAsField(instance), schema);
+      lines.push(`            ${toRustFieldName(instance.name)}: ${boxed ? `${BOX}::new(${localName})` : localName},`);
     }
   }
   lines.push(`        })`);
@@ -2881,11 +2915,7 @@ function generateDecodeTypeReferenceField(
     (typeDef as any).type === "discriminated_union" &&
     (typeDef as any).discriminator?.field
   ) {
-    return generateFieldDispatch(typeDef, varName, indent, containingTypeName, schema, (variant, inner) => {
-      const variantName = toRustTypeName(variant.type);
-      const decodeName = typeNeedsInputOutputSuffix(variant.type, schema) ? `${variantName}Output` : variantName;
-      return [`${inner}${typeName}::${variantName}(${decodeName}::decode_with_decoder(decoder)?)`];
-    });
+    return generateFieldUnionDecode(typeDef, typeName, varName, indent, containingTypeName, schema);
   }
 
   const isComposite = typeDef && "sequence" in typeDef;
@@ -3549,6 +3579,9 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
     case "discriminated_union": {
       // Discriminated union - use generated enum name
       const enumName = inlineEnumName(containingTypeName || "", items.name || "");
+      if (items.discriminator?.field) {
+        return generateFieldUnionDecode(items, enumName, "item", indent, containingTypeName || "", schema);
+      }
       lines.push(`${indent}let item = ${enumName}::decode_with_decoder(decoder)?;`);
       break;
     }
@@ -3559,6 +3592,14 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       lines.push(`${indent}    text`);
       lines.push(`${indent}};`);
       break;
+    case "bytes":
+      return generateDecodeArrayItem({ ...items, type: "array", items: { type: "uint8" } }, endianness, indent, schema, containingTypeName, aligned);
+    case "optional":
+      lines.push(`${indent}let item = {`);
+      lines.push(...generateDecodeOptional({ ...items, name: "inner" }, "inner", endianness, `${indent}    `, schema));
+      lines.push(`${indent}    inner`);
+      lines.push(`${indent}};`);
+      break;
     case "array":
       lines.push(`${indent}let item = {`);
       lines.push(...generateDecodeArray(items, "inner", endianness, rustEndianness, `${indent}    `, schema, containingTypeName, false, aligned));
@@ -3566,15 +3607,7 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       lines.push(`${indent}};`);
       break;
     default:
-      // Type reference - nested struct
-      const typeName = toRustTypeName(items.type);
-      // Check if the referenced type is composite (has sequence) or a type alias
-      const typeDef = schema.types[items.type];
-      const isComposite = typeDef && "sequence" in typeDef;
-      // Use Output suffix only for composite types that need the split
-      const needsSplit = isComposite && typeNeedsInputOutputSplit(items.type, schema);
-      const decodeName = needsSplit ? `${typeName}Output` : typeName;
-      lines.push(`${indent}let item = ${decodeName}::decode_with_decoder(decoder)?;`);
+      lines.push(...generateDecodeTypeReferenceField(items, "item", indent, containingTypeName || "", schema));
       break;
   }
 

@@ -1,6 +1,6 @@
 # BinSchema Feature Gap Analysis
 
-Originally analyzed 2026-03-03. **Updated 2026-12-21** after shipping signed/zigzag
+Originally analyzed 2026-03-03. **Updated 2026-12-22** after shipping signed/zigzag
 varlengths, `packed_count`, `field_id_delta`, full varlength size calculation, and
 a cross-generator audit across TypeScript, Go, Rust, Python, and Zig.
 
@@ -25,7 +25,7 @@ The type system is remarkably complete for binary format definition:
 - **Random-access**: position fields with seekable parsing
 - **Streaming**: async-generator decode wrappers (`decode{Type}Stream`) for chunked inputs
 - **Generators**: TypeScript (reference), Go, Rust, Python, Zig
-- **Real-world formats modeled**: DNS, ZIP, PNG, MIDI, PCF fonts, Kerberos
+- **Real-world formats modeled**: DNS, ZIP, PNG, MIDI, PCF fonts, Kerberos, Parquet pages
 
 ## Genuinely Missing Features
 
@@ -91,13 +91,13 @@ Useful for both format validation and self-documenting schemas.
 
 ## Smaller Gaps
 
-### Field-based discriminators incomplete in Go/Rust encode
-The schema allows `discriminator: { field: "earlier_field" }`. It now works in
-**TypeScript and Python** (encode + decode) and in **Go/Rust decode**, but the
-**Go and Rust encode paths still throw** `field-based discriminator not implemented`
-(`go.ts` ~L1847, `rust.ts` ~L1994). Inline (in-array) field-based discriminators
-are also still unsupported in TypeScript. The schema validates fine, so this
-remains a partial usability trap on the unfinished paths.
+### `_root.` lengths outside instances
+`length_field: "_root.name"` works in a type that a position field (`instances`)
+leads to. In a struct that is an ordinary field or array item, the TypeScript, Go
+and Rust decoders report the field as missing. Python and Zig decode it.
+
+### Named `choice` types
+A `choice` works inline everywhere. As a type of its own it does not in Go and Python.
 
 ### Default values for optional/conditional fields
 When a conditional/optional field is absent, decoded value is `undefined`/`nil`/`None`.
@@ -112,22 +112,25 @@ Can't write `condition ? value_a : value_b` in conditional or computed expressio
 | Feature | TypeScript | Go | Rust | Python | Zig |
 |---------|-----------|-----|------|--------|-----|
 | Field-based discriminators (decode) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Field-based discriminators (encode) | ✅ | ❌ Throws | ❌ Throws | ✅ | ✅ |
-| Inline (in-array) field-based discriminators | ❌ Throws | ❌ | ❌ | ❌ | ❌ |
+| Field-based discriminators (encode) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Field-based discriminators of array items | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Corresponding selectors in CRC32 | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Inline choice in sequences | ✅ | ❌ | ✅ | ✅ | ✅ |
+| Inline choice in sequences | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Named `choice` types | ✅ | ❌ | ✅ | ❌ | ✅ |
 | Parent field references (../) | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Context threading | ✅ Full | ⚠️ Partial | ✅ Full | ✅ Full | ✅ Full |
+| `_root.` lengths in instance types | ✅ | ✅ | ✅ | ✅ | ✅ |
+| `_root.` lengths in other nested structs | ❌ | ❌ | ❌ | ✅ | ✅ |
 | String type aliases | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Pluggable compression codecs | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Decompression output limit | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Shared corpus test pass rate | 100% | 100% | 100% | 100% | 100% |
 
-All five generators (TypeScript, Go, Rust, Python, and Zig) pass 100% of their
-shared test suites and generate syntax-valid code across every example schema
-in `examples/` (guarded by `examples-matrix.test.ts` and `no-todo-codegen.test.ts`).
-Remaining hardening items (Zig `decode.ts` bounds/OOM safety, Zig pluggable codecs,
-and TypeScript strict-`tsc` baseline tightening) are tracked in `TODO.md`.
+Every suite of the shared corpus passes in all five languages, except the suites
+whose root is a bare string alias, which the Go harness skips (it prints them).
+That says something about the shapes the corpus has, and nothing about others:
+what is known not to work is listed above and in `TODO.md`. Each schema in
+`examples/` has a suite of its own (`example_<name>`), so the code generated for
+it is compiled and run in every language. Of the Parquet example that is `Page`,
+since `ParquetFile` as a whole cannot be decoded.
 
 ## Known Bugs
 
@@ -151,5 +154,4 @@ generators).
 These were considered but are intentionally out of scope:
 
 - **No type inheritance/generics**: Keeps the type system simple and predictable
-- **No recursive self-referential types**: Extremely rare in wire formats
 - **No TLV as first-class type**: Can be modeled with discriminated_union + computed length fields

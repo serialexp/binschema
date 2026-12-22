@@ -12,6 +12,9 @@ pub struct TestSuite {
     pub name: String,
     pub description: String,
     pub schema: Schema,
+    /// The schema to build values from, where it differs
+    #[serde(default)]
+    pub value_schema: Option<Schema>,
     pub test_type: String,
     pub test_cases: Vec<TestCase>,
 }
@@ -142,7 +145,7 @@ pub struct Field {
     pub fields: Option<Vec<BitfieldSubfield>>,  // For bitfield sub-fields
     #[serde(default)]
     pub choices: Option<Vec<ChoiceVariant>>,  // For choice types
-    #[serde(default)]
+    #[serde(default, deserialize_with = "union_variants")]
     pub variants: Option<Vec<UnionVariant>>,  // For discriminated_union types
     #[serde(default)]
     pub discriminator: Option<serde_json::Value>,  // For discriminated unions
@@ -214,6 +217,21 @@ pub struct TestCase {
     pub should_error_on_encode: Option<bool>,
     #[serde(default)]
     pub round_trip_only: Option<bool>,  // Skip byte assertion; only assert encode->decode == value
+}
+
+/// The variants of a union. Any other field may have a list of type names there,
+/// which is documentation and reads as `None`.
+fn union_variants<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<UnionVariant>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Variants {
+        Union(Vec<UnionVariant>),
+        Documentation(#[allow(dead_code)] Vec<String>),
+    }
+    Ok(match Variants::deserialize(deserializer)? {
+        Variants::Union(variants) => Some(variants),
+        Variants::Documentation(_) => None,
+    })
 }
 
 /// Deserializes a test value. `serde_json::Value` has no number for NaN and the

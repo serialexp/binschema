@@ -224,6 +224,11 @@ function zigStrLit(s: string): string {
   return out + '"';
 }
 
+/** Whether a type definition is a number, fixed width or varlength. */
+function isNumber(typeDef: any): boolean {
+  return zigPrimitiveType(typeDef) !== null || typeDef?.type === "varlength";
+}
+
 /** The Zig value-literal type for a field, prefixing struct types with `alias.`. */
 function zigValueType(field: any, schema: any, alias: string): string {
   if (isPointer(field)) return `*const ${zigValueType(withoutBox(field), schema, alias)}`;
@@ -239,6 +244,7 @@ function zigValueType(field: any, schema: any, alias: string): string {
     case "compressed": return zigValueType(compressedInner(field), schema, alias);
   }
   const resolved = resolveAlias(schema, field.type);
+  if (isNumber(resolved)) return zigValueType(resolved, schema, alias);
   const cls = classifyTypeDef(resolved);
   switch (cls) {
     case "struct": return `${alias}.${zigTypeName(field.type)}`;
@@ -315,8 +321,8 @@ function valueExpr(field: any, value: any, schema: any, alias: string): string {
 
   // Type reference.
   const resolved = resolveAlias(schema, field.type);
-  // Bare alias to a primitive (e.g. `Uint8 -> uint8`): build the primitive value.
-  if (zigPrimitiveType(resolved) !== null) return valueExpr(resolved, value, schema, alias);
+  // Alias of a number (e.g. `Uint8 -> uint8`): build the number.
+  if (isNumber(resolved)) return valueExpr(resolved, value, schema, alias);
   const cls = classifyTypeDef(resolved);
   switch (cls) {
     case "string": return stringValue(value);

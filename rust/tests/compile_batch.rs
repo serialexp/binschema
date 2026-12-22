@@ -69,7 +69,11 @@ struct TestResult {
 
 /// Load a test suite from its JSON5 file
 fn load_test_suite(path: &Path) -> Result<TestSuite, Box<dyn std::error::Error>> {
-    Ok(json5::from_str(&fs::read_to_string(path)?)?)
+    let mut suite: TestSuite = json5::from_str(&fs::read_to_string(path)?)?;
+    if let Some(schema) = suite.value_schema.take() {
+        suite.schema = schema;
+    }
+    Ok(suite)
 }
 
 /// True for suites whose `schema_validation_error` flag is set.
@@ -942,6 +946,8 @@ fn inline_union_variant_types(instance_type: &serde_json::Value) -> Option<Vec<S
 }
 
 /// Instance fields of an expected Output literal, as `(rust field, expression)`.
+/// `into` boxes the value if the generator does, which is when the type would hold
+/// itself by value.
 /// A composite instance is stated as its nested Output literal. Anything else
 /// cannot be stated, so it marks the expectation as a gap.
 fn format_expected_instances(
@@ -994,7 +1000,7 @@ fn format_expected_instances(
             _ => EXPECTED_GAP.with(|g| g.set(true)),
         }
     }
-    fields
+    fields.into_iter().map(|(name, formatted)| (name, format!("({}).into()", formatted))).collect()
 }
 
 /// Expected decoded value for a case, as an Output-typed literal bound to
@@ -1647,6 +1653,24 @@ fn format_nested_object_simple(
     result
 }
 
+/// Format an array of optional values, each as a field of that type is
+fn format_optional_items(
+    arr: &[serde_json::Value],
+    items: &Field,
+    schema: &Schema,
+    prefix: &str,
+    containing_type_name: &str,
+    suffix: &str,
+) -> String {
+    let formatted: Vec<String> = arr.iter()
+        .map(|v| match v {
+            serde_json::Value::Null => "None".to_string(),
+            present => format_unboxed_value(present, items, schema, prefix, containing_type_name, suffix),
+        })
+        .collect();
+    format!("vec![{}]", formatted.join(", "))
+}
+
 /// Format an array using field definition
 fn format_array_with_field(
     arr: &[serde_json::Value],
@@ -1720,6 +1744,10 @@ fn format_array_with_field(
             .map(|row| format_array_with_field(row.as_array().expect("nested array value"), items, schema, prefix, containing_type_name))
             .collect();
         return format!("vec![{}]", rows.join(", "));
+    }
+
+    if item_type == "optional" {
+        return format_optional_items(arr, items, schema, prefix, containing_type_name, "");
     }
 
     // Primitive array — pass the item type so JSON integers (which serde_json
@@ -1805,6 +1833,10 @@ fn format_array_with_field_and_suffix(
             .map(|row| format_array_with_field_and_suffix(row.as_array().expect("nested array value"), items, schema, prefix, suffix, containing_type_name))
             .collect();
         return format!("vec![{}]", rows.join(", "));
+    }
+
+    if item_type == "optional" {
+        return format_optional_items(arr, items, schema, prefix, containing_type_name, suffix);
     }
 
     // Primitive array — pass the item type so JSON integers (which serde_json

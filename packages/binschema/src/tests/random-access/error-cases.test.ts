@@ -6,7 +6,7 @@ import { defineTestSuite } from "../../schema/test-schema.js";
 /**
  * Position beyond EOF - should throw error
  */
-export const positionBeyondEOF = defineTestSuite({
+export const positionBeyondEOFTestSuite = defineTestSuite({
   name: "position_beyond_eof",
   description: "Position field pointing beyond EOF should error",
   schema: {
@@ -39,7 +39,7 @@ export const positionBeyondEOF = defineTestSuite({
         0x00, 0x00, 0x00, 0xFF  // bad_offset = 255 (but file is only 4 bytes)
       ],
       should_error: true,
-      error_message: "Position 255 exceeds file size 4"
+      error_message: "Seek offset 255 out of bounds (valid range: 0-4)"
     }
   ]
 });
@@ -47,7 +47,7 @@ export const positionBeyondEOF = defineTestSuite({
 /**
  * Position + size exceeds EOF
  */
-export const positionPlusSizeExceedsEOF = defineTestSuite({
+export const positionPlusSizeExceedsEOFTestSuite = defineTestSuite({
   name: "position_plus_size_exceeds_eof",
   description: "Position + size extending beyond EOF should error",
   schema: {
@@ -83,7 +83,7 @@ export const positionPlusSizeExceedsEOF = defineTestSuite({
         0x12, 0x34              // Only 2 bytes available (need 12)
       ],
       should_error: true,
-      error_message: "Insufficient bytes: position 4 + size 12 exceeds file size 6"
+      error_message: "Unexpected end of stream"
     }
   ]
 });
@@ -91,7 +91,7 @@ export const positionPlusSizeExceedsEOF = defineTestSuite({
 /**
  * Negative position beyond start of file
  */
-export const negativePositionBeyondStart = defineTestSuite({
+export const negativePositionBeyondStartTestSuite = defineTestSuite({
   name: "negative_position_beyond_start",
   description: "Negative position extending before file start should error",
   schema: {
@@ -125,7 +125,7 @@ export const negativePositionBeyondStart = defineTestSuite({
         0x12, 0x34  // File is only 2 bytes
       ],
       should_error: true,
-      error_message: "Negative position -100 exceeds file size 2 (resolves to -98)"
+      error_message: "Seek offset -98 out of bounds (valid range: 0-2)"
     }
   ]
 });
@@ -133,7 +133,7 @@ export const negativePositionBeyondStart = defineTestSuite({
 /**
  * Invalid field reference in position expression
  */
-export const invalidFieldReference = defineTestSuite({
+export const invalidFieldReferenceTestSuite = defineTestSuite({
   name: "invalid_field_reference",
   description: "Position referencing non-existent field should error at schema validation",
   schema: {
@@ -160,71 +160,119 @@ export const invalidFieldReference = defineTestSuite({
   },
   test_type: "BadSchema",
   schema_validation_error: true,
-  error_message: "Position field 'data' references non-existent field 'header.does_not_exist'"
+  error_message: "Position field reference 'header' not found in type 'BadSchema'"
 });
 
 /**
- * Circular position references
+ * Circular position references: each block points at the other, so following
+ * them never ends. Positions are data, so only the decoder can tell.
  */
-export const circularPositionReferences = defineTestSuite({
+export const circularPositionReferencesTestSuite = defineTestSuite({
   name: "circular_position_references",
-  description: "Circular position field dependencies should be detected",
+  description: "Following positions that lead back to where they started is an error",
   schema: {
     config: { endianness: "big_endian" },
     types: {
-      "CircularFile": {
-        sequence: [
-          { name: "offset_a", type: "uint16" },
-          { name: "offset_b", type: "uint16" }
-        ],
-        instances: [
-          {
-            name: "block_a",
-            type: "BlockA",
-            position: "offset_a"
-          },
-          {
-            name: "block_b",
-            type: "BlockB",
-            position: "offset_b"
-          }
-        ]
-      },
       "BlockA": {
         sequence: [
-          { name: "value", type: "uint16" }
+          { name: "offset_b", type: "uint8" }
         ],
         instances: [
-          {
-            name: "ref_to_b",
-            type: "BlockB",
-            position: "_root.offset_b"  // Points to BlockB
-          }
+          { name: "block_b", type: "BlockB", position: "offset_b" }
         ]
       },
       "BlockB": {
         sequence: [
-          { name: "value", type: "uint16" }
+          { name: "offset_a", type: "uint8" }
         ],
         instances: [
-          {
-            name: "ref_to_a",
-            type: "BlockA",
-            position: "_root.offset_a"  // Points back to BlockA - CIRCULAR!
-          }
+          { name: "block_a", type: "BlockA", position: "offset_a" }
         ]
       }
     }
   },
-  test_type: "CircularFile",
-  schema_validation_error: true,
-  error_message: "Circular position field dependency detected: block_a -> ref_to_b -> ref_to_a -> block_a"
+  test_type: "BlockA",
+  test_cases: [
+    {
+      description: "Two blocks that point at each other",
+      bytes: [0x01, 0x00],
+      should_error: true
+    }
+  ]
+});
+
+/**
+ * A list whose nodes say where the next one is
+ */
+export const linkedListPositionsTestSuite = defineTestSuite({
+  name: "linked_list_positions",
+  description: "A type that contains itself through a position field",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Node": {
+        sequence: [
+          { name: "value", type: "uint8" },
+          { name: "has_next", type: "uint8" },
+          { name: "next_offset", type: "uint8" }
+        ],
+        instances: [
+          {
+            name: "next",
+            position: "next_offset",
+            type: {
+              discriminator: { field: "has_next" },
+              variants: [
+                { when: "value == 1", type: "Node" },
+                { when: "value == 0", type: "End" }
+              ]
+            }
+          }
+        ]
+      },
+      "End": {
+        sequence: [
+          { name: "marker", type: "uint8" }
+        ]
+      }
+    }
+  },
+  test_type: "Node",
+  test_cases: [
+    {
+      description: "Two nodes, the second stored after the end marker",
+      bytes: [
+        0x0A, 0x01, 0x04,  // first node, next at 4
+        0xEE,              // end marker at 3
+        0x0B, 0x00, 0x03   // second node, end at 3
+      ],
+      value: {
+        value: 10,
+        has_next: 1,
+        next_offset: 4,
+        next: {
+          type: "Node",
+          value: {
+            value: 11,
+            has_next: 0,
+            next_offset: 3,
+            next: { type: "End", value: { marker: 0xEE } }
+          }
+        }
+      }
+    },
+    {
+      description: "A node that is its own successor",
+      bytes: [0x0A, 0x01, 0x00],
+      should_error: true
+    }
+  ]
 });
 
 /**
  * Zero-size position field
  */
-export const zeroSizePositionField = defineTestSuite({
+export const zeroSizePositionFieldTestSuite = defineTestSuite({
   name: "zero_size_position_field",
   description: "Position field with zero size should work (empty struct)",
   schema: {
@@ -266,7 +314,7 @@ export const zeroSizePositionField = defineTestSuite({
 /**
  * Position field at exact EOF boundary
  */
-export const positionAtEOFBoundary = defineTestSuite({
+export const positionAtEOFBoundaryTestSuite = defineTestSuite({
   name: "position_at_eof_boundary",
   description: "Position pointing to exact EOF should work for zero-size reads",
   schema: {
@@ -307,7 +355,7 @@ export const positionAtEOFBoundary = defineTestSuite({
 /**
  * Multiple instances accessing same position (should cache)
  */
-export const samePositionMultipleTimes = defineTestSuite({
+export const samePositionMultipleTimesTestSuite = defineTestSuite({
   name: "same_position_multiple_times",
   description: "Multiple position fields at same offset should share cached data",
   schema: {
@@ -359,7 +407,7 @@ export const samePositionMultipleTimes = defineTestSuite({
 /**
  * Overlapping position fields
  */
-export const overlappingPositionFields = defineTestSuite({
+export const overlappingPositionFieldsTestSuite = defineTestSuite({
   name: "overlapping_position_fields",
   description: "Overlapping position fields should parse independently",
   schema: {
@@ -420,7 +468,7 @@ export const overlappingPositionFields = defineTestSuite({
 /**
  * Deep nesting of position references
  */
-export const deepPositionNesting = defineTestSuite({
+export const deepPositionNestingTestSuite = defineTestSuite({
   name: "deep_position_nesting",
   description: "Deeply nested position field references should work",
   schema: {
@@ -498,7 +546,7 @@ export const deepPositionNesting = defineTestSuite({
 /**
  * Position field with wrong type (not a number)
  */
-export const positionFieldWrongType = defineTestSuite({
+export const positionFieldWrongTypeTestSuite = defineTestSuite({
   name: "position_field_wrong_type",
   description: "Position referencing non-numeric field should error",
   schema: {

@@ -3,6 +3,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { inlineNumbers } from "../schema/inline-numbers.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
@@ -1202,8 +1203,10 @@ function mapPrimitiveToGoType(typeName: string): string {
     case "int16": return "int16";
     case "int32": return "int32";
     case "int64": return "int64";
+    case "float32": return "float32";
+    case "float64": return "float64";
     case "varlength": return "uint64"; // Variable-length integers use uint64
-    default: return "uint32"; // Default for unknown types
+    default: throw new Error(`Go generator: '${typeName}' is not a primitive type`);
   }
 }
 
@@ -1374,7 +1377,7 @@ export function generateGo(
   typeName: string,
   options?: GoGeneratorOptions
 ): GeneratedGoCode {
-  const schema = monomorphizeTemplates(schemaInput);
+  const schema = inlineNumbers(monomorphizeTemplates(schemaInput));
   const pkg = options?.packageName || "main";
   const runtimePkg = options?.runtimeImport || "github.com/serialexp/binschema/runtime";
 
@@ -2491,7 +2494,7 @@ function generateArraySize(
 
   if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type) === undefined) {
     // The width of the prefix depends on the byte length of the items.
-    const itemsVar = `${name}_itemsSize`;
+    const itemsVar = `${localNameOf(name)}_itemsSize`;
     return [
       `${indent}${itemsVar} := 0`,
       ...generateItemsSize(array, items, valueExpr, name, schema, indent, itemsVar),
@@ -2522,6 +2525,11 @@ function generateArraySize(
   return lines;
 }
 
+/** The name for a local of a field: lower case, since an upper case identifier reads as an exported one. */
+function localNameOf(name: string): string {
+  return name.charAt(0).toLowerCase() + name.slice(1);
+}
+
 function generateItemsSize(
   array: any,
   items: any,
@@ -2538,12 +2546,13 @@ function generateItemsSize(
     return [`${indent}${total} += len(${valueExpr})${each === 1 ? "" : ` * ${each}`} // ${name} items`];
   }
 
-  const itemVar = `${name}_item`;
+  const localName = localNameOf(name);
+  const itemVar = `${localName}_item`;
   const loop = (body: string[]) => [`${indent}for _, ${itemVar} := range ${valueExpr} {`, ...body, `${indent}}`];
   const lines: string[] = [];
   if (array.transform === "delta") {
     // The wire carries the differences, and those are what has a size.
-    const previousVar = `${name}_previous`;
+    const previousVar = `${localName}_previous`;
     const goType = mapFieldToGoType(items, undefined, schema);
     lines.push(`${indent}var ${previousVar} int64`);
     lines.push(...loop([
@@ -2901,7 +2910,7 @@ function generateEncodeField(
       lines.push(`${indent}// Computed field '${field.name}': field_id_delta (id=${id})`);
       const isBits = field.type === "bit" || field.type === "int";
       const delta = `${id} - __fieldIdAcc`;
-      lines.push(`${indent}${computedVarName} := ${isBits ? `${mapPrimitiveToGoType(field.type)}(${delta})` : delta}`);
+      lines.push(`${indent}${computedVarName} := ${isBits ? `${mapFieldToGoType(field)}(${delta})` : delta}`);
       lines.push(`${indent}__fieldIdAcc = ${id}`);
       lines.push(...(isBits
         ? generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, indent, schema)
@@ -3692,7 +3701,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
   }
 
   // Generate loop variable name
-  const itemVar = `${fieldName.replace(/\./g, "_").replace(/^m_/, "")}_item`;
+  const itemVar = `${localNameOf(fieldName.replace(/\./g, "_").replace(/^m_/, ""))}_item`;
 
   // Handle eof_terminated arrays (no length prefix, no terminator - just encode all items)
   if (kind === "eof_terminated") {
@@ -3809,8 +3818,9 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}\t${encodeItemVar} := ${itemGoType}(int64(${itemVar}) - ${deltaPrevVar})`);
       lines.push(`${indent}\t${deltaPrevVar} = int64(${itemVar})`);
     }
-    const innerLines = generateEncodeFieldImpl(itemField, encodeItemVar, endianness, runtimeEndianness, indent + "\t", schema);
-    lines.push(...innerLines);
+    lines.push(...(items.type === "optional"
+      ? generateEncodeOptional(itemField, encodeItemVar, endianness, runtimeEndianness, indent + "\t", schema)
+      : generateEncodeFieldImpl(itemField, encodeItemVar, endianness, runtimeEndianness, indent + "\t", schema)));
 
     // Check for terminal variants and break if encountered
     if ((kind === "null_terminated" || kind === "variant_terminated") && hasTerminalVariants) {
@@ -4141,13 +4151,10 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
         refTypeDef.type === "discriminated_union" &&
         refTypeDef.discriminator?.field
       ) {
-        lines.push(...generateDecodeStandaloneDUFieldDiscriminator(
-          field as any,
-          fieldName,
-          refTypeDef,
-          structFields(parentTypeName, schema),
-          schema,
-          indent,
+        lines.push(...generateDecodeInlineDiscriminatedUnion(
+          { ...refTypeDef, name: field.name },
+          fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName,
+          toGoTypeName(fieldType),
         ));
         return lines;
       }
@@ -4935,14 +4942,17 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   // Decode item
   const itemVar = `${varName}Item`;
 
-  // An array item that is an array itself is decoded like a field of a struct
-  // with just that field, whatever its kind.
-  if (items.type === "array") {
+  // An item that is an array itself, or optional, is decoded like a field of a
+  // struct with just that field.
+  if (items.type === "array" || items.type === "bytes" || items.type === "optional") {
     const rowVar = `${varName}Row`;
     const rowType = mapFieldToGoType(items, undefined, schema);
     lines.push(`${indent}\t${rowVar}, err := func() (${rowType}, error) {`);
     lines.push(`${indent}\t\tvar result struct{ Items ${rowType} }`);
-    lines.push(...generateDecodeArray({ ...items, name: `${field.name}_row` }, "Items", rowVar, endianness, runtimeEndianness, indent + "\t\t", schema));
+    const row = { ...items, name: `${field.name}_row` };
+    lines.push(...(items.type === "optional"
+      ? generateDecodeOptional(row, "Items", rowVar, endianness, runtimeEndianness, indent + "\t\t", schema)
+      : generateDecodeFieldImpl(row, "Items", rowVar, endianness, runtimeEndianness, indent + "\t\t", schema)));
     lines.push(`${indent}\t\treturn result.Items, nil`);
     lines.push(`${indent}\t}()`);
     lines.push(`${indent}\tif err != nil {`);
@@ -5057,8 +5067,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     ((schema.types[items.type] as any).type === "discriminated_union" ||
      (schema.types[items.type] as any).variants !== undefined);
   const isStringAlias = schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema);
-  const isStructItem = !isPrimitiveType(items.type) &&
-    !["string", "array", "bit", "int", "bitfield", "discriminated_union"].includes(items.type) &&
+  const isStructItem = !isBuiltinFieldType(items.type) &&
     !isDiscriminatedUnionTypeRef &&
     !isStringAlias;
   let itemValue = isStructItem ? `*${itemVar}` : itemVar;
@@ -5173,8 +5182,7 @@ function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtim
         lines.push(`${indent}\titem := itemRaw != 0`);
         break;
       default:
-        lines.push(`${indent}\t// Unsupported primitive type: ${itemType}`);
-        lines.push(`${indent}\tvar item ${itemType}`);
+        throw new Error(`Go generator: array '${fieldName}' has items of unsupported type '${itemType}'`);
     }
     lines.push(`${indent}\tif err != nil {`);
     lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode item: %w", err)`);
@@ -5693,7 +5701,8 @@ function generateDecodeInlineChoice(
 }
 
 /**
- * Generates decoding code for inline discriminated_union field
+ * Generates decoding code for inline discriminated_union field, and for one of a
+ * named union (Go type `goType`) that a field of the containing struct selects.
  */
 function generateDecodeInlineDiscriminatedUnion(
   field: any,
@@ -5703,7 +5712,8 @@ function generateDecodeInlineDiscriminatedUnion(
   runtimeEndianness: string,
   indent: string,
   schema?: BinarySchema,
-  parentTypeName?: string
+  parentTypeName?: string,
+  goType = "interface{}",
 ): string[] {
   const lines: string[] = [];
   const discriminator = field.discriminator || {};
@@ -5716,7 +5726,7 @@ function generateDecodeInlineDiscriminatedUnion(
   // An array item has no field of its own: the loop appends the variable it leaves
   const target = fieldName ? `result.${fieldName}` : varName;
   if (!fieldName) {
-    lines.push(`${indent}var ${varName} interface{}`);
+    lines.push(`${indent}var ${varName} ${goType}`);
   }
 
   // Helper to generate variant decode call - uses context if variant needs it
@@ -5779,7 +5789,7 @@ function generateDecodeInlineDiscriminatedUnion(
     // Field-based discriminator (use previously decoded field value)
     lines.push(...goVariantChain(variants, `result.${toGoFieldPath(discriminator.field)}`, discriminatorType(discriminator.field, structFields(parentTypeName, schema), schema!), indent, unionName, generateVariantDecodeCall));
   } else {
-    lines.push(`${indent}return nil, runtime.NewError(runtime.ErrorSchemaMismatch, "unsupported discriminator type for ${field.name || 'union'}")`);
+    throw new Error(`Go generator: union '${unionName}' has a discriminator without peek or field`);
   }
   if (byteBudget) {
     lines.push(`${indent}decoder.LeaveRegion(subDecoder)`);
@@ -5787,39 +5797,6 @@ function generateDecodeInlineDiscriminatedUnion(
 
   lines.push(``);
   return lines;
-}
-
-/**
- * Generates inline dispatch for a field that references a standalone
- * discriminated_union type with a FIELD-based discriminator.
- *
- * The standalone type's own `decodeWithDecoder` can't run because it has no
- * access to the parent's already-decoded tag value. So instead of calling it
- * we emit an if/else-if chain right here against the parent's discriminator
- * field, picking the right variant decoder and assigning its result (which
- * is `*Variant`, already satisfying the union interface) to the parent's
- * field.
- */
-function generateDecodeStandaloneDUFieldDiscriminator(
-  field: any,
-  fieldName: string,
-  refTypeDef: any,
-  fields: Field[],
-  schema: BinarySchema,
-  indent: string
-): string[] {
-  return [
-    ...goVariantChain(
-      refTypeDef.variants, `result.${toGoFieldPath(refTypeDef.discriminator.field)}`, discriminatorType(refTypeDef.discriminator.field, fields, schema), indent, field.name || "union",
-      (variant, inner) => [
-        `${inner}variantValue, err := decode${toGoTypeName(variant.type)}WithDecoder(decoder)`,
-        `${inner}if err != nil {`,
-        `${inner}\treturn nil, fmt.Errorf("failed to decode ${variant.type} variant: %w", err)`,
-        `${inner}}`,
-        `${inner}result.${fieldName} = variantValue`,
-      ]),
-    ``,
-  ];
 }
 
 /**

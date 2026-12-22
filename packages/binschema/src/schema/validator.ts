@@ -131,6 +131,30 @@ export function validateSchema(schema: BinarySchema): ValidationResult {
 }
 
 /**
+ * Report a `length_field` that nothing reads. Only `field_referenced` takes its length from another field;
+ * the prefixed kinds write a length of their own, so naming both puts the length on the wire twice.
+ */
+function validateLengthFieldUse(node: unknown, path: string, errors: ValidationError[]): void {
+  if (Array.isArray(node)) {
+    node.forEach((item, i) => validateLengthFieldUse(item, `${path}[${i}]`, errors));
+    return;
+  }
+  if (node === null || typeof node !== "object") return;
+  const { kind, length_field } = node as { kind?: unknown; length_field?: unknown };
+  if (typeof kind === "string" && length_field !== undefined && kind !== "field_referenced") {
+    errors.push({
+      path,
+      message:
+        `'length_field' has no effect with kind '${kind}', which does not read its length from a field ` +
+        `(use kind 'field_referenced', or remove 'length_field')`,
+    });
+  }
+  for (const [key, value] of Object.entries(node)) {
+    validateLengthFieldUse(value, `${path}.${key}`, errors);
+  }
+}
+
+/**
  * Validate a single type definition
  */
 function validateTypeDef(
@@ -139,6 +163,8 @@ function validateTypeDef(
   schema: BinarySchema,
   errors: ValidationError[]
 ): void {
+  validateLengthFieldUse(typeDef, `types.${typeName}`, errors);
+
   // Check if this is an enum type
   if (isEnumType(typeDef)) {
     validateEnumType(typeName, typeDef as any, errors);

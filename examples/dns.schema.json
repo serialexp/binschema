@@ -75,8 +75,7 @@
         {
           "name": "rdata",
           "type": "array",
-          "kind": "length_prefixed",
-          "length_type": "uint16",
+          "kind": "field_referenced",
           "length_field": "rdlength",
           "items": { "type": "uint8" },
           "variants": ["A_Record", "NS_Record", "CNAME_Record", "SOA_Record", "PTR_Record", "MX_Record", "TXT_Record", "AAAA_Record"],

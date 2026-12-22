@@ -79,7 +79,7 @@
         ],
         "example": {
           "description": "Temperature sensor (type=0) reading 23.5°C with GPS location ID 42",
-          "bytes": [0, 192, 11, 92, 97, 0, 0, 188, 65, 1, 42, 0, 0, 0],
+          "bytes": [0, 0, 223, 85, 97, 0, 0, 188, 65, 1, 42, 0, 0, 0],
           "decoded": {
             "sensor_type": 0,
             "battery_low": 0,
@@ -87,7 +87,7 @@
             "reserved": 0,
             "timestamp": 1633017600,
             "value": 23.5,
-            "location": 42
+            "location": { "present": 1, "value": 42 }
           }
         }
       },

@@ -72,8 +72,22 @@ export async function runTestSuite(suite: TestSuite, summaryMode = false): Promi
 
     // If this is a schema validation error test, this is expected
     if (suite.schema_validation_error) {
-      result.passed = 1;
-      result.phase = "pass";
+      const messages = validation.errors.map((error) => error.message);
+      if (!suite.error_message || messages.some((message) => message.includes(suite.error_message!))) {
+        result.passed = 1;
+        result.phase = "pass";
+        return result;
+      }
+      // Rejected for another reason than the one the suite is about.
+      result.phase = "schema";
+      result.failed = 1;
+      result.failures.push({
+        description: "Schema validation",
+        type: "validation",
+        expected: [],
+        actual: [],
+        message: `Expected a schema error with "${suite.error_message}", got: ${messages.join("; ")}`,
+      });
       return result;
     }
 

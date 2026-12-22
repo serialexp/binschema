@@ -9,6 +9,7 @@ import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFile
 import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
 import { TestSuite } from "./schema/test-schema.js";
+import { inlineNumbers } from "./schema/inline-numbers.js";
 import { monomorphizeTemplates } from "./schema/monomorphize.js";
 import JSON5 from "json5";
 import { setLogLevel, logger } from "./logger.js";
@@ -74,6 +75,9 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
         (suite as any).schema_validation_error
           ? (suite as any).schema
           : monomorphizeTemplates((suite as any).schema);
+      // Go and Rust fields of a named number type have the number itself. Their
+      // harnesses build values from this schema, where it differs.
+      const inlinedSchema = (suite as any).schema_validation_error ? exportedSchema : inlineNumbers(exportedSchema);
       // The TS schema accepts `tests` as an alias for `test_cases`; export one
       // key so every harness reads the same field.
       const { tests: aliasTests, ...suiteWithoutAlias } = suite as any;
@@ -81,6 +85,7 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
         ...suiteWithoutAlias,
         test_cases: suiteWithoutAlias.test_cases ?? aliasTests,
         schema: exportedSchema,
+        ...(inlinedSchema !== exportedSchema && { value_schema: inlinedSchema }),
       };
 
       // Use JSON5 to support Infinity, -Infinity, NaN. Negative zero would lose
@@ -145,8 +150,12 @@ async function loadTestSuitesFromTypeScript(filePath: string, filter?: string): 
 
     const testSuites: TestSuite[] = [];
     for (const [key, value] of Object.entries(module)) {
-      if (key.endsWith('TestSuite') && value && typeof value === 'object') {
+      if (!value || typeof value !== 'object') continue;
+      if (key.endsWith('TestSuite')) {
         testSuites.push(value as TestSuite);
+      } else if ('schema' in value && ('test_cases' in value || 'tests' in value)) {
+        // Suites are found by name; one that is not would never run.
+        throw new Error(`the suite exported as '${key}' needs a name that ends in 'TestSuite'`);
       }
     }
 
@@ -182,6 +191,8 @@ async function loadTestSuitesFromTypeScript(filePath: string, filter?: string): 
               failed: result.failed,
               checks: result.checks || []
             });
+          } else {
+            throw new Error(`it returned no { passed, failed }`);
           }
         } catch (err) {
           functionResults.push({

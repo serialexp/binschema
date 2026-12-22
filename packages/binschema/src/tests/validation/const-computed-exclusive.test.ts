@@ -37,5 +37,5 @@ export const constAndComputedMutuallyExclusiveTestSuite = defineTestSuite({
   },
   test_type: "BadType",
   schema_validation_error: true,
-  error_message: "Invalid"  // Zod will reject at parse time with its own error message
+  error_message: "cannot have both 'const' and 'computed'"
 });

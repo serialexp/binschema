@@ -601,6 +601,17 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     (`beginNested`/`endNested` in the runtimes), and only finish at the top and at
     the end of content with a byte length. The same goes for sizes: a struct that may
     end mid-byte has no size in bytes to add up (`mayEndMidByte`). Suites `unaligned_*`.
+19. **An array item can be any type a field can.** Generators that listed the item
+    types they knew took the rest for a struct, or for a union that the bytes tell
+    apart: arrays of `optional`, `bytes`, `varlength` and named numbers did not
+    compile, and Rust decoded a union selected by a field as whatever variant
+    fitted first. Send items through the code that fields use, and make what is
+    left over an error at generation time. Suites: `array_item_types`,
+    `field_union_items_inline`, `field_union_items_named`, `numeric_alias_items`.
+
+20. **A position field holds its value as much as an ordinary one.** A type that
+    reaches itself through `instances` is recursive, for the struct layout and for
+    the nesting limit. Suites: `linked_list_positions`, `circular_position_references`.
 
 ### Zig-specific
 
