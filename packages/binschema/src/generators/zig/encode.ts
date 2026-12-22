@@ -463,7 +463,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
       for (const l of itemLoop) lines.push(l.replace(new RegExp(`\\b${ENC}\\b`, "g"), tmp));
       lines.push(`${indent}const ${lenVar} = try ${tmp}.wholeBytesSince(0, 0);`);
       lines.push(`${indent}try ${ENC}.${varlengthWriteMethod(lenField)}(@intCast(${lenVar}));`);
-      lines.push(`${indent}try ${ENC}.writeBytes(${tmp}.view());`);
+      lines.push(`${indent}try ${ENC}.writeBytes(try ${tmp}.view());`);
       return lines;
     }
     // Reserve the prefix, encode the items into the same buffer, then back-patch

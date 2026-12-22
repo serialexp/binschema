@@ -873,7 +873,7 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
     } else if (c.type === "crc32_of") {
       lines.push(
         `${indent}try ${ENC}.patch(${placeholderVar(f.name)}, ` +
-          `${RT}.computeCrc32(${ENC}.view()[${fieldOffVar(c.target)}..${fieldEndVar(c.target)}]), ${e});`,
+          `${RT}.computeCrc32((try ${ENC}.view())[${fieldOffVar(c.target)}..${fieldEndVar(c.target)}]), ${e});`,
       );
     } else if (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields)) {
       // Measured byte span: end - start of the target field's encoded bytes,

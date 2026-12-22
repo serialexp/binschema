@@ -116,3 +116,38 @@ func TestBoundsSafety(t *testing.T) {
 		t.Fatalf("expected error for VLQ value > 0x0FFFFFFF")
 	}
 }
+
+func isInvalidValue(err error) bool {
+	var bsErr *BinSchemaError
+	return errors.As(err, &bsErr) && bsErr.Code == ErrorInvalidValue
+}
+
+func TestBitWidthsOutsideRangeAreRejected(t *testing.T) {
+	for _, order := range []BitOrder{MSBFirst, LSBFirst} {
+		for _, width := range []int{-1, 0, 65} {
+			e := NewBitStreamEncoder(order)
+			if err := e.WriteBits(1, width); !isInvalidValue(err) {
+				t.Fatalf("WriteBits width %d: error %v", width, err)
+			}
+			if out := e.Finish(); len(out) != 0 {
+				t.Fatalf("WriteBits width %d wrote % x", width, out)
+			}
+			d := NewBitStreamDecoder(make([]byte, 16), order)
+			if _, err := d.ReadBits(width); !isInvalidValue(err) || d.Position() != 0 {
+				t.Fatalf("ReadBits width %d: error %v, position %d", width, err, d.Position())
+			}
+		}
+	}
+}
+
+func TestEBMLRejectsValuesBeyondTheMarker(t *testing.T) {
+	for _, value := range []uint64{1<<56 - 1, 1 << 56, math.MaxUint64} {
+		e := NewBitStreamEncoder(MSBFirst)
+		if err := e.WriteVarlengthEBML(value); !isInvalidValue(err) {
+			t.Fatalf("value %d: error %v", value, err)
+		}
+		if out := e.Finish(); len(out) != 0 {
+			t.Fatalf("value %d wrote % x", value, out)
+		}
+	}
+}

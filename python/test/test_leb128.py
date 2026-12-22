@@ -75,6 +75,40 @@ class Leb128Test(unittest.TestCase):
             BitStreamDecoder([0x89] + [0] * 9).read_varlength_der()
         self.assertEqual(raised.exception.code, ErrorCode.INVALID_ENCODING)
 
+    def test_der_rejects_lengths_with_a_shorter_encoding(self):
+        for data in [[0x81, 0x7F], [0x81, 0x00], [0x82, 0x00, 0x80]]:
+            with self.assertRaises(BinSchemaError) as raised:
+                BitStreamDecoder(data).read_varlength_der()
+            self.assertEqual(raised.exception.code, ErrorCode.INVALID_ENCODING)
+
+    def test_writers_reject_values_out_of_range(self):
+        u64 = 1 << 64
+        for method, values in {
+            "write_varlength_der": [-1, u64],
+            "write_varlength_leb128": [-1, u64],
+            "write_varlength_ebml": [-1, (1 << 56) - 1, u64],
+            "write_varlength_vlq": [-1, 0x10000000],
+            "write_varlength_zigzag": [1 << 63, -(1 << 63) - 1],
+            "write_varlength_sleb128": [1 << 63, -(1 << 63) - 1],
+        }.items():
+            for value in values:
+                with self.subTest(method=method, value=value):
+                    encoder = BitStreamEncoder()
+                    with self.assertRaises(BinSchemaError) as raised:
+                        getattr(encoder, method)(value)
+                    self.assertEqual(raised.exception.code, ErrorCode.INVALID_VALUE)
+                    self.assertEqual(encoder.finish(), b"")
+
+    def test_negative_lengths_and_offsets_do_not_move_backwards(self):
+        decoder = BitStreamDecoder([1, 2, 3])
+        decoder.seek(1)
+        with self.assertRaises(BinSchemaError):
+            decoder.read_bytes_slice(-1)
+        with self.assertRaises(BinSchemaError):
+            decoder.peek_uint8_at(-2)
+        self.assertEqual(decoder.position, 1)
+        self.assertEqual(decoder.peek_uint8_at(1), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

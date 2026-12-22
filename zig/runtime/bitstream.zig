@@ -41,7 +41,7 @@ pub const BitStreamEncoder = struct {
     allocator: std.mem.Allocator,
     bytes: std.ArrayList(u8) = .empty,
     current_byte: u8 = 0,
-    bit_offset: u4 = 0, // bits used in current_byte (0-8 transient before flush)
+    bit_offset: u4 = 0, // bits used in current_byte (0-7)
     total_bits_written: usize = 0,
     bit_order: BitOrder,
 
@@ -54,20 +54,19 @@ pub const BitStreamEncoder = struct {
     }
 
     fn writeBit(self: *BitStreamEncoder, bit: u1) Error!void {
-        if (self.bit_order == .msb_first) {
-            self.current_byte |= (@as(u8, bit) << @as(u3, @intCast(7 - self.bit_offset)));
-        } else {
-            self.current_byte |= (@as(u8, bit) << @as(u3, @intCast(self.bit_offset)));
-        }
+        const shift: u3 = @intCast(if (self.bit_order == .msb_first) 7 - self.bit_offset else self.bit_offset);
+        const byte = self.current_byte | (@as(u8, bit) << shift);
 
-        self.bit_offset += 1;
-        self.total_bits_written += 1;
-
-        if (self.bit_offset == 8) {
-            try self.bytes.append(self.allocator, self.current_byte);
+        if (self.bit_offset == 7) {
+            // Before any state changes: if this fails the bit was not written.
+            try self.bytes.append(self.allocator, byte);
             self.current_byte = 0;
             self.bit_offset = 0;
+        } else {
+            self.current_byte = byte;
+            self.bit_offset += 1;
         }
+        self.total_bits_written += 1;
     }
 
     pub fn writeBits(self: *BitStreamEncoder, value: u64, size: u7) Error!void {
@@ -211,7 +210,7 @@ pub const BitStreamEncoder = struct {
             width += 1;
             max_val = (@as(u64, 1) << @intCast(width * 7)) - 2;
         }
-        if (value > max_val) return error.InvalidEncoding;
+        if (value > max_val) return error.InvalidValue;
         const marker_bit: u64 = @as(u64, 1) << @intCast(width * 7);
         const encoded = marker_bit | value;
         var i: u6 = width;
@@ -222,7 +221,7 @@ pub const BitStreamEncoder = struct {
     }
 
     pub fn writeVarlengthVlq(self: *BitStreamEncoder, value: u64) Error!void {
-        if (value > 0x0FFFFFFF) return error.InvalidEncoding;
+        if (value > 0x0FFFFFFF) return error.InvalidValue;
         var buf: [5]u8 = undefined;
         var n: usize = 0;
         var remaining = value;
@@ -395,9 +394,9 @@ pub const BitStreamEncoder = struct {
     /// Borrow the current buffer without transferring ownership (flushes the
     /// partial byte first). Used when splicing a sub-encoder's bytes into a
     /// parent during two-pass content-first encoding.
-    pub fn view(self: *BitStreamEncoder) []const u8 {
+    pub fn view(self: *BitStreamEncoder) Error![]const u8 {
         if (self.bit_offset > 0) {
-            self.bytes.append(self.allocator, self.current_byte) catch {};
+            try self.bytes.append(self.allocator, self.current_byte);
             self.current_byte = 0;
             self.bit_offset = 0;
         }
@@ -741,6 +740,8 @@ pub const BitStreamDecoder = struct {
         var value: u64 = 0;
         var i: u8 = 0;
         while (i < num_bytes) : (i += 1) value = (value << 8) | try self.readUint8();
+        // DER allows only the shortest encoding.
+        if (value < 128 or value >> @intCast(8 * (num_bytes - 1)) == 0) return error.InvalidEncoding;
         return value;
     }
 
@@ -1030,7 +1031,20 @@ test "writeLength and patch refuse a value wider than the field" {
     try enc.patch(ph, 255, .big_endian);
     try testing.expectError(error.InvalidValue, enc.patch(ph, 256, .big_endian));
     // Nothing that failed left a byte behind.
-    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, enc.view());
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0xFF, 0xFF, 0xFF }, try enc.view());
+}
+
+test "a failed allocation keeps the bits written so far" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var enc = BitStreamEncoder.init(failing.allocator(), .msb_first);
+    defer enc.deinit();
+    try enc.writeBits(0b1010101, 7);
+    try testing.expectError(error.OutOfMemory, enc.writeBits(1, 1));
+    try testing.expectError(error.OutOfMemory, enc.view());
+    try testing.expectError(error.OutOfMemory, enc.finish());
+    failing.fail_index = std.math.maxInt(usize);
+    try enc.writeBits(1, 1);
+    try testing.expectEqualSlices(u8, &[_]u8{0b10101011}, try enc.view());
 }
 
 test "offsetLength refuses a negative result" {

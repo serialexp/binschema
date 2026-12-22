@@ -1173,6 +1173,10 @@ export class BitStreamDecoder {
       value = (value << 8n) | BigInt(this.readUint8());
     }
 
+    if (value < 128n || value >> BigInt(8 * (numBytes - 1)) === 0n) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "DER length encoding is not minimal", { position: this.byteOffset });
+    }
+
     return numberIfSafe(value);
   }
 
@@ -1354,7 +1358,7 @@ export class BitStreamDecoder {
    * Resets bit offset to 0 (byte-aligned)
    */
   seek(offset: number): void {
-    if (offset < 0 || offset > this.bytes.length) {
+    if (!Number.isInteger(offset) || offset < 0 || offset > this.bytes.length) {
       throw new BinSchemaError(
         ErrorCode.OUT_OF_BOUNDS,
         `Seek offset ${offset} out of bounds (valid range: 0-${this.bytes.length})`,
@@ -1374,7 +1378,7 @@ export class BitStreamDecoder {
    * `byteOffset+1, 0`.
    */
   seekBits(byteOffset: number, bitOffset: number): void {
-    if (bitOffset < 0 || bitOffset > 7) {
+    if (!Number.isInteger(bitOffset) || bitOffset < 0 || bitOffset > 7) {
       throw new BinSchemaError(
         ErrorCode.INVALID_VALUE,
         `seekBits bitOffset ${bitOffset} out of range (must be 0-7)`
@@ -1383,7 +1387,7 @@ export class BitStreamDecoder {
     // A bitOffset > 0 implies we must be able to read further bits from
     // byte[byteOffset], so byteOffset must point at a valid byte.
     const upper = bitOffset === 0 ? this.bytes.length : this.bytes.length - 1;
-    if (byteOffset < 0 || byteOffset > upper) {
+    if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset > upper) {
       throw new BinSchemaError(
         ErrorCode.OUT_OF_BOUNDS,
         `seekBits byteOffset ${byteOffset} out of bounds for bit offset ${bitOffset} (buffer size: ${this.bytes.length})`,

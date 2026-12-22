@@ -3745,7 +3745,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
     case "int": {
       // Bitfield - write individual bits
       const bitSize = (field as any).size || 1;
-      lines.push(`${indent}encoder.WriteBits(uint64(${fieldName}), ${bitSize})`);
+      lines.push(`${indent}if err := encoder.WriteBits(uint64(${fieldName}), ${bitSize}); err != nil { return nil, err }`);
       break;
     }
 
@@ -3754,7 +3754,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
       const bitfieldFields = (field as any).fields || [];
       for (const subField of bitfieldFields) {
         const subFieldName = toGoFieldName(subField.name);
-        lines.push(`${indent}encoder.WriteBits(uint64(${fieldName}.${subFieldName}), ${subField.size})`);
+        lines.push(`${indent}if err := encoder.WriteBits(uint64(${fieldName}.${subFieldName}), ${subField.size}); err != nil { return nil, err }`);
       }
       break;
     }
@@ -3772,8 +3772,8 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
         'leb128_signed': 'WriteVarlengthSLEB128'
       };
       const method = methodMap[varlengthEncoding] || 'WriteVarlengthDER';
-      if (method === 'WriteVarlengthVLQ') {
-        lines.push(`${indent}if err := encoder.WriteVarlengthVLQ(${fieldName}); err != nil { return nil, err }`);
+      if (GO_FALLIBLE_VARLENGTH_WRITES.has(method)) {
+        lines.push(`${indent}if err := encoder.${method}(${fieldName}); err != nil { return nil, err }`);
       } else {
         lines.push(`${indent}encoder.${method}(${fieldName})`);
       }
@@ -5854,6 +5854,9 @@ function getPrimitiveSize(typeName: string): number {
  * Maps a field to its Go type
  * @param parentTypeName - Optional parent type name for generating nested type names (e.g., bitfield structs)
  */
+/** The varlength writers that cannot hold every uint64 and return an error. */
+const GO_FALLIBLE_VARLENGTH_WRITES: ReadonlySet<string> = new Set(["WriteVarlengthVLQ", "WriteVarlengthEBML"]);
+
 /** Go encoder method for an unsigned varlength encoding (default DER). */
 function goVarlengthWriteMethod(encoding: string | undefined): string {
   switch (encoding || "der") {
@@ -5896,8 +5899,8 @@ function goLengthWrite(lengthType: string, varlengthEncoding: string | undefined
   }
   if (lengthType === "varlength") {
     const method = goVarlengthWriteMethod(varlengthEncoding);
-    return method === "WriteVarlengthVLQ"
-      ? `${indent}if err := encoder.WriteVarlengthVLQ(uint64(${valueExpr})); err != nil { return nil, err }`
+    return GO_FALLIBLE_VARLENGTH_WRITES.has(method)
+      ? `${indent}if err := encoder.${method}(uint64(${valueExpr})); err != nil { return nil, err }`
       : `${indent}encoder.${method}(uint64(${valueExpr}))`;
   }
   throw new Error(`Go generator: unsupported length type '${lengthType}'`);

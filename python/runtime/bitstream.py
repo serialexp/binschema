@@ -330,6 +330,8 @@ class BitStreamEncoder:
     def write_varlength_leb128(self, value: int) -> None:
         if value < 0:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, f"LEB128 encoding requires non-negative value, got {value}")
+        if value >= 1 << 64:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"LEB128 value {value} does not fit in 64 bits")
 
         while True:
             byte = value & 0x7F
@@ -352,7 +354,7 @@ class BitStreamEncoder:
             max_val = (1 << (width * 7)) - 2
 
         if value > max_val:
-            raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"EBML VINT value {value} too large for 8-byte encoding")
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"EBML VINT value {value} too large for 8-byte encoding")
 
         marker_bit = 1 << (width * 7)
         encoded = marker_bit | value
@@ -364,7 +366,7 @@ class BitStreamEncoder:
         if value < 0:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, f"VLQ encoding requires non-negative value, got {value}")
         if value > 0x0FFFFFFF:
-            raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"VLQ value {value} exceeds maximum (0x0FFFFFFF)")
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"VLQ value {value} exceeds maximum (0x0FFFFFFF)")
 
         byte_list: list[int] = []
         remaining = value
@@ -748,6 +750,8 @@ class BitStreamDecoder:
     def read_bytes_slice(self, n: int) -> bytes:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, "read_bytes_slice requires byte alignment")
+        if n < 0:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid slice length: {n}", position=self._byte_offset)
         if self._byte_offset + n > self._end:
             raise self._end_of_input()
         result = self._bytes[self._byte_offset:self._byte_offset + n]
@@ -846,6 +850,8 @@ class BitStreamDecoder:
         value = 0
         for _ in range(num_bytes):
             value = (value << 8) | self.read_uint8()
+        if value < 128 or value >> (8 * (num_bytes - 1)) == 0:
+            raise BinSchemaError(ErrorCode.INVALID_ENCODING, "DER length encoding is not minimal")
         return value
 
     def read_varlength_leb128(self) -> int:
@@ -991,7 +997,7 @@ class BitStreamDecoder:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         idx = self._byte_offset + offset
-        if idx >= self._end:
+        if idx < 0 or idx >= self._end:
             raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {idx} (buffer size: {self._end})", position=idx)
         return self._bytes[idx]
 

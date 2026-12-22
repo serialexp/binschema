@@ -59,10 +59,11 @@ impl BitStreamEncoder {
         &self.buffer
     }
 
+    /// Writes the low `num_bits` bits of `value`. Fails unless `num_bits` is 1 to 64.
     #[inline]
-    pub fn write_bits(&mut self, value: u64, num_bits: u8) {
+    pub fn write_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
         if num_bits == 0 || num_bits > 64 {
-            return;
+            return Err(BinSchemaError::InvalidValue(format!("Invalid bit size: {} (must be 1-64)", num_bits)));
         }
 
         let mask = if num_bits == 64 { u64::MAX } else { (1u64 << num_bits) - 1 };
@@ -80,7 +81,7 @@ impl BitStreamEncoder {
                 if self.bit_position == 8 {
                     self.flush_byte();
                 }
-                return;
+                return Ok(());
             }
         }
 
@@ -93,6 +94,7 @@ impl BitStreamEncoder {
 
             self.write_single_bit(bit);
         }
+        Ok(())
     }
 
     #[inline]
@@ -414,7 +416,7 @@ impl BitStreamEncoder {
         }
 
         if value > max_val {
-            return Err(BinSchemaError::InvalidEncoding(format!("EBML value {} too large for 8-byte encoding", value)));
+            return Err(BinSchemaError::InvalidValue(format!("EBML value {} too large for 8-byte encoding", value)));
         }
 
         // Set marker bit at position (width * 7)
@@ -432,7 +434,7 @@ impl BitStreamEncoder {
     #[inline]
     fn write_varlength_vlq(&mut self, value: u64) -> Result<()> {
         if value > 0x0FFFFFFF {
-            return Err(BinSchemaError::InvalidEncoding(format!("VLQ value {} exceeds maximum (0x0FFFFFFF)", value)));
+            return Err(BinSchemaError::InvalidValue(format!("VLQ value {} exceeds maximum (0x0FFFFFFF)", value)));
         }
 
         // Collect bytes in reverse order (LSB first)
@@ -1158,6 +1160,11 @@ impl<'a> BitStreamDecoder<'a> {
             for _ in 0..num_bytes {
                 value = (value << 8) | self.read_uint8()? as u64;
             }
+            if value < 128 || value >> (8 * (num_bytes - 1)) == 0 {
+                return Err(BinSchemaError::InvalidEncoding(
+                    "DER length encoding is not minimal".to_string(),
+                ));
+            }
             Ok(value)
         }
     }
@@ -1613,7 +1620,7 @@ mod tests {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
         encoder.write_uint8(1);
         assert_eq!(encoder.whole_byte_length().unwrap(), 1);
-        encoder.write_bits(1, 4);
+        encoder.write_bits(1, 4).unwrap();
         assert!(matches!(encoder.whole_byte_length(), Err(BinSchemaError::AlignmentRequired(_))));
     }
 

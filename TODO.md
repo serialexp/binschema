@@ -335,7 +335,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] The fixed-width writers of TypeScript and Python still mask a value that
     does not fit (`writeUint8(300)` writes 44). Go, Rust and Zig cannot be given
     one.
-- [ ] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.**
+- [x] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.** All of
+  these are fixed. Rust's `write_bits` also ignored widths outside 1..64; it
+  returns a `Result` now, and Go's `WriteBits` and `WriteVarlengthEBML` an error.
   - Zig DER reader caps at 4 length octets (`zig/runtime/bitstream.zig:557`)
     while writer (`:180`) and all other runtimes handle 8. Also enforce minimal
     DER length encoding (reject non-minimal forms like `81 7F`) across Go

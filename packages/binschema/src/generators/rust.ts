@@ -3043,11 +3043,12 @@ function generateBitfieldStruct(structName: string, bitfieldDef: BitfieldDef, de
   lines.push(`impl ${structName} {`);
 
   // Generate encode method - writes each sub-field in order
-  lines.push(`    pub fn encode(&self, encoder: &mut BitStreamEncoder) {`);
+  lines.push(`    pub fn encode(&self, encoder: &mut BitStreamEncoder) -> Result<()> {`);
   for (const subField of bitfieldDef.fields) {
     const fieldName = toRustFieldName(subField.name);
-    lines.push(`        encoder.write_bits(self.${fieldName} as u64, ${subField.size});`);
+    lines.push(`        encoder.write_bits(self.${fieldName} as u64, ${subField.size})?;`);
   }
+  lines.push(`        Ok(())`);
   lines.push(`    }`);
   lines.push(``);
 
@@ -5633,7 +5634,7 @@ function generateEncodeFieldWithValue(field: Field, valueVar: string, defaultEnd
     case "int": {
       // Bit-width integers, mirroring the unconditional encoder.
       const bitSize = (field as any).size || 1;
-      lines.push(`${indent}encoder.write_bits(*${valueVar} as u64, ${bitSize});`);
+      lines.push(`${indent}encoder.write_bits(*${valueVar} as u64, ${bitSize})?;`);
       break;
     }
     case "bool":
@@ -6036,7 +6037,7 @@ function generateEncodeField(field: Field, defaultEndianness: string, indent: st
     case "int": {
       // Bitfield - write individual bits
       const bitSize = (field as any).size || 1;
-      lines.push(`${indent}encoder.write_bits(${fieldName} as u64, ${bitSize});`);
+      lines.push(`${indent}encoder.write_bits(${fieldName} as u64, ${bitSize})?;`);
       break;
     }
 
@@ -6052,11 +6053,11 @@ function generateEncodeField(field: Field, defaultEndianness: string, indent: st
       const subFields = (field as any).fields;
       if (subFields && Array.isArray(subFields) && subFields.length > 0) {
         // Bitfield with sub-fields - use the struct's encode method
-        lines.push(`${indent}${fieldName}.encode(encoder);`);
+        lines.push(`${indent}${fieldName}.encode(encoder)?;`);
       } else {
         // Bitfield without sub-fields - write as packed integer
         const bitSize = (field as any).size || 8;
-        lines.push(`${indent}encoder.write_bits(${fieldName} as u64, ${bitSize});`);
+        lines.push(`${indent}encoder.write_bits(${fieldName} as u64, ${bitSize})?;`);
       }
       break;
     }
@@ -6540,7 +6541,7 @@ function generateEncodeArrayItem(field: Field, itemVar: string, endianness: stri
     case "bit":
     case "int": {
       const bitSize = (field as any).size || 1;
-      lines.push(`${indent}encoder.write_bits(*${itemVar} as u64, ${bitSize});`);
+      lines.push(`${indent}encoder.write_bits(*${itemVar} as u64, ${bitSize})?;`);
       break;
     }
     case "varlength": {
@@ -6765,10 +6766,10 @@ function generateEncodeOptionalInlinePrimitive(field: any, fieldName: string, en
   const presenceType = field.presence_type || "uint8";
   const lines: string[] = [];
   lines.push(`${indent}if let Some(ref v) = ${fieldName} {`);
-  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1);` : `${indent}    encoder.write_uint8(1);`);
+  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1)?;` : `${indent}    encoder.write_uint8(1);`);
   lines.push(...generateEncodeFieldWithValue(inlineOptionalSyntheticField(field), "v", endianness, `${indent}    `));
   lines.push(`${indent}} else {`);
-  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1);` : `${indent}    encoder.write_uint8(0);`);
+  lines.push(presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1)?;` : `${indent}    encoder.write_uint8(0);`);
   lines.push(`${indent}}`);
   return lines;
 }
@@ -6787,10 +6788,10 @@ function generateInlineOptionalEncode(field: any, accessor: string, endianness: 
     const rustName = toRustTypeName(valueType);
     return [
       `${indent}if let Some(ref inner) = ${accessor} {`,
-      presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1);` : `${indent}    encoder.write_uint8(1);`,
+      presenceType === "bit" ? `${indent}    encoder.write_bits(1, 1)?;` : `${indent}    encoder.write_uint8(1);`,
       `${indent}    ${rustName}Input::from(inner.clone()).encode_into(encoder)?;`,
       `${indent}} else {`,
-      presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1);` : `${indent}    encoder.write_uint8(0);`,
+      presenceType === "bit" ? `${indent}    encoder.write_bits(0, 1)?;` : `${indent}    encoder.write_uint8(0);`,
       `${indent}}`,
     ];
   }
@@ -6813,7 +6814,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
 
   lines.push(`${indent}if let Some(ref v) = ${fieldName} {`);
   if (presenceType === "bit") {
-    lines.push(`${indent}    encoder.write_bits(1, 1);`);
+    lines.push(`${indent}    encoder.write_bits(1, 1)?;`);
   } else {
     lines.push(`${indent}    encoder.write_uint8(1);`);
   }
@@ -6886,7 +6887,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
 
   lines.push(`${indent}} else {`);
   if (presenceType === "bit") {
-    lines.push(`${indent}    encoder.write_bits(0, 1);`);
+    lines.push(`${indent}    encoder.write_bits(0, 1)?;`);
   } else {
     lines.push(`${indent}    encoder.write_uint8(0);`);
   }

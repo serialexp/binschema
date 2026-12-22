@@ -3,70 +3,83 @@
 #![allow(unreachable_code)]
 
 #[allow(unused_imports)]
-use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, EncodeContext, FieldValue};
+use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, BinSchemaError, EncodeContext, FieldValue};
 #[allow(unused_imports)]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum UnionARdataNSRdataCNAMERdata {
-    ARdata(ARdataOutput),
-    NSRdata(NSRdataOutput),
-    CNAMERdata(CNAMERdataOutput),
+pub enum ResourceRecordRdata {
+    ARdata(ARdata),
+    NSRdata(NSRdata),
+    CNAMERdata(CNAMERdata),
 }
 
-impl UnionARdataNSRdataCNAMERdata {
+impl ResourceRecordRdata {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode_with_context(&EncodeContext::measuring())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.encode_with_context(&EncodeContext::new())
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, &EncodeContext::new())?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
     }
 
     pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
         match self {
-            UnionARdataNSRdataCNAMERdata::ARdata(v) => {
+            ResourceRecordRdata::ARdata(v) => {
                 encoder.write_uint32(v.address, Endianness::BigEndian);
             }
-            UnionARdataNSRdataCNAMERdata::NSRdata(v) => {
-                let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-                let field_bytes = v.nsdname.encode_with_context(&field_ctx)?;
-                for b in field_bytes { encoder.write_uint8(b); }
+            ResourceRecordRdata::NSRdata(v) => {
+                let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+                v.nsdname.encode_into_with_context(encoder, &field_ctx)?;
             }
-            UnionARdataNSRdataCNAMERdata::CNAMERdata(v) => {
-                let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-                let field_bytes = v.cname.encode_with_context(&field_ctx)?;
-                for b in field_bytes { encoder.write_uint8(b); }
+            ResourceRecordRdata::CNAMERdata(v) => {
+                let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+                v.cname.encode_into_with_context(encoder, &field_ctx)?;
             }
         }
-        Ok(encoder.finish())
+        Ok(())
     }
 
     pub fn type_name(&self) -> &'static str {
         match self {
-            UnionARdataNSRdataCNAMERdata::ARdata(_) => "ARdata",
-            UnionARdataNSRdataCNAMERdata::NSRdata(_) => "NSRdata",
-            UnionARdataNSRdataCNAMERdata::CNAMERdata(_) => "CNAMERdata",
+            ResourceRecordRdata::ARdata(_) => "ARdata",
+            ResourceRecordRdata::NSRdata(_) => "NSRdata",
+            ResourceRecordRdata::CNAMERdata(_) => "CNAMERdata",
         }
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        // Union type - try each variant in order until one succeeds
-        let start_pos = decoder.position();
-        if let Ok(v) = ARdataOutput::decode_with_decoder(decoder) {
-            return Ok(UnionARdataNSRdataCNAMERdata::ARdata(v));
+        // The bytes do not say which variant follows - try each in order until one succeeds
+        let start = decoder.save();
+        if let Ok(v) = ARdata::decode_with_decoder(decoder) {
+            return Ok(ResourceRecordRdata::ARdata(v));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = NSRdataOutput::decode_with_decoder(decoder) {
-            return Ok(UnionARdataNSRdataCNAMERdata::NSRdata(v));
+        decoder.restore(start);
+        if let Ok(v) = NSRdata::decode_with_decoder(decoder) {
+            return Ok(ResourceRecordRdata::NSRdata(v));
         }
-        decoder.seek(start_pos)?;
-        if let Ok(v) = CNAMERdataOutput::decode_with_decoder(decoder) {
-            return Ok(UnionARdataNSRdataCNAMERdata::CNAMERdata(v));
+        decoder.restore(start);
+        if let Ok(v) = CNAMERdata::decode_with_decoder(decoder) {
+            return Ok(ResourceRecordRdata::CNAMERdata(v));
         }
-        Err(binschema_runtime::BinSchemaError::InvalidVariant(0))
+        Err(binschema_runtime::BinSchemaError::InvalidVariant("no variant matched the input bytes".to_string()))
     }
 }
 
@@ -83,35 +96,36 @@ pub struct DnsMessageFlags {
 }
 
 impl DnsMessageFlags {
-    pub fn encode(&self, encoder: &mut BitStreamEncoder) {
-        encoder.write_bits(self.qr as u64, 1);
-        encoder.write_bits(self.opcode as u64, 4);
-        encoder.write_bits(self.aa as u64, 1);
-        encoder.write_bits(self.tc as u64, 1);
-        encoder.write_bits(self.rd as u64, 1);
-        encoder.write_bits(self.ra as u64, 1);
-        encoder.write_bits(self.z as u64, 3);
-        encoder.write_bits(self.rcode as u64, 4);
+    pub fn encode(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        encoder.write_bits(self.qr as u64, 1)?;
+        encoder.write_bits(self.opcode as u64, 4)?;
+        encoder.write_bits(self.aa as u64, 1)?;
+        encoder.write_bits(self.tc as u64, 1)?;
+        encoder.write_bits(self.rd as u64, 1)?;
+        encoder.write_bits(self.ra as u64, 1)?;
+        encoder.write_bits(self.z as u64, 3)?;
+        encoder.write_bits(self.rcode as u64, 4)?;
+        Ok(())
     }
 
     pub fn decode(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let qr = decoder.read_bits(1)? as u8;
-        let opcode = decoder.read_bits(4)? as u8;
-        let aa = decoder.read_bits(1)? as u8;
-        let tc = decoder.read_bits(1)? as u8;
-        let rd = decoder.read_bits(1)? as u8;
-        let ra = decoder.read_bits(1)? as u8;
-        let z = decoder.read_bits(3)? as u8;
-        let rcode = decoder.read_bits(4)? as u8;
+        let qr_ = decoder.read_bits(1)? as u8;
+        let opcode_ = decoder.read_bits(4)? as u8;
+        let aa_ = decoder.read_bits(1)? as u8;
+        let tc_ = decoder.read_bits(1)? as u8;
+        let rd_ = decoder.read_bits(1)? as u8;
+        let ra_ = decoder.read_bits(1)? as u8;
+        let z_ = decoder.read_bits(3)? as u8;
+        let rcode_ = decoder.read_bits(4)? as u8;
         Ok(Self {
-            qr,
-            opcode,
-            aa,
-            tc,
-            rd,
-            ra,
-            z,
-            rcode,
+            qr: qr_,
+            opcode: opcode_,
+            aa: aa_,
+            tc: tc_,
+            rd: rd_,
+            ra: ra_,
+            z: z_,
+            rcode: rcode_,
         })
     }
 }
@@ -120,27 +134,67 @@ impl DnsMessageFlags {
 pub struct Label(pub std::string::String);
 
 impl Label {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        encoder.write_uint8(self.0.chars().count() as u8);
+        self.encode_into(&mut encoder)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        encoder.write_length(self.0.chars().count() as u64, 1, Endianness::BigEndian)?;
         let string_bytes: Vec<u8> = self.0.chars().map(|c| c as u8).collect();
         for &b in string_bytes.iter() {
             encoder.write_uint8(b);
         }
-        Ok(encoder.finish())
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let length = decoder.read_uint8()? as usize;
+        let length = decoder.read_byte()? as usize;
         let bytes = decoder.read_bytes_vec(length)?;
         let value: std::string::String = bytes.iter().map(|&b| b as char).collect();
         Ok(Self(value))
     }
+}
+
+impl From<&str> for Label {
+    fn from(s: &str) -> Self { Self(s.to_string()) }
+}
+impl From<std::string::String> for Label {
+    fn from(s: std::string::String) -> Self { Self(s) }
+}
+impl From<Label> for std::string::String {
+    fn from(w: Label) -> Self { w.0 }
+}
+impl std::ops::Deref for Label {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+impl AsRef<str> for Label {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl PartialEq<str> for Label {
+    fn eq(&self, other: &str) -> bool { self.0 == other }
+}
+impl PartialEq<&str> for Label {
+    fn eq(&self, other: &&str) -> bool { self.0 == *other }
+}
+impl PartialEq<std::string::String> for Label {
+    fn eq(&self, other: &std::string::String) -> bool { &self.0 == other }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,45 +204,58 @@ pub enum CompressedLabel {
 }
 
 impl CompressedLabel {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode_with_context(&EncodeContext::measuring())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.encode_with_context(&EncodeContext::new())
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, &EncodeContext::new())?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
     }
 
     pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
         match self {
             CompressedLabel::Label(v) => {
                 let bytes = v.encode()?;
                 // Register non-reference string in compression dict
                 if let Some(dict) = ctx.compression_dict() {
-                    dict.borrow_mut().entry(bytes.clone()).or_insert(ctx.base_offset() + encoder.byte_offset());
+                    dict.borrow_mut().entry(bytes.clone()).or_insert(encoder.byte_offset());
                 }
                 for b in bytes { encoder.write_uint8(b); }
             }
             CompressedLabel::LabelPointer(v) => {
-                let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-                let bytes = v.encode_with_context(&item_ctx)?;
-                for b in bytes { encoder.write_uint8(b); }
+                let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+                v.encode_into_with_context(encoder, &item_ctx)?;
             }
         }
-        Ok(encoder.finish())
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
         let value = decoder.peek_uint8()?;
-        // Match on discriminator value
         if value < 0xC0 {
-            Ok(CompressedLabel::Label(Label::decode_with_decoder(decoder)?))
-        } else if value >= 0xC0 {
-            Ok(CompressedLabel::LabelPointer(LabelPointer::decode_with_decoder(decoder)?))
-        } else {
-            Err(binschema_runtime::BinSchemaError::InvalidVariant(value as u64))
+            return Ok(CompressedLabel::Label(Label::decode_with_decoder(decoder)?));
         }
+        if value >= 0xC0 {
+            return Ok(CompressedLabel::LabelPointer(LabelPointer::decode_with_decoder(decoder)?));
+        }
+        Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {}", value)))
     }
 }
 
@@ -196,11 +263,25 @@ impl CompressedLabel {
 pub struct LabelPointer(pub Label);
 
 impl LabelPointer {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode_with_context(&EncodeContext::measuring())
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.encode_with_context(&EncodeContext::new())
     }
 
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
+
     pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
         // Encode target value to get bytes for dict lookup
         let target_bytes = self.0.encode()?;
 
@@ -208,21 +289,21 @@ impl LabelPointer {
         if let Some(dict) = ctx.compression_dict() {
             if let Some(&offset) = dict.borrow().get(&target_bytes) {
                 // Found — write compression pointer
-                let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
                 encoder.write_uint16(0xC000u16 | (offset as u16 & 0x3FFFu16), Endianness::BigEndian);
-                return Ok(encoder.finish());
+                return Ok(());
             }
         }
 
         // Not found — record in dict and encode inline
         if let Some(dict) = ctx.compression_dict() {
-            dict.borrow_mut().entry(target_bytes.clone()).or_insert(ctx.base_offset());
+            dict.borrow_mut().entry(target_bytes.clone()).or_insert(encoder.byte_offset());
         }
-        Ok(target_bytes)
+        for b in &target_bytes { encoder.write_uint8(*b); }
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
@@ -232,14 +313,14 @@ impl LabelPointer {
         let offset = (reference_value & 0x3FFF) as usize;
 
         // Save current position and seek to the referenced offset
-        let saved_pos = decoder.position();
+        let outer_view = decoder.view_input();
         decoder.seek(offset)?;
 
         // Decode the target type at the referenced position
         let value = Label::decode_with_decoder(decoder)?;
 
         // Restore position
-        decoder.seek(saved_pos)?;
+        decoder.restore(outer_view);
 
         Ok(Self(value))
     }
@@ -251,20 +332,34 @@ pub struct CompressedDomain {
 }
 
 impl CompressedDomain {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
+
     pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        for item in &self.value {
-            let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = item.encode_with_context(&item_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        for item in self.value.iter() {
+            let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+            item.encode_into_with_context(encoder, &item_ctx)?;
         }
         // Skip null terminator if last item was a terminal variant
         let is_terminal = self.value.last().map_or(false, |last| {
@@ -274,362 +369,316 @@ impl CompressedDomain {
             }
         });
         if !is_terminal {
-            encoder.write_uint8(0);
+            encoder.write_byte(0);
         }
-        Ok(encoder.finish())
+        Ok(())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let mut value: Vec<CompressedLabel> = Vec::new();
+        let mut value_cursor = None;
+        let mut value_: Vec<CompressedLabel> = Vec::new();
         loop {
             // Check for null terminator before decoding item
             if decoder.peek_uint8()? == 0 {
-                decoder.read_uint8()?; // Consume the null byte
+                decoder.read_byte()?; // Consume the null byte
                 break;
             }
+            decoder.next_item(&mut value_cursor)?;
             let item = CompressedLabel::decode_with_decoder(decoder)?;
-            value.push(item);
+            value_.push(item);
             // Check if item is a terminal variant (ends array without null byte)
-            match &value[value.len() - 1] {
+            match &value_[value_.len() - 1] {
                 CompressedLabel::LabelPointer(_) => break,
                 _ => {}
             }
         }
         Ok(Self {
-            value,
+            value: value_,
         })
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct QuestionInput {
+pub struct Question {
     pub qname: CompressedDomain,
     pub qtype: u16,
     pub qclass: u16,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct QuestionOutput {
-    pub qname: CompressedDomain,
-    pub qtype: u16,
-    pub qclass: u16,
-}
-
-pub type Question = QuestionOutput;
-
-impl QuestionInput {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+impl Question {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
-    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        {
-            let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = self.qname.encode_with_context(&field_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
-        encoder.write_uint16(self.qtype, Endianness::BigEndian);
-        encoder.write_uint16(self.qclass, Endianness::BigEndian);
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
 
-impl QuestionOutput {
+    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        {
+            let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+            self.qname.encode_into_with_context(encoder, &field_ctx)?;
+        }
+        encoder.write_u16_be(self.qtype);
+        encoder.write_u16_be(self.qclass);
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let qname = CompressedDomain::decode_with_decoder(decoder)?;
-        let qtype = decoder.read_uint16(Endianness::BigEndian)?;
-        let qclass = decoder.read_uint16(Endianness::BigEndian)?;
+        let qname_ = CompressedDomain::decode_with_decoder(decoder)?;
+        let qtype_ = decoder.read_u16_be()?;
+        let qclass_ = decoder.read_u16_be()?;
         Ok(Self {
-            qname,
-            qtype,
-            qclass,
+            qname: qname_,
+            qtype: qtype_,
+            qclass: qclass_,
         })
     }
 }
 
-impl From<QuestionOutput> for QuestionInput {
-    fn from(o: QuestionOutput) -> Self {
-        Self {
-            qname: o.qname,
-            qtype: o.qtype,
-            qclass: o.qclass,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct ARdataInput {
+pub struct ARdata {
     pub address: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ARdataOutput {
-    pub address: u32,
-}
+impl ARdata {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        self.encode()
+    }
 
-pub type ARdata = ARdataOutput;
-
-impl ARdataInput {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        encoder.write_uint32(self.address, Endianness::BigEndian);
+        self.encode_into(&mut encoder)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        encoder.write_u32_be(self.address);
+        Ok(())
+    }
 
-impl ARdataOutput {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let address = decoder.read_uint32(Endianness::BigEndian)?;
+        let address_ = decoder.read_u32_be()?;
         Ok(Self {
-            address,
+            address: address_,
         })
     }
 }
 
-impl From<ARdataOutput> for ARdataInput {
-    fn from(o: ARdataOutput) -> Self {
-        Self {
-            address: o.address,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct NSRdataInput {
+pub struct NSRdata {
     pub nsdname: CompressedDomain,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct NSRdataOutput {
-    pub nsdname: CompressedDomain,
-}
-
-pub type NSRdata = NSRdataOutput;
-
-impl NSRdataInput {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+impl NSRdata {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
-    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        {
-            let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = self.nsdname.encode_with_context(&field_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
 
-impl NSRdataOutput {
+    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        {
+            let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+            self.nsdname.encode_into_with_context(encoder, &field_ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let nsdname = CompressedDomain::decode_with_decoder(decoder)?;
+        let nsdname_ = CompressedDomain::decode_with_decoder(decoder)?;
         Ok(Self {
-            nsdname,
+            nsdname: nsdname_,
         })
     }
 }
 
-impl From<NSRdataOutput> for NSRdataInput {
-    fn from(o: NSRdataOutput) -> Self {
-        Self {
-            nsdname: o.nsdname,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct CNAMERdataInput {
+pub struct CNAMERdata {
     pub cname: CompressedDomain,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CNAMERdataOutput {
-    pub cname: CompressedDomain,
-}
-
-pub type CNAMERdata = CNAMERdataOutput;
-
-impl CNAMERdataInput {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+impl CNAMERdata {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
-    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        {
-            let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = self.cname.encode_with_context(&field_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
 
-impl CNAMERdataOutput {
+    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        {
+            let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+            self.cname.encode_into_with_context(encoder, &field_ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let cname = CompressedDomain::decode_with_decoder(decoder)?;
+        let cname_ = CompressedDomain::decode_with_decoder(decoder)?;
         Ok(Self {
-            cname,
+            cname: cname_,
         })
     }
 }
 
-impl From<CNAMERdataOutput> for CNAMERdataInput {
-    fn from(o: CNAMERdataOutput) -> Self {
-        Self {
-            cname: o.cname,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct ResourceRecordInput {
+pub struct ResourceRecord {
     pub name: CompressedDomain,
     pub r#type: u16,
     pub class: u16,
     pub ttl: u32,
     pub rdlength: u16,
-    pub rdata: UnionARdataNSRdataCNAMERdata,
+    pub rdata: ResourceRecordRdata,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ResourceRecordOutput {
-    pub name: CompressedDomain,
-    pub r#type: u16,
-    pub class: u16,
-    pub ttl: u32,
-    pub rdlength: u16,
-    pub rdata: UnionARdataNSRdataCNAMERdata,
-}
-
-pub type ResourceRecord = ResourceRecordOutput;
-
-impl ResourceRecordInput {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+impl ResourceRecord {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
-    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        {
-            let field_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = self.name.encode_with_context(&field_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
-        encoder.write_uint16(self.r#type, Endianness::BigEndian);
-        encoder.write_uint16(self.class, Endianness::BigEndian);
-        encoder.write_uint32(self.ttl, Endianness::BigEndian);
-        encoder.write_uint16(self.rdlength, Endianness::BigEndian);
-        let bytes = self.rdata.encode()?;
-        for b in bytes {
-            encoder.write_uint8(b);
-        }
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
 
-impl ResourceRecordOutput {
+    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        {
+            let field_ctx = ctx.with_base_offset(encoder.byte_offset());
+            self.name.encode_into_with_context(encoder, &field_ctx)?;
+        }
+        encoder.write_u16_be(self.r#type);
+        encoder.write_u16_be(self.class);
+        encoder.write_u32_be(self.ttl);
+        encoder.write_u16_be(self.rdlength);
+        self.rdata.encode_into_with_context(encoder, ctx)?;
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let name = CompressedDomain::decode_with_decoder(decoder)?;
-        let r#type = decoder.read_uint16(Endianness::BigEndian)?;
-        let class = decoder.read_uint16(Endianness::BigEndian)?;
-        let ttl = decoder.read_uint32(Endianness::BigEndian)?;
-        let rdlength = decoder.read_uint16(Endianness::BigEndian)?;
-        let rdata = UnionARdataNSRdataCNAMERdata::decode_with_decoder(decoder)?;
+        let name_ = CompressedDomain::decode_with_decoder(decoder)?;
+        let type_ = decoder.read_u16_be()?;
+        let class_ = decoder.read_u16_be()?;
+        let ttl_ = decoder.read_u32_be()?;
+        let rdlength_ = decoder.read_u16_be()?;
+        let rdata_ = if type_ == 1 {
+            ResourceRecordRdata::ARdata(ARdata::decode_with_decoder(decoder)?)
+        } else if type_ == 2 {
+            ResourceRecordRdata::NSRdata(NSRdata::decode_with_decoder(decoder)?)
+        } else if type_ == 5 {
+            ResourceRecordRdata::CNAMERdata(CNAMERdata::decode_with_decoder(decoder)?)
+        } else {
+            return Err(binschema_runtime::BinSchemaError::InvalidVariant(format!("unknown discriminator value: {:?}", type_)));
+        };
         Ok(Self {
-            name,
-            r#type,
-            class,
-            ttl,
-            rdlength,
-            rdata,
+            name: name_,
+            r#type: type_,
+            class: class_,
+            ttl: ttl_,
+            rdlength: rdlength_,
+            rdata: rdata_,
         })
     }
 }
 
-impl From<ResourceRecordOutput> for ResourceRecordInput {
-    fn from(o: ResourceRecordOutput) -> Self {
-        Self {
-            name: o.name,
-            r#type: o.r#type,
-            class: o.class,
-            ttl: o.ttl,
-            rdlength: o.rdlength,
-            rdata: o.rdata,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
-pub struct DnsMessageInput {
-    pub id: u16,
-    pub flags: DnsMessageFlags,
-    pub qdcount: u16,
-    pub ancount: u16,
-    pub nscount: u16,
-    pub arcount: u16,
-    pub questions: Vec<QuestionInput>,
-    pub answers: Vec<ResourceRecordInput>,
-    pub authority: Vec<ResourceRecordInput>,
-    pub additional: Vec<ResourceRecordInput>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct DnsMessageOutput {
+pub struct DnsMessage {
     pub id: u16,
     pub flags: DnsMessageFlags,
     pub qdcount: u16,
@@ -642,117 +691,100 @@ pub struct DnsMessageOutput {
     pub additional: Vec<ResourceRecord>,
 }
 
-pub type DnsMessage = DnsMessageOutput;
-
-impl DnsMessageInput {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut ctx = EncodeContext::new();
+impl DnsMessage {
+    pub fn encode_measuring(&self) -> Result<Vec<u8>> {
+        let mut ctx = EncodeContext::measuring();
         ctx.ensure_compression_dict();
         self.encode_with_context(&ctx)
     }
 
-    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-        encoder.write_uint16(self.id, Endianness::BigEndian);
-        self.flags.encode(&mut encoder);
-        encoder.write_uint16(self.qdcount, Endianness::BigEndian);
-        encoder.write_uint16(self.ancount, Endianness::BigEndian);
-        encoder.write_uint16(self.nscount, Endianness::BigEndian);
-        encoder.write_uint16(self.arcount, Endianness::BigEndian);
-        for item in &self.questions {
-            let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = item.encode_with_context(&item_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
-        for item in &self.answers {
-            let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = item.encode_with_context(&item_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
-        for item in &self.authority {
-            let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = item.encode_with_context(&item_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
-        for item in &self.additional {
-            let item_ctx = ctx.with_base_offset(ctx.base_offset() + encoder.byte_offset());
-            let bytes = item.encode_with_context(&item_ctx)?;
-            for b in bytes {
-                encoder.write_uint8(b);
-            }
-        }
+        let mut ctx = EncodeContext::new();
+        ctx.ensure_compression_dict();
+        self.encode_into_with_context(&mut encoder, &ctx)?;
         Ok(encoder.finish())
     }
 
-}
+    pub fn encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()> {
+        self.encode_into_with_context(encoder, &EncodeContext::new())
+    }
 
-impl DnsMessageOutput {
+    pub fn encode_with_context(&self, ctx: &EncodeContext) -> Result<Vec<u8>> {
+        let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
+        self.encode_into_with_context(&mut encoder, ctx)?;
+        Ok(encoder.finish())
+    }
+
+    pub fn encode_into_with_context(&self, encoder: &mut BitStreamEncoder, ctx: &EncodeContext) -> Result<()> {
+        encoder.write_u16_be(self.id);
+        self.flags.encode(encoder)?;
+        encoder.write_u16_be(self.qdcount);
+        encoder.write_u16_be(self.ancount);
+        encoder.write_u16_be(self.nscount);
+        encoder.write_u16_be(self.arcount);
+        for item in self.questions.iter() {
+            let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+            item.encode_into_with_context(encoder, &item_ctx)?;
+        }
+        for item in self.answers.iter() {
+            let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+            item.encode_into_with_context(encoder, &item_ctx)?;
+        }
+        for item in self.authority.iter() {
+            let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+            item.encode_into_with_context(encoder, &item_ctx)?;
+        }
+        for item in self.additional.iter() {
+            let item_ctx = ctx.with_base_offset(encoder.byte_offset());
+            item.encode_into_with_context(encoder, &item_ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut decoder = BitStreamDecoder::new(bytes.to_vec(), BitOrder::MsbFirst);
+        let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);
         Self::decode_with_decoder(&mut decoder)
     }
 
     pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {
-        let id = decoder.read_uint16(Endianness::BigEndian)?;
-        let flags = DnsMessageFlags::decode(decoder)?;
-        let qdcount = decoder.read_uint16(Endianness::BigEndian)?;
-        let ancount = decoder.read_uint16(Endianness::BigEndian)?;
-        let nscount = decoder.read_uint16(Endianness::BigEndian)?;
-        let arcount = decoder.read_uint16(Endianness::BigEndian)?;
-        let mut questions = Vec::with_capacity(qdcount as usize);
-        for _ in 0..qdcount {
-            let item = QuestionOutput::decode_with_decoder(decoder)?;
-            questions.push(item);
+        let id_ = decoder.read_u16_be()?;
+        let flags_ = DnsMessageFlags::decode(decoder)?;
+        let qdcount_ = decoder.read_u16_be()?;
+        let ancount_ = decoder.read_u16_be()?;
+        let nscount_ = decoder.read_u16_be()?;
+        let arcount_ = decoder.read_u16_be()?;
+        let mut questions_ = Vec::with_capacity(decoder.capacity_hint_sized(qdcount_ as usize, 4));
+        for _ in 0..qdcount_ as usize {
+            let item = Question::decode_with_decoder(decoder)?;
+            questions_.push(item);
         }
-        let mut answers = Vec::with_capacity(ancount as usize);
-        for _ in 0..ancount {
-            let item = ResourceRecordOutput::decode_with_decoder(decoder)?;
-            answers.push(item);
+        let mut answers_ = Vec::with_capacity(decoder.capacity_hint_sized(ancount_ as usize, 10));
+        for _ in 0..ancount_ as usize {
+            let item = ResourceRecord::decode_with_decoder(decoder)?;
+            answers_.push(item);
         }
-        let mut authority = Vec::with_capacity(nscount as usize);
-        for _ in 0..nscount {
-            let item = ResourceRecordOutput::decode_with_decoder(decoder)?;
-            authority.push(item);
+        let mut authority_ = Vec::with_capacity(decoder.capacity_hint_sized(nscount_ as usize, 10));
+        for _ in 0..nscount_ as usize {
+            let item = ResourceRecord::decode_with_decoder(decoder)?;
+            authority_.push(item);
         }
-        let mut additional = Vec::with_capacity(arcount as usize);
-        for _ in 0..arcount {
-            let item = ResourceRecordOutput::decode_with_decoder(decoder)?;
-            additional.push(item);
+        let mut additional_ = Vec::with_capacity(decoder.capacity_hint_sized(arcount_ as usize, 10));
+        for _ in 0..arcount_ as usize {
+            let item = ResourceRecord::decode_with_decoder(decoder)?;
+            additional_.push(item);
         }
         Ok(Self {
-            id,
-            flags,
-            qdcount,
-            ancount,
-            nscount,
-            arcount,
-            questions,
-            answers,
-            authority,
-            additional,
+            id: id_,
+            flags: flags_,
+            qdcount: qdcount_,
+            ancount: ancount_,
+            nscount: nscount_,
+            arcount: arcount_,
+            questions: questions_,
+            answers: answers_,
+            authority: authority_,
+            additional: additional_,
         })
-    }
-}
-
-impl From<DnsMessageOutput> for DnsMessageInput {
-    fn from(o: DnsMessageOutput) -> Self {
-        Self {
-            id: o.id,
-            flags: o.flags,
-            qdcount: o.qdcount,
-            ancount: o.ancount,
-            nscount: o.nscount,
-            arcount: o.arcount,
-            questions: o.questions.into_iter().map(|x| x.into()).collect(),
-            answers: o.answers.into_iter().map(|x| x.into()).collect(),
-            authority: o.authority.into_iter().map(|x| x.into()).collect(),
-            additional: o.additional.into_iter().map(|x| x.into()).collect(),
-        }
     }
 }

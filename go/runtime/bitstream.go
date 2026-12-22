@@ -463,9 +463,14 @@ func (d *BitStreamDecoder) ReadBit() (uint8, error) {
 // ReadBits reads numBits and returns the value respecting bit order setting
 // MSB first: First bit read is the MSB of the value
 // LSB first: First bit read is the LSB of the value
+// numBits must be 1 to 64.
 func (d *BitStreamDecoder) ReadBits(numBits int) (uint64, error) {
+	if numBits < 1 || numBits > 64 {
+		return 0, NewErrorf(ErrorInvalidValue, "invalid bit size: %d (must be 1-64)", numBits)
+	}
+
 	// Fast path: MSB-first reads of <=8 bits
-	if d.bitOrder == MSBFirst && numBits <= 8 && numBits > 0 {
+	if d.bitOrder == MSBFirst && numBits <= 8 {
 		if d.byteOffset >= len(d.bytes) {
 			return 0, d.endOfInput()
 		}
@@ -577,9 +582,14 @@ func (e *BitStreamEncoder) WriteBit(bit uint8) {
 // WriteBits writes numBits from value respecting bit order setting
 // MSB first: Write MSB of value first (video codecs, network protocols)
 // LSB first: Write LSB of value first (hardware bitfields)
-func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) {
+// numBits must be 1 to 64.
+func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) error {
+	if numBits < 1 || numBits > 64 {
+		return NewErrorf(ErrorInvalidValue, "invalid bit size: %d (must be 1-64)", numBits)
+	}
+
 	// Fast path: MSB-first writes of <=8 bits that fit in current byte
-	if e.bitOrder == MSBFirst && numBits <= 8 && numBits > 0 {
+	if e.bitOrder == MSBFirst && numBits <= 8 {
 		bitsAvailable := 8 - e.bitOffset
 		if numBits <= bitsAvailable {
 			// All bits fit in current byte
@@ -593,7 +603,7 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) {
 				e.currentByte = 0
 				e.bitOffset = 0
 			}
-			return
+			return nil
 		}
 	}
 
@@ -608,6 +618,7 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) {
 			e.WriteBit(bit)
 		}
 	}
+	return nil
 }
 
 // ReadUint16 reads a 16-bit unsigned integer
@@ -1127,7 +1138,12 @@ func (e *BitStreamEncoder) WriteVarlengthSLEB128(value int64) {
 // WriteVarlengthEBML writes a variable-length integer using EBML VINT encoding
 // - Leading zeros indicate width, self-synchronizing
 // - Used in Matroska/WebM
-func (e *BitStreamEncoder) WriteVarlengthEBML(value uint64) {
+// - Max 8 bytes (56 bits), of which the all-ones value is reserved
+func (e *BitStreamEncoder) WriteVarlengthEBML(value uint64) error {
+	if value > (uint64(1)<<56)-2 {
+		return NewErrorf(ErrorInvalidValue, "EBML VINT value %d exceeds maximum (2^56 - 2)", value)
+	}
+
 	// Determine width needed (including marker bit)
 	// 1 byte: 0-126 (7 bits data)
 	// 2 bytes: 127-16382 (14 bits data)
@@ -1150,6 +1166,7 @@ func (e *BitStreamEncoder) WriteVarlengthEBML(value uint64) {
 	for i := width - 1; i >= 0; i-- {
 		e.WriteUint8(uint8((encoded >> (i * 8)) & 0xFF))
 	}
+	return nil
 }
 
 // WriteVarlengthVLQ writes a variable-length integer using VLQ encoding (MIDI style)
@@ -1217,6 +1234,10 @@ func (d *BitStreamDecoder) ReadVarlengthDER() (uint64, error) {
 			return 0, err
 		}
 		value = (value << 8) | uint64(b)
+	}
+
+	if value < 128 || value>>(8*(numBytes-1)) == 0 {
+		return 0, NewError(ErrorInvalidEncoding, "DER length encoding is not minimal")
 	}
 
 	return value, nil

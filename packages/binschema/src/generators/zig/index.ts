@@ -430,7 +430,7 @@ function emitContentFirstBody(fields: any[], emit: EmitCtx, encVar: string, inde
       lines.push(`${indent}defer ${store}.deinit();`);
       lines.push(`${indent}const ${tmp} = &${store};`);
       lines.push(...emitContentFirstBody(fields.slice(i + 1), emit, tmp, indent));
-      lines.push(`${indent}const ${bytesVar} = ${tmp}.view();`);
+      lines.push(`${indent}const ${bytesVar} = try ${tmp}.view();`);
       lines.push(`${indent}try ${encVar}.${varlengthWriteMethod(f)}(@intCast(${bytesVar}.len));`);
       lines.push(`${indent}try ${encVar}.writeBytes(${bytesVar});`);
       return lines; // suffix consumed
@@ -464,7 +464,7 @@ function emitContentFirstBody(fields: any[], emit: EmitCtx, encVar: string, inde
       for (const l of generateFieldEncode(fields[j], emit, indent)) {
         lines.push(l.replace(new RegExp(`\\b${ENC}\\b`, "g"), tmp));
       }
-      lines.push(`${indent}const ${bytesVar} = ${tmp}.view();`);
+      lines.push(`${indent}const ${bytesVar} = try ${tmp}.view();`);
       lines.push(`${indent}try ${encVar}.${varlengthWriteMethod(f)}(@intCast(${bytesVar}.len));`);
       lines.push(`${indent}try ${encVar}.writeBytes(${bytesVar});`);
       i = j + 1;
