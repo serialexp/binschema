@@ -62,7 +62,7 @@ class Annotator {
     for (let i = 0; i < fields.length; i++) {
       const field = fields[i];
       const fieldValue = value?.[field.name] ?? field.const;
-      if (isLeftOut(field, prefix.replace(/\.$/, "") || "example", value)) continue;
+      if (isLeftOut(field, prefix.replace(/\.$/, "") || "example", value, this.schema)) continue;
 
       const parts = bitParts(field, prefix + field.name, fieldValue);
       if (!parts) {

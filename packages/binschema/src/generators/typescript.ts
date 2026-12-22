@@ -1,4 +1,5 @@
 import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/binary-schema.js";
+import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
@@ -75,7 +76,7 @@ export interface GenerateTypeScriptOptions {
 }
 
 export function generateTypeScript(schemaInput: BinarySchema, options?: GenerateTypeScriptOptions): string {
-  const schema = monomorphizeTemplates(schemaInput);
+  const schema = inlineOptionals(monomorphizeTemplates(schemaInput));
   const globalEndianness = schema.config?.endianness || "big_endian";
   const globalBitOrder = schema.config?.bit_order || "msb_first";
   const addTraceLogs = options?.debug || options?.addTraceLogs || false;
@@ -179,7 +180,7 @@ function generateTypeCode(
 
   // Handle standalone array types - generate type alias + encoder/decoder
   if (typeDefAny.type === 'array') {
-    const itemType = getElementTypeScriptType(typeDefAny.items, schema);
+    const itemType = getFieldTypeScriptType(typeDefAny.items, schema);
     const docLines = getFieldDocumentation({ ...typeDefAny, name: typeName } as Field, schema);
     let code = generateJSDoc(docLines);
     code += `export type ${typeName} = ${arrayTypeOf(itemType)};\n`;
@@ -497,7 +498,7 @@ function generateTypeAliasCode(
   const typeName = sanitizeTypeName(schemaName);
   // Type alias is stored as an element type (no 'name' field)
   const aliasedType = typeDef as any; // Cast to any since it's an element type
-  const tsType = getElementTypeScriptType(aliasedType, schema);
+  const tsType = getFieldTypeScriptType(aliasedType, schema);
 
   const sections: string[] = [];
   const aliasDocString = generateJSDoc(getFieldDocumentation({ ...aliasedType, name: typeName } as Field, schema));
@@ -523,57 +524,6 @@ function generateTypeAliasCode(
   sections.push(generateTypeAliasDecoder(typeName, aliasedType, schema, globalEndianness, globalBitOrder));
 
   return sections.filter(Boolean).join("\n\n");
-}
-
-/**
- * Get TypeScript type for an element (like getFieldTypeScriptType but without 'name')
- */
-function getElementTypeScriptType(element: any, schema: BinarySchema): string {
-  if (!element || typeof element !== 'object') {
-    return "any";
-  }
-
-  if ('type' in element) {
-    switch (element.type) {
-      case "bit":
-      case "int":
-      case "uint8":
-      case "uint16":
-      case "uint32":
-      case "uint64":
-      case "int8":
-      case "int16":
-      case "int32":
-      case "int64":
-      case "varlength":
-        return integerType(element);
-      case "float32":
-      case "float64":
-        return "number";
-      case "bool":
-        return "boolean";
-      case "array":
-        const itemType = getElementTypeScriptType(element.items, schema);
-        return arrayTypeOf(itemType);
-      case "bytes":
-        return "number[]";
-      case "string":
-        return "string";
-      case "discriminated_union":
-        // Generate union type from variants
-        return generateDiscriminatedUnionType(element, schema);
-      case "choice":
-        // Generate flat union type from choices
-        return generateChoiceType(element, schema);
-      case "back_reference":
-        // Pointer is transparent - just the target type
-        return resolveTypeReference(element.target_type, schema);
-      default:
-        // Type reference
-        return resolveTypeReference(element.type, schema);
-    }
-  }
-  return "any";
 }
 
 /**
@@ -855,10 +805,7 @@ function getFieldTypeScriptType(field: Field, schema: BinarySchema): string {
       case "optional": {
         // Optional field - generate T | undefined
         const vt = (field as any).value_type;
-        const valueType = typeof vt === "object"
-          ? getFieldTypeScriptType(vt as Field, schema)
-          : resolveTypeReference(vt, schema);
-        return `${valueType} | undefined`;
+        return `${getFieldTypeScriptType(typeof vt === "object" ? vt : { type: vt }, schema)} | undefined`;
       }
       case "compressed": {
         // Compressed region decodes to its inner type (the framing is consumed).
@@ -866,8 +813,7 @@ function getFieldTypeScriptType(field: Field, schema: BinarySchema): string {
       }
       case "choice": {
         // Flat discriminated union: one of the listed types, no `.value` wrapper.
-        const choices = (field as any).choices || [];
-        return choices.map((c: any) => `(${resolveTypeReference(c.type, schema)} & { type: '${c.type}' })`).join(" | ");
+        return generateChoiceType(field, schema);
       }
       case "padding":
         // Alignment padding has no decoded value; callers are expected to skip

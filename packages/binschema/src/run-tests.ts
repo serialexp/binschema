@@ -10,6 +10,7 @@ import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
 import { TestSuite } from "./schema/test-schema.js";
 import { inlineNumbers } from "./schema/inline-numbers.js";
+import { inlineOptionals } from "./schema/inline-optionals.js";
 import { monomorphizeTemplates } from "./schema/monomorphize.js";
 import JSON5 from "json5";
 import { setLogLevel, logger } from "./logger.js";
@@ -78,9 +79,10 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
         (suite as any).schema_validation_error
           ? (suite as any).schema
           : monomorphizeTemplates((suite as any).schema);
-      // Go and Rust fields of a named number type have the number itself. Their
+      // Fields of a named optional have the optional itself, and in Go and Rust those
+      // of a named number type the number. Their
       // harnesses build values from this schema, where it differs.
-      const inlinedSchema = (suite as any).schema_validation_error ? exportedSchema : inlineNumbers(exportedSchema);
+      const inlinedSchema = (suite as any).schema_validation_error ? exportedSchema : inlineNumbers(inlineOptionals(exportedSchema));
       // The TS schema accepts `tests` as an alias for `test_cases`; export one
       // key so every harness reads the same field.
       const { tests: aliasTests, ...suiteWithoutAlias } = suite as any;

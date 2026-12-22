@@ -27,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 import { generateZig, ZigNotImplemented } from "../../packages/binschema/src/generators/zig/index.js";
+import { inlineOptionals } from "../../packages/binschema/src/schema/inline-optionals.js";
 import { loadJson5File } from "../../packages/binschema/src/test-runner/json5-load.js";
 import { zigTypeName, zigFieldName } from "../../packages/binschema/src/generators/zig/naming.js";
 import { classifyVariant, unionTypeName } from "../../packages/binschema/src/generators/zig/union.js";
@@ -126,7 +127,8 @@ function loadSuite(path: string): Suite | null {
   if (!raw.test_type || !raw.schema) return null;
   return {
     name,
-    schema: raw.schema,
+    // The generated fields of a named optional have the optional itself
+    schema: raw.schema_validation_error ? raw.schema : inlineOptionals(raw.schema),
     test_type: raw.test_type,
     test_cases: cases,
     schemaValidationError: raw.schema_validation_error === true,

@@ -3,6 +3,7 @@
 
 import type { BinarySchema, Endianness } from "./binary-schema.js";
 import { isEnumType } from "./binary-schema.js";
+import { resolveAlias } from "./type-alias.js";
 import { BitStreamEncoder, type LengthType, type TextEncoding } from "../runtime/bit-stream.js";
 
 /** `T` of `Optional<T>`: a presence byte, then the value. */
@@ -74,9 +75,10 @@ export function plainFields(definition: any, path: string): any[] {
  * shows by having no value for it. Fails for a field that may be on the wire
  * without a value.
  */
-export function isLeftOut(field: any, path: string, value: any): boolean {
+export function isLeftOut(field: any, path: string, value: any, schema: BinarySchema): boolean {
   if (field.conditional === undefined || value?.[field.name] !== undefined) return false;
-  if (field.type === "padding" || field.type === "optional" || OPTIONAL_TEMPLATE.test(field.type)) {
+  const { type } = resolveAlias(field, schema);
+  if (type === "padding" || type === "optional" || OPTIONAL_TEMPLATE.test(type)) {
     throw new Error(`Cannot lay out "${path}.${field.name}": a condition that the value does not show is not supported in examples`);
   }
   return true;
@@ -84,7 +86,7 @@ export function isLeftOut(field: any, path: string, value: any): boolean {
 
 function encodeStruct(fields: any[], path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
   for (const field of fields) {
-    if (isLeftOut(field, path, value)) continue;
+    if (isLeftOut(field, path, value, schema)) continue;
     const fieldValue = field.const ?? value?.[field.name];
     encodeField(field, `${path}.${field.name}`, fieldValue, schema, out);
   }

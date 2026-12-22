@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
+import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
@@ -116,7 +117,7 @@ export function generateRust(
 
   // Pre-pass: monomorphize parameterized templates (e.g. Optional<T>) into
   // concrete types so the rest of the generator only deals with plain names.
-  const schema = inlineNumbers(monomorphizeTemplates(schemaInput));
+  const schema = inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
 
   // Verify the requested type exists
   if (!schema.types[typeName]) {

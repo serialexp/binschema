@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
+import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
@@ -950,7 +951,7 @@ export function generateGo(
   typeName: string,
   options?: GoGeneratorOptions
 ): GeneratedGoCode {
-  const schema = inlineNumbers(monomorphizeTemplates(schemaInput));
+  const schema = inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
   const pkg = options?.packageName || "main";
   const runtimePkg = options?.runtimeImport || "github.com/serialexp/binschema/runtime";
 

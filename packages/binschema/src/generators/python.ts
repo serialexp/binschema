@@ -4,6 +4,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constMismatchMessage } from "./const-message.js";
@@ -2275,7 +2276,7 @@ export function generatePython(
   typeName: string,
   options?: PythonGeneratorOptions
 ): GeneratedPythonCode {
-  const schema = monomorphizeTemplates(schemaInput);
+  const schema = inlineOptionals(monomorphizeTemplates(schemaInput));
   const runtimeModule = options?.runtimeModule || "binschema_runtime";
 
   if (!schema.types[typeName]) {

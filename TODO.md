@@ -447,10 +447,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     it, which is one `Option` now. `conditional` padding was never written by
     TypeScript, always written by Go and Rust, and did not generate in Zig.
     Suites `conditional_optional*`, `conditional_padding`.
-  - [ ] A named optional (`Maybe: { type: "optional", … }`) as the type of a field:
-    Zig cannot generate it, Python needs the key to be there, Go and Rust are not
-    checked. With `conditional` it needs the marker when there is no value
-    (`needsConditionalValue` looks at the field's own type only).
+  - [x] A named optional (`Maybe: { type: "optional", … }`) as the type of a field
+    did not generate in Zig, and Python needed the key to be there.
+    `schema/inline-optionals.ts` puts the optional itself in its place, for every
+    generator. Suites `named_optional_*`.
 - [x] **C13 Zod `ConditionalFieldSchema` bypass & `binschema.schema.json` parity.**
   Every object in the Zod schema is strict: a property that a type does not have
   is an error, and `conditional` is a property of every field schema instead of a
