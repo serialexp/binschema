@@ -117,7 +117,7 @@ const ComputedFieldSchema = z.strictObject({
   encoding: StringEncodingSchema.optional().meta({
     description: "For length_of with string targets: encoding to use for byte length calculation (defaults to field's encoding)"
   }),
-  offset: z.number().optional().meta({
+  offset: z.number().int().optional().meta({
     description: "For length_of: add this value to the computed length. Used for ASN.1 BIT STRING where length includes unused_bits byte (offset: 1)"
   }),
 });
@@ -1482,7 +1482,7 @@ const ArrayElementSchema = z.strictObject({
   length_field: z.string().optional(), // For field_referenced: field name to read length from (supports dot notation)
   count_expr: z.string().optional(), // For computed_count: expression to compute array length
   element_type_tag: z.number().int().min(0).max(15).optional(), // For packed_count: Thrift element type id (low nibble)
-  terminator_value: z.number().optional(), // For signature_terminated: signature value to stop on
+  terminator_value: z.number().int().optional(), // For signature_terminated: signature value to stop on
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For signature_terminated: type to peek for terminator
   terminator_endianness: EndiannessSchema.optional(), // For signature_terminated: endianness of terminator (required for uint16/uint32/uint64)
   variants: z.array(z.string()).optional(), // Optional: possible type names this could contain
@@ -1555,7 +1555,7 @@ const BytesElementSchema = z.strictObject({
   length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
-  terminator_value: z.number().optional(),
+  terminator_value: z.number().int().optional(),
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(),
   terminator_endianness: EndiannessSchema.optional(),
   terminal_variants: z.array(z.string()).optional(),
@@ -1655,7 +1655,7 @@ const ArrayFieldSchema = z.strictObject({
   length_field: z.string().optional(), // For field_referenced: field name to read item count from (supports dot notation like "flags.opcode")
   count_expr: z.string().optional(), // For computed_count: expression to compute array length (e.g., "(max - min + 1) * count")
   element_type_tag: z.number().int().min(0).max(15).optional(), // For packed_count: Thrift element type id (low nibble)
-  terminator_value: z.number().optional(), // For signature_terminated: signature value to stop on
+  terminator_value: z.number().int().optional(), // For signature_terminated: signature value to stop on
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(), // For signature_terminated: type to peek for terminator
   terminator_endianness: EndiannessSchema.optional(), // For signature_terminated: endianness of terminator (required for uint16/uint32/uint64)
   variants: z.array(z.string()).optional(), // Optional: possible type names this could contain
@@ -1734,7 +1734,7 @@ const BytesFieldSchema = z.strictObject({
   length_encoding: z.enum(["der", "leb128", "leb128_canonical", "ebml", "vlq"]).optional(),
   length_field: z.string().optional(),
   count_expr: z.string().optional(),
-  terminator_value: z.number().optional(),
+  terminator_value: z.number().int().optional(),
   terminator_type: z.enum(["uint8", "uint16", "uint32", "uint64"]).optional(),
   terminator_endianness: EndiannessSchema.optional(),
   terminal_variants: z.array(z.string()).optional(),
@@ -2193,13 +2193,13 @@ const PositionFieldSchema = z.strictObject({
     description: "Type to decode at position. Can be a type name (string) or an inline discriminated union with discriminator and variants."
   }),
   position: z.union([
-    z.number(),  // Absolute offset (positive) or offset from EOF (negative)
+    z.number().int(),  // Absolute offset (positive) or offset from EOF (negative)
     z.string()   // Field reference (e.g., "header.offset")
   ]).meta({
     description: "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference (e.g., 'header.data_offset')"
   }),
   size: z.union([
-    z.number(),  // Fixed size
+    z.number().int().min(0),  // Fixed size
     z.string()   // Field reference
   ]).optional().meta({
     description: "Optional size hint for the data at this position"

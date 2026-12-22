@@ -793,7 +793,9 @@
                               "maximum": 15
                             },
                             "terminator_value": {
-                              "type": "number"
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
                             },
                             "terminator_type": {
                               "type": "string",
@@ -897,7 +899,9 @@
                               "type": "string"
                             },
                             "terminator_value": {
-                              "type": "number"
+                              "type": "integer",
+                              "minimum": -9007199254740991,
+                              "maximum": 9007199254740991
                             },
                             "terminator_type": {
                               "type": "string",
@@ -1525,7 +1529,9 @@
                       "description": "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference (e.g., 'header.data_offset')",
                       "anyOf": [
                         {
-                          "type": "number"
+                          "type": "integer",
+                          "minimum": -9007199254740991,
+                          "maximum": 9007199254740991
                         },
                         {
                           "type": "string"
@@ -1536,7 +1542,9 @@
                       "description": "Optional size hint for the data at this position",
                       "anyOf": [
                         {
-                          "type": "number"
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 9007199254740991
                         },
                         {
                           "type": "string"
@@ -1920,7 +1928,9 @@
         },
         "offset": {
           "description": "For length_of: add this value to the computed length. Used for ASN.1 BIT STRING where length includes unused_bits byte (offset: 1)",
-          "type": "number"
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
         }
       },
       "required": [
@@ -2443,7 +2453,9 @@
                   "maximum": 15
                 },
                 "terminator_value": {
-                  "type": "number"
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
                 },
                 "terminator_type": {
                   "type": "string",
@@ -2538,7 +2550,9 @@
                   "type": "string"
                 },
                 "terminator_value": {
-                  "type": "number"
+                  "type": "integer",
+                  "minimum": -9007199254740991,
+                  "maximum": 9007199254740991
                 },
                 "terminator_type": {
                   "type": "string",
