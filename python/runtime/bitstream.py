@@ -214,6 +214,17 @@ class EncodeContext:
             patch["local_offset"] += offset
             patch["owner_encoder"] = encoder
 
+    def move_fields(self, names: Iterable[str], encoder: "BitStreamEncoder", offset: int) -> None:
+        """The bytes of these fields of the struct that is being encoded go into
+        `encoder`, where the encoder that had them starts at `offset`."""
+        for name in names:
+            extent = self.field_offset_stacks[-1].get(name)
+            if extent is not None:
+                extent["encoder"] = encoder
+                extent["start"] += offset
+                if "end" in extent:
+                    extent["end"] += offset
+
     def resolve_patches(self, encoder: "BitStreamEncoder", first: int) -> None:
         """Fill in the values that waited for a later part of the output, among
         the patches from index `first` on: those that were made since the caller

@@ -22,6 +22,8 @@ import {
   emitFieldIdDeltaEncode,
   PLACEHOLDER_SUFFIX,
   emitIntWrite,
+  checkMovable,
+  insertLengthCall,
 } from "./computed.js";
 import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
@@ -30,7 +32,6 @@ import { emitChoiceEncode, emitDuEncode } from "./union.js";
 import { emitCompressedEncode } from "./compression.js";
 import { aliasFunctionName, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
-import { definitionContextNeeds } from "../encode-context.js";
 
 /** Thrown when a field shape isn't handled yet by the Zig generator. */
 export class ZigNotImplemented extends Error {
@@ -452,27 +453,18 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   // elements (not the element count).
   if (kind === "byte_length_prefixed") {
     const itemLoop = emitArrayEncode({ ...field, kind: "eof_terminated" }, value, ctx, indent);
-    // A varlength (DER/LEB128) byte-length prefix has no fixed width, so it can't
-    // be reserved-and-patched. Encode the items into a temp encoder, measure the
-    // span, write the varlength prefix, then splice the bytes (content-first).
+    // A varlength (DER/LEB128) byte-length prefix has no fixed width to reserve, so
+    // it is inserted once the items are written.
     if ((field.length_type || "uint8") === "varlength") {
-      if (ctx.trackedArrays?.has(field.name) || definitionContextNeeds(items, ctx.schema).references) {
-        throw new ZigNotImplemented(`'${field.name}': values that depend on what is around them, behind a size prefix of variable width,`);
-      }
-      const lenField = { type: "varlength", encoding: field.length_encoding };
-      const store = uniqueVar("_blp_store");
-      const tmp = uniqueVar("_blp_enc");
-      const lenVar = uniqueVar("_blp_len");
-      // Temp encoder as a pointer so the `enc` → tmp redirect works for both
-      // method calls and child `encodeInto(tmp, ctx)` (which takes a pointer).
-      lines.push(`${indent}var ${store} = ${RT}.BitStreamEncoder.init(${ENC}.allocator, ${ENC}.bit_order);`);
-      lines.push(`${indent}defer ${store}.deinit();`);
-      lines.push(`${indent}const ${tmp} = &${store};`);
-      for (const l of itemLoop) lines.push(l.replace(new RegExp(`\\b${ENC}\\b`, "g"), tmp));
-      lines.push(`${indent}const ${lenVar} = try ${tmp}.wholeBytesSince(0, 0);`);
-      lines.push(`${indent}try ${ENC}.${varlengthWriteMethod(lenField)}(@intCast(${lenVar}));`);
-      lines.push(`${indent}try ${ENC}.writeBytes(try ${tmp}.view());`);
-      return lines;
+      checkMovable(items, field.name, ctx.schema);
+      const start = uniqueVar("_blp_start");
+      const length = uniqueVar("_blp_len");
+      return [
+        `${indent}const ${start} = ${CTX}.startContent(${ENC});`,
+        ...itemLoop,
+        `${indent}const ${length} = try ${ENC}.wholeBytesSince(${start}.byte, ${start}.bit);`,
+        `${indent}_ = ${insertLengthCall(start, { encoding: field.length_encoding }, length)};`,
+      ];
     }
     // Reserve the prefix, encode the items into the same buffer, then back-patch
     // the byte span — the two-pass primitive.

@@ -27,6 +27,13 @@
 //! offsets are absolute in one buffer — no per-struct sub-encoder rebasing is
 //! needed (unlike the Python runtime).
 //!
+//! ## Lengths of variable width
+//!
+//! A length whose encoding takes more bytes for a higher value (DER, LEB128, …) has
+//! no slot that could be reserved. Its content is encoded first, in place, and then
+//! `insertLength` puts the length in front of it. All that the context noted about
+//! places in that content moves along.
+//!
 //! ## Memory
 //!
 //! The context owns an arena. Frames are arena-allocated and referenced by
@@ -55,6 +62,19 @@ pub const FieldInfo = struct {
 pub const Frame = struct {
     fields: std.StringHashMapUnmanaged(FieldInfo) = .empty,
 };
+
+/// Where content starts that gets its length in front of it by `insertLength`, and
+/// what the context had noted by then.
+pub const ContentStart = struct {
+    byte: usize,
+    bit: u4,
+    frames: usize,
+    items: usize,
+    patches: usize,
+};
+
+/// An item in `TrackedArray.items`, which may move as more are added.
+const ItemRef = struct { array: *TrackedArray, item_type: []const u8, index: usize };
 
 const TrackedItem = struct {
     /// Where the item starts and ends in the output.
@@ -189,6 +209,8 @@ pub const EncodeContext = struct {
     all_frames: std.ArrayListUnmanaged(*Frame) = .empty,
     /// The tracked arrays of the structs being encoded, innermost first.
     tracked: ?*TrackedArray = null,
+    /// Append-only history of the items of all tracked arrays, in the order they ended.
+    all_items: std.ArrayListUnmanaged(ItemRef) = .empty,
     /// The arrays being encoded (innermost on top) that are tracked or whose items
     /// hold a `corresponding<T>` selector.
     iterations: std.ArrayListUnmanaged(ArrayIteration) = .empty,
@@ -317,6 +339,7 @@ pub const EncodeContext = struct {
         const a = self.alloc();
         const gop = try array.items.getOrPut(a, item_type);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try self.all_items.append(a, .{ .array = array, .item_type = item_type, .index = gop.value_ptr.items.len });
         try gop.value_ptr.append(a, .{ .offset = offset, .end = end, .frame = frame });
     }
 
@@ -335,6 +358,66 @@ pub const EncodeContext = struct {
                 break :blk .{ .nth = if (current.tracked == array) current.occurrence else current.index };
             },
         } };
+    }
+
+    // ---- Lengths of variable width ----
+
+    /// Call before encoding content that gets its length in front of it.
+    pub fn startContent(self: *const EncodeContext, enc: *const BitStreamEncoder) ContentStart {
+        return .{
+            .byte = enc.byteOffset(),
+            .bit = enc.bit_offset,
+            .frames = self.all_frames.items.len,
+            .items = self.all_items.items.len,
+            .patches = self.deferred_patches.items.len,
+        };
+    }
+
+    /// Write `length` in front of what was encoded since `start`. Returns by how many
+    /// bytes that moved: whoever holds places in it has to add as much.
+    pub fn insertLength(
+        self: *EncodeContext,
+        enc: *BitStreamEncoder,
+        start: ContentStart,
+        comptime write: fn (*BitStreamEncoder, u64) Error!void,
+        length: u64,
+    ) Error!usize {
+        var buffer: [16]u8 = undefined; // more than any encoding of a u64 takes
+        var prefix = enc.prefixEncoder(start.byte, start.bit, &buffer);
+        try write(&prefix, length);
+        try enc.insertPrefix(start.byte, start.bit, &prefix);
+
+        const width = prefix.bytes.items.len;
+        for (self.all_frames.items[start.frames..]) |frame| {
+            var fields = frame.fields.valueIterator();
+            while (fields.next()) |info| moveRange(info, width);
+        }
+        for (self.all_items.items[start.items..]) |ref| {
+            const item = &ref.array.items.getPtr(ref.item_type).?.items[ref.index];
+            item.offset += width;
+            item.end += width;
+        }
+        for (self.deferred_patches.items[start.patches..]) |*patch| {
+            switch (patch.*) {
+                inline else => |*p| p.local_offset += width,
+            }
+        }
+        return width;
+    }
+
+    /// After `insertLength`: move fields of the struct with that length, whose frame
+    /// was there before the content.
+    pub fn moveFields(_: *const EncodeContext, frame: *Frame, names: []const []const u8, width: usize) void {
+        for (names) |name| {
+            if (frame.fields.getPtr(name)) |info| moveRange(info, width);
+        }
+    }
+
+    fn moveRange(info: *FieldInfo, width: usize) void {
+        if (info.range) |*range| {
+            range.start += width;
+            range.end += width;
+        }
     }
 
     // ---- Back-reference compression dictionary ----
@@ -761,4 +844,71 @@ test "parent_sum sums the byte spans of an explicit set of parent fields" {
     try testing.expectEqual(@as(u8, 0), out[1]);
     try testing.expectEqual(@as(u8, 0), out[2]);
     try testing.expectEqual(@as(u8, 0), out[3]);
+}
+
+test "insertLength moves what was noted about the content behind it" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+
+    const outer = try ctx.pushParent();
+    try enc.writeUint8(0xEE);
+    try ctx.setRange(outer, "before", 0, 1);
+    const start = ctx.startContent(&enc);
+    const inner = try ctx.pushParent();
+    const slot = try enc.placeholderU8();
+    try ctx.addDeferredPatch(.{ .parent_position = .{
+        .local_offset = slot.offset,
+        .width = .u8,
+        .endianness = .big_endian,
+        .frame = inner,
+        .field_name = "data",
+    } });
+    const content: [199]u8 = @splat(0xAA);
+    try enc.writeBytes(&content);
+    try ctx.setRange(inner, "data", 2, enc.byteOffset());
+    const array = try ctx.trackArray("items");
+    try ctx.trackItem(array, "Item", 2, 10, null);
+    try ctx.setRange(outer, "content", 1, enc.byteOffset());
+
+    // 200 takes two bytes in DER
+    const width = try ctx.insertLength(&enc, start, BitStreamEncoder.writeVarlengthDer, 200);
+    ctx.moveFields(outer, &.{"content"}, width);
+    try testing.expectEqual(@as(usize, 2), width);
+    try testing.expectEqual(ByteRange{ .start = 0, .end = 1 }, outer.fields.get("before").?.range.?);
+    try testing.expectEqual(ByteRange{ .start = 3, .end = 203 }, outer.fields.get("content").?.range.?);
+    try testing.expectEqual(@as(usize, 4), array.ofType("Item")[0].offset);
+    try ctx.resolveDeferredPatches(&enc);
+
+    const out = try enc.finish();
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u8, &.{ 0xEE, 0x81, 200, 4, 0xAA }, out[0..5]);
+    try testing.expectEqual(@as(usize, 203), out.len);
+}
+
+test "insertLength in the middle of a byte" {
+    // What the length and the content look like when written in order
+    inline for (.{ .msb_first, .lsb_first }) |bit_order| {
+        inline for (.{ 0, 5, 8, 13 }) |content_bits| {
+            const whole = content_bits % 8 == 0;
+            var expected = BitStreamEncoder.init(testing.allocator, bit_order);
+            defer expected.deinit();
+            try expected.writeBits(0b101, 3);
+            try expected.writeVarlengthDer(300);
+            if (content_bits > 0) try expected.writeBits(0b1_0110_0111_0101, content_bits);
+
+            var ctx = EncodeContext.init(testing.allocator);
+            defer ctx.deinit();
+            var enc = BitStreamEncoder.init(testing.allocator, bit_order);
+            defer enc.deinit();
+            try enc.writeBits(0b101, 3);
+            const start = ctx.startContent(&enc);
+            if (content_bits > 0) try enc.writeBits(0b1_0110_0111_0101, content_bits);
+            if (whole) try testing.expectEqual(@as(usize, content_bits / 8), try enc.wholeBytesSince(start.byte, start.bit));
+            _ = try ctx.insertLength(&enc, start, BitStreamEncoder.writeVarlengthDer, 300);
+
+            try testing.expectEqualSlices(u8, try expected.view(), try enc.view());
+        }
+    }
 }

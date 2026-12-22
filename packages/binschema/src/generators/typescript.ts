@@ -13,7 +13,7 @@ import {
   generateDecodeBitfield
 } from "./typescript/bitfield-support.js";
 import {
-  generateEncodeComputedField
+  generateEncodeComputedField, generateLengthAndContent
 } from "./typescript/computed-fields.js";
 import {
   generateAliasCalculateSizeMethod,
@@ -974,21 +974,6 @@ function generateEncoder(
     code += `\n`;
   }
 
-  // Pre-scan for from_after_field to determine which fields are already encoded
-  const fromAfterFieldRanges: Array<{ lengthFieldIndex: number; fromAfterFieldIndex: number }> = [];
-  for (let i = 0; i < fields.length; i++) {
-    const fieldAny = fields[i] as any;
-    if (fieldAny.computed?.type === "length_of" && fieldAny.computed.from_after_field) {
-      const fromAfterIndex = fields.findIndex(f => (f as any).name === fieldAny.computed.from_after_field);
-      if (fromAfterIndex !== -1) {
-        fromAfterFieldRanges.push({
-          lengthFieldIndex: i,
-          fromAfterFieldIndex: fromAfterIndex
-        });
-      }
-    }
-  }
-
   // Stateful accumulator for field_id_delta computed fields (Thrift-style field-id
   // deltas). One per struct, advances only for fields actually emitted.
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
@@ -996,23 +981,7 @@ function generateEncoder(
   }
 
   const contextVar = nestedContextVar(schemaName, schema);
-  let fieldsCode = "";
-  for (let i = 0; i < fields.length; i++) {
-    const field = fields[i];
-
-    // Check if this field is after a from_after_field and should be skipped
-    // (it's already encoded as part of the from_after_field's content)
-    const isEncodedByFromAfterField = fromAfterFieldRanges.some(range =>
-      i > range.lengthFieldIndex && i > range.fromAfterFieldIndex
-    );
-
-    if (isEncodedByFromAfterField) {
-      // Skip this field - it's already been encoded by from_after_field content-first encoding
-      continue;
-    }
-
-    fieldsCode += generateEncodeField(field, schema, globalEndianness, "    ", typeName, fields, contextVar, addTraceLogs);
-  }
+  const fieldsCode = generateEncodeFields(fields, 0, schema, globalEndianness, "    ", typeName, contextVar, addTraceLogs);
 
   if (contextVar !== "context" && fieldsCode.includes(contextVar)) {
     code += generateNestedContext(typeName, fields, schema, "    ");
@@ -1025,6 +994,33 @@ function generateEncoder(
 
   code += `}`;
 
+  return code;
+}
+
+/** Generate encoding code for the fields of a struct from index `first` on */
+function generateEncodeFields(
+  fields: Field[],
+  first: number,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  indent: string,
+  typeName: string,
+  contextVar: string,
+  addTraceLogs: boolean
+): string {
+  let code = "";
+  for (let i = first; i < fields.length; i++) {
+    const field = fields[i] as any;
+    if (field.computed?.type === "length_of" && field.computed.from_after_field) {
+      // It covers all fields that are left
+      const content = generateEncodeFields(fields, i + 1, schema, globalEndianness, indent, typeName, contextVar, addTraceLogs);
+      const condition = isFieldConditional(field)
+        ? convertConditionalToTypeScript(field.conditional, "value", { fields, schema })
+        : undefined;
+      return code + generateLengthAndContent(field, content, condition, globalEndianness, indent);
+    }
+    code += generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, contextVar, addTraceLogs);
+  }
   return code;
 }
 

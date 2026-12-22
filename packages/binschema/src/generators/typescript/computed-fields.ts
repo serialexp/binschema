@@ -9,8 +9,7 @@ import { convertConditionalToTypeScript, isFieldConditional } from "./conditiona
 import { contextArgument } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
-import { generateEncodeString } from "./string-support.js";
-import { constLiteral } from "./const-support.js";
+import { fixedWidthOf } from "../measurable-size.js";
 import { lengthTargetEncoding } from "../string-length-target.js";
 
 /**
@@ -131,325 +130,45 @@ function notFoundPosition(fieldType: string): string {
 }
 
 /**
- * Generate code to encode a field to bytes and add to contentPieces array.
- * This is used for content-first encoding in from_after_field.
+ * Encode a from_after_field length and what it covers: `body` writes that content to
+ * an encoder of its own, since its size goes first.
+ *
+ * @param writtenWhen the condition of the length field, if it has one. The content is
+ *   written either way.
  */
-function generateFieldEncodingToBytes(
-  field: Field,
-  schema: BinarySchema,
+export function generateLengthAndContent(
+  field: any,
+  body: string,
+  writtenWhen: string | undefined,
   globalEndianness: Endianness,
-  indent: string,
-  baseObjectPath: string,
-  lengthFieldName: string,
-  computedVar: string,  // The unique computed variable name (e.g., "sequence_length_computed_12345_abc")
-  containingFields?: Field[],
-  contextVar: string = "context"
+  indent: string
 ): string {
-  const fieldAny = field as any;
-  const fieldName = fieldAny.name;
-  const valuePath = `${baseObjectPath}.${fieldName}`;
-  const tempEncoderVar = `${fieldName}_temp`;
-  const bytesVar = `${fieldName}_bytes`;
+  const { name, type, computed, encoding, endianness } = field;
+  const content = `${name}_content`;
+  const start = `${name}_content_start`;
+  const redirected = body
+    .replace(/\.byteOffset \+ this\.byteOffset\b/g, `.byteOffset + ${start} + ${content}.byteOffset`)
+    .replace(/\bthis\.getBytePosition\(\)/g, `(${start} + ${content}.getBytePosition())`)
+    .replace(/\bthis\./g, `${content}.`);
 
-  let code = "";
-
-  // Determine if this is a composite type (has its own encoder)
-  const isCompositeType = schema.types && schema.types[fieldAny.type as string];
-
-  // Handle conditional fields
-  if ((fieldAny as any).conditional) {
-    const condition = (fieldAny as any).conditional;
-    // Convert condition to TypeScript
-    const tsCondition = convertConditionalToTypeScript(condition, baseObjectPath, containingFields && { fields: containingFields, schema });
-    // A const field has no value that could be missing
-    const present = fieldAny.const === undefined ? ` && ${valuePath} !== undefined` : "";
-    code += `${indent}if (${tsCondition}${present}) {\n`;
-    const innerCode = generateFieldEncodingToBytesCore(
-      field,
-      schema,
-      globalEndianness,
-      indent + "  ",
-      baseObjectPath,
-      lengthFieldName,
-      containingFields,
-      tempEncoderVar,
-      bytesVar,
-      computedVar,
-      valuePath,
-      isCompositeType,
-      contextVar
-    );
-    code += innerCode;
-    code += `${indent}}\n\n`;
-  } else {
-    code += generateFieldEncodingToBytesCore(
-      field,
-      schema,
-      globalEndianness,
-      indent,
-      baseObjectPath,
-      lengthFieldName,
-      containingFields,
-      tempEncoderVar,
-      bytesVar,
-      computedVar,
-      valuePath,
-      isCompositeType,
-      contextVar
-    );
-  }
-
-  return code;
-}
-
-/**
- * Core logic for encoding a field to bytes
- */
-function generateFieldEncodingToBytesCore(
-  field: Field,
-  schema: BinarySchema,
-  globalEndianness: Endianness,
-  indent: string,
-  baseObjectPath: string,
-  lengthFieldName: string,
-  containingFields: Field[] | undefined,
-  tempEncoderVar: string,
-  bytesVar: string,
-  computedVar: string,
-  valuePath: string,
-  isCompositeType: boolean,
-  contextVar: string
-): string {
-  const fieldAny = field as any;
-  const fieldName = fieldAny.name;
-  let code = "";
-
-  // For composite types, use the type's encoder
-  if (isCompositeType) {
-    const typeName = fieldAny.type as string;
-    code += `${indent}// Encode ${fieldName} (composite type: ${typeName})\n`;
-    code += `${indent}{\n`;
-    code += `${indent}  const ${tempEncoderVar} = new ${encoderClassName(typeName)}();\n`;
-    code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.encode(${valuePath}${contextArgument(typeName, contextVar, schema)});\n`;
-    code += `${indent}  ${lengthFieldName}_contentPieces.push(${bytesVar});\n`;
-    code += `${indent}  ${computedVar} += ${bytesVar}.length;\n`;
-    code += `${indent}}\n\n`;
-    return code;
-  }
-
-  // For arrays, we need to import the array encoding logic
-  // This is complex because arrays can have different kinds and item types
-  if (fieldAny.type === 'array' && fieldAny.const === undefined) {
-    code += `${indent}// Encode ${fieldName} (array)\n`;
-    code += `${indent}{\n`;
-    code += `${indent}  const ${tempEncoderVar} = new BitStreamEncoder();\n`;
-
-    // Generate array encoding code inline
-    // This is a simplified version - we need to handle byte_length_prefixed arrays
-    const items = fieldAny.items;
-    const itemType = items?.type;
-
-    if (fieldAny.kind === 'byte_length_prefixed') {
-      // Encode to temp buffer first to measure size
-      code += `${indent}  const arrayTemp = new BitStreamEncoder();\n`;
-      code += `${indent}  for (const item of ${valuePath}) {\n`;
-
-      // Check if item type is composite, choice, or primitive
-      const isItemComposite = schema.types && schema.types[itemType as string];
-      const isItemChoice = itemType === 'choice';
-
-      if (isItemComposite) {
-        code += `${indent}    const itemEncoder = new ${encoderClassName(itemType)}();\n`;
-        code += `${indent}    const itemBytes = itemEncoder.encode(item${contextArgument(itemType, contextVar, schema)});\n`;
-        code += `${indent}    arrayTemp.writeBytes(itemBytes);\n`;
-      } else if (isItemChoice) {
-        // Handle choice items - check item.type and encode accordingly
-        const choices = (items as any).choices || [];
-        code += `${indent}    // Choice item - check type and encode\n`;
-        for (let i = 0; i < choices.length; i++) {
-          const choice = choices[i];
-          const ifKeyword = i === 0 ? "if" : "} else if";
-          code += `${indent}    ${ifKeyword} (item.type === '${choice.type}') {\n`;
-          code += `${indent}      const itemEncoder = new ${encoderClassName(choice.type)}();\n`;
-          code += `${indent}      const itemBytes = itemEncoder.encode(item${contextArgument(choice.type, contextVar, schema)});\n`;
-          code += `${indent}      arrayTemp.writeBytes(itemBytes);\n`;
-        }
-        if (choices.length > 0) {
-          code += `${indent}    } else {\n`;
-          code += `${indent}      throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown choice type: \${(item as any).type}\`);\n`;
-          code += `${indent}    }\n`;
-        }
-      } else {
-        throw new Error(`Array '${fieldName}' after from_after_field has items of type '${itemType}', which is not supported yet`);
-      }
-
-      code += `${indent}  }\n`;
-      code += `${indent}  const arrayBytes = arrayTemp.finish();\n`;
-      code += `${indent}  const arrayLength = arrayBytes.length;\n\n`;
-
-      // Write length prefix
-      const lengthType = fieldAny.length_type || 'varlength';
-      const lengthEncoding = fieldAny.length_encoding || 'der';
-
-      if (lengthType === 'varlength') {
-        const lengthMethod = getVarlengthWriteMethod(lengthEncoding);
-        code += `${indent}  ${tempEncoderVar}.${lengthMethod}(arrayLength);\n`;
-      } else {
-        throw new Error(`Array '${fieldName}' after from_after_field has a '${lengthType}' length, which is not supported yet`);
-      }
-
-      code += `${indent}  ${tempEncoderVar}.writeBytes(arrayBytes);\n`;
-    } else {
-      throw new Error(`Array '${fieldName}' after from_after_field has kind '${fieldAny.kind}', which is not supported yet`);
+  let code = `${indent}// What follows '${computed.from_after_field}', on an encoder of its own: '${name}' has its length\n`;
+  code += `${indent}const ${content} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+  if (redirected.includes(start)) {
+    const width = fixedWidthOf(type);
+    if (width === undefined) {
+      throw new Error(
+        `TypeScript generator: cannot tell the positions of what '${name}' covers: `
+        + `the width of that length depends on them`
+      );
     }
-
-    code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.finish();\n`;
-    code += `${indent}  ${lengthFieldName}_contentPieces.push(${bytesVar});\n`;
-    code += `${indent}  ${computedVar} += ${bytesVar}.length;\n`;
-    code += `${indent}}\n\n`;
-    return code;
+    const position = `this.getBytePosition() + ${writtenWhen ? `(${writtenWhen} ? ${width} : 0)` : width}`;
+    code += `${indent}const ${start} = ${position};\n`;
   }
-
-  // For primitives, const fields, and computed fields, create a temp BitStreamEncoder
-  code += `${indent}// Encode ${fieldName}\n`;
-  code += `${indent}{\n`;
-  code += `${indent}  const ${tempEncoderVar} = new BitStreamEncoder();\n`;
-
-  // Generate the encoding logic
-  if (fieldAny.computed) {
-    // For computed fields, we need to generate the computation code but to the temp encoder
-    // This will handle nested from_after_field recursively!
-    code += generateComputedFieldToTempEncoder(field, schema, globalEndianness, indent + "  ", baseObjectPath, tempEncoderVar, containingFields, contextVar);
-  } else if (fieldAny.const !== undefined) {
-    code += generateConstToTempEncoder(fieldAny, globalEndianness, indent + "  ", tempEncoderVar);
-  } else {
-    // Regular field - write the value
-    code += generatePrimitiveEncoding(field, globalEndianness, indent + "  ", tempEncoderVar, valuePath);
-  }
-
-  code += `${indent}  const ${bytesVar} = ${tempEncoderVar}.finish();\n`;
-  code += `${indent}  ${lengthFieldName}_contentPieces.push(${bytesVar});\n`;
-  code += `${indent}  ${computedVar} += ${bytesVar}.length;\n`;
-  code += `${indent}}\n\n`;
-
-  return code;
-}
-
-/**
- * Generate primitive field encoding code (to a specific encoder variable)
- */
-function generatePrimitiveEncoding(
-  field: Field,
-  globalEndianness: Endianness,
-  indent: string,
-  encoderVar: string,
-  valuePath: string
-): string {
-  const fieldAny = field as any;
-  const endianness = fieldAny.endianness || globalEndianness;
-
-  let code = "";
-
-  switch (fieldAny.type) {
-    case "bit":
-      code += `${indent}${encoderVar}.writeBits(${valuePath}, ${fieldAny.size});\n`;
-      break;
-    case "uint8":
-      code += `${indent}${encoderVar}.writeUint8(${valuePath});\n`;
-      break;
-    case "uint16":
-      code += `${indent}${encoderVar}.writeUint16(${valuePath}, "${endianness}");\n`;
-      break;
-    case "uint32":
-      code += `${indent}${encoderVar}.writeUint32(${valuePath}, "${endianness}");\n`;
-      break;
-    case "uint64":
-      code += `${indent}${encoderVar}.writeUint64(BigInt(${valuePath}), "${endianness}");\n`;
-      break;
-    case "int8":
-      code += `${indent}${encoderVar}.writeInt8(${valuePath});\n`;
-      break;
-    case "int16":
-      code += `${indent}${encoderVar}.writeInt16(${valuePath}, "${endianness}");\n`;
-      break;
-    case "int32":
-      code += `${indent}${encoderVar}.writeInt32(${valuePath}, "${endianness}");\n`;
-      break;
-    case "int64":
-      code += `${indent}${encoderVar}.writeInt64(BigInt(${valuePath}), "${endianness}");\n`;
-      break;
-    case "float32":
-      code += `${indent}${encoderVar}.writeFloat32(${valuePath}, "${endianness}");\n`;
-      break;
-    case "float64":
-      code += `${indent}${encoderVar}.writeFloat64(${valuePath}, "${endianness}");\n`;
-      break;
-    case "string":
-      code += `${indent}{\n`;
-      code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
-      code += `${indent}  const bytes = encoder.encode(${valuePath});\n`;
-      code += `${indent}  for (const byte of bytes) {\n`;
-      code += `${indent}    ${encoderVar}.writeUint8(byte);\n`;
-      code += `${indent}  }\n`;
-      code += `${indent}}\n`;
-      break;
-    case "varlength": {
-      const encoding = fieldAny.encoding || "der";
-      const method = getVarlengthWriteMethod(encoding);
-      code += `${indent}${encoderVar}.${method}(${valuePath});\n`;
-      break;
-    }
-    case "array":
-      // Arrays need special handling - delegate to array encoding helper
-      // For now, throw a more informative error with a workaround
-      throw new Error(`Array field '${(field as any).name}' within from_after_field requires composite type encoding. This is a known limitation - arrays should be wrapped in a separate type.`);
-    default:
-      throw new Error(`Unknown primitive type for field encoding to bytes: ${fieldAny.type}`);
-  }
-
-  return code;
-}
-
-/**
- * Generate the write of a const field to a temp encoder
- */
-function generateConstToTempEncoder(field: any, globalEndianness: Endianness, indent: string, encoderVar: string): string {
-  if (field.type === "string") {
-    const constVar = `_const_${field.name}`;
-    return `${indent}const ${constVar} = ${constLiteral(field)};\n`
-      + generateEncodeString(field, globalEndianness, constVar, indent).replace(/\bthis\./g, `${encoderVar}.`);
-  }
-  if (field.type === "array") {
-    return `${indent}for (const item of ${constLiteral(field)}) {\n`
-      + generatePrimitiveEncoding(field.items, globalEndianness, indent + "  ", encoderVar, "item")
-      + `${indent}}\n`;
-  }
-  return generatePrimitiveEncoding(field, globalEndianness, indent, encoderVar, constLiteral(field));
-}
-
-/**
- * Generate computed field encoding to temp encoder
- */
-function generateComputedFieldToTempEncoder(
-  field: Field,
-  schema: BinarySchema,
-  globalEndianness: Endianness,
-  indent: string,
-  baseObjectPath: string,
-  encoderVar: string,
-  containingFields: Field[] | undefined,
-  contextVar: string
-): string {
-  const fieldAny = field as any;
-  const computed = fieldAny.computed;
-
-  // Generate the computed field code as normal, but replace 'this' with encoderVar
-  const normalCode = generateEncodeComputedField(field, schema, globalEndianness, indent, baseObjectPath, undefined, containingFields, contextVar);
-
-  // Replace all 'this.' with '${encoderVar}.'
-  const redirectedCode = normalCode.replace(/\bthis\./g, `${encoderVar}.`);
-
-  return redirectedCode;
+  code += redirected;
+  const length = `${content}.wholeByteLength()${computed.offset ? ` + ${computed.offset}` : ""}`;
+  const write = (at: string) => generateLengthWrite(type, length, endianness ?? globalEndianness, at, encoding);
+  code += writtenWhen ? `${indent}if (${writtenWhen}) {\n${write(indent + "  ")}${indent}}\n` : write(indent);
+  return code + `${indent}this.writeBytes(${content}.finish());\n`;
 }
 
 /**
@@ -696,94 +415,7 @@ export function generateEncodeComputedField(
     code += `${indent}const ${computedVar} = ${count};\n`;
     code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "der");
   } else if (computed.type === "length_of") {
-    const fromAfterField = (computed as any).from_after_field;
     const computedVar = makeUniqueComputedVar(fieldName);
-
-    // Handle from_after_field (compute size of all fields after specified field)
-    if (fromAfterField) {
-      if (!containingFields) {
-        throw new Error(`Computed field '${fieldName}' uses from_after_field but containingFields not provided to code generator`);
-      }
-
-      // Find the index of the from_after_field
-      const fromAfterIndex = containingFields.findIndex(f => (f as any).name === fromAfterField);
-      if (fromAfterIndex === -1) {
-        throw new Error(`Computed field '${fieldName}' references from_after_field '${fromAfterField}' which doesn't exist in type`);
-      }
-
-      // Get all fields after the from_after_field (including current computed field itself)
-      const currentFieldIndex = containingFields.findIndex(f => (f as any).name === fieldName);
-      const fieldsAfter = containingFields.slice(fromAfterIndex + 1);
-
-      code += `${indent}// Computed field '${fieldName}': content-first encoding for all fields after '${fromAfterField}'\n`;
-      code += `${indent}// Step 1: Encode all content fields FIRST to get actual byte lengths\n`;
-      code += `${indent}const ${fieldName}_contentPieces: Uint8Array[] = [];\n`;
-      code += `${indent}let ${computedVar} = 0;\n\n`;
-
-      // Import generateEncodeFieldCore to encode fields
-      // For each field after from_after_field (except self), encode it to bytes
-      // Skip fields that are "consumed" by nested from_after_field fields
-      let skipUntilIndex = -1;
-      for (let i = 0; i < fieldsAfter.length; i++) {
-        const afterField = fieldsAfter[i];
-        const afterFieldAny = afterField as any;
-
-        if (afterFieldAny.name === fieldName) {
-          // Skip the computed field itself to avoid circular reference
-          continue;
-        }
-
-        // If this field is after a nested from_after_field, skip it (already encoded by nested)
-        if (i <= skipUntilIndex) {
-          continue;
-        }
-
-        // Check if this field is a nested from_after_field
-        // If so, mark all remaining fields as consumed by it
-        if (afterFieldAny.computed?.type === "length_of" && afterFieldAny.computed.from_after_field) {
-          // This nested from_after_field will encode all remaining fields after itself
-          // So we should skip them in the outer loop
-          skipUntilIndex = fieldsAfter.length - 1;
-        }
-
-        // Generate code to encode this field to bytes and add to contentPieces
-        // Pass the actual computedVar (with unique suffix) not just fieldName
-        code += generateFieldEncodingToBytes(
-          afterFieldAny,
-          schema,
-          globalEndianness,
-          indent,
-          baseObjectPath,
-          fieldName,
-          computedVar,  // Pass the unique computed variable name
-          containingFields,
-          contextVar
-        );
-      }
-
-      // Step 2: NOW we know exact size - write the length
-      code += `${indent}// Step 2: Write the length based on actual encoded content size\n`;
-      switch (field.type) {
-        case "varlength": {
-          const encoding = (fieldAny.encoding as string) || "der";
-          const methodName = getVarlengthWriteMethod(encoding);
-          code += `${indent}this.${methodName}(${computedVar});\n\n`;
-          break;
-        }
-        default:
-          throw new Error(`Computed field '${fieldName}' with from_after_field has unsupported type '${field.type}'. Only varlength is currently supported for from_after_field.`);
-      }
-
-      // Step 3: Write the content
-      code += `${indent}// Step 3: Write the actual content\n`;
-      code += `${indent}for (const piece of ${fieldName}_contentPieces) {\n`;
-      code += `${indent}  this.writeBytes(piece);\n`;
-      code += `${indent}}\n`;
-
-      // Early return - we've handled this computed field AND all fields after it
-      return code;
-    }
-
     const targetField = computed.target;
     const selector = parseSelector(targetField);
 

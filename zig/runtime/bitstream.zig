@@ -285,6 +285,37 @@ pub const BitStreamEncoder = struct {
         return self.bytes.items.len - start_byte;
     }
 
+    /// An encoder for what goes in front of everything written since (`start_byte`,
+    /// `start_bit`): it goes on from the bit before that. `buffer` holds its output.
+    pub fn prefixEncoder(self: *const BitStreamEncoder, start_byte: usize, start_bit: u4, buffer: []u8) BitStreamEncoder {
+        const byte = if (start_byte < self.bytes.items.len) self.bytes.items[start_byte] else self.current_byte;
+        return .{
+            .allocator = self.allocator,
+            .bytes = .initBuffer(buffer),
+            .bit_order = self.bit_order,
+            .current_byte = byte & self.writtenMask(start_bit),
+            .bit_offset = start_bit,
+        };
+    }
+
+    /// Insert what `prefix`, from `prefixEncoder` for the same place, holds. That has
+    /// to be a whole number of bytes, so what follows keeps its place within a byte.
+    pub fn insertPrefix(self: *BitStreamEncoder, start_byte: usize, start_bit: u4, prefix: *const BitStreamEncoder) Error!void {
+        if (prefix.bit_offset != start_bit) return error.AlignmentRequired;
+        const mask = self.writtenMask(start_bit);
+        try self.bytes.insertSlice(self.allocator, start_byte, prefix.bytes.items);
+        // The byte that the content began in now starts with the end of the prefix
+        const first = start_byte + prefix.bytes.items.len;
+        const byte = if (first < self.bytes.items.len) &self.bytes.items[first] else &self.current_byte;
+        byte.* = (byte.* & ~mask) | prefix.current_byte;
+    }
+
+    /// The bits of a byte that the first `count` bits written to it take.
+    fn writtenMask(self: *const BitStreamEncoder, count: u4) u8 {
+        const low = (@as(u16, 1) << count) - 1;
+        return @intCast(if (self.bit_order == .lsb_first) low else (low << (8 - count)) & 0xFF);
+    }
+
     /// Reserve a fixed-width little/big-endian slot to be patched later. Writes
     /// zero bytes now and returns a handle recording the offset + width. The
     /// canonical two-pass primitive: write placeholder, encode content, patch.

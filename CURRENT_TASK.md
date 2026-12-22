@@ -4,9 +4,7 @@ Bart asked to work through the open items of `TODO.md`, one commit per item. C1â
 and T7â€“T19 are done except T8 and T15, which need a decision by Bart, and T4/T5, which
 are for Bart to close. The follow-ups below the items are next. Nothing is pushed.
 
-**Uncommitted: `from_after_field` in all generators** (suites in
-`tests/computed/from-after-field-content.test.ts`). TypeScript, Python and Zig pass; Go and
-Rust still need a run on the new suites.
+**Next:** the known bugs at the top of `TODO.md`, then the follow-ups below its items.
 
 ---
 

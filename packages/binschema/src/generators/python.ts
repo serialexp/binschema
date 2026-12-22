@@ -1056,14 +1056,6 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
   } else if (computed.type === "length_of") {
     const target = computed.target;
 
-    if (computed.from_after_field) {
-      // Content-first encoding: write placeholder, will be back-patched by struct-level code
-      code += `${indent}# Computed: length_of ${target} (from_after_field: ${computed.from_after_field})\n`;
-      code += `${indent}_backpatch_pos_${field.name} = encoder.byte_offset\n`;
-      code += generatePlaceholderWrite(field.type, indent, e);
-      return code;
-    }
-
     const selected = parseSelector(target);
     if (selected) return code + generateSelectorLength(field, selected, indent, e, schema);
 
@@ -1224,89 +1216,88 @@ function getTargetFieldType(target: string, schema: BinarySchema, valuePath: str
   return target;
 }
 
-/**
- * Generate Python lines that encode a `length_of` + `from_after_field`
- * computed field into the named target encoder. Handles nested from_after_field
- * fields by recursing — when the outer's `fieldsAfter` contains another
- * from_after_field length field, we delegate the tail (including that length
- * field itself) to a nested invocation against a fresh temp encoder.
- *
- * Generated code shape (for outer encoder `enc`, indent `<I>`):
- *   <I># Content-first encoding for from_after_field <name>
- *   <I>_pieces_<uniq> = []
- *   <I>_total_<uniq> = 0
- *   <I>_temp_<uniq>_<af> = BitStreamEncoder(...)
- *   <I>... (encode field <af> into _temp_<uniq>_<af>) ...
- *   <I>_piece_<uniq>_<af> = _temp_<uniq>_<af>.finish()
- *   <I>_pieces_<uniq>.append(_piece_<uniq>_<af>)
- *   <I>_total_<uniq> += len(_piece_<uniq>_<af>)
- *   ... [repeat for each afterField, recursing into nested from_after_field] ...
- *   <I>enc.write_varlength_der(_total_<uniq>)   # the length field itself
- *   <I>for _p in _pieces_<uniq>:
- *   <I>    enc.write_bytes(_p)
- */
-function generateFromAfterFieldEncode(
-  lengthField: any,
-  parentFields: any[],
-  schema: BinarySchema,
-  endianness: string,
-  bitOrder: string,
-  targetEncoder: string,
-  indent: string
-): string[] {
-  const lines: string[] = [];
-  const uniq = `${lengthField.name}_${_varCounter++}`;
-  const fromAfterFieldName = lengthField.computed.from_after_field;
-  const fromAfterIdx = parentFields.findIndex((f: any) => f.name === fromAfterFieldName);
-  const fieldsAfter = parentFields
-    .slice(fromAfterIdx + 1)
-    .filter((f: any) => f.name !== lengthField.name);
+/** What the code for the fields of a struct has to know about that struct. */
+interface StructEncodeScope {
+  name: string;
+  fields: any[];
+  /** Whether the start of each field is kept in a variable, for the back-patches after them */
+  tracksOffsets: boolean;
+  schema: BinarySchema;
+  endianness: string;
+  bitOrder: string;
+}
 
-  lines.push(`${indent}# Content-first encoding for from_after_field ${lengthField.name}`);
-  lines.push(`${indent}_pieces_${uniq} = []`);
-  lines.push(`${indent}_total_${uniq} = 0`);
+const placeholderOf = (field: any): string => `_${field.computed.type === "position_of" ? "pos" : "crc_pos"}_${field.name}`;
+const isBackPatched = (field: any): boolean => field.computed?.type === "position_of" || field.computed?.type === "crc32_of";
 
-  for (let i = 0; i < fieldsAfter.length; i++) {
-    const af = fieldsAfter[i] as any;
-
-    if (af.computed?.type === "length_of" && af.computed.from_after_field) {
-      // Nested from_after_field: this field plus all remaining fields after it
-      // get handled together by a recursive call. We collect their bytes into a
-      // dedicated nested encoder, then add that as one big piece.
-      const innerEnc = `_temp_${uniq}_${af.name}`;
-      lines.push(`${indent}${innerEnc} = BitStreamEncoder("${bitOrder}")`);
-      const nestedLines = generateFromAfterFieldEncode(
-        af, parentFields, schema, endianness, bitOrder, innerEnc, indent
-      );
-      lines.push(...nestedLines);
-      lines.push(`${indent}_piece_${uniq}_${af.name} = ${innerEnc}.finish()`);
-      lines.push(`${indent}_pieces_${uniq}.append(_piece_${uniq}_${af.name})`);
-      lines.push(`${indent}_total_${uniq} += len(_piece_${uniq}_${af.name})`);
-      // Nested call handled the rest of the fields, stop the outer loop.
-      break;
+/** Python code that encodes the fields of a struct from index `first` on. */
+function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: string): string {
+  const { name, fields, schema, endianness, bitOrder } = scope;
+  let code = "";
+  for (let i = first; i < fields.length; i++) {
+    const field = fields[i];
+    if (scope.tracksOffsets && field.name) {
+      code += `${indent}_field_offset_${field.name} = encoder.byte_offset\n`;
     }
-
-    const innerEnc = `_temp_${uniq}_${af.name || `idx${i}`}`;
-    lines.push(`${indent}${innerEnc} = BitStreamEncoder("${bitOrder}")`);
-    const fieldCode = generateFieldEncode(af, 'value', indent, endianness, schema, bitOrder, parentFields);
-    lines.push(fieldCode.replace(/\bencoder\b/g, innerEnc));
-    lines.push(`${indent}_piece_${uniq}_${af.name || `idx${i}`} = ${innerEnc}.finish()`);
-    lines.push(`${indent}_pieces_${uniq}.append(_piece_${uniq}_${af.name || `idx${i}`})`);
-    lines.push(`${indent}_total_${uniq} += len(_piece_${uniq}_${af.name || `idx${i}`})`);
+    const extent = fieldExtentRecording(field, name, schema);
+    code += indentLines(extent.start, indent);
+    if (field.computed?.type === "length_of" && field.computed.from_after_field) {
+      // It covers all fields that are left
+      return code + generateLengthAndContent(i, scope, indent);
+    }
+    code += generateFieldEncode(field, "value", indent, endianness, schema, bitOrder, fields);
+    code += indentLines(extent.end, indent);
   }
+  return code;
+}
 
-  // Write the computed length to the OUTER encoder
-  const e = lengthField.endianness || endianness;
-  const writeLen = generateComputedWrite(lengthField, `_total_${uniq}`, indent, e).trimEnd();
-  // generateComputedWrite hard-codes "encoder" as the target; rewrite to the
-  // caller-supplied encoder name.
-  lines.push(writeLen.replace(/\bencoder\b/g, targetEncoder));
+/**
+ * Python code that encodes a from_after_field length and what it covers. That content
+ * is written to an `encoder` of its own, since its size goes first. What was noted
+ * about places in it has to follow when its bytes are added to the encoder around it.
+ */
+function generateLengthAndContent(index: number, scope: StructEncodeScope, indent: string): string {
+  const { name, fields, schema, endianness, bitOrder } = scope;
+  const field = fields[index];
+  const covered = fields.slice(index + 1);
+  const uniq = `${field.name}_${_varCounter++}`;
+  const written = field.conditional ? convertConditionalToPython(field.conditional, "value", { fields, schema }) : undefined;
+  const { references, offsets } = definitionContextNeeds(covered, schema);
 
-  // Write content pieces to the OUTER encoder
-  lines.push(`${indent}for _p in _pieces_${uniq}:`);
-  lines.push(`${indent}    ${targetEncoder}.write_bytes(_p)`);
+  let code = `${indent}# What follows ${field.computed.from_after_field}, whose size goes first\n`;
+  if (references) code += `${indent}_first_patch_${uniq} = len(_ctx.deferred_patches)\n`;
+  if (offsets) {
+    const width = fixedWidthOf(field.type);
+    if (width === undefined) {
+      throw new Error(`Python generator: cannot tell the positions of what '${field.name}' covers: the width of that length depends on them`);
+    }
+    code += `${indent}_start_${uniq} = encoder.byte_offset + ${written ? `(${width} if ${written} else 0)` : width}\n`;
+    code += `${indent}_ctx.absolute_byte_offset += _start_${uniq}\n`;
+  }
+  code += `${indent}_outer_${uniq} = encoder\n`;
+  code += `${indent}encoder = BitStreamEncoder("${bitOrder}")\n`;
+  code += generateFieldsEncode(index + 1, scope, indent);
+  code += `${indent}_length_${uniq} = encoder.whole_byte_length()\n`;
+  code += `${indent}_content_${uniq} = encoder.finish()\n`;
+  code += `${indent}encoder = _outer_${uniq}\n`;
+  if (offsets) code += `${indent}_ctx.absolute_byte_offset -= _start_${uniq}\n`;
 
-  return lines;
+  const length = `_length_${uniq}${field.computed.offset ? ` + ${field.computed.offset}` : ""}`;
+  if (written) code += `${indent}if ${written}:\n`;
+  code += generateComputedWrite(field, length, written ? indent + "    " : indent, field.endianness || endianness);
+
+  if (references) code += `${indent}_ctx.move_patches(_first_patch_${uniq}, encoder, encoder.byte_offset)\n`;
+  const extents = covered.filter((f) => fieldExtentRecording(f, name, schema).start !== "").map((f) => f.name);
+  if (extents.length > 0) code += `${indent}_ctx.move_fields(${JSON.stringify(extents)}, encoder, encoder.byte_offset)\n`;
+  if (scope.tracksOffsets) {
+    for (const f of covered) {
+      if (f.name) code += `${indent}_field_offset_${f.name} += encoder.byte_offset\n`;
+      if (!isBackPatched(f)) continue;
+      if (f.conditional) code += `${indent}if ${placeholderOf(f)} is not None:\n    `;
+      code += `${indent}${placeholderOf(f)} += encoder.byte_offset\n`;
+    }
+  }
+  return code + `${indent}encoder.write_bytes(_content_${uniq})\n`;
 }
 
 /** What a selector (`../items[first<Chunk>].payload`) picks, and the path from there. */
@@ -2367,23 +2358,6 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     }
   }
 
-  // Check for from_after_field - these need content-first encoding
-  const fromAfterFields = fields.filter((f: any) => f.computed?.type === "length_of" && f.computed.from_after_field);
-
-  // Track which fields are consumed by from_after_field content-first encoding
-  const consumedByFromAfter = new Set<string>();
-  for (const faf of fromAfterFields) {
-    const fromAfterIdx = fields.findIndex((f: any) => f.name === faf.computed.from_after_field);
-    if (fromAfterIdx >= 0) {
-      for (let i = fromAfterIdx + 1; i < fields.length; i++) {
-        const f = fields[i] as any;
-        if (f.name && f.name !== faf.name) {
-          consumedByFromAfter.add(f.name);
-        }
-      }
-    }
-  }
-
   // Collect position_of and crc32_of fields for back-patching
   const positionOfFields = fields.filter((f: any) => f.computed?.type === "position_of");
   const crc32OfFields = fields.filter((f: any) => f.computed?.type === "crc32_of");
@@ -2397,32 +2371,11 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
 
   // Placeholders of fields that may be left out, for the back-patches below
   for (const f of [...positionOfFields, ...crc32OfFields] as any[]) {
-    if (f.conditional) lines.push(`        _${f.computed.type === "position_of" ? "pos" : "crc_pos"}_${f.name} = None`);
+    if (f.conditional) lines.push(`        ${placeholderOf(f)} = None`);
   }
 
-  // Generate encoding for each field
-  for (const field of fields) {
-    const fieldAny = field as any;
-
-    // Skip fields consumed by from_after_field (they'll be encoded in content-first block)
-    if (consumedByFromAfter.has(fieldAny.name)) continue;
-
-    // Track field byte offsets for position_of / crc32_of back-patching
-    if (needsFieldTracking && fieldAny.name) {
-      lines.push(`        _field_offset_${fieldAny.name} = encoder.byte_offset`);
-    }
-    const extent = fieldExtentRecording(field, name, schema);
-    if (extent.start) lines.push(indentLines(extent.start, '        ').trimEnd());
-
-    // Handle from_after_field length computed fields specially
-    if (fieldAny.computed?.type === "length_of" && fieldAny.computed.from_after_field) {
-      lines.push(...generateFromAfterFieldEncode(fieldAny, fields, schema, endianness, bitOrder, 'encoder', '        '));
-      continue;
-    }
-
-    lines.push(generateFieldEncode(field, 'value', '        ', endianness, schema, bitOrder, fields));
-    if (extent.end) lines.push(indentLines(extent.end, '        ').trimEnd());
-  }
+  const scopeOfFields = { name, fields, tracksOffsets: needsFieldTracking, schema, endianness, bitOrder };
+  lines.push(generateFieldsEncode(0, scopeOfFields, "        ").trimEnd());
 
   // Mark end of encoding for field offset tracking
   if (needsFieldTracking) {
@@ -2430,7 +2383,6 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   }
 
   // A conditional field has a placeholder only when its condition held
-  const placeholderOf = (f: any) => `_${f.computed.type === "position_of" ? "pos" : "crc_pos"}_${f.name}`;
   const pushPatch = (f: any, patch: string[]) => {
     if (patch.length === 0 || !f.conditional) {
       lines.push(...patch);

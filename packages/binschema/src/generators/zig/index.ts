@@ -29,12 +29,12 @@ import {
   zigBitOrder,
   zigDeclaredType,
   zigPrimitiveType,
-  varlengthWriteMethod,
   resolveAlias,
   resolveAliasName,
   classifyTypeDef,
 } from "./types.js";
 import { generateFieldEncode, emitEncodeValue, ZigNotImplemented, type EmitCtx } from "./encode.js";
+import { translateConditional } from "./expression.js";
 import { generateFieldDecode, emitDecodeValue } from "./decode.js";
 import { emitNestingGuard, isRecursiveArray, recursiveAlias, withBoxes } from "./recursion.js";
 import { generateEnumCode } from "./enum.js";
@@ -45,8 +45,14 @@ import {
   emitInstancesDecode,
 } from "./instances.js";
 import {
+  checkMovable,
   computedTargets,
+  type ComputedTargets,
+  contentStartVar,
   emitComputedBackpatch,
+  insertLengthCall,
+  isBackpatched,
+  placeholderVar,
   fieldOffVar,
   fieldEndVar,
   frameStartVar,
@@ -255,52 +261,38 @@ function generateStructCode(
     encBody.push(`        const ${trackedArrayVar(array)} = try ${CTX}.trackArray("${array}");`);
     encBody.push(`        defer ${CTX}.untrackArray();`);
   }
-  if (structNeedsContentFirst(fields, schema)) {
-    // DER-style content-first encoding. Any varlength length prefix whose value
-    // is the byte size of a variable region — a `from_after_field` suffix or a
-    // `length_of` over a struct/union/choice target — cannot be written forward
-    // (its width isn't known until the region is encoded). We encode each such
-    // region into a temp encoder, measure it, write the varlength prefix, then
-    // splice the bytes. The transform is recursive, so nested TLVs (Kerberos
-    // SEQUENCEs, ASN.1 contexts) compose. It does not combine with parent
-    // frames or same-struct position/crc back-patches (different machinery).
-    if (framesOn || posTargets.size > 0 || crcTargets.size > 0) {
-      throw new ZigNotImplemented("content-first DER body combined with parent refs / position / crc");
+  if (framesOn) {
+    encBody.push(`        ${recorded.length > 0 ? "const _frame" : "_"} = try ${CTX}.pushParent();`);
+    encBody.push(`        defer ${CTX}.popParent();`);
+    // Register fields' length_of values up front so a child's `length_of
+    // ../field` (encoded before the field itself) resolves synchronously.
+    encBody.push(...emitFrameLengthRegistration(recorded, emit, "_frame", "        "));
+  }
+  const measured = measuredLengths(fields, schema);
+  fields.forEach((field: any, index: number) => {
+    // A varlength in front of this field moves it, and with it the places noted here
+    const declare = measured.some((m) => m.index < index && index <= m.last) ? "var" : "const";
+    const tracked = field.name && (posTargets.has(field.name) || crcTargets.has(field.name) || lenTargets.has(field.name));
+    if (tracked) {
+      encBody.push(`        ${declare} ${fieldOffVar(field.name)} = ${ENC}.byteOffset();`);
     }
-    // A fixed-width measured length_of needs a back-patchable slot, which the
-    // splice-based content-first path can't provide — keep that combination out.
-    const fixedMeasured = fields.filter(
-      (f: any) =>
-        f.computed?.type === "length_of" &&
-        f.type !== "varlength" &&
-        f.computed.target &&
-        !isParentRef(f.computed.target) &&
-        !isSelector(f.computed.target) &&
-        lengthOfNeedsMeasure(f.computed.target, schema, fields),
-    );
-    if (fixedMeasured.length > 0) {
-      throw new ZigNotImplemented("content-first body with a fixed-width measured length_of");
-    }
-    encBody.push(...emitContentFirstBody(fields, emit, ENC, "        "));
-  } else {
-    if (framesOn) {
-      encBody.push(`        ${recorded.length > 0 ? "const _frame" : "_"} = try ${CTX}.pushParent();`);
-      encBody.push(`        defer ${CTX}.popParent();`);
-      // Register fields' length_of values up front so a child's `length_of
-      // ../field` (encoded before the field itself) resolves synchronously.
-      encBody.push(...emitFrameLengthRegistration(recorded, emit, "_frame", "        "));
-    }
-    for (const field of fields) {
-      const tracked = field.name && (posTargets.has(field.name) || crcTargets.has(field.name) || lenTargets.has(field.name));
-      if (tracked) {
-        encBody.push(`        const ${fieldOffVar(field.name)} = ${ENC}.byteOffset();`);
+    if (measured.some((m) => m.index === index)) {
+      checkMovable(fields.slice(index + 1, measured.find((m) => m.index === index)!.last + 1), field.name, schema);
+      if (crcTargets.has(field.name) || lenTargets.has(field.name)) {
+        throw new ZigNotImplemented(`a checksum or length of '${field.name}', a varlength that is itself measured,`);
       }
+      // Pending while a length before it is inserted
+      const moves = measured.some((m) => m.index < index && index <= m.last && m.last < measured.find((own) => own.index === index)!.last);
+      encBody.push(`        ${moves ? "var" : "const"} ${contentStartVar(field.name)} = ${CTX}.startContent(${ENC});`);
+    } else {
       if (recorded.includes(field)) {
         encBody.push(`        const ${frameStartVar(field.name)} = ${ENC}.byteOffset();`);
       }
-      encBody.push(...generateFieldEncode(field, emit));
+      const code = generateFieldEncode(field, emit);
+      const placeholder = `const ${placeholderVar(field.name)} =`;
+      encBody.push(...(declare === "var" && isBackpatched(field, emit) ? code.map((line) => line.replace(placeholder, placeholder.replace("const", "var"))) : code));
       if (field.name && (crcTargets.has(field.name) || lenTargets.has(field.name))) {
-        encBody.push(`        const ${fieldEndVar(field.name)} = ${ENC}.byteOffset();`);
+        encBody.push(`        ${declare} ${fieldEndVar(field.name)} = ${ENC}.byteOffset();`);
       }
       if (recorded.includes(field)) {
         // Record the field's encoded byte range so descendants' position_of /
@@ -310,8 +302,12 @@ function generateStructCode(
         );
       }
     }
-    encBody.push(...emitComputedBackpatch(fields, emit, "        "));
-  }
+    // The innermost first, which is the last one that started
+    for (const m of [...measured].reverse()) {
+      if (m.last === index) encBody.push(...emitMeasuredLength(m, measured, { posTargets, crcTargets, lenTargets }, recorded, emit, "        "));
+    }
+  });
+  encBody.push(...emitComputedBackpatch(fields, emit, "        "));
   // Stateful field-id accumulator (Thrift-style deltas), advanced only by emitted
   // fields. Declared once at the top of the body when any field needs it.
   if (structHasFieldIdDelta(fields)) {
@@ -370,116 +366,80 @@ function generateStructCode(
 }
 
 /**
- * True when a struct must be encoded content-first (DER/TLV style). This is the
- * case when any field is a varlength length prefix whose value is the byte size
- * of a *variable* region that hasn't been encoded yet:
- *   - `from_after_field`: the suffix of fields following the prefix, or
- *   - `length_of` over a struct/union/choice target (its size isn't a slice
- *     `.len`; it has to be measured by encoding it).
- * A `length_of` over a string/bytes/array resolves to a synchronous `.len` and
- * stays on the fast forward-emit path, so it doesn't trigger this.
+ * A varlength field whose value is the encoded size of fields after it. Its width
+ * depends on that size, so no slot can be kept free for it: it is inserted in front of
+ * them once they are written.
  */
-function structNeedsContentFirst(fields: any[], schema: any): boolean {
-  return fields.some((f: any) => {
-    const c = f.computed;
-    if (!c) return false;
-    if (c.from_after_field) return true;
-    return (
-      c.type === "length_of" &&
-      f.type === "varlength" &&
-      c.target &&
-      !isParentRef(c.target) &&
-      !isSelector(c.target) &&
-      lengthOfNeedsMeasure(c.target, schema, fields)
-    );
+interface MeasuredLength {
+  index: number;
+  /** The fields it measures */
+  first: number;
+  last: number;
+}
+
+function measuredLengths(fields: any[], schema: any): MeasuredLength[] {
+  return fields.flatMap((field: any, index: number): MeasuredLength[] => {
+    const c = field.computed;
+    if (c?.type !== "length_of" || field.type !== "varlength") return [];
+    if (c.from_after_field) return [{ index, first: index + 1, last: fields.length - 1 }];
+    // The content of a string, bytes or array has a length that is known up front
+    if (!c.target || isParentRef(c.target) || isSelector(c.target) || !lengthOfNeedsMeasure(c.target, schema, fields)) return [];
+    const target = fields.findIndex((f: any) => f.name === c.target);
+    if (target < index) throw new ZigNotImplemented(`varlength length_of target '${c.target}' in front of its length`);
+    return [{ index, first: target, last: target }];
   });
 }
 
-/**
- * Emit a content-first encode for a sequence of fields into `encVar` (the outer
- * `enc`, or a temp encoder when recursing). Walks the fields left-to-right:
- *
- *   - A `from_after_field` varlength prefix measures the *entire remaining
- *     suffix*: recurse into a temp encoder, write the varlength length, splice.
- *     The suffix is consumed, so emission for this level ends.
- *   - A varlength `length_of` prefix over a struct/union/choice target measures
- *     just that target (which must be the immediately following field): encode
- *     it into a temp encoder, write the varlength length, splice.
- *   - Any other field is emitted normally (its own `encodeInto` handles nested
- *     content-first regions, so we never recurse into struct fields ourselves).
- *
- * Generated field-encode lines target the `enc` identifier; when `encVar` is a
- * temp encoder we redirect `enc` → `encVar` (values still read from `self`).
- */
-function emitContentFirstBody(fields: any[], emit: EmitCtx, encVar: string, indent: string): string[] {
-  const lines: string[] = [];
-  const redirect = (ls: string[]): string[] =>
-    encVar === ENC ? ls : ls.map((l) => l.replace(new RegExp(`\\b${ENC}\\b`, "g"), encVar));
+/** Insert a measured length in front of its content, and move what was noted about the fields behind it. */
+function emitMeasuredLength(
+  { index, first, last }: MeasuredLength,
+  measured: MeasuredLength[],
+  { posTargets, crcTargets, lenTargets }: ComputedTargets,
+  recorded: any[],
+  emit: EmitCtx,
+  indent: string,
+): string[] {
+  const fields = emit.fields!;
+  const field = fields[index];
+  const start = contentStartVar(field.name);
+  const inner = indent + "    ";
+  const from = first === index + 1 ? `${start}.byte, ${start}.bit` : `${fieldOffVar(fields[first].name)}, 0`;
+  const size = `try ${ENC}.wholeBytesSince(${from})`;
+  const length = field.computed.offset ? `try ${RT}.offsetLength(${size}, ${field.computed.offset})` : size;
 
-  let i = 0;
-  while (i < fields.length) {
-    const f = fields[i];
-    const c = f.computed;
-
-    if (c?.from_after_field) {
-      if (f.type !== "varlength") {
-        throw new ZigNotImplemented(`from_after_field on non-varlength field '${f.name}'`);
-      }
-      const store = uniqueVar("_cf_store");
-      const tmp = uniqueVar("_cf_enc");
-      const bytesVar = uniqueVar("_cf_bytes");
-      // Temp encoder as a pointer so the `enc` → tmp redirect works uniformly,
-      // both for method calls (tmp.writeX) and for passing it to a child's
-      // `encodeInto(tmp, ctx)` (which takes a *BitStreamEncoder).
-      lines.push(`${indent}var ${store} = ${RT}.BitStreamEncoder.init(${encVar}.allocator, ${encVar}.bit_order);`);
-      lines.push(`${indent}defer ${store}.deinit();`);
-      lines.push(`${indent}const ${tmp} = &${store};`);
-      lines.push(...emitContentFirstBody(fields.slice(i + 1), emit, tmp, indent));
-      lines.push(`${indent}const ${bytesVar} = try ${tmp}.view();`);
-      lines.push(`${indent}try ${encVar}.${varlengthWriteMethod(f)}(@intCast(${bytesVar}.len));`);
-      lines.push(`${indent}try ${encVar}.writeBytes(${bytesVar});`);
-      return lines; // suffix consumed
+  const moves: string[] = [];
+  const names: string[] = [];
+  for (let i = index + 1; i <= last; i++) {
+    const { name } = fields[i];
+    if (!name) continue;
+    const pending = measured.find((m) => m.index === i && m.last > last);
+    if (pending) moves.push(`${contentStartVar(name)}.byte += width;`);
+    if (posTargets.has(name) || crcTargets.has(name) || lenTargets.has(name)) moves.push(`${fieldOffVar(name)} += width;`);
+    if (crcTargets.has(name) || lenTargets.has(name)) moves.push(`${fieldEndVar(name)} += width;`);
+    if (isBackpatched(fields[i], emit) && !measured.some((m) => m.index === i)) {
+      moves.push(fields[i].conditional
+        ? `if (${placeholderVar(name)}) |*present| present.offset += width;`
+        : `${placeholderVar(name)}.offset += width;`);
     }
-
-    const measuredTarget =
-      c?.type === "length_of" &&
-      f.type === "varlength" &&
-      c.target &&
-      !isParentRef(c.target) &&
-      !isSelector(c.target) &&
-      lengthOfNeedsMeasure(c.target, emit.schema, fields)
-        ? c.target
-        : undefined;
-
-    if (measuredTarget) {
-      const j = fields.findIndex((g: any) => g.name === measuredTarget);
-      if (j !== i + 1) {
-        throw new ZigNotImplemented(
-          `varlength length_of target '${measuredTarget}' must immediately follow its length prefix`,
-        );
-      }
-      const store = uniqueVar("_cf_store");
-      const tmp = uniqueVar("_cf_enc");
-      const bytesVar = uniqueVar("_cf_bytes");
-      lines.push(`${indent}var ${store} = ${RT}.BitStreamEncoder.init(${encVar}.allocator, ${encVar}.bit_order);`);
-      lines.push(`${indent}defer ${store}.deinit();`);
-      lines.push(`${indent}const ${tmp} = &${store};`);
-      // Encode just the target field into the temp encoder (redirect enc → tmp);
-      // its own encodeInto recurses into any nested content-first regions.
-      for (const l of generateFieldEncode(fields[j], emit, indent)) {
-        lines.push(l.replace(new RegExp(`\\b${ENC}\\b`, "g"), tmp));
-      }
-      lines.push(`${indent}const ${bytesVar} = try ${tmp}.view();`);
-      lines.push(`${indent}try ${encVar}.${varlengthWriteMethod(f)}(@intCast(${bytesVar}.len));`);
-      lines.push(`${indent}try ${encVar}.writeBytes(${bytesVar});`);
-      i = j + 1;
-      continue;
-    }
-
-    lines.push(...redirect(generateFieldEncode(f, emit, indent)));
-    i++;
+    if (recorded.includes(fields[i])) names.push(`"${name}"`);
   }
-  return lines;
+  if (names.length > 0) moves.push(`${CTX}.moveFields(_frame, &.{ ${names.join(", ")} }, width);`);
+
+  const insert = insertLengthCall(start, field, "length");
+  const block = [
+    `${inner}const length = ${length};`,
+    ...(moves.length > 0 || recorded.includes(field)
+      ? [`${inner}const width = ${insert};`, ...moves.map((move) => inner + move)]
+      : [`${inner}_ = ${insert};`]),
+    ...(recorded.includes(field) ? [`${inner}try ${CTX}.setRange(_frame, "${field.name}", ${start}.byte, ${start}.byte + width);`] : []),
+  ];
+  // The length may be conditional, what it covers is there anyway
+  const condition = field.conditional ? `if (${translateConditional(field.conditional, emit.selfPath, fields, emit.schema)}) ` : "";
+  return [
+    `${indent}${condition}{ // '${field.name}', now that its value is known`,
+    ...block,
+    `${indent}}`,
+  ];
 }
 
 /**

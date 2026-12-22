@@ -376,14 +376,13 @@ non-struct DU variants (a union arm may be a `string`/`bytes` or a
 `back_reference`, carried as `[]const u8`, not just a struct), and the
 `null_terminated` + `terminal_variants` array framing (a terminal arm ends the
 chain with no trailing 0 byte). All 13 DNS-compression suites generate. The
-Kerberos ASN.1/DER bucket now lands too (all 7 suites): a single recursive
-**content-first** encoder handles every varlength length prefix whose value is
-the byte size of a region not yet encoded — a `from_after_field` suffix or a
-`length_of` over a struct/union target — by encoding the region into a temp
-encoder, measuring it, writing the varlength prefix, then splicing the bytes
-(nested TLVs compose by recursion; struct fields self-measure via their own
-`encodeInto`). Supporting pieces: varlength (DER) `byte_length_prefixed` arrays
-(same measure-then-splice on both encode and decode), nominal Zig aliases for
+Kerberos ASN.1/DER bucket now lands too (all 7 suites): every varlength
+length whose value is the byte size of a region not yet encoded — a
+`from_after_field` suffix or a `length_of` over a struct/union target — is
+inserted before the region once that is written (`startContent`/`insertLength` in
+`zig/runtime/context.zig`, which also moves the offsets and patches recorded in
+it; nested TLVs compose). Supporting pieces: varlength (DER) `byte_length_prefixed`
+arrays (the same insertion), nominal Zig aliases for
 bare type-reference aliases (`pub const Realm = KerberosString;` so a struct
 alias resolves as a type and a method receiver), and the `offset` modifier on
 `length_of`/`count_of` (e.g. an ASN.1 BIT STRING whose DER length covers a
@@ -459,10 +458,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
    *homogeneous* variant of every polymorphic-array feature to the corpus — the
    shapes diverge in the encoder even when they look identical in the schema.
 
-5. **`from_after_field` only exists on `varlength` in the reference.** Don't
-   invent a fixed-width `from_after_field` suite to "round out coverage" — TS
-   (the spec) rejects it, so you'd be cementing a non-spec shape. Fixed-width is a
-   legitimate clean skip.
+5. **What a `from_after_field` length covers is encoded like any other field.** Give
+   its content one encoder and send the fields through the normal field encoder. A
+   second set of rules for "a field that is being measured" (TypeScript had 400 lines
+   of it) encodes each field on its own, so bit fields next to each other come out
+   wrong, and it lacks whatever was added to the first set later. The length can have
+   any number type and an `offset`; a condition on it concerns the length, never the
+   content. Offsets that nested values record inside the content move by the size of
+   the length, so either move them after or start counting there. Suites:
+   `from_after_field_*`.
 
 6. **Defer with a typed `NotImplemented` throw, never a silent miscompute.** The
    expensive bug class is a feature that emits `0`/`null` instead of throwing —

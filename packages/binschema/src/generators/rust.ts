@@ -1838,8 +1838,9 @@ function generateComputeComputedValue(
       // arrays, conditional fields, recursive from_after_field, etc.) and
       // returns the encoded post-content bytes. We just take its length.
       const helperName = `_post_${toRustFieldName(fieldName)}_bytes`;
+      const withOffset = computed.offset ? `.and_then(|length| binschema_runtime::offset_length(length, ${computed.offset}))` : "";
       const lines: string[] = [
-        `${indent}let ${computedVarName}: usize = ${selfRef}.${helperName}().map(|b| b.len()).unwrap_or(0);`,
+        `${indent}let ${computedVarName}: usize = ${selfRef}.${helperName}().map(|b| b.len())${withOffset}.unwrap_or(0);`,
       ];
       return { lines, valueExpr: computedVarName };
     }

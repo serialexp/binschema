@@ -5,19 +5,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **Other varint readers accept non-minimal forms.** Only `leb128_canonical`
-  rejects over-long encodings. The `der` reader accepts a long form for values
-  below 128 and leading zero length bytes, although DER requires the minimal
-  form; `zigzag`, `leb128_signed` and `vlq` accept padding too, and the
-  `zigzag`/`leb128_signed` readers still have their own 64-bit overflow
-  checks rather than the shared LEB128 one. Found 2026-10-26.
-
-- **Doc-only paths don't read `varlength` length prefixes.**
-  `schema/encoder.ts` (HTML doc example encoder) and
-  `schema/annotate-wire-format.ts` still assume fixed-width
-  `length_type`s for `length_prefixed` fields. Generators are correct.
-  Found 2026-10-26.
-
 - **Go test harness can't drive bare string-type-alias roots.** `dns_label_*`
   tests fail because `Label` is `type X = string` and has no Encode/Decode
   methods. Either generate wrapper structs for string types used as
@@ -46,9 +33,14 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   items in some generators, and next to the field it is the encoded size of the
   type. Needs a suite, and one rule for both.
 
-- **`from_after_field` content does not know its absolute offset** in Go, Python,
-  Zig and TypeScript when the length before it is a `varlength`. A position inside
-  it is a generation error or refused at run time.
+- **`from_after_field` content does not know its absolute offset** in Go, Python
+  and TypeScript when the length before it is a `varlength`. A position inside
+  it is a generation error or refused at run time. Zig moves the positions after
+  inserting the length, but refuses back references there.
+
+- **A `varlength` length that starts in the middle of a byte** (after a bit field)
+  is spliced byte by byte in TypeScript, Go, Python and Rust, which can differ from
+  the bit order that the decoder reads. Zig handles it. Needs a suite.
 
 - **Go writes the strings of back-reference unions in a `length_prefixed_items`
   array uncompressed.** The bytes are valid, but longer than those of the others.
@@ -392,17 +384,15 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   Follow-ups, found by reading the generators; none has a suite yet:
   - [x] `position_of <sibling>` and `../field` in Go were wrong with a variable-size
     field in between, or a header that does not come first. (C16)
-  - [ ] TS `from_after_field` content (`generateFieldEncodingToBytesCore`) is a
-    partial copy of the field encoder: strings without prefix or terminator, and it
-    throws for most array kinds, bool, optional and unions. Rust had the same copy
-    and now uses the normal encoder (`generateContentWithLength`).
-  - [ ] Go encodes `from_after_field` content without the containing type name, so the
-    nil check for required recursive pointers is missing there.
+  - [x] TS `from_after_field` content was a partial copy of the field encoder.
+    All languages now send it through the normal one, with one meaning for `offset`
+    and for a condition on the length.
+  - [x] Go encoded `from_after_field` content without the containing type name.
   - [x] Go's position pre-pass did not count the prefix of `byte_length_prefixed`
     and `packed_count` arrays, nor the item prefixes of `length_prefixed_items`. (C16)
-  - [ ] Zig has no codegen for a content-first struct (varlength length of a struct,
-    or `from_after_field`) that also has a parent reference, `position_of` or
-    `crc32_of`. It fails at generation time (`ZigNotImplemented`).
+  - [x] Zig had no codegen for a struct with a measured varlength length and a
+    parent reference, `position_of` or `crc32_of`, and misplaced those of nested
+    structs without an error.
   - [ ] When a condition holds but the value is missing, TS and Rust encode nothing
     for it, which cannot be decoded; Zig unwraps it with `.?`, a panic; Go writes a
     zero value. Python is not checked. It should be an encode error everywhere.

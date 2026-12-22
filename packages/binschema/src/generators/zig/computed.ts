@@ -16,9 +16,8 @@
 //   - crc32_of <sibling>              — placeholder now; back-patched with the
 //     CRC32 over the target field's encoded byte range.
 //
-// Cross-struct (`../parent`), selector (`first<T>`/`last<T>`/`corresponding<T>`),
-// and `from_after_field` targets throw ZigNotImplemented here and are handled in
-// later Phase-3 layers (they need the threaded EncodeContext, not local vars).
+// Cross-struct (`../parent`) and selector (`first<T>`/`last<T>`/`corresponding<T>`)
+// targets need the threaded EncodeContext instead of local variables.
 
 import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX, ERR } from "./context.js";
@@ -27,7 +26,7 @@ import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16
 import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
-import { arraysNamed, contextReferencedNames, definitionContextNeeds, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
+import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
 
 const INT_FIELD_TYPES = new Set([
   "uint8", "uint16", "uint32", "uint64",
@@ -342,6 +341,26 @@ export function emitFrameLengthRegistration(
   return lines;
 }
 
+/** Local var holding where the content that the varlength field `name` measures starts. */
+export function contentStartVar(name: string): string {
+  return zigFieldLocal("_content_", name);
+}
+
+/**
+ * A call that puts the varlength `length` in front of what was written since `start`,
+ * a variable with the result of `startContent`. Its value is by how much that moved.
+ */
+export function insertLengthCall(start: string, field: any, length: string): string {
+  return `try ${CTX}.insertLength(${ENC}, ${start}, ${RT}.BitStreamEncoder.${varlengthWriteMethod(field)}, ${length})`;
+}
+
+/** Refuses content with back references behind a varlength: the pointers in it would have to change with its width. */
+export function checkMovable(content: unknown, lengthName: string, schema: any): void {
+  if (hasBackReferences(schema) && definitionContextNeeds(content, schema).offsets) {
+    throw new ZigNotImplemented(`back references in what '${lengthName}' measures, behind a length of variable width,`);
+  }
+}
+
 /** Local var holding the end byte offset of a crc32 target field. */
 export function fieldEndVar(name: string): string {
   return zigFieldLocal("_field_end_", name);
@@ -417,6 +436,8 @@ export function emitIntWrite(intType: string, expr: string, e: string, indent: s
 /** Whether emitComputedBackpatch fills in this computed field once its struct is written. */
 export function isBackpatched(field: any, ctx: EmitCtx): boolean {
   const c = field.computed;
+  if (field.type === "varlength") return false; // its width is not known before its value
+  if (c?.from_after_field) return true;
   if (!c?.target || isParentRef(c.target) || isSelector(c.target)) return false;
   return c.type === "position_of" || c.type === "crc32_of"
     || (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields));
@@ -470,7 +491,9 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
 
   if (t === "length_of" || t === "count_of") {
     if (computed.from_after_field) {
-      throw new ZigNotImplemented("length_of from_after_field (Phase 3c)");
+      // Filled in once what it covers, the rest of the struct, is written. With a
+      // varlength there is no place to keep free: see measuredLengths in index.ts.
+      return [`${indent}const ${placeholderVar(field.name)} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`];
     }
     if (!target) throw new ZigNotImplemented(`${t} without target`);
     const sel = parseSelectorTarget(target);
@@ -729,8 +752,8 @@ export function computedTargets(fields: any[], schema?: any): ComputedTargets {
 
 /**
  * Emit the struct-level back-patch for same-struct position_of / crc32_of
- * computed fields, run after every field of the struct has been encoded. Reads
- * the `_field_off_<target>` (and `_field_end_<target>` for CRC) offsets recorded
+ * computed fields and from_after_field lengths, run after every field of the
+ * struct has been encoded. Reads the `_field_off_<target>` (and `_field_end_<target>` for CRC) offsets recorded
  * around the target field's encode.
  */
 export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: string): string[] {
@@ -744,7 +767,11 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
     const placeholder = f.conditional ? "present" : placeholderVar(f.name);
     if (f.conditional) lines.push(`${indent}if (${placeholderVar(f.name)}) |present| {`);
 
-    if (c.type === "position_of") {
+    if (c.from_after_field) {
+      const size = `try ${ENC}.wholeBytesSince(${placeholder}.offset + ${placeholder}.width, 0)`;
+      const len = c.offset ? `try ${RT}.offsetLength(${size}, ${c.offset})` : size;
+      lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${len}, ${e});`);
+    } else if (c.type === "position_of") {
       const align = c.alignment || 1;
       if (align > 1) {
         const v = zigFieldLocal("_pos_", f.name);

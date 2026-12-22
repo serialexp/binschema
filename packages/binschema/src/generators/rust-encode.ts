@@ -354,9 +354,9 @@ function encodeField(field: Field, aligned: boolean, scope: EncodeScope, indent:
   if (constValue != null) return onlyIfPresent(field, scope, indent, (inner) => encodeConst(field, scope, inner, aligned));
   if (computed != null) {
     const fromAfter = fromAfterIndexOf(field, scope.fields);
-    return onlyIfPresent(field, scope, indent, (inner) => (fromAfter === undefined
-      ? encodeComputed(field, scope, inner)
-      : encodeLengthAndContent(field, contentIndices(scope.fields, field, fromAfter), scope, inner)));
+    return fromAfter === undefined
+      ? onlyIfPresent(field, scope, indent, (inner) => encodeComputed(field, scope, inner))
+      : encodeLengthAndContent(field, contentIndices(scope.fields, field, fromAfter), scope, indent);
   }
 
   const valueScope = { ...scope, context: contextFor(field, scope) };
@@ -410,25 +410,28 @@ function encodeConst(field: Field, scope: EncodeScope, indent: string, aligned: 
   }
 }
 
-/** A from_after_field length and all it covers. */
+/** A from_after_field length and all it covers. A condition is only about the length itself. */
 function encodeLengthAndContent(field: Field, covered: number[], scope: EncodeScope, indent: string): string[] {
   const { computed, encoding, endianness } = field as any;
   return [
     `${indent}// '${field.name}' holds the length of what follows '${computed.from_after_field}', so that is encoded first`,
     ...encodeFramed({
       lengthType: field.type,
+      writtenWhen: isFieldConditional(field) ? conditionOf(field, scope) : undefined,
       dependsOnOffset: fieldNeeds(covered.map((index) => scope.fields[index]), scope.schema).offset,
       content: (inner) => encodeFields(covered, scope, inner),
-      writeLength: (inner) => [
+      writeLength: (at) => onlyIfPresent(field, scope, at, (inner) => [
         ...emitLengthOffset("framed_length", computed.offset, inner),
         `${inner}${emitLengthWrite(field.type, encoding, "framed_length", mapEndianness(endianness || scope.endianness))}`,
-      ],
+      ]),
     }, scope, indent),
   ];
 }
 
 interface Framed {
   lengthType: string;
+  /** The condition under which there is a length at all, if it has one. */
+  writtenWhen?: string;
   /** Whether the bytes of the content depend on where it ends up. */
   dependsOnOffset: boolean;
   content: (indent: string) => string[];
@@ -455,7 +458,7 @@ function encodeFramed(framed: Framed, scope: EncodeScope, indent: string): strin
   if (!framed.dependsOnOffset || width !== undefined) {
     return [
       `${indent}{`,
-      ...apart(inner, framed.dependsOnOffset ? `encoder.byte_offset() + ${width}` : null, content),
+      ...apart(inner, framed.dependsOnOffset ? `encoder.byte_offset() + ${framed.writtenWhen ? `if ${framed.writtenWhen} { ${width} } else { 0 }` : width}` : null, content),
       `${inner}let framed_length = framed.whole_byte_length()?;`,
       ...framed.writeLength(inner),
       `${inner}encoder.write_slice(framed.buffer());`,

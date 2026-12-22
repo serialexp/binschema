@@ -1466,32 +1466,59 @@ function generateFromAfterFieldEncoding(
   schema: BinarySchema | undefined,
   containingTypeName: string
 ): string[] {
-  const { type, encoding, endianness, computed } = computedField as any;
-  const lines = [
-    `${indent}// The fields after '${computed.from_after_field}', whose size goes first`,
-    `${indent}contentBytes, err := func() ([]byte, error) {`,
-    `${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(defaultBitOrder)})`,
-  ];
+  const { type, name, encoding, endianness, computed } = computedField as any;
+  const inner = indent + "\t";
+  const content: string[] = [];
   for (let i = fromAfterFieldIndex + 1; i < fields.length; i++) {
     if (i === computedFieldIndex) continue;
     if (hasFromAfterField(fields[i])) {
       // This one takes care of the fields that are left
       const nestedFromAfterIndex = fields.findIndex((f) => f.name === (fields[i] as any).computed.from_after_field);
-      lines.push(...generateFromAfterFieldEncoding(
-        fields, nestedFromAfterIndex, i, fields[i], defaultEndianness, defaultBitOrder, indent + "\t", schema, containingTypeName,
+      content.push(...generateFromAfterFieldEncoding(
+        fields, nestedFromAfterIndex, i, fields[i], defaultEndianness, defaultBitOrder, inner, schema, containingTypeName,
       ));
       break;
     }
-    lines.push(...generateEncodeField(fields[i], defaultEndianness, indent + "\t", fields, schema, containingTypeName));
+    content.push(...generateEncodeField(fields[i], defaultEndianness, inner, fields, schema, containingTypeName));
+  }
+
+  // The length may be conditional, what it covers is there anyway
+  const written = schema && goWrittenCondition(computedField, containingTypeName, schema);
+  const onlyIfWritten = (body: (indent: string) => string[], at: string) =>
+    written ? [`${at}if ${written} {`, ...body(at + "\t"), `${at}}`] : body(at);
+
+  const lines = [
+    `${indent}// The fields after '${computed.from_after_field}', whose size goes first`,
+    `${indent}contentBytes, err := func() ([]byte, error) {`,
+  ];
+  const covered = fields.slice(fromAfterFieldIndex + 1).filter((field) => field !== computedField);
+  if (schema && definitionContextNeeds(covered, schema).offsets && content.some((line) => /\bchildCtx\b/.test(line))) {
+    const width = fixedWidthOf(type);
+    if (width === undefined) {
+      throw new Error(`Go generator: cannot tell the positions of what '${name}' covers: the width of that length depends on them`);
+    }
+    lines.push(
+      `${inner}contentStart := childCtx.ByteOffset + encoder.Position()`,
+      ...onlyIfWritten((at) => [`${at}contentStart += ${width}`], inner),
+      `${inner}childCtx := childCtx.WithByteOffset(contentStart)`,
+    );
   }
   return [
     ...lines,
-    `${indent}\treturn encoder.Finish(), nil`,
+    `${inner}encoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(defaultBitOrder)})`,
+    ...content,
+    `${inner}if _, err := encoder.WholeByteLength(); err != nil {`,
+    `${inner}\treturn nil, err`,
+    `${inner}}`,
+    `${inner}return encoder.Finish(), nil`,
     `${indent}}()`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, err`,
     `${indent}}`,
-    goLengthWrite(type, encoding, `len(contentBytes)`, mapEndianness(endianness || defaultEndianness), indent),
+    ...onlyIfWritten((at) => [
+      ...(computed.offset ? [`${at}contentLength := len(contentBytes)`, ...goApplyLengthOffset("contentLength", computed.offset, at)] : []),
+      goLengthWrite(type, encoding, computed.offset ? "contentLength" : "len(contentBytes)", mapEndianness(endianness || defaultEndianness), at),
+    ], indent),
     `${indent}encoder.WriteBytes(contentBytes)`,
     ``,
   ];
