@@ -802,21 +802,8 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
           code += `${indent}    _cd_abs = _ctx.get("absolute_byte_offset", 0) + encoder.byte_offset\n`;
           code += `${indent}    _ctx["compression_dict"][_cd_key] = _cd_abs\n`;
         }
-        code += `${indent}    _sub_encoder = ${toPascalCase(variant.type)}Encoder()\n`;
-        code += `${indent}    _sub_pos_before = encoder.byte_offset\n`;
-        code += `${indent}    _sub_dp_before = len(_ctx["deferred_patches"])\n`;
-        code += `${indent}    _saved_abs_off = _ctx.get("absolute_byte_offset", 0)\n`;
-        code += `${indent}    _ctx["absolute_byte_offset"] = _saved_abs_off + encoder.byte_offset\n`;
-        code += `${indent}    _sub_bytes = _sub_encoder.encode(_variant_data, value, _ctx)\n`;
-        code += `${indent}    _ctx["absolute_byte_offset"] = _saved_abs_off\n`;
-        code += `${indent}    encoder.write_bytes(_sub_bytes)\n`;
-        code += `${indent}    for _dp in _ctx["deferred_patches"][_sub_dp_before:]:\n`;
-        code += `${indent}        _dp["local_offset"] += _sub_pos_before\n`;
-        code += `${indent}        _dp["owner_encoder"] = encoder\n`;
-      } else {
-        code += `${indent}    _sub_encoder = ${toPascalCase(variant.type)}Encoder()\n`;
-        code += `${indent}    encoder.write_bytes(_sub_encoder.encode(_variant_data))\n`;
       }
+      code += generateNestedEncode(variant.type, "_variant_data", "value", needsCtx, indent + "    ");
     }
   }
 
@@ -931,21 +918,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
     }
   } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice' || nestingTypes(schema).has(field.type)) {
     const needsCtx = schemaNeedsEncodeContext(schema);
-    code += `${indent}_sub_encoder = ${typeName}Encoder()\n`;
-    if (needsCtx) {
-      code += `${indent}_sub_pos_before = encoder.byte_offset\n`;
-      code += `${indent}_sub_dp_before = len(_ctx["deferred_patches"])\n`;
-      code += `${indent}_saved_abs_off = _ctx.get("absolute_byte_offset", 0)\n`;
-      code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off + encoder.byte_offset\n`;
-      code += `${indent}_sub_bytes = _sub_encoder.encode(${fieldAccess}, ${parentPath}, _ctx)\n`;
-      code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off\n`;
-      code += `${indent}encoder.write_bytes(_sub_bytes)\n`;
-      code += `${indent}for _dp in _ctx["deferred_patches"][_sub_dp_before:]:\n`;
-      code += `${indent}    _dp["local_offset"] += _sub_pos_before\n`;
-      code += `${indent}    _dp["owner_encoder"] = encoder\n`;
-    } else {
-      code += `${indent}encoder.write_bytes(_sub_encoder.encode(${fieldAccess}))\n`;
-    }
+    code += generateNestedEncode(field.type, fieldAccess, parentPath, needsCtx, indent);
   } else if ((typeDef as any).type === 'string') {
     // String type alias
     code += generateStringEncode(typeDef as any, fieldAccess, indent, endianness);
@@ -2647,8 +2620,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(`    def encode(self, value: dict[str, Any], _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("${bitOrder}")`);
+  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder));
   if (needsCtx) {
     lines.push(`        if _ctx is None:`);
     lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": []}`);
@@ -2845,7 +2817,6 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     lines.push(`        _ctx["parents"].pop()`);
     lines.push(`        _ctx["field_offset_stacks"].pop()`);
   }
-  lines.push(`        return encoder.finish()`);
   lines.push(``);
 
   // Decode function
@@ -3044,8 +3015,7 @@ function generateEnumCode(name: string, typeDef: any, endianness: string): strin
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  lines.push(`    def encode(self, value: int, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("${bitOrder}")`);
+  lines.push(...encodeEntryPoint("int", bitOrder));
   switch (repr) {
     case "uint8":
       lines.push(`        encoder.write_uint8(value)`);
@@ -3057,7 +3027,6 @@ function generateEnumCode(name: string, typeDef: any, endianness: string): strin
       lines.push(`        encoder.write_uint32(value, ${pyEndianness(endianness)})`);
       break;
   }
-  lines.push(`        return encoder.finish()`);
   lines.push(``);
 
   // Decoder class
@@ -3094,8 +3063,7 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(`    def encode(self, value: dict[str, Any], _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("${bitOrder}")`);
+  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder));
   if (needsCtx) {
     lines.push(`        if _ctx is None:`);
     lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": []}`);
@@ -3104,7 +3072,6 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
   }
   // No frame of its own: `../` in a variant starts from the struct the union is in
   lines.push(generateDiscriminatedUnionEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
-  lines.push(`        return encoder.finish()`);
   lines.push(``);
 
   // Standalone decode function (so instance/nested call sites can use
@@ -3152,10 +3119,8 @@ function generateStringTypeCode(name: string, typeDef: any, endianness: string):
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("msb_first")`);
   lines.push(``);
-  lines.push(`    def encode(self, value: str, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("msb_first")`);
+  lines.push(...encodeEntryPoint("str", "msb_first"));
   lines.push(generateStringEncode(typeDef, 'value', '        ', endianness));
-  lines.push(`        return encoder.finish()`);
   lines.push(``);
 
   // Standalone decode function so DU/choice/instance call sites can use the
@@ -3176,6 +3141,47 @@ function generateStringTypeCode(name: string, typeDef: any, endianness: string):
   return lines;
 }
 
+/**
+ * `encode`, and the start of `encode_content`, which writes the value without
+ * finishing the last byte so that whatever comes next can go on from there.
+ */
+function encodeEntryPoint(valueType: string, bitOrder: string): string[] {
+  return [
+    `    def encode(self, value: ${valueType}, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`,
+    `        encoder = BitStreamEncoder("${bitOrder}")`,
+    `        self.encode_content(encoder, value, _parent_value, _ctx)`,
+    `        return encoder.finish()`,
+    ``,
+    `    def encode_content(self, encoder: BitStreamEncoder, value: ${valueType}, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> None:`,
+    `        """Write the value to an encoder from begin_nested."""`,
+  ];
+}
+
+/**
+ * Write a value with the encoder class of its type, from the bit `encoder` is at.
+ * Offsets that were recorded meanwhile are made relative to `encoder`.
+ */
+function generateNestedEncode(typeName: string, valueExpr: string, parentExpr: string, needsCtx: boolean, indent: string): string {
+  const encoderClass = `${toPascalCase(typeName)}Encoder`;
+  let code = `${indent}_nested = encoder.begin_nested()\n`;
+  if (!needsCtx) {
+    code += `${indent}${encoderClass}().encode_content(_nested, ${valueExpr})\n`;
+    code += `${indent}encoder.end_nested(_nested)\n`;
+    return code;
+  }
+  code += `${indent}_sub_pos_before = encoder.byte_offset\n`;
+  code += `${indent}_sub_dp_before = len(_ctx["deferred_patches"])\n`;
+  code += `${indent}_saved_abs_off = _ctx.get("absolute_byte_offset", 0)\n`;
+  code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off + encoder.byte_offset\n`;
+  code += `${indent}${encoderClass}().encode_content(_nested, ${valueExpr}, ${parentExpr}, _ctx)\n`;
+  code += `${indent}_ctx["absolute_byte_offset"] = _saved_abs_off\n`;
+  code += `${indent}encoder.end_nested(_nested)\n`;
+  code += `${indent}for _dp in _ctx["deferred_patches"][_sub_dp_before:]:\n`;
+  code += `${indent}    _dp["local_offset"] += _sub_pos_before\n`;
+  code += `${indent}    _dp["owner_encoder"] = encoder\n`;
+  return code;
+}
+
 function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
   const lines: string[] = [];
   const className = toPascalCase(name);
@@ -3185,8 +3191,7 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   const needsCtx = schemaNeedsEncodeContext(schema);
-  lines.push(`    def encode(self, value: list, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("${bitOrder}")`);
+  lines.push(...encodeEntryPoint("list", bitOrder));
   if (needsCtx) {
     lines.push(`        if _ctx is None:`);
     lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "compression_dict": {}}`);
@@ -3197,7 +3202,6 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
   if (needsCtx) {
     lines.push(`        _ctx["deferred_patches"] = _resolve_deferred_patches(encoder, _ctx["deferred_patches"], _ctx["array_offsets"], _ctx["array_iterations"])`);
   }
-  lines.push(`        return encoder.finish()`);
   lines.push(``);
 
   // Standalone decode function so DU/choice/instance call sites can use the
@@ -3262,8 +3266,7 @@ function generateBackReferenceTypeCode(
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
-  lines.push(`    def encode(self, value: Any, _parent_value: dict[str, Any] | None = None, _ctx: dict | None = None) -> bytes:`);
-  lines.push(`        encoder = BitStreamEncoder("${bitOrder}")`);
+  lines.push(...encodeEntryPoint("Any", bitOrder));
   lines.push(`        if _ctx is None:`);
   lines.push(`            _ctx = {"parents": [], "array_offsets": {}, "array_iterations": {}, "deferred_patches": [], "field_offset_stacks": [], "compression_dict": {}}`);
   lines.push(`        if "compression_dict" not in _ctx:`);
@@ -3282,18 +3285,7 @@ function generateBackReferenceTypeCode(
   lines.push(`            _base_off = _ctx.get("absolute_byte_offset", 0)`);
   lines.push(`            _current_off = _base_off + encoder.byte_offset`);
   lines.push(`            _compression_dict[_key] = _current_off`);
-  lines.push(`            _sub_encoder = ${toPascalCase(targetType)}Encoder()`);
-  lines.push(`            _sub_pos_before = encoder.byte_offset`);
-  lines.push(`            _sub_dp_before = len(_ctx["deferred_patches"])`);
-  lines.push(`            _saved_abs_off = _ctx.get("absolute_byte_offset", 0)`);
-  lines.push(`            _ctx["absolute_byte_offset"] = _saved_abs_off + encoder.byte_offset`);
-  lines.push(`            _sub_bytes = _sub_encoder.encode(value, _parent_value, _ctx)`);
-  lines.push(`            _ctx["absolute_byte_offset"] = _saved_abs_off`);
-  lines.push(`            encoder.write_bytes(_sub_bytes)`);
-  lines.push(`            for _dp in _ctx["deferred_patches"][_sub_dp_before:]:`);
-  lines.push(`                _dp["local_offset"] += _sub_pos_before`);
-  lines.push(`                _dp["owner_encoder"] = encoder`);
-  lines.push(`        return encoder.finish()`);
+  lines.push(generateNestedEncode(targetType, "value", "_parent_value", true, "            ").trimEnd());
   lines.push(``);
 
   // ---- Decoder ----

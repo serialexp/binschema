@@ -10,7 +10,7 @@ import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
-import { bitWidthOf, fixedWidthOf, mustEncodeToMeasure } from "./measurable-size.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -1283,6 +1283,7 @@ function generateChoiceInterface(name: string): string[] {
   lines.push(`type ${name} interface {`);
   lines.push(`\tEncode() ([]byte, error)`);
   lines.push(`\tEncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error)`);
+  lines.push(`\t${GO_ENCODE_CONTENT}`);
   lines.push(`\tCalculateSize() int`);
   lines.push(`}`);
   lines.push(``);
@@ -1493,8 +1494,7 @@ function generateGoEnumType(name: string, typeDef: any, defaultEndianness: strin
   lines.push(``);
 
   // EncodeWithContext method (for struct field encoding)
-  lines.push(`func (m ${goName}) EncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error) {`);
-  lines.push(`\tencoder := runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder})`);
+  lines.push(...generateGoEncodeWithContext(goName, runtimeBitOrder));
   if (repr === "uint8") {
     lines.push(`\tencoder.WriteUint8(uint8(m))`);
   } else if (repr === "uint16") {
@@ -1502,7 +1502,7 @@ function generateGoEnumType(name: string, typeDef: any, defaultEndianness: strin
   } else {
     lines.push(`\tencoder.WriteUint32(uint32(m), runtime.${runtimeEndianness})`);
   }
-  lines.push(`\treturn encoder.Finish(), nil`);
+  lines.push(`\treturn encoder, nil`);
   lines.push(`}`);
   lines.push(``);
 
@@ -1637,6 +1637,7 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
   lines.push(`type ${name} interface {`);
   lines.push(`\tEncode() ([]byte, error)`);
   lines.push(`\tEncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error)`);
+  lines.push(`\t${GO_ENCODE_CONTENT}`);
   lines.push(`\tCalculateSize() int`);
   lines.push(`\tIs${name}()`);
   lines.push(`}`);
@@ -2123,7 +2124,7 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
   }
 
   bodyLines.push(``);
-  bodyLines.push(`\treturn encoder.Finish(), nil`);
+  bodyLines.push(`\treturn encoder, nil`);
   bodyLines.push(`}`);
   bodyLines.push(``);
 
@@ -2142,9 +2143,7 @@ function generateEncodeMethod(name: string, fields: Field[], defaultEndianness: 
   out.push(``);
 
   // Context-aware encoding method
-  out.push(`func (m *${name}) EncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error) {`);
-  out.push(`\tencoder := runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder})`);
-  out.push(``);
+  out.push(...generateGoEncodeWithContext(`*${name}`, runtimeBitOrder));
 
   if (usesChildCtx) {
     out.push(`\t// Build parent context for nested struct encoding`);
@@ -2293,23 +2292,6 @@ function goFieldsSize(
     `${indent}\t${variable} = size`,
     `${indent}}`,
   ];
-}
-
-/** The fields with each run of adjacent bit fields as one, so runs of whole bytes have a size. */
-function joinBitRuns(fields: Field[]): Field[] {
-  const joined: any[] = [];
-  let previousIsRun = false;
-  for (const field of fields as any[]) {
-    const isBits = !field.conditional && ["bit", "int", "bitfield"].includes(field.type);
-    if (isBits && previousIsRun) {
-      const run = joined[joined.length - 1];
-      joined[joined.length - 1] = { name: `${run.name}_${field.name}`, type: "bit", size: run.size + bitWidthOf(field) };
-    } else {
-      joined.push(isBits ? { name: field.name, type: "bit", size: bitWidthOf(field) } : field);
-    }
-    previousIsRun = isBits;
-  }
-  return joined;
 }
 
 /** Code that adds the encoded size of one of the `containingFields` of `m` to `size`. */
@@ -3098,13 +3080,7 @@ function generateEncodeArrayWithCorresponding(
       lines.push(`${indent}\t\t${arrName}_iterCtx.SetCompressionOffset(v.Value, ctx.ByteOffset + encoder.Position())`);
     }
 
-    lines.push(`${indent}\t\t${itemVar}_bytes, err := v.EncodeWithContext(${arrName}_iterCtx)`);
-    lines.push(`${indent}\t\tif err != nil {`);
-    lines.push(`${indent}\t\t\treturn nil, fmt.Errorf("failed to encode ${choice.type}: %w", err)`);
-    lines.push(`${indent}\t\t}`);
-    lines.push(`${indent}\t\tfor _, b := range ${itemVar}_bytes {`);
-    lines.push(`${indent}\t\t\tencoder.WriteUint8(b)`);
-    lines.push(`${indent}\t\t}`);
+    lines.push(...generateNestedEncode("v", `${itemVar}_nested`, `${arrName}_iterCtx`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${choice.type}: %w", err)`));
   }
 
   lines.push(`${indent}\tdefault:`);
@@ -3152,13 +3128,7 @@ function generateEncodeArrayWithIterationContext(
   lines.push(`${indent}\t${arrName}_iterCtx := childCtx.ExtendWithArrayIteration("${arrName}", ${idxVar})`);
 
   // Encode item with context
-  lines.push(`${indent}\t${itemVar}_bytes, err := ${itemVar}.EncodeWithContext(${arrName}_iterCtx)`);
-  lines.push(`${indent}\tif err != nil {`);
-  lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${itemType}: %w", err)`);
-  lines.push(`${indent}\t}`);
-  lines.push(`${indent}\tfor _, b := range ${itemVar}_bytes {`);
-  lines.push(`${indent}\t\tencoder.WriteUint8(b)`);
-  lines.push(`${indent}\t}`);
+  lines.push(...generateNestedEncode(itemVar, `${itemVar}_nested`, `${arrName}_iterCtx`, `${indent}\t`, `fmt.Errorf("failed to encode ${itemType}: %w", err)`));
   lines.push(`${indent}}`);
 
   return lines;
@@ -3244,35 +3214,17 @@ function generateEncodeArrayWithBackReference(
         lines.push(`${indent}\t\t} else {`);
         lines.push(`${indent}\t\t\t// First occurrence - record position and encode full value`);
         lines.push(`${indent}\t\t\tctx.SetCompressionOffset(v.Value.Value, ctx.ByteOffset + encoder.Position())`);
-        lines.push(`${indent}\t\t\t${itemVar}_bytes, err := v.Value.EncodeWithContext(childCtx)`);
-        lines.push(`${indent}\t\t\tif err != nil {`);
-        lines.push(`${indent}\t\t\t\treturn nil, fmt.Errorf("failed to encode ${variantTypeName} target: %w", err)`);
-        lines.push(`${indent}\t\t\t}`);
-        lines.push(`${indent}\t\t\tfor _, b := range ${itemVar}_bytes {`);
-        lines.push(`${indent}\t\t\t\tencoder.WriteUint8(b)`);
-        lines.push(`${indent}\t\t\t}`);
+        lines.push(...generateNestedEncode("v.Value", `${itemVar}_nested`, "childCtx", `${indent}\t\t\t`, `fmt.Errorf("failed to encode ${variantTypeName} target: %w", err)`));
         lines.push(`${indent}\t\t}`);
       }
     } else if (variantTypeDefAny.type === "string") {
       // String type variant - record in compression dictionary before encoding
       lines.push(`${indent}\t\t// Record string value in compression dictionary`);
       lines.push(`${indent}\t\tctx.SetCompressionOffset(v.Value, ctx.ByteOffset + encoder.Position())`);
-      lines.push(`${indent}\t\t${itemVar}_bytes, err := v.EncodeWithContext(childCtx)`);
-      lines.push(`${indent}\t\tif err != nil {`);
-      lines.push(`${indent}\t\t\treturn nil, fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`);
-      lines.push(`${indent}\t\t}`);
-      lines.push(`${indent}\t\tfor _, b := range ${itemVar}_bytes {`);
-      lines.push(`${indent}\t\t\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}\t\t}`);
+      lines.push(...generateNestedEncode("v", `${itemVar}_nested`, "childCtx", `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
     } else {
       // Other variant types - just encode normally
-      lines.push(`${indent}\t\t${itemVar}_bytes, err := v.EncodeWithContext(childCtx)`);
-      lines.push(`${indent}\t\tif err != nil {`);
-      lines.push(`${indent}\t\t\treturn nil, fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`);
-      lines.push(`${indent}\t\t}`);
-      lines.push(`${indent}\t\tfor _, b := range ${itemVar}_bytes {`);
-      lines.push(`${indent}\t\t\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}\t\t}`);
+      lines.push(...generateNestedEncode("v", `${itemVar}_nested`, "childCtx", `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
     }
 
     // Check for terminal variants
@@ -3715,16 +3667,13 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
       lines.push(`${indent}// Calculate byte length by encoding to temp buffer`);
       lines.push(`${indent}${tempEncoderVar} := runtime.NewBitStreamEncoder(runtime.MSBFirst)`);
       lines.push(`${indent}for _, item := range ${fieldName} {`);
-      lines.push(`${indent}\titemBytes, err := item.EncodeWithContext(${schemaNeedsEncodeContext(schema) ? "childCtx" : "nil"})`);
-      lines.push(`${indent}\tif err != nil {`);
-      lines.push(`${indent}\t\treturn nil, err`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\tfor _, b := range itemBytes {`);
-      lines.push(`${indent}\t\t${tempEncoderVar}.WriteUint8(b)`);
-      lines.push(`${indent}\t}`);
+      lines.push(...generateNestedEncode("item", "itemNested", schemaNeedsEncodeContext(schema) ? "childCtx" : undefined, `${indent}\t`)
+        .map((line) => line.replace(/\bencoder\./g, `${tempEncoderVar}.`)));
       lines.push(`${indent}}`);
-      lines.push(`${indent}${byteLengthVar} := ${tempEncoderVar}.Position()`);
-      lines.push(`${indent}_ = ${byteLengthVar} // Suppress unused variable warning in from_after_field contexts`);
+      lines.push(`${indent}${byteLengthVar}, err := ${tempEncoderVar}.WholeByteLength()`);
+      lines.push(`${indent}if err != nil {`);
+      lines.push(`${indent}\treturn nil, err`);
+      lines.push(`${indent}}`);
       byteLengthExpr = byteLengthVar;
     }
 
@@ -3899,35 +3848,56 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
 }
 
 /**
+ * Writes a value without finishing the last byte, so that whatever comes next can
+ * go on from there. Returns the encoder it was given: the code that encodes a
+ * field is shared with functions that return a value and an error.
+ */
+const GO_ENCODE_CONTENT = "encodeContent(encoder *runtime.BitStreamEncoder, ctx *runtime.EncodingContext) (*runtime.BitStreamEncoder, error)";
+
+/** EncodeWithContext of `receiver`, and the start of its encodeContent. */
+function generateGoEncodeWithContext(receiver: string, runtimeBitOrder: string): string[] {
+  return [
+    `func (m ${receiver}) EncodeWithContext(ctx *runtime.EncodingContext) ([]byte, error) {`,
+    `\tencoder, err := m.encodeContent(runtime.NewBitStreamEncoder(runtime.${runtimeBitOrder}), ctx)`,
+    `\tif err != nil {`,
+    `\t\treturn nil, err`,
+    `\t}`,
+    `\treturn encoder.Finish(), nil`,
+    `}`,
+    ``,
+    `func (m ${receiver}) ${GO_ENCODE_CONTENT} {`,
+  ];
+}
+
+/**
+ * Write a value with the encodeContent of its type, from the bit the encoder is
+ * at. `contextVar` is the context to encode it in, if the schema needs one; the
+ * value gets a copy that knows where it starts, for the compression dictionary.
+ */
+function generateNestedEncode(valueExpr: string, nestedVar: string, contextVar: string | undefined, indent: string, errorExpr: string = "err"): string[] {
+  const context = contextVar === undefined ? "nil" : `${contextVar}.WithByteOffset(ctx.ByteOffset + encoder.CompletedBytes())`;
+  return [
+    `${indent}${nestedVar}, err := ${valueExpr}.encodeContent(encoder.BeginNested(), ${context})`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, ${errorExpr}`,
+    `${indent}}`,
+    `${indent}encoder.EndNested(${nestedVar})`,
+  ];
+}
+
+/**
  * Generates encoding code for nested struct
  * Uses childCtx (extended with parent fields) instead of ctx
- * Updates ByteOffset to track absolute position for compression dictionary support
  */
 function generateEncodeNestedStruct(field: Field, fieldName: string, indent: string, schema?: BinarySchema): string[] {
-  const lines: string[] = [];
   // Strip leading * (dereference) for variable naming
   const cleanFieldName = fieldName.replace(/^\*/, "");
-  const bytesVar = `${cleanFieldName.replace(/\./g, "_")}_bytes`;
-  const ctxVar = `${cleanFieldName.replace(/\./g, "_")}_ctx`;
+  const nestedVar = `${cleanFieldName.replace(/\./g, "_")}_nested`;
 
   // If fieldName starts with * (dereference), wrap in parens for method call
   // e.g., *m.Name.Encode() parses as *(m.Name.Encode()) but we need (*m.Name).Encode()
   const encodeTarget = fieldName.startsWith("*") ? `(${fieldName})` : fieldName;
-  if (schemaNeedsEncodeContext(schema)) {
-    // Update context with current absolute position for compression dictionary support
-    lines.push(`${indent}${ctxVar} := childCtx.WithByteOffset(ctx.ByteOffset + encoder.Position())`);
-    lines.push(`${indent}${bytesVar}, err := ${encodeTarget}.EncodeWithContext(${ctxVar})`);
-  } else {
-    lines.push(`${indent}${bytesVar}, err := ${encodeTarget}.EncodeWithContext(nil)`);
-  }
-  lines.push(`${indent}if err != nil {`);
-  lines.push(`${indent}\treturn nil, err`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}for _, b := range ${bytesVar} {`);
-  lines.push(`${indent}\tencoder.WriteUint8(b)`);
-  lines.push(`${indent}}`);
-
-  return lines;
+  return generateNestedEncode(encodeTarget, nestedVar, schemaNeedsEncodeContext(schema) ? "childCtx" : undefined, indent);
 }
 
 /**
@@ -5960,7 +5930,7 @@ function generateEncodeInlineDiscriminatedUnion(
 ): string[] {
   const lines: string[] = [];
   const variants = field.variants || [];
-  const ctxArg = schemaNeedsEncodeContext(schema) ? "childCtx" : "nil";
+  const ctxVar = schemaNeedsEncodeContext(schema) ? "childCtx" : undefined;
 
   // For encoding, we use type assertion to determine variant type
   lines.push(`${indent}// Encode discriminated union variant`);
@@ -5968,13 +5938,7 @@ function generateEncodeInlineDiscriminatedUnion(
 
   for (const variantType of new Set<string>(variants.map((variant: any) => variant.type))) {
     lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
-    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(${ctxArg})`);
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${variantType} variant: %w", err)`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\tfor _, b := range variantBytes {`);
-    lines.push(`${indent}\t\tencoder.WriteUint8(b)`);
-    lines.push(`${indent}\t}`);
+    lines.push(...generateNestedEncode("v", "variantNested", ctxVar, `${indent}\t`, `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`));
   }
 
   lines.push(`${indent}default:`);
@@ -5995,7 +5959,7 @@ function generateEncodeInlineChoice(
 ): string[] {
   const lines: string[] = [];
   const choices = field.choices || [];
-  const ctxArg = schemaNeedsEncodeContext(schema) ? "childCtx" : "nil";
+  const ctxVar = schemaNeedsEncodeContext(schema) ? "childCtx" : undefined;
 
   // For encoding, use type assertion to determine variant type (same as discriminated_union)
   lines.push(`${indent}// Encode choice variant`);
@@ -6004,13 +5968,7 @@ function generateEncodeInlineChoice(
   for (const choice of choices) {
     const variantTypeName = toGoTypeName(choice.type);
     lines.push(`${indent}case *${variantTypeName}:`);
-    lines.push(`${indent}\tvariantBytes, err := v.EncodeWithContext(${ctxArg})`);
-    lines.push(`${indent}\tif err != nil {`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`);
-    lines.push(`${indent}\t}`);
-    lines.push(`${indent}\tfor _, b := range variantBytes {`);
-    lines.push(`${indent}\t\tencoder.WriteUint8(b)`);
-    lines.push(`${indent}\t}`);
+    lines.push(...generateNestedEncode("v", "variantNested", ctxVar, `${indent}\t`, `fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`));
   }
 
   lines.push(`${indent}default:`);
@@ -6037,13 +5995,7 @@ function generateEncodeBackReferenceImpl(
   // For encoding, we just encode the target value directly
   // (full compression dictionary support would require more complex state tracking)
   lines.push(`${indent}// Encode back_reference target value`);
-  lines.push(`${indent}targetBytes, err := ${fieldName}.EncodeWithContext(childCtx)`);
-  lines.push(`${indent}if err != nil {`);
-  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to encode back_reference target: %w", err)`);
-  lines.push(`${indent}}`);
-  lines.push(`${indent}for _, b := range targetBytes {`);
-  lines.push(`${indent}\tencoder.WriteUint8(b)`);
-  lines.push(`${indent}}`);
+  lines.push(...generateNestedEncode(fieldName, "targetNested", "childCtx", indent, `fmt.Errorf("failed to encode back_reference target: %w", err)`));
 
   return lines;
 }

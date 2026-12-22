@@ -255,9 +255,8 @@ function generateEnumTypeCode(
   // Generate encoder class
   code += `export class ${encoderClassName(typeName)} extends BitStreamEncoder {\n`;
   code += `  constructor() { super("${globalBitOrder}"); }\n\n`;
-  code += `  encode(value: ${typeName}): Uint8Array {\n`;
+  code += generateEncodeEntryPoint(typeName, false);
   code += generateEnumEncodeBody(repr, "value", "    ", globalEndianness);
-  code += `    return this.finish();\n`;
   code += `  }\n\n`;
   code += `  /** Calculate the encoded size of a ${typeName} value. */\n`;
   code += `  calculateSize(_value: ${typeName}): number {\n`;
@@ -622,6 +621,31 @@ function generateDiscriminatedUnionEnum(
 }
 
 /**
+ * `encode`, and the start of `encodeContent`, which writes the value without
+ * finishing the last byte so that whatever comes next can go on from there.
+ */
+function generateEncodeEntryPoint(inputType: string, hasContext: boolean): string {
+  let code = `  encode(value: ${inputType}${hasContext ? ", context: EncodingContext = emptyContext()" : ""}): Uint8Array {\n`;
+  code += `    this.encodeContent(value${hasContext ? ", context" : ""});\n`;
+  code += `    return this.finish();\n`;
+  code += `  }\n\n`;
+  code += `  /** Encode a value nested in another one, between its beginNested and endNested. */\n`;
+  code += `  encodeContent(value: ${inputType}${hasContext ? ", context: EncodingContext" : ""}): void {\n`;
+  return code;
+}
+
+/**
+ * Write a value with the encoder class of its type, from the bit this encoder is at
+ */
+function generateNestedEncode(typeName: string, encoderVar: string, args: string, indent: string): string {
+  let code = `${indent}const ${encoderVar} = new ${encoderClassName(typeName)}();\n`;
+  code += `${indent}this.beginNested(${encoderVar});\n`;
+  code += `${indent}${encoderVar}.encodeContent(${args});\n`;
+  code += `${indent}this.endNested(${encoderVar});\n`;
+  return code;
+}
+
+/**
  * Generate encoder for a type alias
  */
 function generateTypeAliasEncoder(
@@ -638,8 +662,7 @@ function generateTypeAliasEncoder(
   code += `  }\n\n`;
   // Add context parameter if schema uses context threading
   const hasContext = schemaRequiresContext(schema);
-  const contextParam = hasContext ? ', context: EncodingContext = emptyContext()' : '';
-  code += `  encode(value: ${typeName}Input${contextParam}): Uint8Array {\n`;
+  code += generateEncodeEntryPoint(`${typeName}Input`, hasContext);
   code += `    // Reset compression dictionary for each encode\n`;
   code += `    this.compressionDict.clear();\n\n`;
 
@@ -648,7 +671,6 @@ function generateTypeAliasEncoder(
   const pseudoField = { ...aliasedType, name: 'value', __typeAlias: true };
   code += generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, 'value', '    ');
 
-  code += `    return this.finish();\n`;
   code += `  }\n`;
 
   // Generate calculateSize method for type alias
@@ -966,8 +988,7 @@ function generateEncoder(
   // Generate encode method
   // Add context parameter if schema uses context threading
   const hasContext = schemaRequiresContext(schema);
-  const contextParam = hasContext ? ', context: EncodingContext = emptyContext()' : '';
-  code += `  encode(value: ${typeName}Input${contextParam}): Uint8Array {\n`;
+  code += generateEncodeEntryPoint(`${typeName}Input`, hasContext);
   code += `    // Reset compression dictionary for each encode\n`;
   code += `    this.compressionDict.clear();\n\n`;
 
@@ -1160,7 +1181,6 @@ function generateEncoder(
     }
   }
 
-  code += `    return this.finish();\n`;
   code += `  }\n`;
 
   // Generate calculateSize method
@@ -1502,11 +1522,7 @@ function generateEncodeChoice(
 
     if (useEncoderClasses) {
       // Use encoder class to pass context properly
-      code += `${indent}  const encoder = new ${encoderClassName(choice.type)}();\n`;
-      code += `${indent}  const encoded = encoder.encode(${valuePath} as ${choice.type}, ${variantContext.contextVarName});\n`;
-      code += `${indent}  for (const byte of encoded) {\n`;
-      code += `${indent}    this.writeUint8(byte);\n`;
-      code += `${indent}  }\n`;
+      code += generateNestedEncode(choice.type, "encoder", `${valuePath} as ${choice.type}, ${variantContext.contextVarName}`, indent + "  ");
     } else {
       // Inline encoding when no context needed
       code += generateEncodeTypeReference(choice.type, schema, globalEndianness, valuePath, indent + "  ");
@@ -1834,7 +1850,6 @@ function generateEncodeWithOwnEncoder(
   const fieldName = lastDot >= 0 ? valuePath.substring(lastDot + 1) : valuePath;
   const parentPath = lastDot >= 0 ? valuePath.substring(0, lastDot) : valuePath;
   const encoderVarName = `encoder_${fieldName}`;
-  const encodedVarName = `encoded_${fieldName}`;
 
   // If context is required, extend context and pass it
   if (schemaRequiresContext(schema)) {
@@ -1856,18 +1871,10 @@ function generateEncodeWithOwnEncoder(
       code += generateNestedTypeContextExtension(fieldName, parentPath, indent, schema, baseContextVarName);
     }
 
-    code += `${indent}const ${encoderVarName} = new ${encoderClassName(typeRef)}();\n`;
-    code += `${indent}const ${encodedVarName} = ${encoderVarName}.encode(${valuePath}, ${contextToPass});\n`;
-    code += `${indent}for (const byte of ${encodedVarName}) {\n`;
-    code += `${indent}  this.writeUint8(byte);\n`;
-    code += `${indent}}\n`;
+    code += generateNestedEncode(typeRef, encoderVarName, `${valuePath}, ${contextToPass}`, indent);
   } else {
     // No context needed - call encode() without context parameter
-    code += `${indent}const ${encoderVarName} = new ${encoderClassName(typeRef)}();\n`;
-    code += `${indent}const ${encodedVarName} = ${encoderVarName}.encode(${valuePath});\n`;
-    code += `${indent}for (const byte of ${encodedVarName}) {\n`;
-    code += `${indent}  this.writeUint8(byte);\n`;
-    code += `${indent}}\n`;
+    code += generateNestedEncode(typeRef, encoderVarName, valuePath, indent);
   }
 
   return code;

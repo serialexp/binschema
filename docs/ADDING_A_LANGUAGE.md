@@ -593,6 +593,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     an error. `rust-alignment.ts` works it out for all types together. A generator
     without such fast paths does not need it. Suites `unaligned_*`.
 
+18. **A nested encoder continues in the byte its parent is in.** An encoder of its own
+    for each nested value is fine, but one that starts at bit 0 and pads its last
+    byte writes a layout no decoder reads as soon as the value is not a whole number
+    of bytes. TypeScript, Python and Go all did this, and copying the finished bytes
+    bit by bit does not repair it. Hand the partial byte over in both directions
+    (`beginNested`/`endNested` in the runtimes), and only finish at the top and at
+    the end of content with a byte length. The same goes for sizes: a struct that may
+    end mid-byte has no size in bytes to add up (`mayEndMidByte`). Suites `unaligned_*`.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

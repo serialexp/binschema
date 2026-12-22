@@ -54,7 +54,7 @@ export class BitStreamEncoder {
   private bytes: number[] = [];
   private currentByte: number = 0;
   private bitOffset: number = 0; // Bits used in currentByte (0-7)
-  private totalBitsWritten: number = 0; // Track total bits for finishBits()
+  private paddingBits: number = 0; // Bits that finish() added to fill the last byte
   private bitOrder: BitOrder;
 
   constructor(bitOrder: BitOrder = "msb_first") {
@@ -140,7 +140,6 @@ export class BitStreamEncoder {
     }
 
     this.bitOffset++;
-    this.totalBitsWritten++;
 
     // Byte is full, flush it
     if (this.bitOffset === 8) {
@@ -478,12 +477,36 @@ export class BitStreamEncoder {
   }
 
   /**
+   * Prepare `nested` to write a value that comes next in this stream. It goes on
+   * from the bit this encoder is at, since that is where the value will be read
+   * from. Offsets in `nested` count from the byte this encoder is in.
+   */
+  beginNested(nested: BitStreamEncoder): void {
+    nested.bytes = [];
+    nested.currentByte = this.currentByte;
+    nested.bitOffset = this.bitOffset;
+    nested.paddingBits = 0;
+  }
+
+  /**
+   * Take over what `nested` wrote since `beginNested`, up to the bit it ended at.
+   */
+  endNested(nested: BitStreamEncoder): void {
+    for (const byte of nested.bytes) {
+      this.bytes.push(byte);
+    }
+    this.currentByte = nested.currentByte;
+    this.bitOffset = nested.bitOffset;
+  }
+
+  /**
    * Get encoded bytes
    * Flushes any partial byte (pads with zeros)
    */
   finish(): Uint8Array {
     // Flush partial byte if any
     if (this.bitOffset > 0) {
+      this.paddingBits = 8 - this.bitOffset;
       this.bytes.push(this.currentByte);
       this.currentByte = 0;
       this.bitOffset = 0;
@@ -522,13 +545,14 @@ export class BitStreamEncoder {
    */
   finishBits(): number[] {
     const bytes = this.finish();
+    const bitCount = bytes.length * 8 - this.paddingBits;
     const bits: number[] = [];
 
     // Extract only the bits that were actually written
     const bitOrder = this.bitOrder;
     for (let byteIndex = 0; byteIndex < bytes.length; byteIndex++) {
       const byte = bytes[byteIndex];
-      const bitsInThisByte = Math.min(8, this.totalBitsWritten - byteIndex * 8);
+      const bitsInThisByte = Math.min(8, bitCount - byteIndex * 8);
 
       if (bitOrder === "msb_first") {
         // MSB first: bits are filled left to right

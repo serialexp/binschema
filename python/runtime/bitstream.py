@@ -215,7 +215,7 @@ class BitStreamEncoder:
         self._bytes: list[int] = []
         self._current_byte: int = 0
         self._bit_offset: int = 0  # Bits used in current_byte (0-7)
-        self._total_bits_written: int = 0
+        self._padding_bits: int = 0  # Bits that finish added to fill the last byte
         self._bit_order: BitOrder = bit_order
 
     def _write_bit(self, bit: int) -> None:
@@ -225,7 +225,6 @@ class BitStreamEncoder:
             self._current_byte |= (bit << self._bit_offset)
 
         self._bit_offset += 1
-        self._total_bits_written += 1
 
         if self._bit_offset == 8:
             self._bytes.append(self._current_byte)
@@ -488,8 +487,24 @@ class BitStreamEncoder:
             )
         return len(self._bytes)
 
+    def begin_nested(self) -> "BitStreamEncoder":
+        """An encoder for a value that comes next in this stream. It goes on from
+        the bit this encoder is at, since that is where the value will be read
+        from. Its offsets count from the byte this encoder is in."""
+        nested = BitStreamEncoder(self._bit_order)
+        nested._current_byte = self._current_byte
+        nested._bit_offset = self._bit_offset
+        return nested
+
+    def end_nested(self, nested: "BitStreamEncoder") -> None:
+        """Take over what `nested` wrote, up to the bit it ended at."""
+        self._bytes.extend(nested._bytes)
+        self._current_byte = nested._current_byte
+        self._bit_offset = nested._bit_offset
+
     def finish(self) -> bytes:
         if self._bit_offset > 0:
+            self._padding_bits = 8 - self._bit_offset
             self._bytes.append(self._current_byte)
             self._current_byte = 0
             self._bit_offset = 0
@@ -497,10 +512,11 @@ class BitStreamEncoder:
 
     def finish_bits(self) -> list[int]:
         result_bytes = self.finish()
+        bit_count = len(result_bytes) * 8 - self._padding_bits
         bits: list[int] = []
         for byte_index in range(len(result_bytes)):
             byte = result_bytes[byte_index]
-            bits_in_byte = min(8, self._total_bits_written - byte_index * 8)
+            bits_in_byte = min(8, bit_count - byte_index * 8)
             if self._bit_order == "msb_first":
                 for i in range(7, 7 - bits_in_byte, -1):
                     bits.append((byte >> i) & 1)

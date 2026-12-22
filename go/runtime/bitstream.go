@@ -34,7 +34,6 @@ type BitStreamEncoder struct {
 	bytes           []byte
 	currentByte     byte
 	bitOffset       int // Bits used in currentByte (0-7)
-	totalBitsWritten int
 	bitOrder        BitOrder
 }
 
@@ -84,6 +83,30 @@ func (e *BitStreamEncoder) WriteLength(value uint64, width int, endianness Endia
 		return NewErrorf(ErrorInvalidValue, "invalid length width: %d bytes", width)
 	}
 	return nil
+}
+
+// CompletedBytes returns the number of bytes written in full. It is where the
+// offsets of an encoder from BeginNested start.
+func (e *BitStreamEncoder) CompletedBytes() int {
+	return len(e.bytes)
+}
+
+// BeginNested returns an encoder for a value that comes next in this stream. It
+// goes on from the bit this encoder is at, since that is where the value will be
+// read from. Its offsets count from the byte this encoder is in.
+func (e *BitStreamEncoder) BeginNested() *BitStreamEncoder {
+	return &BitStreamEncoder{
+		currentByte: e.currentByte,
+		bitOffset:   e.bitOffset,
+		bitOrder:    e.bitOrder,
+	}
+}
+
+// EndNested takes over what nested wrote, up to the bit it ended at.
+func (e *BitStreamEncoder) EndNested(nested *BitStreamEncoder) {
+	e.bytes = append(e.bytes, nested.bytes...)
+	e.currentByte = nested.currentByte
+	e.bitOffset = nested.bitOffset
 }
 
 // Finish returns the encoded bytes, flushing any partial byte
@@ -570,7 +593,6 @@ func (e *BitStreamEncoder) WriteBit(bit uint8) {
 	}
 
 	e.bitOffset++
-	e.totalBitsWritten++
 
 	if e.bitOffset == 8 {
 		e.bytes = append(e.bytes, e.currentByte)
@@ -597,7 +619,6 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) error {
 			mask := uint8((1 << numBits) - 1)
 			e.currentByte |= (uint8(value) & mask) << shift
 			e.bitOffset += numBits
-			e.totalBitsWritten += numBits
 			if e.bitOffset == 8 {
 				e.bytes = append(e.bytes, e.currentByte)
 				e.currentByte = 0

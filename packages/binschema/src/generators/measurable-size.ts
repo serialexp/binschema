@@ -36,6 +36,53 @@ export function bitWidthOf(field: any): number {
     : field.size;
 }
 
+/** The fields with each run of adjacent bit fields as one, so runs of whole bytes have a size. */
+export function joinBitRuns(fields: Field[]): Field[] {
+  const joined: any[] = [];
+  let previousIsRun = false;
+  for (const field of fields as any[]) {
+    const isBits = !field.conditional && ["bit", "int", "bitfield"].includes(field.type);
+    if (isBits && previousIsRun) {
+      const run = joined[joined.length - 1];
+      joined[joined.length - 1] = { name: `${run.name}_${field.name}`, type: "bit", size: run.size + bitWidthOf(field) };
+    } else {
+      joined.push(isBits ? { name: field.name, type: "bit", size: bitWidthOf(field) } : field);
+    }
+    previousIsRun = isBits;
+  }
+  return joined;
+}
+
+/**
+ * Whether a value of this definition may take a number of bits that is not a
+ * multiple of 8, so that what comes after it starts in the middle of a byte.
+ */
+function mayEndMidByte(definition: any, schema: BinarySchema, seen: ReadonlySet<string> = new Set()): boolean {
+  const inner = (nested: any) => mayEndMidByte(nested, schema, seen);
+  switch (definition.type) {
+    case "bit":
+    case "int":
+    case "bitfield":
+      return bitWidthOf(definition) % 8 !== 0;
+    case "optional":
+      return definition.presence_type === "bit"
+        || inner(typeof definition.value_type === "object" ? definition.value_type : { type: definition.value_type });
+    case "array":
+      // A count of items with a byte length of their own is whole bytes, and so is a frame.
+      return !["byte_length_prefixed", "length_prefixed_items"].includes(definition.kind) && inner(definition.items ?? {});
+    case "choice":
+      return definition.choices.some(inner);
+    case "discriminated_union":
+      return definition.variants.some((variant: any) => inner({ type: variant.type }));
+  }
+  const typeDef = schema.types[definition.type] as any;
+  if (!typeDef || isEnumType(typeDef) || seen.has(definition.type)) return false;
+  const within = new Set([...seen, definition.type]);
+  return typeDef.sequence
+    ? joinBitRuns(typeDef.sequence).some((field) => mayEndMidByte(field, schema, within))
+    : mayEndMidByte(typeDef, schema, within);
+}
+
 /** The sibling a computed varlength field measures, when that needs nothing but the sibling. */
 export function measuredSibling(field: any, containingFields: Field[] | undefined): any {
   const { type, target, from_after_field } = field.computed;
@@ -74,10 +121,11 @@ function needsEncodingItself(field: any, schema: BinarySchema, containingFields?
     case "discriminated_union":
       return field.variants.some((variant: any) => inner({ type: variant.type }));
   }
-  // An alias is encoded inline, so its bits pack with the neighbours too. A
-  // struct has an encoder of its own and always takes whole bytes.
+  // The bits of a nested value pack with the neighbours. A struct that takes
+  // whole bytes can tell how many itself.
   const typeDef = schema.types[field.type] as any;
-  if (!typeDef || typeDef.sequence || isEnumType(typeDef) || seen.has(field.type)) return false;
+  if (!typeDef || isEnumType(typeDef) || seen.has(field.type)) return false;
+  if (typeDef.sequence) return mayEndMidByte(field, schema);
   return needsEncodingItself(typeDef, schema, undefined, new Set([...seen, field.type]));
 }
 
