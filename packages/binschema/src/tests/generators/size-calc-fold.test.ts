@@ -136,7 +136,7 @@ export function runSizeCalcFoldTests(): {
     // The variable string expression must survive unfolded.
     check(
       "variable-length field keeps its runtime expression",
-      /size \+= new TextEncoder\(\)\.encode\(value\.label\)\.length;/.test(body),
+      /size \+= new globalThis\.TextEncoder\(\)\.encode\(value\.label\)\.length;/.test(body),
       `string size expression missing:\n${body}`
     );
     // Exactly two folded constant addends remain (4 and 7), plus the string line.

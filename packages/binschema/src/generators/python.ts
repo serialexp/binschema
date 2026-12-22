@@ -6,6 +6,7 @@ import { type BinarySchema, type Field, type Endianness, isEnumType } from "../s
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
+import { nestingTypes } from "./recursion.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -963,7 +964,9 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
     const cond = i === 0 ? 'if' : 'elif';
     code += `${indent}${cond} _choice_type == "${choice.type}":\n`;
 
-    if (schema.types[choice.type]) {
+    if (nestingTypes(schema).has(choice.type)) {
+      code += generateTypeRefEncode({ type: choice.type }, fieldAccess, indent + '    ', endianness, schema, bitOrder);
+    } else if (schema.types[choice.type]) {
       const typeDef = schema.types[choice.type];
       if ('sequence' in typeDef) {
         const needsCtx = schemaNeedsEncodeContext(schema);
@@ -1053,7 +1056,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
         code += `${indent}encoder.write_uint32(${fieldAccess}, ${pyEndianness(endianness)})\n`;
         break;
     }
-  } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice') {
+  } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice' || nestingTypes(schema).has(field.type)) {
     const needsCtx = schemaNeedsEncodeContext(schema);
     code += `${indent}_sub_encoder = ${typeName}Encoder()\n`;
     if (needsCtx) {
@@ -2705,7 +2708,7 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
         code += `${indent}${fieldAssign} = decoder.read_uint32(${pyEndianness(e)})\n`;
         break;
     }
-  } else if ('sequence' in typeDef) {
+  } else if ('sequence' in typeDef || nestingTypes(schema).has(field.type)) {
     code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.type)}(decoder, _root)\n`;
   } else if ((typeDef as any).type === 'string') {
     code += generateStringDecode(typeDef as any, fieldAssign, '', indent, endianness);
@@ -2991,6 +2994,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
 
   lines.push(``);
   lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> dict[str, Any]:`);
+  const bodyStart = lines.length;
   lines.push(`    result: dict[str, Any] = {}`);
   // If we're the top of a decode (no _root passed), make `result` itself the
   // root. Subsequent field lookups can fall back to _root when a referenced
@@ -3020,6 +3024,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   }
 
   lines.push(`    return result`);
+  guardNesting(lines, bodyStart, name, schema);
 
   // Top-level decode (from bytes)
   lines.push(``);
@@ -3265,9 +3270,11 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
   // struct types). The DU decode helper assigns its `{type, value}` dict
   // to the LHS we pass — here `result`, which we then return.
   lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> dict[str, Any]:`);
+  const bodyStart = lines.length;
   lines.push(`    result: dict[str, Any] = {}`);
   lines.push(generateDiscriminatedUnionDecode(typeDef, 'result', '    ', endianness, schema, bitOrder));
   lines.push(`    return result`);
+  guardNesting(lines, bodyStart, name, schema);
   lines.push(``);
 
   // Decoder
@@ -3279,6 +3286,20 @@ function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: Bina
   lines.push(`        return decode_${toSnakeCase(name)}(self)`);
 
   return lines;
+}
+
+/**
+ * Make the decode function whose body starts at `lines[bodyStart]` count
+ * towards the nesting limit, if its type is recursive.
+ */
+function guardNesting(lines: string[], bodyStart: number, name: string, schema: BinarySchema): void {
+  if (!nestingTypes(schema).has(name)) return;
+  const body = lines.splice(bodyStart).flatMap(chunk => chunk.split("\n"));
+  lines.push(`    decoder.enter_nested()`);
+  lines.push(`    try:`);
+  for (const line of body) lines.push(line ? `    ${line}` : line);
+  lines.push(`    finally:`);
+  lines.push(`        decoder.leave_nested()`);
 }
 
 function generateStringTypeCode(name: string, typeDef: any, endianness: string): string[] {
@@ -3340,9 +3361,11 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
   // Standalone decode function so DU/choice/instance call sites can use the
   // uniform `decode_<name>(decoder, _root)` convention.
   lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> list:`);
+  const bodyStart = lines.length;
   lines.push(`    result: list = []`);
   lines.push(generateArrayDecode(typeDef, 'result', '', '    ', endianness, schema, bitOrder));
   lines.push(`    return result`);
+  guardNesting(lines, bodyStart, name, schema);
   lines.push(``);
 
   lines.push(`class ${className}Decoder(SeekableBitStreamDecoder):`);
@@ -3433,6 +3456,7 @@ function generateBackReferenceTypeCode(
 
   // ---- Decoder ----
   lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> Any:`);
+  const bodyStart = lines.length;
   if (storage === "uint8") {
     lines.push(`    _ref_val = decoder.read_uint8()`);
   } else {
@@ -3456,6 +3480,7 @@ function generateBackReferenceTypeCode(
   lines.push(`    decoder.restore_view(_saved_view)`);
   lines.push(`    decoder._visited_offsets.discard(_offset)`);
   lines.push(`    return _result`);
+  guardNesting(lines, bodyStart, name, schema);
   lines.push(``);
 
   // Top-level decoder class for standalone use.

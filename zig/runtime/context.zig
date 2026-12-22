@@ -336,6 +336,12 @@ pub const EncodeContext = struct {
 
     // ---- Back-reference compression dictionary ----
 
+    /// The key for a value other than text or bytes, which are their own keys.
+    /// Starts with a byte that no text contains.
+    pub fn compressionKey(self: *EncodeContext, value: anytype) Error![]const u8 {
+        return std.fmt.allocPrint(self.alloc(), "\xff{f}", .{std.json.fmt(value, .{})});
+    }
+
     pub fn compressionLookup(self: *EncodeContext, key: []const u8) ?usize {
         return self.compression_dict.get(key);
     }

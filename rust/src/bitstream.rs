@@ -2,6 +2,7 @@
 // ABOUTME: Supports MSB-first and LSB-first bit ordering with byte-aligned operations
 
 use crate::{BinSchemaError, Result};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endianness {
@@ -518,6 +519,21 @@ pub struct BitStreamDecoder<'a> {
     zero_width_items: usize,
     /// What compressed regions so far declared they expand to.
     decompressed_bytes: u64,
+    /// Values of recursive types being decoded right now.
+    nesting_depth: usize,
+}
+
+/// The limit that applies until [`set_max_nesting_depth`] is called.
+pub const DEFAULT_MAX_NESTING_DEPTH: usize = 128;
+
+static MAX_NESTING_DEPTH: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_NESTING_DEPTH);
+
+/// Set how many values of recursive types may be nested in each other in one
+/// decode. Applies to every decode from now on. Input that nests deeper fails
+/// with `InvalidValue`. Every level takes stack space, so a much higher limit
+/// needs threads with a larger stack.
+pub fn set_max_nesting_depth(levels: usize) {
+    MAX_NESTING_DEPTH.store(levels, Ordering::Relaxed);
 }
 
 /// How many array items that take no input one decode accepts. Their count is
@@ -537,6 +553,7 @@ impl<'a> BitStreamDecoder<'a> {
             bit_order,
             zero_width_items: 0,
             decompressed_bytes: 0,
+            nesting_depth: 0,
         }
     }
 
@@ -551,6 +568,7 @@ impl<'a> BitStreamDecoder<'a> {
             in_frame: true,
             zero_width_items: self.zero_width_items,
             decompressed_bytes: self.decompressed_bytes,
+            nesting_depth: self.nesting_depth,
             ..BitStreamDecoder::new(bytes, bit_order)
         }
     }
@@ -559,6 +577,27 @@ impl<'a> BitStreamDecoder<'a> {
     pub fn leave_region(&mut self, region: &BitStreamDecoder<'_>) {
         self.zero_width_items = region.zero_width_items;
         self.decompressed_bytes = region.decompressed_bytes;
+    }
+
+    /// Decode a value of a recursive type with `decode`. The input decides how
+    /// deep those go, so without a limit it could exhaust the stack.
+    #[inline]
+    pub fn nested<T>(&mut self, decode: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.nested_within(MAX_NESTING_DEPTH.load(Ordering::Relaxed), decode)
+    }
+
+    #[inline]
+    fn nested_within<T>(&mut self, limit: usize, decode: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.nesting_depth >= limit {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "values are nested more than {} levels deep (see set_max_nesting_depth)",
+                limit
+            )));
+        }
+        self.nesting_depth += 1;
+        let result = decode(self);
+        self.nesting_depth -= 1;
+        result
     }
 
     /// Count a region that expands to `size` bytes towards the `limit` for the
@@ -1339,6 +1378,24 @@ impl<'a> BitStreamDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nesting_limit_covers_regions() {
+        fn descend(decoder: &mut BitStreamDecoder<'_>, levels: usize, limit: usize) -> Result<()> {
+            if levels == 0 {
+                return Ok(());
+            }
+            decoder.nested_within(limit, |decoder| {
+                let mut region = decoder.enter_region(&[1], BitOrder::MsbFirst);
+                descend(&mut region, levels - 1, limit)
+            })
+        }
+        let mut decoder = BitStreamDecoder::new(&[1], BitOrder::MsbFirst);
+        descend(&mut decoder, 3, 3).unwrap();
+        assert!(matches!(descend(&mut decoder, 4, 3), Err(BinSchemaError::InvalidValue(_))));
+        // A failure leaves no level behind.
+        descend(&mut decoder, 3, 3).unwrap();
+    }
 
     fn read_leb(bytes: &[u8], encoding: &str) -> Result<u64> {
         let mut decoder = BitStreamDecoder::new(bytes, BitOrder::MsbFirst);

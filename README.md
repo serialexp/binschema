@@ -257,6 +257,36 @@ The limit is process-wide and can be changed:
 A codec you register receives the declared size as `expected_size`. It should
 stop once its output exceeds that; the runtime can only check the result.
 
+### Recursive Types
+
+A type may contain itself, directly or through other types, as long as a value can
+end: through a conditional or `optional` field, an array, or a union variant.
+
+```json5
+"Node": {
+  "sequence": [
+    { "name": "id", "type": "uint8" },
+    { "name": "next", "type": "optional", "value_type": "Node" }
+  ]
+}
+```
+
+Go (`*Node`), Rust (`Option<Box<Node>>`) and Zig (`?*const Node`) hold such a field
+through a pointer.
+
+The input decides how deep a value goes, so decoders accept at most **128** nested
+values of recursive types; deeper input is an `INVALID_VALUE` error. The limit is
+process-wide and can be changed. Every level takes stack space, so a much higher
+limit needs a larger stack.
+
+| Language | Call |
+|----------|------|
+| TypeScript | `setMaxNestingDepth(levels)` |
+| Python | `set_max_nesting_depth(levels)` |
+| Go | `runtime.SetMaxNestingDepth(levels)` |
+| Rust | `binschema_runtime::set_max_nesting_depth(levels)` |
+| Zig | `binschema.setMaxNestingDepth(levels)` |
+
 ### Computed Fields
 
 ```json5

@@ -4,7 +4,7 @@
 import type { BinarySchema } from "../../schema/binary-schema.js";
 import { RT, ENC, CTX, DEC, ALLOC } from "./context.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
-import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
+import { zigDeclaredType, zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
 import { emitIntWrite } from "./computed.js";
@@ -126,14 +126,13 @@ interface BackRef {
   mask: number; // low bits that hold the offset, e.g. 0x3FFF
   topBits: number; // the marker bits the offset is OR'd under, e.g. 0xC000
   offsetFrom: string; // "message_start"
-  targetType: string; // the type a pointer dereferences to (a string/bytes)
 }
 
 /**
  * Parse a `back_reference` typeDef into the concrete framing a DNS-style pointer
  * needs. Scope: a fixed-width unsigned `storage` int, an `offset_mask` (the low
  * bits that carry the offset, the complement being the marker bits), an absolute
- * `message_start` offset, and a string/bytes `target_type`. Anything outside that
+ * `message_start` offset, and a named `target_type`. Anything outside that
  * throws a clean `ZigNotImplemented` so the gap stays visible.
  */
 function parseBackRef(def: any): BackRef {
@@ -153,26 +152,33 @@ function parseBackRef(def: any): BackRef {
   if (typeof def.target_type !== "string") {
     throw new ZigNotImplemented("back_reference inline target_type (named type only)");
   }
-  return { storage, endianness: def.endianness, mask, topBits, offsetFrom, targetType: def.target_type };
+  return { storage, endianness: def.endianness, mask, topBits, offsetFrom };
 }
 
 /**
  * Encode a back_reference value (the target's logical value, e.g. a label's
- * text). If that value was already encoded somewhere earlier in this message,
+ * text), given as the field `payload`. If that value was already encoded somewhere earlier in this message,
  * emit a pointer (`topBits | (offset & mask)`) to its recorded offset. Otherwise
  * register the current offset under it and encode the target inline as a literal
  * — the standard DNS "first occurrence is literal, later ones compress" rule.
  */
-export function emitBackReferenceEncode(def: any, value: string, ctx: EmitCtx, indent: string): string[] {
+export function emitBackReferenceEncode(def: any, payload: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const br = parseBackRef(def);
   const e = zigEndianness(br.endianness, ctx.endianness);
   const off = uniqueVar("_bref_off");
+  const lines: string[] = [];
+  let key = value;
+  if (zigDeclaredType(payload, ctx.schema) !== "[]const u8") {
+    key = uniqueVar("_bref_key");
+    lines.push(`${indent}const ${key} = try ${CTX}.compressionKey(${value});`);
+  }
   return [
-    `${indent}if (${CTX}.compressionLookup(${value})) |${off}| {`,
+    ...lines,
+    `${indent}if (${CTX}.compressionLookup(${key})) |${off}| {`,
     ...emitIntWrite(br.storage, `(${br.topBits} | (${off} & ${br.mask}))`, e, indent + "    "),
     `${indent}} else {`,
-    `${indent}    try ${CTX}.compressionInsert(${value}, ${CTX}.absolute_byte_offset + ${ENC}.byteOffset());`,
-    ...emitEncodeValue({ type: br.targetType }, value, ctx, indent + "    "),
+    `${indent}    try ${CTX}.compressionInsert(${key}, ${CTX}.absolute_byte_offset + ${ENC}.byteOffset());`,
+    ...emitEncodeValue(payload, value, ctx, indent + "    "),
     `${indent}}`,
   ];
 }
@@ -183,7 +189,7 @@ export function emitBackReferenceEncode(def: any, value: string, ctx: EmitCtx, i
  * the `target_type` over the pointed-at bytes into `lhs`.
  */
 export function emitBackReferenceDecode(
-  def: any, ctx: EmitCtx, lhs: string, structVar: string, indent: string,
+  def: any, payload: any, ctx: EmitCtx, lhs: string, structVar: string, indent: string,
 ): string[] {
   const br = parseBackRef(def);
   const e = zigEndianness(br.endianness, ctx.endianness);
@@ -195,7 +201,7 @@ export function emitBackReferenceDecode(
     `${indent}try ${DEC}.pushPosition();`,
     `${indent}${DEC}.viewInput();`,
     `${indent}try ${DEC}.seek(${off});`,
-    ...emitDecodeValue({ type: br.targetType }, ctx, lhs, structVar, indent),
+    ...emitDecodeValue(payload, ctx, lhs, structVar, indent),
     `${indent}try ${DEC}.popPosition();`,
   ];
 }

@@ -30,6 +30,7 @@ import { emitBitfieldEncode } from "./bitfield.js";
 import { emitOptionalEncode } from "./optional.js";
 import { emitChoiceEncode, emitDuEncode, unionTypeSwitchExpr } from "./union.js";
 import { emitCompressedEncode } from "./compression.js";
+import { aliasFunctionName, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 
 /** Thrown when a field shape isn't handled yet by the Zig generator. */
@@ -83,7 +84,7 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
     if (field.computed) throw new ZigNotImplemented("computed conditional field");
     if (field.const !== undefined) throw new ZigNotImplemented("const conditional field");
     const value = `${ctx.selfPath}.${zigFieldName(field.name)}.?`;
-    const inner = emitEncodeValue(field, value, ctx, indent + "    ");
+    const inner = emitEncodeValue({ ...field, conditional: undefined }, value, ctx, indent + "    ");
     return [`${indent}if (${cond}) {`, ...inner, `${indent}}`];
   }
   if (field.type === "padding") return emitPaddingEncode(field, indent);
@@ -171,6 +172,7 @@ function zigStringLiteral(s: string): string {
  * fields and array items. Dispatches on the field's (resolved) shape.
  */
 export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
+  if (isPointer(field)) return emitEncodeValue(withoutBox(field), `${value}.*`, ctx, indent);
   const e = zigEndianness(field.endianness, ctx.endianness);
 
   const prim = zigPrimitiveType(field);
@@ -198,6 +200,9 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
   if (isBuiltinFieldType(field.type)) {
     throw new ZigNotImplemented(`field type '${field.type}'`);
   }
+
+  const recursive = recursiveAlias(field.type, ctx.schema);
+  if (recursive !== null) return [`${indent}try ${aliasFunctionName("encode", recursive)}(${value}, ${ENC}, ${CTX});`];
 
   // Type reference: resolve alias chains and dispatch on the concrete shape.
   const resolved = resolveAlias(ctx.schema, field.type);

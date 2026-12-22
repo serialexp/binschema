@@ -726,6 +726,9 @@ func generateValueConstructionWithSchema(typeName string, value interface{}, var
 		if fieldDef != nil {
 			fieldName := capitalizeFirst(key)
 			formattedVal := formatValueWithSchema(val, fieldDef, types, typePrefix, baseTypeName, key)
+			if fieldIsPointer(baseTypeName, fieldDef, types) {
+				formattedVal = "&" + formattedVal
+			}
 			result += fmt.Sprintf("\t\t\t\t%s: %s,\n", fieldName, formattedVal)
 			continue
 		}
@@ -743,6 +746,55 @@ func generateValueConstructionWithSchema(typeName string, value interface{}, var
 	result += "\t\t\t}\n"
 
 	return result
+}
+
+// valueTarget is the type whose struct a field holds by value, if any.
+func valueTarget(fieldDef map[string]interface{}, types map[string]interface{}) string {
+	target, _ := fieldDef["type"].(string)
+	switch target {
+	case "compressed":
+		target, _ = fieldDef["value_type"].(string)
+	case "back_reference":
+		target, _ = fieldDef["target_type"].(string)
+	}
+	typeDef, ok := types[target].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	switch typeDef["type"] {
+	case "enum", "discriminated_union", "choice":
+		return ""
+	}
+	return target
+}
+
+// fieldIsPointer reports whether the generator makes a field of containingType a
+// pointer because its type would otherwise hold itself by value.
+func fieldIsPointer(containingType string, fieldDef map[string]interface{}, types map[string]interface{}) bool {
+	seen := map[string]bool{}
+	pending := []string{valueTarget(fieldDef, types)}
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if name == "" || seen[name] {
+			continue
+		}
+		if name == containingType {
+			return true
+		}
+		seen[name] = true
+		typeDef := types[name].(map[string]interface{})
+		members, ok := typeDef["sequence"].([]interface{})
+		if !ok {
+			members = []interface{}{typeDef}
+		}
+		for _, member := range members {
+			if memberDef, ok := member.(map[string]interface{}); ok {
+				pending = append(pending, valueTarget(memberDef, types))
+			}
+		}
+	}
+	return false
 }
 
 // formatInstanceFieldValue formats an instance field value
@@ -1198,6 +1250,8 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 		for _, elem := range arr {
 			if elemMap, ok := elem.(map[string]interface{}); ok {
 				result += "\t\t\t\t\t" + formatStructValue(elemMap, typeDef, types, typePrefix, itemType) + ",\n"
+			} else if elemArr, ok := elem.([]interface{}); ok && typeDefType == "array" {
+				result += "\t\t\t\t\t{Value: " + formatArrayTypeAliasValue(elemArr, typeDef, types, typePrefix, itemType) + "},\n"
 			}
 		}
 		result += "\t\t\t\t}"
@@ -1617,8 +1671,15 @@ func formatStructValue(val map[string]interface{}, typeDef map[string]interface{
 					}
 
 
+					// The generated field is a pointer where the type contains itself
+					if fieldIsPointer(typeName, field, types) {
+						formattedVal := formatValueWithSchema(fieldVal, field, types, typePrefix, typeName, fieldName)
+						result += fmt.Sprintf("\t\t\t\t\t\t%s: &%s,\n", goFieldName, formattedVal)
+						continue
+					}
+
 					// Check for optional field - wrap value in pointer helper
-					if fieldType == "optional" {
+					if fieldType == "optional" || fieldType == "compressed" {
 						formattedVal := formatValueWithSchema(fieldVal, field, types, typePrefix, typeName, fieldName)
 						result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formattedVal)
 						continue

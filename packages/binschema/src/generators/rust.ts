@@ -21,6 +21,7 @@ function emitRustVarlengthRead(indent: string, varName: string, encoding: string
 }
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
+import { nestingTypes } from "./recursion.js";
 
 /**
  * Options for Rust code generation
@@ -416,7 +417,7 @@ export function generateRust(
       lines.push(...generateRustEnumType(rustTypeName, typeDef as any, defaultEndianness, defaultBitOrder));
     } else if ("variants" in typeDef) {
       // Discriminated union type - must check before "type" since it has both
-      lines.push(...generateDiscriminatedUnion(rustTypeName, typeDef as any, defaultEndianness, defaultBitOrder, schema));
+      lines.push(...generateDiscriminatedUnion(rustTypeName, name, typeDef as any, defaultEndianness, defaultBitOrder, schema));
     } else if ("type" in typeDef) {
       // Type alias - generate wrapper struct
       lines.push(...generateTypeAlias(rustTypeName, name, typeDef as any, defaultEndianness, defaultBitOrder, schema));
@@ -688,10 +689,17 @@ function collectRigidFieldTargets(field: Field, schema: BinarySchema): Set<strin
 
   // Inline optional (`type: "optional"` shape): Option<T> is rigid.
   if (fieldType === "optional") {
-    const innerType = fieldAny.value_type?.type ?? fieldAny.inner?.type;
+    const innerType = typeof fieldAny.value_type === "string" ? fieldAny.value_type : fieldAny.value_type?.type;
     if (typeof innerType === "string" && schema.types?.[innerType]) {
       targets.add(innerType);
     }
+    return targets;
+  }
+
+  // A decompressed region and the target of a back reference are held as they are.
+  if (fieldType === "compressed" || fieldType === "back_reference") {
+    const heldType = fieldType === "compressed" ? fieldAny.value_type : fieldAny.target_type;
+    if (typeof heldType === "string" && schema.types?.[heldType]) targets.add(heldType);
     return targets;
   }
 
@@ -745,6 +753,10 @@ function collectRigidOutgoingEdges(typeName: string, schema: BinarySchema): Set<
       if (c?.type && schema.types?.[c.type]) targets.add(c.type);
     }
     return targets;
+  }
+  // The newtype of a back reference holds the value it refers to.
+  if (defAny.type === "back_reference" && schema.types?.[defAny.target_type]) {
+    targets.add(defAny.target_type);
   }
   // Type alias: `{ type: "<user type>" }` — rigid pass-through.
   if (typeof defAny.type === "string" && schema.types?.[defAny.type]) {
@@ -805,7 +817,7 @@ function rigidReaches(from: string, to: string, graph: Map<string, Set<string>>)
  * a type cycle.
  *
  * A field is on a cycle when:
- *   - `containingType` is a schema type, AND
+ *   - `containingType` is a struct of the schema, AND
  *   - the field has at least one rigid target type that can reach back to
  *     `containingType` via the rigid type graph.
  *
@@ -815,7 +827,9 @@ function rigidReaches(from: string, to: string, graph: Map<string, Set<string>>)
  */
 function fieldIsRecursive(containingType: string | undefined, field: Field, schema: BinarySchema): boolean {
   if (!containingType) return false;
-  if (!schema.types?.[containingType]) return false;
+  // The wrapper of an alias holds its value as it is: a cycle through it also
+  // passes through the field of a struct.
+  if (!(schema.types?.[containingType] as any)?.sequence) return false;
   const targets = collectRigidFieldTargets(field, schema);
   if (targets.size === 0) return false;
   const graph = getRigidGraph(schema);
@@ -826,9 +840,31 @@ function fieldIsRecursive(containingType: string | undefined, field: Field, sche
   return false;
 }
 
+/** Written in full, since a schema may have a type of its own named `Box`. */
+const BOX = "std::boxed::Box";
+
+/** Whether a struct holds the field as `Option<…>`. */
+function fieldIsOption(field: Field): boolean {
+  return isFieldConditional(field) || field.type === "optional";
+}
+
 /**
- * Check if a type has any nested struct fields
- * Returns true if any field references another struct type
+ * The type of a struct field, given that of its value: `Option` around a
+ * conditional one, and a `Box` around one on a type cycle, which would otherwise
+ * give the struct an infinite size (E0072). The box goes inside the `Option`, so
+ * a value that is absent takes no allocation.
+ */
+function structFieldType(valueType: string, containingType: string | undefined, field: Field, schema: BinarySchema): string {
+  const boxed = fieldIsRecursive(containingType, field, schema);
+  if (isFieldConditional(field)) return boxed ? `Option<${BOX}<${valueType}>>` : `Option<${valueType}>`;
+  if (!boxed) return valueType;
+  return field.type === "optional" ? valueType.replace(/^Option<(.*)>$/, `Option<${BOX}<$1>>`) : `${BOX}<${valueType}>`;
+}
+
+/**
+ * Check if a type has any nested struct fields that refer to their parents.
+ * `visited` holds the types whose fields have been looked at, or are being
+ * looked at, so recursive types end and shared ones are looked at once.
  */
 function hasNestedStructFields(
   fields: Field[],
@@ -844,11 +880,10 @@ function hasNestedStructFields(
       const typeDef = schema.types[fieldType];
       if ("sequence" in typeDef && !visited.has(fieldType)) {
         const nestedFields = (typeDef as any).sequence as Field[];
-        const nestedVisited = new Set(visited);
-        nestedVisited.add(fieldType);
+        visited.add(fieldType);
         if (
           typeHasParentReferences(nestedFields) ||
-          hasNestedStructFields(nestedFields, schema, nestedVisited)
+          hasNestedStructFields(nestedFields, schema, visited)
         ) {
           return true;
         }
@@ -859,9 +894,10 @@ function hasNestedStructFields(
       const items = (field as any).items;
       if (items?.type && schema.types && schema.types[items.type]) {
         const itemTypeDef = schema.types[items.type];
-        if ("sequence" in itemTypeDef) {
+        if ("sequence" in itemTypeDef && !visited.has(items.type)) {
           const itemFields = (itemTypeDef as any).sequence as Field[];
-          if (typeHasParentReferences(itemFields) || hasNestedStructFields(itemFields, schema)) {
+          visited.add(items.type);
+          if (typeHasParentReferences(itemFields) || hasNestedStructFields(itemFields, schema, visited)) {
             return true;
           }
         }
@@ -1356,7 +1392,10 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
 
     // Generate a newtype wrapper for back_reference
     lines.push(`#[derive(Debug, Clone, PartialEq)]`);
-    lines.push(`pub struct ${name}(pub ${targetDecodeName});`);
+    // Boxed on a cycle that no struct is part of, such as a name that may be a
+    // pointer to a name: elsewhere the field of a struct has the box.
+    const boxed = nestingTypes(schema).has(schemaTypeName);
+    lines.push(`pub struct ${name}(pub ${boxed ? `${BOX}<${targetDecodeName}>` : targetDecodeName});`);
     lines.push(``);
     lines.push(`impl ${name} {`);
 
@@ -1411,6 +1450,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
 
     // Generate decode_with_decoder method
     lines.push(`    pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {`);
+    const bodyStart = lines.length;
     lines.push(`        // Read the reference value (${storage})`);
 
     // Read the storage value
@@ -1447,7 +1487,8 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
     lines.push(`        // Restore position`);
     lines.push(`        decoder.restore(outer_view);`);
     lines.push(``);
-    lines.push(`        Ok(Self(value))`);
+    lines.push(`        Ok(Self(${boxed ? `${BOX}::new(value)` : "value"}))`);
+    guardNesting(lines, bodyStart, schemaTypeName, schema);
     lines.push(`    }`);
     lines.push(`}`);
     lines.push(``);
@@ -1726,7 +1767,7 @@ function demoteLetMutIfNeverMutated(
   }
 }
 
-function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
+function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDef: any, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
   const lines: string[] = [];
   const discriminator = unionDef.discriminator;
   const variants = unionDef.variants || [];
@@ -2078,6 +2119,8 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
     lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
   }
 
+  const bodyStart = lines.length;
+
   // Handle peek-based discriminator
   if (discriminator.peek) {
     lines.push(...generatePeekDispatch(name, {
@@ -2091,6 +2134,7 @@ function generateDiscriminatedUnion(name: string, unionDef: any, defaultEndianne
     lines.push(`        Err(binschema_runtime::BinSchemaError::NotImplemented("field-based discriminator".to_string()))`);
   }
 
+  guardNesting(lines, bodyStart, unionTypeName, schema);
   lines.push(`    }`);
   lines.push(`}`);
   lines.push(``);
@@ -3067,17 +3111,8 @@ function generateInputStruct(name: string, schemaTypeName: string, fields: Field
     } else {
       rustType = mapFieldToRustTypeForInput(field, schema, schemaTypeName);
     }
-    // Wrap conditional fields in Option<>
-    if (isFieldConditional(field)) {
-      rustType = `Option<${rustType}>`;
-    }
-    // Wrap in Box<> if this field is on a type cycle, otherwise Rust will
-    // refuse to compile with E0072 "recursive type has infinite size".
-    if (fieldIsRecursive(schemaTypeName, field, schema)) {
-      rustType = `Box<${rustType}>`;
-    }
     const fieldName = toRustFieldName(field.name);
-    lines.push(`    pub ${fieldName}: ${rustType},`);
+    lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, field, schema)},`);
   }
 
   lines.push(`}`);
@@ -3114,16 +3149,8 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
     } else {
       rustType = mapFieldToRustType(field, schema, schemaTypeName);
     }
-    // Wrap conditional fields in Option<>
-    if (isFieldConditional(field)) {
-      rustType = `Option<${rustType}>`;
-    }
-    // Wrap in Box<> if this field is on a type cycle (see fieldIsRecursive).
-    if (fieldIsRecursive(schemaTypeName, field, schema)) {
-      rustType = `Box<${rustType}>`;
-    }
     const fieldName = toRustFieldName(field.name);
-    lines.push(`    pub ${fieldName}: ${rustType},`);
+    lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, field, schema)},`);
   }
 
   // Add instance fields (position-based, decode-only)
@@ -3174,16 +3201,8 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
     } else {
       rustType = mapFieldToRustType(field, schema, schemaTypeName);
     }
-    // Wrap conditional fields in Option<>
-    if (isFieldConditional(field)) {
-      rustType = `Option<${rustType}>`;
-    }
-    // Wrap in Box<> if this field is on a type cycle (see fieldIsRecursive).
-    if (fieldIsRecursive(schemaTypeName, field, schema)) {
-      rustType = `Box<${rustType}>`;
-    }
     const fieldName = toRustFieldName(field.name);
-    lines.push(`    pub ${fieldName}: ${rustType},`);
+    lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, field, schema)},`);
   }
 
   // Add instance fields (position-based, decode-only)
@@ -3377,7 +3396,7 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
 
     // Generate From<Output> for Input conversion (drops computed/const fields)
     // This enables encoding from Output structs (e.g., in choice variant encoding)
-    lines.push(...generateFromOutputToInput(name, fields, schema));
+    lines.push(...generateFromOutputToInput(name, schemaTypeName, fields, schema));
 
     // Generate From<Input> for Output conversion (fills in const, placeholder
     // for computed). Lets callers construct discriminated_union / choice
@@ -3474,7 +3493,7 @@ function generateOutputEncodeDelegation(name: string, fields: Field[], schema: B
  * Returns the conversion expression for the field value.
  * Composite types need .into(), arrays of composites need .into_iter().map().collect(), etc.
  */
-function generateFromFieldConversion(fieldName: string, field: Field, schema: BinarySchema): string {
+function generateFromFieldConversion(fieldName: string, containingType: string, field: Field, schema: BinarySchema): string {
   const isConditional = isFieldConditional(field);
 
   // Helper: check if an array item type needs conversion. A type only
@@ -3527,6 +3546,8 @@ function generateFromFieldConversion(fieldName: string, field: Field, schema: Bi
         if (!targetType) return false;
         return typeNeedsInputOutputSuffix(targetType, schema);
       }
+      case "compressed":
+        return typeNeedsInputOutputSuffix((field as any).value_type, schema);
       default: {
         // Named type reference - convert only when there's an actual split.
         return typeNeedsInputOutputSuffix(field.type, schema);
@@ -3568,6 +3589,12 @@ function generateFromFieldConversion(fieldName: string, field: Field, schema: Bi
     return accessor;
   }
 
+  // `into` does not reach into a box, so the value is converted and boxed again.
+  if (fieldIsRecursive(containingType, field, schema)) {
+    if (isConditional && field.type === "optional") return `${accessor}.map(|v| ${BOX}::new((*v).map(|x| x.into())))`;
+    return fieldIsOption(field) ? `${accessor}.map(|x| ${BOX}::new((*x).into()))` : `${BOX}::new((*${accessor}).into())`;
+  }
+
   // For conditional fields: the field is Option<T> in both Input and Output,
   // but the inner T differs. Need to .map() the conversion.
   if (isConditional) {
@@ -3600,7 +3627,7 @@ function generateFromFieldConversion(fieldName: string, field: Field, schema: Bi
  * Generates a From<XOutput> for XInput impl that copies only Input fields
  * Handles type conversion for composite types (Vec, Option, nested structs)
  */
-function generateFromOutputToInput(name: string, fields: Field[], schema: BinarySchema): string[] {
+function generateFromOutputToInput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema): string[] {
   const lines: string[] = [];
   const inputFields = fields.filter(f => f.name && f.type && f.type !== "padding" && isInputField(f));
 
@@ -3610,7 +3637,7 @@ function generateFromOutputToInput(name: string, fields: Field[], schema: Binary
   lines.push(`        Self {`);
   for (const field of inputFields) {
     const fieldName = toRustFieldName(field.name!);
-    const conversion = generateFromFieldConversion(fieldName, field, schema);
+    const conversion = generateFromFieldConversion(fieldName, schemaTypeName, field, schema);
     lines.push(`            ${fieldName}: ${conversion},`);
   }
   lines.push(`        }`);
@@ -4033,7 +4060,7 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
       if (refreshExpr !== null) {
         expr = refreshExpr;
       } else {
-        expr = generateFromFieldConversion(fieldName, field, schema).replace(/\bo\./g, "i.");
+        expr = generateFromFieldConversion(fieldName, schemaTypeName, field, schema).replace(/\bo\./g, "i.");
       }
     }
     lines.push(`            ${fieldName}: ${expr},`);
@@ -5617,6 +5644,9 @@ function generateEncodeFieldWithValue(field: Field, valueVar: string, defaultEnd
       lines.push(emitRustVarlengthWrite(indent, `*${valueVar}`, encoding));
       break;
     }
+    case "compressed":
+      lines.push(...generateEncodeCompressed(field, valueVar, defaultEndianness, indent));
+      break;
 
     case "bytes":
     case "optional":
@@ -5625,7 +5655,6 @@ function generateEncodeFieldWithValue(field: Field, valueVar: string, defaultEnd
     case "back_reference":
     case "choice":
     case "padding":
-    case "compressed":
       // This helper encodes the *unwrapped* value of an optional or
       // conditional field and has no schema to resolve nested shapes with, so
       // these cannot be emitted here. Before, they fell into the type-reference
@@ -5754,6 +5783,8 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
   }
 
+  const bodyStart = lines.length;
+
   // Compute per-field byte-alignment for optimized decode calls
   const fieldAlignments = computeFieldAlignments(fields);
 
@@ -5786,9 +5817,8 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     }
     const fieldName = toRustFieldName(field.name);
     const localName = toRustLocalName(field.name);
-    // Box-wrap recursive fields so the struct has a fixed size (E0072).
     if (fieldIsRecursive(schemaTypeName, field, schema)) {
-      lines.push(`            ${fieldName}: Box::new(${localName}),`);
+      lines.push(`            ${fieldName}: ${fieldIsOption(field) ? `${localName}.map(${BOX}::new)` : `${BOX}::new(${localName})`},`);
     } else {
       lines.push(`            ${fieldName}: ${localName},`);
     }
@@ -5800,9 +5830,22 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     }
   }
   lines.push(`        })`);
+  if (schemaTypeName) guardNesting(lines, bodyStart, schemaTypeName, schema);
   lines.push(`    }`);
 
   return lines;
+}
+
+/**
+ * Make the decode function whose body starts at `lines[bodyStart]` count
+ * towards the nesting limit, if its type is recursive.
+ */
+function guardNesting(lines: string[], bodyStart: number, schemaTypeName: string, schema: BinarySchema): void {
+  if (!nestingTypes(schema).has(schemaTypeName)) return;
+  const body = lines.splice(bodyStart);
+  lines.push(`        decoder.nested(|decoder| {`);
+  for (const line of body) lines.push(line ? `    ${line}` : line);
+  lines.push(`        })`);
 }
 
 /**
@@ -7473,12 +7516,8 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
       break;
     }
     case "compressed":
-      // The full field decoder handles `compressed`; this conditional-field
-      // variant never grew a case, and used to fall into the type-reference
-      // default where it would look up a schema type named "compressed".
-      throw new Error(
-        "Rust generator does not support a conditional `compressed` field (only unconditional ones)",
-      );
+      lines.push(...generateDecodeCompressed(field, varName, defaultEndianness, indent, schema));
+      break;
 
     default:
       // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.

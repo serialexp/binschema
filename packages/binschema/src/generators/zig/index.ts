@@ -35,6 +35,7 @@ import {
 } from "./types.js";
 import { generateFieldEncode, emitEncodeValue, ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { generateFieldDecode, emitDecodeValue } from "./decode.js";
+import { emitNestingGuard, isRecursiveArray, recursiveAlias, withBoxes } from "./recursion.js";
 import { generateEnumCode } from "./enum.js";
 import { collectUnionTypes } from "./union.js";
 import {
@@ -135,7 +136,13 @@ export function generateZig(
     } else if ((typeDef as any).type === "discriminated_union" || (typeDef as any).type === "choice") {
       // Named DU/choice types map to a shared named union (emitted above by
       // collectUnionTypes) and have encode/decode inlined into each referencing
-      // parent. Nothing further to emit here.
+      // parent, which would never end for one that contains itself.
+      if (recursiveAlias(name, schema)) {
+        if ((typeDef as any).discriminator?.field || (typeDef as any).byte_budget) {
+          throw new ZigNotImplemented(`'${name}' contains itself and depends on a field of its parent`);
+        }
+        lines.push(...generateAliasFunctions(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
+      }
     } else if (
       (typeDef as any).type === "string" ||
       (typeDef as any).type === "bytes" ||
@@ -182,7 +189,7 @@ function generateStructCode(
 ): string[] {
   resetVarCounter();
   const typeNameZ = zigTypeName(name);
-  const fields = typeDef.sequence || [];
+  const fields = withBoxes(typeDef.sequence || [], name, schema);
   const bo = zigBitOrder(bitOrder, "msb_first");
 
   const emit: EmitCtx = { schema, endianness, bitOrder, selfPath: "self", fields, selfTypeName: name, rootTypeName, rootFieldNames };
@@ -215,7 +222,7 @@ function generateStructCode(
   // assumed already present in the stream), so they carry no default.
   const instances = (typeDef.instances || []) as any[];
   for (const inst of instances) {
-    lines.push(`    ${zigFieldName(inst.name)}: ${instanceMemberType(inst, schema)},`);
+    lines.push(`    ${zigFieldName(inst.name)}: ${instanceMemberType(inst, schema, name)},`);
   }
   lines.push(``);
 
@@ -330,6 +337,7 @@ function generateStructCode(
   if (structHasFieldIdDelta(fields)) {
     decBody.unshift(`        var ${FIELD_ID_ACC}: u64 = 0;`);
   }
+  decBody.unshift(...emitNestingGuard(name, schema, "        "));
   // In `_root` schemas the root pointer is threaded separately (seeded below);
   // discard only allocator/decoder here.
   const discardParams: [string, string][] = usesRoot
@@ -525,7 +533,9 @@ function fieldDefault(field: any, schema: BinarySchema): string {
  * Emit free `encode<Name>` / `decode<Name>` functions for a top-level
  * string/bytes/array type (one with no Zig type of its own). These let such a
  * type act as a standalone entry point. The value type is its inline Zig
- * representation (`[]const u8` or `[]const Item`).
+ * representation (`[]const u8` or `[]const Item`). Types that contain themselves
+ * without a struct in between are coded by these functions wherever they are used
+ * (see recursion.ts).
  */
 function generateAliasFunctions(
   name: string,
@@ -536,12 +546,14 @@ function generateAliasFunctions(
 ): string[] {
   resetVarCounter();
   const pascal = zigTypeName(name);
-  const valueType = zigDeclaredType(typeDef, schema);
+  const nominal = isRecursiveArray(name, schema);
+  const valueType = nominal ? pascal : zigDeclaredType(typeDef, schema);
   const bo = zigBitOrder(bitOrder, "msb_first");
   const emit: EmitCtx = { schema, endianness, bitOrder, selfPath: "" };
   const inlineField = { ...typeDef, name: undefined };
 
   const lines: string[] = [];
+  if (nominal) lines.push(`pub const ${pascal} = struct { value: ${zigDeclaredType(typeDef, schema)} };`, ``);
 
   // encode<Name>: build encoder + ctx, delegate, finish.
   lines.push(`pub fn encode${pascal}(value: ${valueType}, ${ALLOC}: std.mem.Allocator) ${ERR}![]u8 {`);
@@ -559,7 +571,7 @@ function generateAliasFunctions(
 
   // encode<Name>Into: threaded worker.
   lines.push(`pub fn encode${pascal}Into(value: ${valueType}, ${ENC}: *${RT}.BitStreamEncoder, ${CTX}: *${RT}.EncodeContext) ${ERR}!void {`);
-  const encBody = emitEncodeValue(inlineField, "value", emit, "    ");
+  const encBody = emitEncodeValue(inlineField, nominal ? "value.value" : "value", emit, "    ");
   lines.push(...discardsFor(encBody, [["value", "value"], [CTX, CTX]], "    "));
   lines.push(...encBody);
   lines.push(`}`);
@@ -574,7 +586,10 @@ function generateAliasFunctions(
 
   // decode<Name>With: threaded worker.
   lines.push(`pub fn decode${pascal}With(${decodeParams()}) ${ERR}!${valueType} {`);
-  const decBody = emitDecodeValue(inlineField, emit, "result", "result", "    ");
+  const decBody = [
+    ...emitNestingGuard(name, schema, "    "),
+    ...emitDecodeValue(inlineField, emit, nominal ? "result.value" : "result", "result", "    "),
+  ];
   lines.push(...discardsFor(decBody, [[ALLOC, ALLOC], [DEC, DEC], [ROOT, ROOT]], "    "));
   lines.push(`    var result: ${valueType} = undefined;`);
   lines.push(...decBody);

@@ -508,6 +508,25 @@ class BitStreamEncoder:
         return bits
 
 
+DEFAULT_MAX_NESTING_DEPTH = 128
+
+_max_nesting_depth = DEFAULT_MAX_NESTING_DEPTH
+
+
+def set_max_nesting_depth(levels: int) -> None:
+    """Set how many values of recursive types may be nested in each other in one
+    decode.
+
+    Applies to every decode from now on. The default is 128; input that nests
+    deeper fails with INVALID_VALUE. Python's own recursion limit still applies,
+    so a much higher limit here needs ``sys.setrecursionlimit`` as well.
+    """
+    global _max_nesting_depth
+    if levels < 0:
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid nesting limit: {levels}")
+    _max_nesting_depth = levels
+
+
 class DecodeFrame:
     """A run of input whose byte length was declared up front, being decoded
     item by item. Made by BitStreamDecoder.enter_frame."""
@@ -547,6 +566,8 @@ class BitStreamDecoder:
         self._zero_width_items: int = 0
         # What compressed regions so far declared they expand to.
         self._decompressed_bytes: int = 0
+        # Values of recursive types being decoded right now.
+        self._nesting_depth: int = 0
 
     def _end_of_input(self) -> BinSchemaError:
         """The error for a read past the last readable byte.
@@ -614,11 +635,27 @@ class BitStreamDecoder:
         region._in_frame = True
         region._zero_width_items = self._zero_width_items
         region._decompressed_bytes = self._decompressed_bytes
+        region._nesting_depth = self._nesting_depth
 
     def leave_region(self, region: "BitStreamDecoder") -> None:
         """Take over what the region's decoder has used of the limits."""
         self._zero_width_items = region._zero_width_items
         self._decompressed_bytes = region._decompressed_bytes
+
+    def enter_nested(self) -> None:
+        """Start decoding a value of a recursive type. The input decides how deep
+        those go, so without a limit it could exhaust the stack."""
+        if self._nesting_depth >= _max_nesting_depth:
+            raise BinSchemaError(
+                ErrorCode.INVALID_VALUE,
+                f"Values are nested more than {_max_nesting_depth} levels deep (see set_max_nesting_depth)",
+                position=self._byte_offset,
+            )
+        self._nesting_depth += 1
+
+    def leave_nested(self) -> None:
+        """End the value started by enter_nested."""
+        self._nesting_depth -= 1
 
     def charge_decompressed(self, size: int, limit: int) -> None:
         """Count a region that expands to size bytes towards the limit for the

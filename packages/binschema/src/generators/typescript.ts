@@ -5,6 +5,7 @@ import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
 import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeVarName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf } from "./typescript/type-utils.js";
 import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { nestingTypes } from "./recursion.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -263,7 +264,7 @@ function generateEnumTypeCode(
 
   // Generate decoder class
   code += `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string, private context?: any) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
@@ -681,7 +682,7 @@ function generateTypeAliasEncoder(
   code += `  }\n\n`;
   // Add context parameter if schema uses context threading
   const hasContext = schemaRequiresContext(schema);
-  const contextParam = hasContext ? ', context: EncodingContext = EMPTY_CONTEXT' : '';
+  const contextParam = hasContext ? ', context: EncodingContext = emptyContext()' : '';
   code += `  encode(value: ${typeName}Input${contextParam}): Uint8Array {\n`;
   code += `    // Reset compression dictionary for each encode\n`;
   code += `    this.compressionDict.clear();\n\n`;
@@ -714,40 +715,25 @@ function generateTypeAliasDecoder(
   globalBitOrder: string
 ): string {
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
   code += `  decode(): ${typeName}Output {\n`;
 
-  // For simple types, decode directly and return
-  // For complex types (arrays, etc), use existing decoding logic
   if ('type' in aliasedType) {
-    switch (aliasedType.type) {
-      case "array":
-        // Use existing array decoding logic
-        code += `    let value: any = {};\n`;
-        code += generateDecodeFieldCoreImpl(
-          { ...aliasedType, name: 'result' },
-          schema,
-          globalEndianness,
-          'result',
-          '    '
-        );
-        code += `    return value.result;\n`;
-        break;
-      default:
-        // For primitives and type references, decode and return directly
-        code += `    let value: any = {};\n`;
-        code += generateDecodeFieldCoreImpl(
-          { ...aliasedType, name: 'result' },
-          schema,
-          globalEndianness,
-          'result',
-          '    '
-        );
-        code += `    return value.result;\n`;
-    }
+    const nested = nestingTypes(schema).has(typeName);
+    code += `    let value: any = {};\n`;
+    if (nested) code += `    this.enterNested();\n`;
+    code += generateDecodeFieldCoreImpl(
+      { ...aliasedType, name: 'result' },
+      schema,
+      globalEndianness,
+      'result',
+      '    '
+    );
+    if (nested) code += `    this.leaveNested();\n`;
+    code += `    return value.result;\n`;
   }
 
   code += `  }\n`;
@@ -1076,7 +1062,7 @@ function generateEncoder(
   // Generate encode method
   // Add context parameter if schema uses context threading
   const hasContext = schemaRequiresContext(schema);
-  const contextParam = hasContext ? ', context: EncodingContext = EMPTY_CONTEXT' : '';
+  const contextParam = hasContext ? ', context: EncodingContext = emptyContext()' : '';
   code += `  encode(value: ${typeName}Input${contextParam}): Uint8Array {\n`;
   code += `    // Reset compression dictionary for each encode\n`;
   code += `    this.compressionDict.clear();\n\n`;
@@ -1608,6 +1594,11 @@ function generateEncodeChoice(
   return code;
 }
 
+/** Expression that decodes a `typeName` with a decoder of its own, from where this decoder is. */
+function decodeWithExpr(typeName: string, contextExpr: string): string {
+  return `this.decodeWith(new ${decoderClassName(typeName)}(this.inputBytes, ${contextExpr}))`;
+}
+
 /**
  * Generate decoding for choice (flat discriminated union)
  */
@@ -1680,11 +1671,7 @@ function generateDecodeChoice(
     const baseObject = getOwnerObjectPath(target);
 
     // Choice uses flat structure - decode directly into target without wrapper
-    code += `${inner}  const decoder = new ${decoderClassName(choice.type)}(this.bytes.slice(this.byteOffset), ${baseObject});\n`;
-    code += `${inner}  decoder.adoptUsage(this);\n`;
-    code += `${inner}  const decodedValue = decoder.decode();\n`;
-    code += `${inner}  this.adoptUsage(decoder);\n`;
-    code += `${inner}  this.byteOffset += decoder.byteOffset;\n`;
+    code += `${inner}  const decodedValue = ${decodeWithExpr(choice.type, baseObject)};\n`;
 
     // Add type property for TypeScript discrimination (flat structure, not wrapped)
     code += `${inner}  ${target} = { ...decodedValue, type: '${choice.type}' };\n`;
@@ -1859,6 +1846,10 @@ function generateEncodeTypeReference(
     throw new Error(`Unknown type '${typeRef}' - not found in schema.types and not a built-in primitive`);
   }
 
+  if (nestingTypes(schema).has(typeRef)) {
+    return generateEncodeWithOwnEncoder(typeRef, schema, valuePath, indent, contextVarName, baseContextVar);
+  }
+
   const typeDefAny = typeDef as any;
 
   // Handle enum types - write the underlying repr value
@@ -1889,6 +1880,18 @@ function generateEncodeTypeReference(
   // Composite type - always use encoder class for correctness
   // This ensures each type's encode() method handles its own skip logic,
   // especially important for types with from_after_field computed fields
+  return generateEncodeWithOwnEncoder(typeRef, schema, valuePath, indent, contextVarName, baseContextVar);
+}
+
+/** Encode a value of a named type with that type's encoder class. */
+function generateEncodeWithOwnEncoder(
+  typeRef: string,
+  schema: BinarySchema,
+  valuePath: string,
+  indent: string,
+  contextVarName?: string,
+  baseContextVar?: string
+): string {
   let code = "";
 
   // Extract field name and parent path from valuePath (e.g., "value.inner" -> field="inner", parent="value")
@@ -1952,9 +1955,10 @@ function generateDecoder(
   const fields = getTypeFields(typeDef);
   const typeDefAny = typeDef as any;
   const hasInstances = typeDefAny.instances && Array.isArray(typeDefAny.instances) && typeDefAny.instances.length > 0;
+  const nested = nestingTypes(schema).has(typeName);
 
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string, private context?: any) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
@@ -1972,9 +1976,11 @@ function generateDecoder(
       code += `    let __field_id_acc = 0;\n`;
     }
 
+    if (nested) code += `    this.enterNested();\n`;
     for (const field of fields) {
       code += generateDecodeField(field, schema, globalEndianness, "    ", addTraceLogs);
     }
+    if (nested) code += `    this.leaveNested();\n`;
 
     code += `    return value;\n`;
   } else {
@@ -2010,9 +2016,12 @@ function generateDecoderWithLazyFields(
     code += `${indent}let __field_id_acc = 0;\n`;
   }
 
+  const nested = nestingTypes(schema).has(typeName);
+  if (nested) code += `${indent}this.enterNested();\n`;
   for (const field of fields) {
     code += generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs).replace(/value\./g, "sequenceData.");
   }
+  if (nested) code += `${indent}this.leaveNested();\n`;
 
   // Create class instance with lazy getters
   code += `\n${indent}// Create instance with lazy getters for position fields\n`;
@@ -2269,6 +2278,19 @@ function generateDecodeDiscriminatedUnion(
   indent: string,
   addTraceLogs: boolean = false
 ): string {
+  // A block of its own, as a struct may hold several unions.
+  const body = generateDecodeDiscriminatedUnionBody(field, schema, globalEndianness, fieldName, indent + "  ", addTraceLogs);
+  return `${indent}{\n${body}${indent}}\n`;
+}
+
+function generateDecodeDiscriminatedUnionBody(
+  field: any,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  fieldName: string,
+  indent: string,
+  addTraceLogs: boolean
+): string {
   const target = getTargetPath(fieldName);
   let code = "";
 
@@ -2287,8 +2309,6 @@ function generateDecodeDiscriminatedUnion(
     vi: string // inner indent
   ): string {
     let c = "";
-    const variantTypeDef = schema.types[variant.type];
-    const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
     const baseObject = getOwnerObjectPath(target);
 
     if (byteBudget) {
@@ -2296,21 +2316,10 @@ function generateDecodeDiscriminatedUnion(
       c += `${vi}const decoder = new ${decoderClassName(variant.type)}(_budgetSlice, ${baseObject});\n`;
       c += `${vi}decoder.adoptUsage(this);\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
-    } else if (isBackReference) {
-      // Back-reference variant: pass full bytes (may seek to earlier offsets)
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, ${baseObject});\n`;
-      c += `${vi}decoder.byteOffset = this.byteOffset;\n`;
-      c += `${vi}decoder.adoptUsage(this);\n`;
-      c += `${vi}const ${resultVar} = decoder.decode();\n`;
-      c += `${vi}this.byteOffset = decoder.byteOffset;\n`;
+      c += `${vi}this.adoptUsage(decoder);\n`;
     } else {
-      // Non-reference variant: pass sliced bytes (standard pattern)
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), ${baseObject});\n`;
-      c += `${vi}decoder.adoptUsage(this);\n`;
-      c += `${vi}const ${resultVar} = decoder.decode();\n`;
-      c += `${vi}this.byteOffset += decoder.byteOffset;\n`;
+      c += `${vi}const ${resultVar} = ${decodeWithExpr(variant.type, baseObject)};\n`;
     }
-    c += `${vi}this.adoptUsage(decoder);\n`;
     c += `${vi}${target} = { type: '${variant.type}', value: ${resultVar} };\n`;
     return c;
   }
@@ -2433,23 +2442,7 @@ function generateDecodeDiscriminatedUnionInline(
         const ifKeyword = i === 0 ? "if" : "else if";
 
         code += `${indent}${ifKeyword} (${condition}) {\n`;
-        const variantTypeDef = schema.types[variant.type];
-        const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
-
-        if (isBackReference) {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
-          code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
-          code += `${indent}  decoder.adoptUsage(this);\n`;
-          code += `${indent}  const decodedValue = decoder.decode();\n`;
-          code += `${indent}  this.adoptUsage(decoder);\n`;
-          code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;
-        } else {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), value);\n`;
-          code += `${indent}  decoder.adoptUsage(this);\n`;
-          code += `${indent}  const decodedValue = decoder.decode();\n`;
-          code += `${indent}  this.adoptUsage(decoder);\n`;
-          code += `${indent}  this.byteOffset += decoder.byteOffset;\n`;
-        }
+        code += `${indent}  const decodedValue = ${decodeWithExpr(variant.type, "value")};\n`;
         code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;
         code += `${indent}}`;
         if (i < variants.length - 1) {
@@ -2458,23 +2451,7 @@ function generateDecodeDiscriminatedUnionInline(
       } else {
         // Fallback variant
         code += ` else {\n`;
-        const variantTypeDef = schema.types[variant.type];
-        const isBackReference = variantTypeDef && (variantTypeDef as any).type === "back_reference";
-
-        if (isBackReference) {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.inputBytes, value);\n`;
-          code += `${indent}  decoder.byteOffset = this.byteOffset;\n`;
-          code += `${indent}  decoder.adoptUsage(this);\n`;
-          code += `${indent}  const decodedValue = decoder.decode();\n`;
-          code += `${indent}  this.adoptUsage(decoder);\n`;
-          code += `${indent}  this.byteOffset = decoder.byteOffset;\n`;
-        } else {
-          code += `${indent}  const decoder = new ${decoderClassName(variant.type)}(this.bytes.slice(this.byteOffset), value);\n`;
-          code += `${indent}  decoder.adoptUsage(this);\n`;
-          code += `${indent}  const decodedValue = decoder.decode();\n`;
-          code += `${indent}  this.adoptUsage(decoder);\n`;
-          code += `${indent}  this.byteOffset += decoder.byteOffset;\n`;
-        }
+        code += `${indent}  const decodedValue = ${decodeWithExpr(variant.type, "value")};\n`;
         code += `${indent}  ${arrayName}.push({ type: '${variant.type}', value: decodedValue });\n`;
         code += `${indent}}\n`;
       }
@@ -2671,6 +2648,14 @@ function generateDecodeTypeReference(
   }
 
   const typeDefAny = typeDef as any;
+
+  // A type that contains itself cannot be inlined
+  if (nestingTypes(schema).has(typeRef)) {
+    const context = typeDefAny.instances?.length > 0
+      ? "{ _root: this.context?._root || this, _rootDecoder: this.context?._rootDecoder || this }"
+      : getOwnerObjectPath(target);
+    return `${indent}${target} = ${decodeWithExpr(typeRef, context)};\n`;
+  }
 
   // Handle enum types - read repr value and validate
   if (isEnumType(typeDef)) {

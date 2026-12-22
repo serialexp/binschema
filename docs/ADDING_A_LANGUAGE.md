@@ -550,6 +550,19 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     unused parameters from the emitted code, not from a guess about the schema.
     See `local_names_*`.
 
+14. **A type may contain itself, and writing types out where they are used never
+    ends then.** Every generator inlined something (type references, choice arms,
+    array items) and overflowed its own stack, or, where it did not, produced
+    decoders that let the input exhaust the reader's. `generators/recursion.ts`
+    has `nestingTypes(schema)`: call the type's own decoder for those, and guard
+    that decoder with the runtime's nesting limit, carried into regions like the
+    other limits. Struct layout is a separate question: only a value held *in
+    place* needs a pointer (not one in an array), and the pointer goes inside the
+    optional. Do not forget the cycles without a struct (an array of itself, a
+    pointer to a union that holds the pointer): where the language has no recursive
+    type alias, they need a named wrapper. The harness must build the same shapes,
+    and its JSON parser has to survive a value 128 levels deep. See `recursive_*`.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

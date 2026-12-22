@@ -405,6 +405,19 @@ pub const BitStreamEncoder = struct {
     }
 };
 
+/// The limit that applies until `setMaxNestingDepth` is called.
+pub const default_max_nesting_depth: usize = 128;
+
+var max_nesting_depth: std.atomic.Value(usize) = .init(default_max_nesting_depth);
+
+/// Set how many values of recursive types may be nested in each other in one
+/// decode. Applies to every decode from now on. Input that nests deeper fails with
+/// `error.InvalidValue`. Every level takes stack space, so a much higher limit
+/// needs threads with a larger stack.
+pub fn setMaxNestingDepth(levels: usize) void {
+    max_nesting_depth.store(levels, .monotonic);
+}
+
 /// Where a decoder stands and which bytes it may read.
 pub const DecodeView = struct {
     bytes: []const u8,
@@ -447,6 +460,8 @@ pub const BitStreamDecoder = struct {
     zero_width_items: usize = 0,
     /// What the `compressed` regions read so far expand to, in bytes.
     decompressed_bytes: u64 = 0,
+    /// Values of recursive types being decoded right now.
+    nesting_depth: usize = 0,
 
     pub fn init(data: []const u8, bit_order: BitOrder) BitStreamDecoder {
         return .{ .bytes = data, .input = data, .bit_order = bit_order };
@@ -461,6 +476,7 @@ pub const BitStreamDecoder = struct {
         region.in_frame = true;
         region.zero_width_items = self.zero_width_items;
         region.decompressed_bytes = self.decompressed_bytes;
+        region.nesting_depth = self.nesting_depth;
         return region;
     }
 
@@ -476,6 +492,22 @@ pub const BitStreamDecoder = struct {
         const total = self.decompressed_bytes +| size;
         if (total > limit or total == std.math.maxInt(u64)) return error.InvalidValue;
         self.decompressed_bytes = total;
+    }
+
+    /// Start decoding a value of a recursive type. The input decides how deep those
+    /// go, so without a limit it could exhaust the stack.
+    pub fn enterNested(self: *BitStreamDecoder) Error!void {
+        return self.enterNestedWithin(max_nesting_depth.load(.monotonic));
+    }
+
+    fn enterNestedWithin(self: *BitStreamDecoder, limit: usize) Error!void {
+        if (self.nesting_depth >= limit) return error.InvalidValue;
+        self.nesting_depth += 1;
+    }
+
+    /// End the value that the last `enterNested` that succeeded started.
+    pub fn leaveNested(self: *BitStreamDecoder) void {
+        self.nesting_depth -= 1;
     }
 
     /// The error for a read past the readable bytes. A frame's bytes were all
@@ -1190,4 +1222,20 @@ test "wholeBytesSince rejects a partial byte" {
     try testing.expectEqual(@as(usize, 1), try enc.wholeBytesSince(0, 0));
     try enc.writeBits(1, 4);
     try testing.expectError(error.AlignmentRequired, enc.wholeBytesSince(0, 0));
+}
+
+test "nesting is limited, also across regions" {
+    var dec = BitStreamDecoder.init(&.{ 1, 2 }, .msb_first);
+    try dec.enterNestedWithin(3);
+    var region = dec.enterRegion(&.{3});
+    try region.enterNestedWithin(3);
+    try region.enterNestedWithin(3);
+    try std.testing.expectError(error.InvalidValue, region.enterNestedWithin(3));
+    region.leaveNested();
+    try region.enterNestedWithin(3);
+    region.leaveNested();
+    region.leaveNested();
+    dec.leaveRegion(&region);
+    dec.leaveNested();
+    try std.testing.expectEqual(@as(usize, 0), dec.nesting_depth);
 }

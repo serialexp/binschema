@@ -562,6 +562,21 @@ export interface DecodeFrame {
   lastBit: number;
 }
 
+let maxNestingDepth = 128;
+
+/**
+ * Set how deep values of types that contain themselves may be nested. Applies to
+ * every decode from now on. The default is 128; a value nested deeper fails with
+ * INVALID_VALUE. Each level takes some of the call stack, so a limit far above
+ * the default needs a stack to match.
+ */
+export function setMaxNestingDepth(levels: number): void {
+  if (!(levels >= 0)) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid nesting limit: ${levels}`);
+  }
+  maxNestingDepth = levels;
+}
+
 /**
  * BitStreamDecoder - Read bits from a byte stream
  */
@@ -579,6 +594,8 @@ export class BitStreamDecoder {
   private bitOffset: number = 0; // Bits read from current byte (0-7)
   private bitOrder: BitOrder;
   private savedPositions: number[] = []; // Stack for push/popPosition
+  /** Offsets of the back references being followed, to detect cycles. */
+  protected visitedOffsets?: Set<number>;
 
   // Position stack depth limit (prevents DoS via deeply nested pointers)
   private static readonly MAX_POSITION_STACK_DEPTH = 128;
@@ -592,6 +609,8 @@ export class BitStreamDecoder {
   private zeroWidthItems = 0;
   /** Bytes that `compressed` regions declared they expand to. */
   private decompressedBytes = 0;
+  /** How many values of types that contain themselves are being decoded, one inside the other. */
+  private nestingDepth = 0;
 
   constructor(bytes: Uint8Array | number[], bitOrder: BitOrder = "msb_first") {
     this._bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -747,6 +766,42 @@ export class BitStreamDecoder {
   adoptUsage(other: BitStreamDecoder): void {
     this.zeroWidthItems = other.zeroWidthItems;
     this.decompressedBytes = other.decompressedBytes;
+    this.nestingDepth = other.nestingDepth;
+  }
+
+  /**
+   * Decode part of the value with a decoder of its own, which must have been
+   * made for this decoder's `inputBytes`. It reads from where this decoder is
+   * and sees no more of the input; afterwards this decoder continues where it
+   * stopped.
+   */
+  decodeWith<T>(decoder: BitStreamDecoder & { decode(): T }): T {
+    decoder._bytes = this._bytes;
+    decoder.byteOffset = this.byteOffset;
+    decoder.bitOffset = this.bitOffset;
+    decoder.adoptUsage(this);
+    const value = decoder.decode();
+    decoder._bytes = decoder._input;
+    this.byteOffset = decoder.byteOffset;
+    this.bitOffset = decoder.bitOffset;
+    this.adoptUsage(decoder);
+    return value;
+  }
+
+  /** Start decoding a value of a type that contains itself. Throws beyond the nesting limit. */
+  enterNested(): void {
+    if (this.nestingDepth >= maxNestingDepth) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `Value is nested more than ${maxNestingDepth} levels deep (see setMaxNestingDepth)`,
+        { position: this.byteOffset }
+      );
+    }
+    this.nestingDepth++;
+  }
+
+  leaveNested(): void {
+    this.nestingDepth--;
   }
 
   /** Make the whole input readable, for a read at an absolute position. Returns what `restoreView` needs. */

@@ -384,7 +384,7 @@ function generatePrimitiveEncoding(
       break;
     case "string":
       code += `${indent}{\n`;
-      code += `${indent}  const encoder = new TextEncoder();\n`;
+      code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
       code += `${indent}  const bytes = encoder.encode(${valuePath});\n`;
       code += `${indent}  for (const byte of bytes) {\n`;
       code += `${indent}    ${encoderVar}.writeUint8(byte);\n`;
@@ -614,7 +614,7 @@ function generateRuntimeSizeComputation(
   code += `${indent}  }\n`;
   code += `${indent}} else if (typeof ${sizeVar}_val === 'string') {\n`;
   code += `${indent}  // Encode string\n`;
-  code += `${indent}  const encoder = new TextEncoder();\n`;
+  code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
   code += `${indent}  const bytes = encoder.encode(${sizeVar}_val);\n`;
   code += `${indent}  for (const byte of bytes) {\n`;
   code += `${indent}    ${sizeVar}_temp.writeUint8(byte);\n`;
@@ -940,7 +940,7 @@ export function generateEncodeComputedField(
         code += `${indent}${computedVar} = new ${encoderClassName(filterType)}().calculateSize(${targetPath});\n`;
       } else if (computed.encoding) {
         code += `${indent}{\n`;
-        code += `${indent}  const encoder = new TextEncoder();\n`;
+        code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
         code += `${indent}  ${computedVar} = encoder.encode(${targetPath}).length;\n`;
         code += `${indent}}\n`;
       } else {
@@ -1010,7 +1010,7 @@ export function generateEncodeComputedField(
         code += `${indent}${computedVar} = new ${encoderClassName(filterType)}().calculateSize(${targetPath});\n`;
       } else if (computed.encoding) {
         code += `${indent}{\n`;
-        code += `${indent}  const encoder = new TextEncoder();\n`;
+        code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
         code += `${indent}  ${computedVar} = encoder.encode(${targetPath}).length;\n`;
         code += `${indent}}\n`;
       } else {
@@ -1067,7 +1067,7 @@ export function generateEncodeComputedField(
       if (computed.encoding) {
         // String byte length with specific encoding
         code += `${indent}{\n`;
-        code += `${indent}  const encoder = new TextEncoder();\n`;
+        code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
         code += `${indent}  ${computedVar} = encoder.encode(${targetPath}).length;\n`;
         code += `${indent}}\n`;
       } else {

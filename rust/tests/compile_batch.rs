@@ -169,6 +169,7 @@ fn prefix_type_names(code: &str, prefix: &str) -> String {
     result = result.replace("std::vec::Vec", "__PLACEHOLDER_STD_VEC__");
     result = result.replace("std::option::Option", "__PLACEHOLDER_STD_OPTION__");
     result = result.replace("std::result::Result", "__PLACEHOLDER_STD_RESULT__");
+    result = result.replace("std::boxed::Box", "__PLACEHOLDER_STD_BOX__");
 
     // Find all struct, enum, and type alias definitions
     let re_struct = regex::Regex::new(r"pub struct ([A-Z][a-zA-Z0-9_]*)").unwrap();
@@ -331,6 +332,7 @@ fn prefix_type_names(code: &str, prefix: &str) -> String {
     result = result.replace("__PLACEHOLDER_STD_VEC__", "std::vec::Vec");
     result = result.replace("__PLACEHOLDER_STD_OPTION__", "std::option::Option");
     result = result.replace("__PLACEHOLDER_STD_RESULT__", "std::result::Result");
+    result = result.replace("__PLACEHOLDER_STD_BOX__", "std::boxed::Box");
 
     result
 }
@@ -374,7 +376,7 @@ fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     let mut decode_only_cases = 0usize;
     let mut decode_only_names: Vec<String> = Vec::new();
     let mut not_run_names: Vec<String> = Vec::new();
-    let mut decode_unchecked_cases = 0usize;
+    let mut unchecked_names: Vec<String> = Vec::new();
     let mut harness = String::from(
         r#"// Generated test harness
 use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, BinSchemaError};
@@ -570,8 +572,8 @@ fn main() {
                     prefix,
                     &suite.test_type,
                 );
-                if expected_code.is_none() {
-                    decode_unchecked_cases += 1;
+                if expected_code.is_none() && !should_error_on_encode {
+                    unchecked_names.push(format!("{}: {}", suite.name, tc.description));
                 }
 
                 // Generate value construction using Input type for composite types
@@ -726,9 +728,12 @@ fn main() {
 
     println!("Cases not generated (not expressible in Rust Input types): {}", not_run_cases);
     println!("Cases decode-only, no value comparison (instance types): {}", decode_only_cases);
-    println!("Cases decoded but value not compared: {}", decode_unchecked_cases);
+    println!("Cases decoded but value not compared: {}", unchecked_names.len());
     for name in &decode_only_names {
         println!("  decode-only: {}", name);
+    }
+    for name in &unchecked_names {
+        println!("  not compared: {}", name);
     }
     for name in &not_run_names {
         println!("  not generated: {}", name);
@@ -1136,8 +1141,71 @@ fn format_value_with_field_and_context(
     format_value_with_field_and_suffix(value, field, schema, prefix, containing_type_name, "Input")
 }
 
+/// Names of the types a type holds, directly or in its fields' items and variants.
+fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
+    fn of_field<'a>(field: &'a Field, held: &mut Vec<&'a str>) {
+        held.push(&field.field_type);
+        held.extend(field.value_type_name());
+        if let Some(items) = &field.items {
+            of_field(items, held);
+        }
+        held.extend(field.choices.iter().flatten().map(|c| c.type_name.as_str()));
+        held.extend(field.variants.iter().flatten().map(|v| v.type_name.as_str()));
+    }
+    match type_def {
+        TypeDef::Sequence { sequence, .. } => sequence.iter().for_each(|field| of_field(field, held)),
+        TypeDef::Enum { .. } => {}
+        TypeDef::DiscriminatedUnion { variants, .. } => held.extend(variants.iter().map(|v| v.type_name.as_str())),
+        TypeDef::BackReference { target_type, .. } => held.push(target_type),
+        TypeDef::Array { items, .. } => of_field(items, held),
+        TypeDef::Direct { type_name, .. } => held.push(type_name),
+    }
+}
+
+/// Whether the field's value can hold another value of the type the field is in.
+fn is_recursive_field(field: &Field, containing_type_name: &str, schema: &Schema) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut pending: Vec<&str> = match field.field_type.as_str() {
+        "optional" | "compressed" => field.value_type_name().into_iter().collect(),
+        name => vec![name],
+    };
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        if let Some(type_def) = schema.types.get(name) {
+            if name == containing_type_name {
+                return true;
+            }
+            held_types(type_def, &mut pending);
+        }
+    }
+    false
+}
+
 /// Format a field value with explicit suffix propagation
 fn format_value_with_field_and_suffix(
+    value: &serde_json::Value,
+    field: &Field,
+    schema: &Schema,
+    prefix: &str,
+    containing_type_name: &str,
+    suffix: &str,
+) -> String {
+    let formatted = format_unboxed_value(value, field, schema, prefix, containing_type_name, suffix);
+    if !is_recursive_field(field, containing_type_name, schema) {
+        return formatted;
+    }
+    // The generator boxes such a field if the type would hold itself by value.
+    // `into` gives a box or the value as it is, whichever the field takes.
+    match formatted.strip_prefix("Some(").and_then(|rest| rest.strip_suffix(')')) {
+        Some(inner) => format!("Some({}.into())", inner),
+        None => format!("{}.into()", formatted),
+    }
+}
+
+/// Format a field value as if the field were not recursive
+fn format_unboxed_value(
     value: &serde_json::Value,
     field: &Field,
     schema: &Schema,
@@ -1177,7 +1245,12 @@ fn format_value_with_field_and_suffix(
     // Handle conditional fields - they are also Option<T> in Rust
     if field.conditional.is_some() {
         // Format the inner value based on field type, then wrap in Some(...)
-        let inner = format_conditional_inner_value(value, field_type, schema, prefix, suffix, containing_type_name);
+        // A compressed field holds the inner type; its framing is not part of the value.
+        let held_type = match (field_type.as_str(), field.value_type_name()) {
+            ("compressed", Some(value_type)) => value_type,
+            _ => field_type,
+        };
+        let inner = format_conditional_inner_value(value, held_type, schema, prefix, suffix, containing_type_name);
         return format!("Some({})", inner);
     }
 
@@ -1261,35 +1334,8 @@ fn format_value_with_field_and_suffix(
                 // Array type alias - format as struct with `value` field
                 let rust_type_name = format!("{}_{}", prefix, to_pascal_case(field_type));
                 if let serde_json::Value::Array(arr) = value {
-                    let item_type = &item_def.field_type;
-                    // Check if items are a named type in the schema
-                    if let Some(item_type_def) = schema.types.get(item_type) {
-                        match item_type_def {
-                            TypeDef::DiscriminatedUnion { .. } => {
-                                let formatted: Vec<String> = arr.iter()
-                                    .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
-                                    .collect();
-                                return format!("{} {{ value: vec![{}] }}", rust_type_name, formatted.join(", "));
-                            }
-                            TypeDef::Sequence { .. } => {
-                                let formatted: Vec<String> = arr.iter()
-                                    .map(|v| format_nested_struct_with_suffix(v, item_type, schema, prefix, suffix))
-                                    .collect();
-                                return format!("{} {{ value: vec![{}] }}", rust_type_name, formatted.join(", "));
-                            }
-                            TypeDef::Direct { type_name: _inner_type, .. } => {
-                                // Item is a Direct type - format as newtype
-                                let formatted: Vec<String> = arr.iter()
-                                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
-                                    .collect();
-                                return format!("{} {{ value: vec![{}] }}", rust_type_name, formatted.join(", "));
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Fallback: primitive array
                     let items: Vec<String> = arr.iter()
-                        .map(|v| format_value_typed(v, item_type))
+                        .map(|v| format_unboxed_value(v, item_def, schema, prefix, field_type, suffix))
                         .collect();
                     return format!("{} {{ value: vec![{}] }}", rust_type_name, items.join(", "));
                 }
@@ -1407,9 +1453,10 @@ fn format_value_as_newtype(
                 // Check if the wrapped type is a composite (Sequence) type
                 if let Some(wrapped_def) = schema.types.get(wrapped_type) {
                     if let TypeDef::Sequence { .. } = wrapped_def {
-                        // Composite wrapper - use struct literal with Output suffix
+                        // Composite wrapper - has an Output of its own if the struct does
                         let inner = format_nested_struct_with_suffix(value, wrapped_type, schema, prefix, "Output");
-                        return format!("{}Output {{ value: {} }}", rust_type, inner);
+                        let suffix = if type_needs_input_output_split(wrapped_type, schema) { "Output" } else { "" };
+                        return format!("{}{} {{ value: {} }}", rust_type, suffix, inner);
                     }
                 }
 
@@ -2306,6 +2353,9 @@ fn test_compile_and_run_all() {
 
     println!("Found {} test files total", test_files.len());
 
+    // Alternatives separated by `|`, each a part of a suite name in any case
+    let filter = std::env::var("RUST_TEST_FILTER").unwrap_or_default().to_lowercase();
+
     // Check for duplicate test names (would cause ambiguous type definitions)
     let mut seen_names: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
     for path in &test_files {
@@ -2349,6 +2399,9 @@ fn test_compile_and_run_all() {
                 continue;
             }
         };
+        if !filter.split('|').any(|part| suite.name.to_lowercase().contains(part)) {
+            continue;
+        }
 
         match generate_rust_code(&raw_schema_json, &suite.test_type) {
             Ok(code) => {

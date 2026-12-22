@@ -357,8 +357,10 @@ export function generateContextInterface(schema: BinarySchema): string {
 
   code += '}\n\n';
 
-  // Generate EMPTY_CONTEXT constant
-  code += 'const EMPTY_CONTEXT: EncodingContext = {\n';
+  // The context a top-level encode starts from. A new one each time: encoders
+  // record positions and compression offsets in it, which mean nothing to the
+  // next encode.
+  code += 'const emptyContext = (): EncodingContext => ({\n';
   if (requirements.needsParentFields.size > 0) {
     code += '  parents: [],\n';
   }
@@ -370,7 +372,7 @@ export function generateContextInterface(schema: BinarySchema): string {
     code += '  compressionDict: new Map(),\n';
     code += '  byteOffset: 0,\n';
   }
-  code += '};\n\n';
+  code += '});\n\n';
 
   return code;
 }

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import math
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -35,13 +36,27 @@ TESTS_DIR = PROJECT_ROOT / "packages" / "binschema" / ".generated" / "tests-json
 RUNTIME_DIR = PROJECT_ROOT / "python" / "runtime"
 
 
+@contextmanager
+def deep_recursion():
+    """Let the json5 parser, which recurses many frames per level, read values of
+    recursive types. Only while parsing: generated code runs with Python's
+    default limit, as it does for its users."""
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(100_000)
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(limit)
+
+
 def load_test_suites(tests_dir: Path, filter_pattern: str = "") -> list[dict]:
     """Load all .test.json files recursively."""
     suites = []
     for path in sorted(tests_dir.rglob("*.test.json")):
         with open(path) as f:
             content = f.read()
-            suite = json5.loads(content)
+            with deep_recursion():
+                suite = json5.loads(content)
 
         # Normalize test_cases field
         test_cases = suite.get("test_cases", suite.get("tests", []))

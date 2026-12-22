@@ -14,6 +14,7 @@ function innerField(field: any): any {
   const vt = field.value_type;
   const f = typeof vt === "string" ? { type: vt } : { ...vt };
   delete (f as any).name;
+  if (field.boxed) f.boxed = true;
   return f;
 }
 

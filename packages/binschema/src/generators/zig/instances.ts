@@ -19,6 +19,7 @@ import { zigFieldName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, resolveAlias, classifyTypeDef } from "./types.js";
 import { unionTypeName, unionTypeBody } from "./union.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
+import { withBoxes } from "./recursion.js";
 import { emitDecodeValue } from "./decode.js";
 
 /**
@@ -45,8 +46,13 @@ export function instanceFieldShape(inst: any): any {
 }
 
 /** The Zig declared type for an instance's struct member. */
-export function instanceMemberType(inst: any, schema: any): string {
-  return zigDeclaredType(instanceFieldShape(inst), schema);
+export function instanceMemberType(inst: any, schema: any, structName: string): string {
+  return zigDeclaredType(boxedInstanceShape(inst, structName, schema), schema);
+}
+
+/** The field shape of an instance, held by a pointer if the struct would contain itself. */
+function boxedInstanceShape(inst: any, structName: string | undefined, schema: any): any {
+  return withBoxes([instanceFieldShape(inst)], structName, schema)[0];
 }
 
 /**
@@ -127,7 +133,7 @@ export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, indent = "      
     }
     lines.push(`${indent}    try ${DEC}.seek(${posVar});`);
     const lhs = `result.${zigFieldName(inst.name)}`;
-    lines.push(...emitDecodeValue(instanceFieldShape(inst), ctx, lhs, "result", indent + "    "));
+    lines.push(...emitDecodeValue(boxedInstanceShape(inst, ctx.selfTypeName, ctx.schema), ctx, lhs, "result", indent + "    "));
     lines.push(`${indent}}`);
   }
   lines.push(`${indent}try ${DEC}.popPosition();`);

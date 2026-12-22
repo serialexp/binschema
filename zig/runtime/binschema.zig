@@ -23,6 +23,8 @@ pub const computeCrc32 = bitstream.computeCrc32;
 pub const checkedUsize = bitstream.checkedUsize;
 pub const checkedIntCast = bitstream.checkedIntCast;
 pub const offsetLength = bitstream.offsetLength;
+pub const setMaxNestingDepth = bitstream.setMaxNestingDepth;
+pub const default_max_nesting_depth = bitstream.default_max_nesting_depth;
 
 // ---- context ----
 pub const EncodeContext = context.EncodeContext;

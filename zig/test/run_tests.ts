@@ -29,11 +29,13 @@ import { spawnSync } from "node:child_process";
 import { generateZig, ZigNotImplemented } from "../../packages/binschema/src/generators/zig/index.js";
 import { loadJson5File } from "../../packages/binschema/src/test-runner/json5-load.js";
 import { zigTypeName, zigFieldName } from "../../packages/binschema/src/generators/zig/naming.js";
-import { unionTypeName } from "../../packages/binschema/src/generators/zig/union.js";
+import { classifyVariant, unionTypeName } from "../../packages/binschema/src/generators/zig/union.js";
+import { isPointer, isRecursiveArray, withBoxes, withoutBox } from "../../packages/binschema/src/generators/zig/recursion.js";
 import { instanceFieldShape } from "../../packages/binschema/src/generators/zig/instances.js";
 import {
   zigPrimitiveType,
   resolveAlias,
+  resolveAliasName,
   classifyTypeDef,
   varlengthIsSigned,
 } from "../../packages/binschema/src/generators/zig/types.js";
@@ -224,6 +226,7 @@ function zigStrLit(s: string): string {
 
 /** The Zig value-literal type for a field, prefixing struct types with `alias.`. */
 function zigValueType(field: any, schema: any, alias: string): string {
+  if (isPointer(field)) return `*const ${zigValueType(withoutBox(field), schema, alias)}`;
   const prim = zigPrimitiveType(field);
   if (prim !== null) return prim;
   switch (field.type) {
@@ -240,7 +243,9 @@ function zigValueType(field: any, schema: any, alias: string): string {
   switch (cls) {
     case "struct": return `${alias}.${zigTypeName(field.type)}`;
     case "string": case "bytes": return "[]const u8";
-    case "array": return `[]const ${zigValueType(itemField(resolved.items), schema, alias)}`;
+    case "array":
+      if (isRecursiveArray(field.type, schema)) return `${alias}.${zigTypeName(resolveAliasName(schema, field.type))}`;
+      return `[]const ${zigValueType(itemField(resolved.items), schema, alias)}`;
     case "enum": return enumReprType(resolved);
     case "choice": case "discriminated_union": return `${alias}.${unionTypeName(resolved)}`;
     default: throw new UnsupportedValue(`value type for '${field.type}'`);
@@ -271,11 +276,15 @@ function compressedInner(field: any): any {
 /** The inner value field of an optional (`value_type` as a field object). */
 function optionalInner(field: any): any {
   const vt = field.value_type;
-  return typeof vt === "string" ? { type: vt } : { ...vt };
+  return { ...(typeof vt === "string" ? { type: vt } : vt), boxed: field.boxed };
 }
 
 /** Emit a Zig expression constructing the value for a field of the given shape. */
 function valueExpr(field: any, value: any, schema: any, alias: string): string {
+  if (isPointer(field)) {
+    const inner = withoutBox(field);
+    return `&@as(${zigValueType(inner, schema, alias)}, ${valueExpr(inner, value, schema, alias)})`;
+  }
   const prim = zigPrimitiveType(field);
   if (prim !== null) {
     switch (field.type) {
@@ -312,7 +321,10 @@ function valueExpr(field: any, value: any, schema: any, alias: string): string {
   switch (cls) {
     case "string": return stringValue(value);
     case "bytes": return bytesValue(value);
-    case "array": return arrayValue(resolved.items, value, schema, alias);
+    case "array": {
+      const items = arrayValue(resolved.items, value, schema, alias);
+      return isRecursiveArray(field.type, schema) ? `${zigValueType(field, schema, alias)}{ .value = ${items} }` : items;
+    }
     case "struct": return structValue(field.type, resolved, value, schema, alias);
     case "enum": return intLiteral(value);
     case "choice": return choiceValue(resolved, value, schema, alias);
@@ -350,7 +362,8 @@ function duValue(field: any, value: any, schema: any, alias: string): string {
   // back_reference pointer whose logical payload is its target label's text.
   const cls = classifyTypeDef(def);
   let payload: string;
-  if (cls === "string" || cls === "back_reference") payload = stringValue(value.value);
+  if (cls === "string") payload = stringValue(value.value);
+  else if (cls === "back_reference") payload = valueExpr(classifyVariant(variantType, schema).payload, value.value, schema, alias);
   else if (cls === "bytes") payload = bytesValue(value.value);
   else throw new UnsupportedValue(`DU variant '${variantType}' not a struct/string/back_reference`);
   return `.{ .${zigTypeName(variantType)} = ${payload} }`;
@@ -400,7 +413,8 @@ let emitComputedFields = false;
 function structValue(typeName: string, typeDef: any, value: any, schema: any, alias: string): string {
   if (!typeDef || !typeDef.sequence) throw new UnsupportedValue("non-struct value");
   const parts: string[] = [];
-  for (const field of typeDef.sequence) {
+  const structName = resolveAliasName(schema, typeName);
+  for (const field of withBoxes(typeDef.sequence, structName, schema)) {
     // Computed/const fields are omitted from the encode input.
     if (field.computed || field.const !== undefined) {
       if (!emitComputedFields) continue;
@@ -414,7 +428,7 @@ function structValue(typeName: string, typeDef: any, value: any, schema: any, al
         continue;
       }
       if (fv === undefined) throw new UnsupportedValue(`computed field ${field.name} has no decoded value`);
-      parts.push(`.${zigFieldName(field.name)} = ${valueExpr(field, fv, schema, alias)}`);
+      parts.push(`.${zigFieldName(field.name)} = ${valueExpr({ ...field, conditional: undefined }, fv, schema, alias)}`);
       continue;
     }
     // Padding is a pure wire spacer — not a struct member, not in the value.
@@ -426,14 +440,14 @@ function structValue(typeName: string, typeDef: any, value: any, schema: any, al
       parts.push(`.${zigFieldName(field.name)} = null`);
       continue;
     }
-    parts.push(`.${zigFieldName(field.name)} = ${valueExpr(field, fv, schema, alias)}`);
+    parts.push(`.${zigFieldName(field.name)} = ${valueExpr({ ...field, conditional: undefined }, fv, schema, alias)}`);
   }
   // Instance (random-access) members: present in the decoded value (read from
   // their absolute offsets), so include them when constructing the expected
   // decoded literal. Built from the same field-shape the generator uses.
   for (const inst of (typeDef.instances || [])) {
     const fv = value?.[inst.name];
-    parts.push(`.${zigFieldName(inst.name)} = ${valueExpr(instanceFieldShape(inst), fv, schema, alias)}`);
+    parts.push(`.${zigFieldName(inst.name)} = ${valueExpr(withBoxes([instanceFieldShape(inst)], structName, schema)[0], fv, schema, alias)}`);
   }
   const tn = `${alias}.${zigTypeName(typeName)}`;
   return parts.length === 0 ? `${tn}{}` : `${tn}{ ${parts.join(", ")} }`;

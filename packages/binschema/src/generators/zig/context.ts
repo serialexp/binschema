@@ -39,7 +39,7 @@ export function encodeArgs(): string {
 export function decodeParams(usesRoot = false): string {
   const rootParam = usesRoot
     ? `${PARENT_ROOT}: ?*const anyopaque`
-    : `${ROOT}: ?*anyopaque`;
+    : `${ROOT}: ?*const anyopaque`;
   return `${ALLOC}: std.mem.Allocator, ${DEC}: *${RT}.BitStreamDecoder, ${rootParam}`;
 }
 

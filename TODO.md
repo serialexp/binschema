@@ -40,21 +40,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   branch in `packages/binschema/src/generators/rust.ts`); Go should do the
   same. Repro: `packages/binschema/src/tests/composite/standalone-du-field-discriminator.test.ts`.
 
-- **TypeScript generator stack-overflows on self-recursive types.** AST
-  `Expr` with a discriminated_union variant containing `lhs: Expr, rhs:
-  Expr`, or a linked-list `Node` with conditional `next: Node`, both blow
-  the stack during code generation. Root cause:
-  `generateDecodeTypeReference` (typescript.ts:2537) inlines the
-  referenced type's decoder body instead of calling its standalone
-  `*Decoder` class, so the inliner re-enters the same type forever. Fix:
-  when a type reference would produce a cycle (or unconditionally, for any
-  non-trivial named composite reference), emit a call to the standalone
-  `${typeRef}Decoder.decode*` method instead of inlining. Until this is
-  fixed there's no cross-language `TestSuite` covering recursive types —
-  the Rust Box-insertion fix from `BINSCHEMA_RUST_GEN_ISSUES_2.md` Issue 1
-  is validated only against the rustyql wire schema (`~/Projects/db`). The
-  schema validator already permits these cycles (`findCircularDependency`
-  skips weak edges through DU/choice/optional/array/conditional).
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -221,9 +206,21 @@ cases). Work through in order; each item is one commit.
 - [ ] **T15 No cross-language interop test** (decision pending): every harness
   checks its own encoder/decoder against pinned bytes; nothing encodes in one
   language and decodes in another.
-- [ ] **T16 No recursion-depth guard in generated decoders** beyond the 128-entry
-  position stack (TS/Python/Rust/Zig). Unverified: no recursive types in the
-  corpus (see the TS self-recursion item under Known bugs).
+- [x] **T16 No recursion-depth guard in generated decoders.** Recursive types now
+  generate in every language and decoders accept 128 nested values of them, a
+  process-wide limit that can be changed (README, `recursive-types.test.ts`). The
+  suites also found, and this fixed: TS encoders shared one compression dictionary
+  between encodes, and a schema type named `Text` hid `TextEncoder`; Go's
+  `CalculateSize` ignored conditions; Rust could not generate a conditional
+  `compressed` field.
+  Follow-ups:
+  - [ ] Encoding a very deep native value is not limited and can exhaust the stack.
+  - [ ] A back-reference whose target is a union never compresses against a plain
+    variant of that union: the dictionary keys differ. It is encoded in full.
+  - [ ] Rust encoding clones subtrees when it converts Output to Input
+    (`XInput::from(v.f.clone())`) at every level: quadratic in depth.
+  - [ ] Rust code uses bare `Vec` and `Option`, which schema types of those names
+    hide.
 - [x] **T17 Rust generator ignores inline `optional` value type config.**
   `packages/binschema/src/generators/rust.ts` (~8395–8410 encode, ~8623–8650
   decode) maps only the type of an inline `value_type` object, dropping
@@ -359,8 +356,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   Emit recursive cleanup (or arena-owned decode results). (The zero-width item
   budget that was part of this item is done, see T12.)
 - [ ] **C9 `calculateSize` inaccuracies (TS & Go) and TS `calculateSize` input type.**
-  - Both TS (`typescript/size-calculation.ts:269`) and Go (`go.ts:2563`) check
-    `if` instead of `conditional`; TS also sizes fixed strings from content
+  - TS (`typescript/size-calculation.ts:269`) checks `if` instead of `conditional`
+    (Go is fixed) and sizes delta arrays from the absolute values; TS also sizes fixed strings from content
     instead of wire width, omits null terminators, and omits framing for
     `packed_count` / `length_prefixed_items` (`:322`, `:639`); Go skips
     alignment padding (`go.ts:2590`).

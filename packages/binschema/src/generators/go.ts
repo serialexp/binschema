@@ -5,6 +5,7 @@ import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVar
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
+import { nestingTypes } from "./recursion.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -56,6 +57,40 @@ function getTypesNeedingContext(schema: BinarySchema): Set<string> {
     }
   }
   return result;
+}
+
+/** The type whose struct a field holds by value, if any: slices, optionals and interfaces only point to theirs. */
+function goValueTarget(field: any, schema: BinarySchema): string | undefined {
+  const target = field.type === "compressed" ? field.value_type
+    : field.type === "back_reference" ? field.target_type
+    : field.type;
+  if (typeof target !== "string" || isBuiltinFieldType(target)) return undefined;
+  const typeDef = schema.types[target] as any;
+  if (!typeDef || isEnumType(typeDef) || isStringTypeAlias(target, schema)) return undefined;
+  return typeDef.type === "discriminated_union" || typeDef.type === "choice" ? undefined : target;
+}
+
+/**
+ * Whether a field has to be a pointer because its type would otherwise hold
+ * itself by value, directly or through other types, which Go rejects. Every such
+ * cycle passes through a field of a struct, so the wrappers generated for
+ * aliases can go on holding their value.
+ */
+function goFieldIsPointer(containingType: string | undefined, field: Field, schema: BinarySchema | undefined): boolean {
+  if (!schema || !containingType || !nestingTypes(schema).size) return false;
+  if (!(schema.types[containingType] as any)?.sequence) return false;
+  const first = goValueTarget(field, schema);
+  if (!first) return false;
+  const seen = new Set<string>([first]);
+  for (const name of seen) {
+    if (name === containingType) return true;
+    const typeDef = schema.types[name] as any;
+    for (const member of typeDef.sequence ?? [typeDef]) {
+      const next = goValueTarget(member, schema);
+      if (next) seen.add(next);
+    }
+  }
+  return false;
 }
 
 /** Standard packages that generated code may call, by import path. */
@@ -1685,6 +1720,7 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
 
   // Generate decode helper with discriminator dispatch
   lines.push(`func decode${name}WithDecoder(decoder *runtime.BitStreamDecoder) (${name}, error) {`);
+  if (nestingTypes(schema).has(name)) lines.push(...goNestingGuard());
 
   if (discriminator.peek) {
     // Peek-based discriminator
@@ -1822,8 +1858,9 @@ function generateStruct(name: string, fields: Field[], instances?: any[], schema
       continue;
     }
     const goType = mapFieldToGoType(field, name, schema);
+    const pointer = goFieldIsPointer(name, field, schema) ? "*" : "";
     const fieldName = toGoFieldName(field.name);
-    lines.push(`\t${fieldName} ${goType}`);
+    lines.push(`\t${fieldName} ${pointer}${goType}`);
   }
 
   // Add instance fields (position-based lazy fields)
@@ -2390,8 +2427,8 @@ function generateFieldSizeCalculation(field: Field, schema: BinarySchema, indent
   const fieldName = toGoFieldName(fieldAny.name);
 
   // Handle conditional fields
-  if (fieldAny.if) {
-    const condition = convertConditionalToGo(fieldAny.if, "m");
+  if (fieldAny.conditional) {
+    const condition = convertConditionalToGo(fieldAny.conditional, "m");
     lines.push(`${indent}if ${condition} {`);
     lines.push(...generateFieldSizeCalculationImpl(field, schema, indent + "\t"));
     lines.push(`${indent}}`);
@@ -3122,6 +3159,7 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
     // Context-aware version
     lines.push(`func decode${name}WithDecoderAndContext(decoder *runtime.BitStreamDecoder, ctx map[string]interface{}) (*${name}, error) {`);
   }
+  if (nestingTypes(schema).has(name)) lines.push(...goNestingGuard());
   lines.push(`\tresult := &${name}{}`);
   lines.push(``);
 
@@ -3149,6 +3187,16 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
   lines.push(``);
 
   return lines;
+}
+
+/** Count a decode of a type that contains itself towards the nesting limit. */
+function goNestingGuard(): string[] {
+  return [
+    `\tif err := decoder.EnterNested(); err != nil {`,
+    `\t\treturn nil, err`,
+    `\t}`,
+    `\tdefer decoder.LeaveNested()`,
+  ];
 }
 
 /**
@@ -3325,6 +3373,11 @@ function generateEncodeField(
   if (fieldAny.conditional) {
     const condition = convertConditionalToGo(fieldAny.conditional);
     lines.push(`${indent}if ${condition} {`);
+    if (goFieldIsPointer(containingTypeName, field, schema)) {
+      lines.push(`${indent}\tif ${fieldName} == nil {`);
+      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "field '${field.name}' is required when ${fieldAny.conditional.replace(/["\\]/g, "\\$&").replace(/%/g, "%%")}")`);
+      lines.push(`${indent}\t}`);
+    }
     const innerLines = generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent + "\t", schema);
     lines.push(...innerLines);
     lines.push(`${indent}}`);
@@ -4321,7 +4374,7 @@ function generateEncodeCompressed(field: Field, fieldName: string, runtimeEndian
  * Generates decoding code for a compressed field. `fieldName` is the PascalCase
  * struct field; `varName` the camelCase local base.
  */
-function generateDecodeCompressed(field: Field, fieldName: string, varName: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
+function generateDecodeCompressed(field: Field, fieldName: string, varName: string, runtimeEndianness: string, indent: string, schema?: BinarySchema, parentTypeName?: string): string[] {
   const f = field as any;
   const innerType = toGoTypeName(f.value_type);
   const codec: string = f.codec;
@@ -4349,7 +4402,7 @@ function generateDecodeCompressed(field: Field, fieldName: string, varName: stri
   lines.push(`${indent}}`);
   lines.push(`${indent}decoder.LeaveRegion(${regionVar})`);
   if (fieldName) {
-    lines.push(`${indent}result.${fieldName} = *${decodedVar}`);
+    lines.push(`${indent}result.${fieldName} = ${goFieldIsPointer(parentTypeName, field, schema) ? "" : "*"}${decodedVar}`);
     lines.push(``);
   }
   return lines;
@@ -4605,7 +4658,8 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
     // discriminator) or choice decodes to its interface value, not a pointer.
     const refKind = schema ? (schema.types[fieldType] as any)?.type : undefined;
     const returnsInterface = refKind === "discriminated_union" || refKind === "choice";
-    lines.push(...generateDecodeNestedStruct(field, fieldName, varName, indent, returnsInterface));
+    const keepsPointer = returnsInterface || goFieldIsPointer(parentTypeName, field, schema);
+    lines.push(...generateDecodeNestedStruct(field, fieldName, varName, indent, keepsPointer));
     return lines; // Early return - nested struct handling includes assignment
   }
 
@@ -4759,11 +4813,11 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       return lines; // Early return - union handling includes assignment
 
     case "back_reference":
-      lines.push(...generateDecodeBackReference(field as any, fieldName, varName, endianness, runtimeEndianness, indent));
+      lines.push(...generateDecodeBackReference(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName));
       return lines; // Early return - back reference handling includes assignment
 
     case "compressed":
-      lines.push(...generateDecodeCompressed(field, fieldName, varName, runtimeEndianness, indent, schema));
+      lines.push(...generateDecodeCompressed(field, fieldName, varName, runtimeEndianness, indent, schema, parentTypeName));
       return lines; // Early return - compressed handling includes assignment
 
     case "optional":
@@ -5703,7 +5757,7 @@ function generateDecodeLengthPrefixedItems(field: any, fieldName: string, runtim
 /**
  * Generates decoding code for nested struct
  */
-function generateDecodeNestedStruct(field: Field, fieldName: string, varName: string, indent: string, returnsInterface: boolean = false): string[] {
+function generateDecodeNestedStruct(field: Field, fieldName: string, varName: string, indent: string, keepsPointer: boolean = false): string[] {
   const lines: string[] = [];
   const typeName = toGoTypeName(field.type);
 
@@ -5713,7 +5767,7 @@ function generateDecodeNestedStruct(field: Field, fieldName: string, varName: st
   lines.push(`${indent}}`);
   // Only assign to result if fieldName is provided (not when decoding array items)
   if (fieldName) {
-    lines.push(`${indent}result.${fieldName} = ${returnsInterface ? "" : "*"}${varName}`);
+    lines.push(`${indent}result.${fieldName} = ${keepsPointer ? "" : "*"}${varName}`);
     lines.push(``);
   }
 
@@ -6506,7 +6560,9 @@ function generateDecodeBackReference(
   varName: string,
   endianness: string,
   runtimeEndianness: string,
-  indent: string
+  indent: string,
+  schema?: BinarySchema,
+  parentTypeName?: string
 ): string[] {
   const lines: string[] = [];
   const storage = field.storage || "uint16";
@@ -6573,7 +6629,10 @@ function generateDecodeBackReference(
   lines.push(``);
 
   if (fieldName) {
-    lines.push(`${indent}result.${fieldName} = *${varName}`);
+    // A union decodes to its interface value, everything else to a pointer
+    const targetKind = (schema?.types[targetType] as any)?.type;
+    const keepsPointer = targetKind === "discriminated_union" || goFieldIsPointer(parentTypeName, field, schema);
+    lines.push(`${indent}result.${fieldName} = ${keepsPointer ? "" : "*"}${varName}`);
     lines.push(``);
   }
 

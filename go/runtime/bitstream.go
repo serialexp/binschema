@@ -10,6 +10,7 @@ import (
 	"hash/crc32"
 	"math"
 	"sync"
+	"sync/atomic"
 )
 
 // Endianness specifies byte order for multi-byte values
@@ -107,6 +108,7 @@ type BitStreamDecoder struct {
 
 	zeroWidthItems    int    // Array items decoded so far that took no input
 	decompressedBytes uint64 // What compressed regions so far declared they expand to
+	nestingDepth      uint64 // How many values of types that contain themselves are being decoded, one inside the other
 }
 
 // NewBitStreamDecoder creates a new decoder with the specified bit order
@@ -128,6 +130,7 @@ func (d *BitStreamDecoder) Reset(bytes []byte, bitOrder BitOrder) {
 	d.bitOrder = bitOrder
 	d.zeroWidthItems = 0
 	d.decompressedBytes = 0
+	d.nestingDepth = 0
 }
 
 // Decoder pools for different bit orders
@@ -329,6 +332,32 @@ func (d *BitStreamDecoder) NextItem(cursor *int) error {
 	return nil
 }
 
+// DefaultMaxNestingDepth is the limit that applies until SetMaxNestingDepth is
+// called.
+const DefaultMaxNestingDepth = 128
+
+var maxNestingDepth atomic.Uint64
+
+func init() { maxNestingDepth.Store(DefaultMaxNestingDepth) }
+
+// SetMaxNestingDepth sets how deep values of types that contain themselves may be
+// nested. It applies to every decode from now on. A value nested deeper fails with
+// INVALID_VALUE.
+func SetMaxNestingDepth(levels uint64) { maxNestingDepth.Store(levels) }
+
+// EnterNested starts decoding a value of a type that contains itself. It fails
+// beyond the nesting limit.
+func (d *BitStreamDecoder) EnterNested() error {
+	if d.nestingDepth >= maxNestingDepth.Load() {
+		return NewErrorAt(ErrorInvalidValue, "value is nested too deep (see SetMaxNestingDepth)", d.byteOffset)
+	}
+	d.nestingDepth++
+	return nil
+}
+
+// LeaveNested ends what EnterNested started.
+func (d *BitStreamDecoder) LeaveNested() { d.nestingDepth-- }
+
 // EnterRegion returns a decoder for part of the value whose bytes are all there:
 // a decompressed region, or a run of the input. As in a frame, running out of
 // bytes inside it means the data is malformed. It continues from what d has used
@@ -342,6 +371,7 @@ func (d *BitStreamDecoder) EnterRegion(bytes []byte, bitOrder BitOrder) *BitStre
 		bitOrder:          bitOrder,
 		zeroWidthItems:    d.zeroWidthItems,
 		decompressedBytes: d.decompressedBytes,
+		nestingDepth:      d.nestingDepth,
 	}
 }
 

@@ -23,6 +23,7 @@
 import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
+import { isRecursiveArray } from "./recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 
 const INT_FIELD_TYPES = new Set([
@@ -392,7 +393,7 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
 function frameLengthCall(field: any, schema: any, selfPath: string, frameVar: string): string | null {
   if (!field.name || field.computed || field.const !== undefined) return null;
   const access = `${selfPath}.${zigFieldName(field.name)}`;
-  const setLen = `setLength(${frameVar}, "${field.name}", ${access}.len)`;
+  const setLen = `setLength(${frameVar}, "${field.name}", ${sliceOf(field, access, schema)}.len)`;
   if (INT_FIELD_TYPES.has(field.type)) return `setScalarLength(${frameVar}, "${field.name}", ${access})`;
   if (field.type === "string" || field.type === "bytes" || field.type === "array") {
     return setLen;
@@ -404,6 +405,11 @@ function frameLengthCall(field: any, schema: any, selfPath: string, frameVar: st
     if (cls === "string" || cls === "bytes" || cls === "array") return setLen;
   }
   return null;
+}
+
+/** The slice a string, bytes or array value consists of. */
+function sliceOf(field: any, access: string, schema: any): string {
+  return typeof field?.type === "string" && isRecursiveArray(field.type, schema) ? `${access}.value` : access;
 }
 
 /**
@@ -586,7 +592,8 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     }
     // Same-struct: string/bytes -> byte length; array -> element count. Both map
     // to the Zig slice `.len`, and the value is known from the input directly.
-    return writeValue(`${ctx.selfPath}.${zigFieldName(target)}.len`);
+    const targetField = ctx.fields?.find((f) => f.name === target);
+    return writeValue(`${sliceOf(targetField, `${ctx.selfPath}.${zigFieldName(target)}`, ctx.schema)}.len`);
   }
 
   if (t === "position_of") {

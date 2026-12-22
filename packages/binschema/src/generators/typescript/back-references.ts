@@ -52,7 +52,10 @@ export function generateEncodeBackReference(
     );
   }
 
-  let code = "";
+  // A block of its own, as a struct may hold several back references
+  let code = `${indent}{\n`;
+  const outerIndent = indent;
+  indent += "  ";
 
   // Serialize value for dictionary key (use JSON.stringify for structural equality)
   code += `${indent}const valueKey = JSON.stringify(${valuePath});\n`;
@@ -83,6 +86,7 @@ export function generateEncodeBackReference(
   code += `${indent}  compressionDict.set(valueKey, currentOffset);\n`;
   code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ");
   code += `${indent}}\n`;
+  code += `${outerIndent}}\n`;
 
   return code;
 }
@@ -108,7 +112,9 @@ export function generateDecodeBackReference(
   const endianness = field.endianness || globalEndianness;
   const endiannessArg = storage !== "uint8" ? `'${endianness}'` : "";
 
-  let code = "";
+  let code = `${indent}{\n`;
+  const outerIndent = indent;
+  indent += "  ";
 
   // Initialize visitedOffsets set (shared across all back_reference decoders)
   code += `${indent}if (!this.visitedOffsets) {\n`;
@@ -154,6 +160,7 @@ export function generateDecodeBackReference(
 
   // Remove from visited set (allow same offset from different paths)
   code += `${indent}this.visitedOffsets.delete(offset);\n`;
+  code += `${outerIndent}}\n`;
 
   return code;
 }

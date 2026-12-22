@@ -7,6 +7,7 @@ import { ZigNotImplemented } from "./encode.js";
 import { zigBitfieldType } from "./bitfield.js";
 import { zigOptionalType } from "./optional.js";
 import { zigUnionType } from "./union.js";
+import { isPointer, isRecursiveArray, withoutBox } from "./recursion.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 
 /** Map a BinSchema endianness to the Zig runtime enum literal. */
@@ -165,6 +166,7 @@ export function zigDeclaredType(field: any, schema: BinarySchema): string {
     delete inner.conditional;
     return `?${zigDeclaredType(inner, schema)}`;
   }
+  if (isPointer(field)) return `*const ${zigDeclaredType(withoutBox(field), schema)}`;
 
   const prim = zigPrimitiveType(field);
   if (prim !== null) return prim;
@@ -226,6 +228,7 @@ export function zigDeclaredType(field: any, schema: BinarySchema): string {
     case "bytes":
       return "[]const u8";
     case "array":
+      if (isRecursiveArray(field.type, schema)) return zigTypeName(resolveAliasName(schema, field.type));
       return `[]const ${zigItemType(resolved.items, schema)}`;
     case "varlength":
       return varlengthIsSigned(resolved) ? "i64" : "u64";

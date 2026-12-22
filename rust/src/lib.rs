@@ -6,7 +6,7 @@ pub mod test_schema;
 pub mod context;
 pub mod codecs;
 
-pub use bitstream::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder};
+pub use bitstream::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, set_max_nesting_depth};
 pub use context::{EncodeContext, FieldValue};
 pub use codecs::{Codec, register_codec, resolve_codec, set_max_decompressed_size};
 

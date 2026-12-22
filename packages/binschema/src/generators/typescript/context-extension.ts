@@ -45,11 +45,14 @@ export function generateArrayContextExtension(
   let code = `${indent}// Extend context for array iteration\n`;
   code += `${indent}const ${contextVarName}: EncodingContext = {\n`;
   code += `${indent}  ...${baseContextVar},\n`;
-  code += `${indent}  parents: [\n`;
-  code += `${indent}    ...(${baseContextVar}.parents || []),\n`;
-  // Pass entire parent object so nested types can access sibling fields
-  code += `${indent}    ${parentPath}\n`;
-  code += `${indent}  ],\n`;
+  // EncodingContext has parents only when the schema looks them up
+  if (requirements.needsParentFields.size > 0) {
+    code += `${indent}  parents: [\n`;
+    code += `${indent}    ...${baseContextVar}.parents,\n`;
+    // Pass entire parent object so nested types can access sibling fields
+    code += `${indent}    ${parentPath}\n`;
+    code += `${indent}  ],\n`;
+  }
   code += `${indent}  arrayIterations: {\n`;
   code += `${indent}    ...(${baseContextVar}.arrayIterations || {}),\n`;
   code += `${indent}    ${fieldName}: {\n`;
@@ -113,12 +116,13 @@ export function generateNestedTypeContextExtension(
   let code = `${indent}// Extend context with parent field reference\n`;
   code += `${indent}const ${contextVarName}: EncodingContext = {\n`;
   code += `${indent}  ...${baseContextVarName},\n`;
-  code += `${indent}  parents: [\n`;
-  code += `${indent}    ...(${baseContextVarName}.parents || []),\n`;
-  // Pass entire parent object so nested types can access sibling fields via ../
-  code += `${indent}    ${parentValue}\n`;
-  code += `${indent}  ],\n`;
-  code += `${indent}  arrayIterations: ${baseContextVarName}.arrayIterations || {},\n`;
+  if (requirements.needsParentFields.size > 0) {
+    code += `${indent}  parents: [\n`;
+    code += `${indent}    ...${baseContextVarName}.parents,\n`;
+    // Pass entire parent object so nested types can access sibling fields via ../
+    code += `${indent}    ${parentValue}\n`;
+    code += `${indent}  ],\n`;
+  }
   code += `${indent}  positions: ${baseContextVarName}.positions`;
 
   // Add byteOffset tracking for back_references (absolute position across encoder boundaries)

@@ -89,6 +89,7 @@ export {
 export {
   BitStreamEncoder,
   BitStreamDecoder,
+  setMaxNestingDepth,
   type Endianness as RuntimeEndianness,
   type BitOrder as RuntimeBitOrder,
 } from './runtime/bit-stream.js';

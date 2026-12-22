@@ -6,6 +6,7 @@ import { zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
   zigEndianness,
   zigPrimitiveType,
+  zigDeclaredType,
   zigItemType,
   resolveAlias,
   classifyTypeDef,
@@ -20,6 +21,7 @@ import { emitBitfieldDecode } from "./bitfield.js";
 import { emitOptionalDecode } from "./optional.js";
 import { emitChoiceDecode, emitDuDecode } from "./union.js";
 import { emitCompressedDecode } from "./compression.js";
+import { aliasFunctionName, emitPointerDecode, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { FIELD_ID_ACC } from "./computed.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
@@ -59,7 +61,7 @@ export function generateFieldDecode(
     }
     if (field.computed) throw new ZigNotImplemented("computed conditional field");
     if (field.const !== undefined) throw new ZigNotImplemented("const conditional field");
-    const inner = emitDecodeValue(field, ctx, lhs, target, indent + "    ");
+    const inner = emitDecodeValue({ ...field, conditional: undefined }, ctx, lhs, target, indent + "    ");
     return [
       `${indent}if (${cond}) {`,
       ...inner,
@@ -133,6 +135,11 @@ export function emitDecodeValue(
   structVar: string,
   indent: string,
 ): string[] {
+  if (isPointer(field)) {
+    const inner = withoutBox(field);
+    return emitPointerDecode(zigDeclaredType(inner, ctx.schema), lhs, indent, (into, innerIndent) =>
+      emitDecodeValue(inner, ctx, into, structVar, innerIndent));
+  }
   const e = zigEndianness(field.endianness, ctx.endianness);
 
   const prim = zigPrimitiveType(field);
@@ -159,6 +166,9 @@ export function emitDecodeValue(
   if (isBuiltinFieldType(field.type)) {
     throw new ZigNotImplemented(`field type '${field.type}'`);
   }
+
+  const recursive = recursiveAlias(field.type, ctx.schema);
+  if (recursive !== null) return [`${indent}${lhs} = try ${aliasFunctionName("decode", recursive)}(${ALLOC}, ${DEC}, ${ROOT});`];
 
   const resolved = resolveAlias(ctx.schema, field.type);
   if (!resolved) {

@@ -6,7 +6,9 @@
 
 import { RT, ENC, DEC, CTX, ALLOC, ROOT } from "./context.js";
 import { zigTypeName, zigFieldName, uniqueVar } from "./naming.js";
-import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
+import { zigDeclaredType, zigEndianness, resolveAlias, resolveAliasName, classifyTypeDef } from "./types.js";
+import { nestingTypes } from "../recursion.js";
+import { emitNestingGuard } from "./recursion.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
 import { emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.js";
@@ -28,39 +30,34 @@ type VariantKind = "struct" | "string" | "back_reference";
 
 interface VariantInfo {
   kind: VariantKind;
-  /** The Zig payload type carried by this arm. */
-  armType: string;
   /** The resolved typeDef (struct/string/bytes def, or the back_reference def). */
   def: any;
+  /** The value the arm carries, as a field: for a pointer, what it refers to. */
+  payload: any;
 }
 
 /**
  * Classify a union variant by its resolved shape. Most variants are structs
  * (their own `encodeInto`/`decodeWith`), but DNS-style compression introduces
  * two non-struct shapes used as union arms: a `string`/`bytes` (carried as
- * `[]const u8`) and a `back_reference` pointer (transparent — its payload is its
- * `target_type`'s value, also `[]const u8` for the DNS corpus). Non-string
- * back_reference targets are out of scope for now (clean throw).
+ * `[]const u8`) and a `back_reference` pointer (transparent: its payload is its
+ * `target_type`'s value, behind a Zig pointer if that can hold this union).
  */
-function classifyVariant(variantType: string, schema: any): VariantInfo {
+export function classifyVariant(variantType: string, schema: any): VariantInfo {
   const resolved = resolveAlias(schema, variantType);
   const cls = classifyTypeDef(resolved);
-  if (cls === "struct") return { kind: "struct", armType: zigTypeName(variantType), def: resolved };
-  if (cls === "string" || cls === "bytes") return { kind: "string", armType: "[]const u8", def: resolved };
+  if (cls === "struct") return { kind: "struct", def: resolved, payload: { type: variantType } };
+  if (cls === "string" || cls === "bytes") return { kind: "string", def: resolved, payload: resolved };
   if (cls === "back_reference") {
-    const target = resolved.target_type;
-    const tCls = classifyTypeDef(resolveAlias(schema, target));
-    if (tCls !== "string" && tCls !== "bytes") {
-      throw new ZigNotImplemented(`back_reference target '${target}' (string/bytes only)`);
-    }
-    return { kind: "back_reference", armType: "[]const u8", def: resolved };
+    const boxed = nestingTypes(schema).has(resolveAliasName(schema, variantType));
+    return { kind: "back_reference", def: resolved, payload: { type: resolved.target_type, boxed } };
   }
   throw new ZigNotImplemented(`union variant '${variantType}' is not a struct/string/back_reference`);
 }
 
 /** The Zig payload type for a union variant. */
 function variantArmType(variantType: string, schema: any): string {
-  return classifyVariant(variantType, schema).armType;
+  return zigDeclaredType(classifyVariant(variantType, schema).payload, schema);
 }
 
 /** True if any variant of this union is a back_reference (enables label dict). */
@@ -98,8 +95,8 @@ export function unionTypeBody(field: any, schema: any): string {
  * everywhere it appears so all uses agree on a single Zig type.
  */
 export function zigUnionType(field: any, schema: any): string {
-  // Validate arms resolve to structs (throws ZigNotImplemented otherwise).
-  unionTypeBody(field, schema);
+  // Throws ZigNotImplemented for a variant that cannot be an arm.
+  for (const name of variantTypeNames(field)) classifyVariant(name, schema);
   return unionTypeName(field);
 }
 
@@ -275,7 +272,7 @@ export function emitDuEncode(field: any, value: string, ctx: EmitCtx, indent: st
     } else {
       // back_reference: emit a pointer (or a registered literal on first sight).
       lines.push(`${indent}    .${zigTypeName(n)} => |${v}| {`);
-      lines.push(...emitBackReferenceEncode(info.def, v, ctx, indent + "        "));
+      lines.push(...emitBackReferenceEncode(info.def, info.payload, v, ctx, indent + "        "));
       lines.push(`${indent}    },`);
     }
   }
@@ -339,8 +336,8 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
         `${indent}    ${lhs} = .{ .${zigTypeName(variant.type)} = try ${zigTypeName(variant.type)}.decodeWith(${ALLOC}, ${vdecRef}, ${ROOT}) };`,
       ];
     }
-    // Non-struct arms (string / back_reference) decode the leaf value into a temp
-    // `[]const u8`, then wrap it in the active tag. They read from the primary
+    // Non-struct arms (string / back_reference) decode the value into a temp, then
+    // wrap it in the active tag. They read from the primary
     // decoder, so they don't compose with byte_budget sub-decoding (no schema
     // pairs the two — guarded below).
     if (budget) {
@@ -349,9 +346,10 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
     const tmp = uniqueVar("_uval");
     const leaf = info.kind === "string"
       ? emitDecodeValue(info.def, ctx, tmp, structVar, indent + "    ")
-      : emitBackReferenceDecode(info.def, ctx, tmp, structVar, indent + "    ");
+      : emitBackReferenceDecode(info.def, info.payload, ctx, tmp, structVar, indent + "    ");
     return [
-      `${indent}    var ${tmp}: []const u8 = undefined;`,
+      ...emitNestingGuard(resolveAliasName(ctx.schema, variant.type), ctx.schema, indent + "    "),
+      `${indent}    var ${tmp}: ${variantArmType(variant.type, ctx.schema)} = undefined;`,
       ...leaf,
       `${indent}    ${lhs} = .{ .${zigTypeName(variant.type)} = ${tmp} };`,
     ];

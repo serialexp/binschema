@@ -191,7 +191,7 @@ export function generateFieldSizeCalculation(
             code += `${indent}  } else if (Array.isArray(${fieldName}_targetVal) || ${fieldName}_targetVal instanceof Uint8Array) {\n`;
             code += `${indent}    ${fieldName}_targetSize = ${fieldName}_targetVal.length;\n`;
             code += `${indent}  } else if (typeof ${fieldName}_targetVal === 'string') {\n`;
-            code += `${indent}    ${fieldName}_targetSize = new TextEncoder().encode(${fieldName}_targetVal).length;\n`;
+            code += `${indent}    ${fieldName}_targetSize = new globalThis.TextEncoder().encode(${fieldName}_targetVal).length;\n`;
             code += `${indent}  } else {\n`;
             code += `${indent}    throw new BinSchemaError(ErrorCode.INVALID_VARIANT, "Unknown target type for length_of computation");\n`;
             code += `${indent}  }\n`;
@@ -326,7 +326,7 @@ export function generateFieldSizeCalculation(
       let byteLengthExpr: string;
       if (encoding === "utf8") {
         // UTF-8 can use multi-byte encoding, use TextEncoder for accurate byte count
-        byteLengthExpr = `new TextEncoder().encode(${valuePrefix}${fieldName}).length`;
+        byteLengthExpr = `new globalThis.TextEncoder().encode(${valuePrefix}${fieldName}).length`;
       } else if (encoding === "ascii" || encoding === "latin1") {
         // ASCII and Latin-1 are 1:1 byte mappings, string length = byte length
         byteLengthExpr = `${valuePrefix}${fieldName}.length`;
