@@ -407,8 +407,10 @@ async function main() {
   }
 
 
-  const { filtered: functionTestResults, total: totalFunctionTests } = await exportTestsToJson(filter);
+  // Before the export, which runs function tests that import generated code: a
+  // module that is loaded once stays loaded, also if it is an old copy.
   setupRuntimeLibrary();
+  const { filtered: functionTestResults, total: totalFunctionTests } = await exportTestsToJson(filter);
 
   // Find all test JSON files
   const testsJsonDir = join(__dirname, '../.generated/tests-json');

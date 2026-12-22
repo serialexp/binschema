@@ -1,4 +1,5 @@
 import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/binary-schema.js";
+import { fieldIdBits } from "../schema/field-id.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
@@ -1575,7 +1576,7 @@ function generateDecoder(
 
     // Stateful accumulator for field_id_delta computed fields (mirrors encode).
     if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
-      code += `    let __field_id_acc = 0;\n`;
+      code += `    let __field_id_acc: number | bigint = 0;\n`;
     }
 
     if (nested) code += `    this.enterNested();\n`;
@@ -1615,7 +1616,7 @@ function generateDecoderWithLazyFields(
 
   // Stateful accumulator for field_id_delta computed fields (mirrors encode).
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
-    code += `${indent}let __field_id_acc = 0;\n`;
+    code += `${indent}let __field_id_acc: number | bigint = 0;\n`;
   }
 
   const nested = nestingTypes(schema).has(typeName);
@@ -1727,27 +1728,27 @@ function generateDecodeFieldCoreImpl(
   if (fieldAnyDecode.computed?.type === "field_id_delta") {
     let readExpr: string;
     switch (field.type) {
-      case "bit": readExpr = `Number(this.readBits(${fieldAnyDecode.size ?? 8}))`; break;
+      case "bit": readExpr = `this.readBits(${field.size})`; break;
       case "uint8": readExpr = `this.readUint8()`; break;
       case "uint16": readExpr = `this.readUint16("${endianness}")`; break;
       case "uint32": readExpr = `this.readUint32("${endianness}")`; break;
-      case "uint64": readExpr = `Number(this.readUint64("${endianness}"))`; break;
+      case "uint64": readExpr = `this.readUint64("${endianness}")`; break;
       case "varlength": {
         const encoding = ('encoding' in field ? field.encoding : 'leb128') as string;
         const methodMap: Record<string, string> = {
           'der': 'readVarlengthDER', 'leb128': 'readVarlengthLEB128', 'leb128_canonical': 'readVarlengthLEB128Canonical', 'ebml': 'readVarlengthEBML',
           'vlq': 'readVarlengthVLQ', 'zigzag': 'readVarlengthZigZag', 'leb128_signed': 'readVarlengthSLEB128',
         };
-        readExpr = `Number(this.${methodMap[encoding]}())`;
+        readExpr = `this.${methodMap[encoding]}()`;
         break;
       }
       default:
         throw new Error(`Computed field '${fieldName}' (field_id_delta) has unsupported type '${field.type}'. Supported types: bit, uint8, uint16, uint32, uint64, varlength`);
     }
-    let code = `${indent}const __delta_${fieldName} = ${readExpr};\n`;
-    code += `${indent}__field_id_acc += __delta_${fieldName};\n`;
-    code += `${indent}${target} = ${field.type === "uint64" ? "BigInt(__field_id_acc)" : "__field_id_acc"};\n`;
-    return code;
+    const valueType = getFieldTypeScriptType(field, schema);
+    const id = valueType === "bigint" ? "BigInt(__field_id_acc)" : valueType === "number" ? "Number(__field_id_acc)" : "__field_id_acc";
+    return `${indent}__field_id_acc = this.addFieldIdDelta(__field_id_acc, ${readExpr}, ${fieldIdBits(field)});\n`
+      + `${indent}${target} = ${id};\n`;
   }
 
   // Type references are handled outside the switch so the switch can be

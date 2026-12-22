@@ -317,7 +317,7 @@ function encodeBody(indices: number[], scope: EncodeScope, indent: string): stri
 /** The id of the last field written, for field_id_delta. */
 function fieldIdAccumulator(statements: string[], indent: string): string[] {
   if (!mentions(statements, "__field_id_acc")) return [];
-  return [`${indent}let mut __field_id_acc: i64 = 0;`, `${indent}let _ = &mut __field_id_acc;`];
+  return [`${indent}let mut __field_id_acc: u64 = 0;`, `${indent}let _ = &mut __field_id_acc;`];
 }
 
 /** Indices of the fields that the from_after_field length `lengthField` covers. */
@@ -814,7 +814,9 @@ function encodeComputed(field: Field, scope: EncodeScope, indent: string): strin
     `${indent}// '${field.name}': ${computed.type} ${(computed.targets ?? [computed.target ?? computed.id ?? 0]).join(", ")}`,
     ...computedValue(field, variable, scope, indent),
     ...(computed.type === "length_of" ? emitLengthOffset(variable, computed.offset, indent) : []),
-    `${indent}${emitLengthWrite(field.type, encoding, variable, mapEndianness(endianness || scope.endianness))}`,
+    field.type === "bit"
+      ? `${indent}encoder.write_length_bits(${variable}, ${field.size})?;`
+      : `${indent}${emitLengthWrite(field.type, encoding, variable, mapEndianness(endianness || scope.endianness))}`,
   ];
 }
 
@@ -825,7 +827,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
 
   if (computed.type === "field_id_delta") {
     const id = computed.id ?? 0;
-    return [...bind(`${id}i64 - __field_id_acc`), `${indent}__field_id_acc = ${id}i64;`];
+    return [...bind(`binschema_runtime::field_id_delta(${id}, __field_id_acc)?`), `${indent}__field_id_acc = ${id};`];
   }
 
   const parentValue = (target: string, call: string): string => {

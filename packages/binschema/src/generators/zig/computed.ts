@@ -402,23 +402,22 @@ export function structHasFieldIdDelta(fields: any[]): boolean {
 
 /**
  * Encode a `field_id_delta` computed field: write `id - acc` (the gap since the
- * last emitted id) as the field's int type, then advance the accumulator to `id`.
+ * last emitted id) in the field's type, then advance the accumulator to `id`.
  * The caller wraps this in the field's conditional guard when present, so the
  * accumulator only advances for emitted fields.
  */
 export function emitFieldIdDeltaEncode(field: any, ctx: EmitCtx, indent: string): string[] {
   const id = field.computed.id ?? 0;
-  const intType = field.type;
-  if (!(intType in PLACEHOLDER_SUFFIX)) {
-    throw new ZigNotImplemented(`field_id_delta of non-integer type '${intType}'`);
-  }
-  const e = zigEndianness(field.endianness, ctx.endianness);
   const delta = uniqueVar("_fid_delta");
+  const write =
+    field.type === "bit" ? [`${indent}try ${ENC}.writeLengthBits(${delta}, ${field.size});`] :
+    field.type === "varlength" ? [`${indent}try ${ENC}.${varlengthWriteMethod(field)}(${delta});`] :
+    emitIntWrite(field.type, delta, zigEndianness(field.endianness, ctx.endianness), indent);
   return [
     // Ids that go backwards have no unsigned delta.
     `${indent}const ${delta} = std.math.sub(u64, ${id}, ${FIELD_ID_ACC}) catch return ${ERR}.InvalidValue;`,
     `${indent}${FIELD_ID_ACC} = ${id};`,
-    ...emitIntWrite(intType, delta, e, indent),
+    ...write,
   ];
 }
 

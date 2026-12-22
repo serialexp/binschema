@@ -4,6 +4,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { fieldIdBits } from "../schema/field-id.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
@@ -1485,7 +1486,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
 
 function generateComputedWrite(field: any, valueExpr: string, indent: string, endianness: string): string {
   if (field.type === "bit") {
-    return `${indent}encoder.write_bits(${valueExpr}, ${field.size ?? 8})\n`;
+    return `${indent}encoder.write_length_bits(${valueExpr}, ${field.size})\n`;
   }
   const lengthType = field.type === "varlength" ? `varlength_${field.encoding || "der"}` : field.type;
   return generateLengthPrefixEncode(lengthType, valueExpr, indent, endianness);
@@ -1538,6 +1539,7 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
     const e = field.endianness || endianness;
     let readExpr: string;
     switch (field.type) {
+      case "bit": readExpr = `decoder.read_bits(${field.size})`; break;
       case "uint8": readExpr = "decoder.read_uint8()"; break;
       case "uint16": readExpr = `decoder.read_uint16(${pyEndianness(e)})`; break;
       case "uint32": readExpr = `decoder.read_uint32(${pyEndianness(e)})`; break;
@@ -1556,9 +1558,11 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
       default:
         throw new Error(`field_id_delta unsupported field type '${field.type}'`);
     }
-    code += `${indent}_fid_delta = ${readExpr}\n`;
-    code += `${indent}${fieldAssign} = __field_id_acc + _fid_delta\n`;
-    code += `${indent}__field_id_acc = ${fieldAssign}\n`;
+    const bits = fieldIdBits(field);
+    code += `${indent}__field_id_acc += ${readExpr}\n`;
+    code += `${indent}if __field_id_acc >> ${bits}:\n`;
+    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Field id {__field_id_acc} does not fit in ${bits} bits")\n`;
+    code += `${indent}${fieldAssign} = __field_id_acc\n`;
     return code;
   }
 

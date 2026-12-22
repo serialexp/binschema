@@ -488,6 +488,18 @@ export class BitStreamEncoder {
   }
 
   /**
+   * Write a computed number in `size` bits. Fails if it does not fit, where
+   * `writeBits` would drop the high bits.
+   */
+  writeLengthBits(value: number, size: number): void {
+    // Written so that NaN fails too.
+    if (!(value >= 0 && value < 2 ** size)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Length ${value} does not fit in ${size} bits`);
+    }
+    this.writeBits(value, size);
+  }
+
+  /**
    * Get current byte position (alias for byteOffset)
    * Used by alignment padding to calculate padding bytes needed
    */
@@ -1014,6 +1026,22 @@ export class BitStreamDecoder {
       }
       return result;
     }
+  }
+
+  /**
+   * The id of a `field_id_delta` field: `delta` past the last one. Fails if an
+   * unsigned number of `bits` bits cannot hold it.
+   */
+  addFieldIdDelta(last: number | bigint, delta: number | bigint, bits: number): number | bigint {
+    if (typeof last === "number" && typeof delta === "number") {
+      const id = last + delta;
+      if (id <= Number.MAX_SAFE_INTEGER && id < 2 ** bits) return id;
+    }
+    const id = BigInt(last) + BigInt(delta);
+    if (id >> BigInt(bits) !== 0n) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Field id ${id} does not fit in ${bits} bits`, { position: this.byteOffset });
+    }
+    return id <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id;
   }
 
   /**

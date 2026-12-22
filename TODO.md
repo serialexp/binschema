@@ -17,9 +17,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   counts a dotted path like `header.count` as one. A `position` of an instance
   cannot use `_root.` at all in a nested type (rejected by the validator).
 
-- **`field_id_delta` on a `bit` field** is not decoded in Go and Python (the
-  short form of Thrift field headers has 4-bit deltas).
-
 - **Computed fields of a named number type** (`{ type: "VLQ", computed: … }`) are
   rejected by the TypeScript generator ("unsupported type").
 
@@ -155,7 +152,9 @@ cases). Work through in order; each item is one commit.
   field before a selected array did not compile in Go and Rust; Rust `From<Input>`
   left framing out of `position_of`.
   Follow-ups:
-  - [ ] `field_id_delta` in a `bit` field masks a delta that does not fit.
+  - [x] `field_id_delta` in a `bit` field masks a delta that does not fit.
+    The schema rejected such fields; now they work, and ids that go backwards
+    or outgrow the type are errors.
   - [x] TS emitted nothing for a `count_of` computed field; the other four
     implement it. Done with C13.
   - [ ] Python leaves a deferred patch that never resolves as a zero.

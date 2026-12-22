@@ -116,6 +116,23 @@ pub fn offset_length(length: usize, offset: isize) -> Result<usize> {
     })
 }
 
+/// What a `field_id_delta` field writes: how far `id` is past the `last` one
+/// written. Fails when that is backwards.
+#[inline]
+pub fn field_id_delta(id: u64, last: u64) -> Result<u64> {
+    id.checked_sub(last)
+        .ok_or_else(|| BinSchemaError::InvalidValue(format!("field id {} comes after {}", id, last)))
+}
+
+/// The id of a `field_id_delta` field, `delta` past the `last` one. Fails if an
+/// unsigned number of `num_bits` bits cannot hold it.
+#[inline]
+pub fn add_field_id_delta(last: u64, delta: u64, num_bits: u32) -> Result<u64> {
+    last.checked_add(delta).filter(|id| num_bits >= 64 || id >> num_bits == 0).ok_or_else(|| {
+        BinSchemaError::InvalidValue(format!("field id {} + {} does not fit in {} bits", last, delta, num_bits))
+    })
+}
+
 /// CRC32 implementation (IEEE polynomial)
 /// Used for computed crc32_of fields
 pub fn crc32(data: &[u8]) -> u32 {

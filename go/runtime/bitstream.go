@@ -87,6 +87,34 @@ func (e *BitStreamEncoder) WriteLength(value uint64, width int, endianness Endia
 	return nil
 }
 
+// WriteLengthBits writes a computed number in numBits bits. It fails if the value
+// does not fit, where WriteBits would drop the high bits.
+func (e *BitStreamEncoder) WriteLengthBits(value uint64, numBits int) error {
+	if numBits < 64 && value>>numBits != 0 {
+		return NewErrorf(ErrorInvalidValue, "length %d does not fit in %d bits", value, numBits)
+	}
+	return e.WriteBits(value, numBits)
+}
+
+// FieldIDDelta is what a field_id_delta field writes: how far id is past the last
+// one written. It fails when that is backwards.
+func FieldIDDelta(id, last uint64) (uint64, error) {
+	if id < last {
+		return 0, NewErrorf(ErrorInvalidValue, "field id %d comes after %d", id, last)
+	}
+	return id - last, nil
+}
+
+// AddFieldIDDelta is the id of a field_id_delta field, delta past the last one. It
+// fails if an unsigned number of numBits bits cannot hold it.
+func AddFieldIDDelta(last, delta uint64, numBits int) (uint64, error) {
+	id := last + delta
+	if id < last || numBits < 64 && id>>numBits != 0 {
+		return 0, NewErrorf(ErrorInvalidValue, "field id %d + %d does not fit in %d bits", last, delta, numBits)
+	}
+	return id, nil
+}
+
 // CompletedBytes returns the number of bytes written in full. It is where the
 // offsets of an encoder from BeginNested start.
 func (e *BitStreamEncoder) CompletedBytes() int {

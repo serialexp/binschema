@@ -23,6 +23,7 @@ import { emitChoiceDecode, emitDuDecode } from "./union.js";
 import { emitCompressedDecode } from "./compression.js";
 import { aliasFunctionName, emitPointerDecode, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { FIELD_ID_ACC } from "./computed.js";
+import { fieldIdBits } from "../../schema/field-id.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 
@@ -98,7 +99,7 @@ function emitConstCheck(field: any, value: string, indent: string): string[] {
 }
 
 /**
- * Decode a `field_id_delta` field: read the delta in the field's int type,
+ * Decode a `field_id_delta` field: read the delta in the field's type,
  * reconstruct the absolute id as `acc + delta`, store it, and advance the
  * accumulator. Mirrors `emitFieldIdDeltaEncode`.
  */
@@ -106,14 +107,9 @@ function emitFieldIdDeltaDecode(field: any, ctx: EmitCtx, lhs: string, indent: s
   const e = zigEndianness(field.endianness, ctx.endianness);
   const delta = uniqueVar("_fid_delta");
   const idv = uniqueVar("_fid_id");
-  const zigInt =
-    field.type === "uint8" ? "u8" :
-    field.type === "uint16" ? "u16" :
-    field.type === "uint32" ? "u32" :
-    field.type === "uint64" ? "u64" :
-    null;
-  if (zigInt === null) throw new ZigNotImplemented(`field_id_delta of non-integer type '${field.type}'`);
   const read =
+    field.type === "bit" ? `${DEC}.readBits(${field.size})` :
+    field.type === "varlength" ? `${DEC}.${varlengthReadMethod(field)}()` :
     field.type === "uint8" ? `${DEC}.readUint8()` :
     field.type === "uint16" ? `${DEC}.readUint16(${e})` :
     field.type === "uint32" ? `${DEC}.readUint32(${e})` :
@@ -121,7 +117,7 @@ function emitFieldIdDeltaDecode(field: any, ctx: EmitCtx, lhs: string, indent: s
   return [
     `${indent}const ${delta} = try ${read};`,
     `${indent}const ${idv}: u64 = std.math.add(u64, ${FIELD_ID_ACC}, ${delta}) catch return error.InvalidValue;`,
-    `${indent}${lhs} = try ${RT}.checkedIntCast(${zigInt}, ${idv});`,
+    `${indent}${lhs} = try ${RT}.checkedIntCast(u${fieldIdBits(field)}, ${idv});`,
     `${indent}${FIELD_ID_ACC} = ${idv};`,
   ];
 }

@@ -3,6 +3,7 @@
 
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { fieldIdBits } from "../schema/field-id.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
@@ -1632,7 +1633,7 @@ function generateEncodeMethod(
   // Stateful accumulator for field_id_delta computed fields (Thrift-style field-id
   // deltas). One per struct, advances only for fields actually emitted.
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
-    lines.push(`\t__fieldIdAcc := 0`);
+    lines.push(`\t__fieldIdAcc := uint64(0)`);
     lines.push(`\t_ = __fieldIdAcc`);
   }
 
@@ -2340,7 +2341,7 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
 
   // Stateful accumulator for field_id_delta computed fields (mirrors encode).
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
-    lines.push(`\t__fieldIdAcc := 0`);
+    lines.push(`\t__fieldIdAcc := uint64(0)`);
     lines.push(`\t_ = __fieldIdAcc`);
     lines.push(``);
   }
@@ -2462,12 +2463,11 @@ function generateEncodeField(
       const id = computed.id ?? 0;
       const computedVarName = `${toGoFieldName(field.name)}_computed`;
       lines.push(`${indent}// Computed field '${field.name}': field_id_delta (id=${id})`);
-      const isBits = field.type === "bit" || field.type === "int";
-      const delta = `${id} - __fieldIdAcc`;
-      lines.push(`${indent}${computedVarName} := ${isBits ? `${mapFieldToGoType(field)}(${delta})` : delta}`);
+      lines.push(`${indent}${computedVarName}, err := runtime.FieldIDDelta(${id}, __fieldIdAcc)`);
+      lines.push(`${indent}if err != nil { return nil, err }`);
       lines.push(`${indent}__fieldIdAcc = ${id}`);
-      lines.push(...(isBits
-        ? generateEncodeFieldImpl(field, computedVarName, endianness, runtimeEndianness, indent, schema)
+      lines.push(...(field.type === "bit"
+        ? [`${indent}if err := encoder.WriteLengthBits(${computedVarName}, ${field.size}); err != nil { return nil, err }`]
         : generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)));
       return lines;
     }
@@ -3549,10 +3549,11 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
   // field_id_delta: read the wire delta, then reconstruct the absolute id by
   // adding the running accumulator. The decoded value is the absolute id.
   if ((field as any).computed?.type === "field_id_delta") {
-    const goType = mapPrimitiveToGoType(field.type);
+    const goType = mapFieldToGoType(field);
     const deltaVar = `${varName}Delta`;
     let readExpr: string;
     switch (field.type) {
+      case "bit": readExpr = `decoder.ReadBits(${field.size})`; break;
       case "uint8": readExpr = `decoder.ReadUint8()`; break;
       case "uint16": readExpr = `decoder.ReadUint16(runtime.${runtimeEndianness})`; break;
       case "uint32": readExpr = `decoder.ReadUint32(runtime.${runtimeEndianness})`; break;
@@ -3575,8 +3576,11 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name || 'field_id_delta'}: %w", err)`);
     lines.push(`${indent}}`);
-    lines.push(`${indent}result.${fieldName} = ${goType}(__fieldIdAcc) + ${goType}(${deltaVar})`);
-    lines.push(`${indent}__fieldIdAcc = int(result.${fieldName})`);
+    lines.push(`${indent}__fieldIdAcc, err = runtime.AddFieldIDDelta(__fieldIdAcc, uint64(${deltaVar}), ${fieldIdBits(field)})`);
+    lines.push(`${indent}if err != nil {`);
+    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name || 'field_id_delta'}: %w", err)`);
+    lines.push(`${indent}}`);
+    lines.push(`${indent}result.${fieldName} = ${goType}(__fieldIdAcc)`);
     lines.push(``);
     return lines;
   }

@@ -358,7 +358,7 @@ export function generateEncodeComputedField(
     code += `${indent}const ${computedVar} = ${id} - __field_id_acc;\n`;
     code += `${indent}__field_id_acc = ${id};\n`;
     if (field.type === "bit") {
-      code += `${indent}this.writeBits(${computedVar}, ${(fieldAny.size ?? 8)});\n`;
+      code += `${indent}this.writeLengthBits(${computedVar}, ${field.size});\n`;
     } else {
       code += generateLengthWrite(field.type, computedVar, endianness, indent, fieldAny.encoding || "leb128");
     }

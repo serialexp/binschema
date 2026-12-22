@@ -490,6 +490,13 @@ class BitStreamEncoder:
     def get_byte_position(self) -> int:
         return len(self._bytes)
 
+    def write_length_bits(self, value: int, size: int) -> None:
+        """Write a computed number in `size` bits. Fails if it does not fit,
+        where `write_bits` would drop the high bits."""
+        if value < 0 or value >> size:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Length {value} does not fit in {size} bits")
+        self.write_bits(value, size)
+
     def write_length(self, value: int, length_type: str, endianness: Endianness) -> None:
         """Write a length, count, size or position. Fails if `length_type`
         cannot hold it."""

@@ -344,6 +344,16 @@ impl BitStreamEncoder {
         self.buffer.extend_from_slice(&value.to_be_bytes());
     }
 
+    /// Write a computed number in `num_bits` bits. Fails if it does not fit, where
+    /// `write_bits` would drop the high bits.
+    #[inline]
+    pub fn write_length_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
+        if num_bits < 64 && value >> num_bits != 0 {
+            return Err(BinSchemaError::InvalidValue(format!("length {} does not fit in {} bits", value, num_bits)));
+        }
+        self.write_bits(value, num_bits)
+    }
+
     /// Write a length, count, size or position as an unsigned integer of
     /// `width` bytes (1, 2, 4 or 8). Fails if the value does not fit: a
     /// wrapped length would decode, without any error, to different data.

@@ -11,6 +11,7 @@
 
 import { BinarySchema, Field, TypeDef, isEnumType } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
+import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
 import { resolveAlias } from "./type-alias.js";
 import { type ScalarType, discriminatorType, peekedType, resolveCondition, resolveCount, resolvePath, resolveWhen } from "./expression.js";
@@ -339,6 +340,13 @@ function validateComputedField(
 ): void {
   const computed = field.computed;
 
+  if (field.type === "varlength" && ["zigzag", "leb128_signed"].includes(field.encoding)) {
+    errors.push({
+      path: `${path} (${field.name})`,
+      message: `Computed field with type '${computed.type}' needs an unsigned varlength encoding, got '${field.encoding}'`
+    });
+  }
+
   // Validate that field type is compatible with computation type
   if (computed.type === "length_of") {
     // length_of requires unsigned integer or varlength type
@@ -370,17 +378,22 @@ function validateComputedField(
   } else if (computed.type === "field_id_delta") {
     // field_id_delta uses a stateful per-struct accumulator; it carries an
     // absolute field 'id' instead of a 'target'. Value type must be an
-    // unsigned integer or varlength (it holds the delta on the wire).
-    if (!isUnsignedIntType(field.type) && field.type !== "varlength") {
+    // unsigned integer, varlength or bit field (it holds the delta on the wire).
+    if (!isUnsignedIntType(field.type) && field.type !== "bit") {
       errors.push({
         path: `${path} (${field.name})`,
-        message: `Computed field with type 'field_id_delta' must have unsigned integer or varlength type (uint8, uint16, uint32, uint64, varlength), got '${field.type}'`
+        message: `Computed field with type 'field_id_delta' must have unsigned integer, varlength or bit type (uint8, uint16, uint32, uint64, varlength, bit), got '${field.type}'`
       });
     }
     if (computed.id === undefined) {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'field_id_delta' must have an 'id' property`
+      });
+    } else if (computed.id < 0 || computed.id >= 2 ** fieldIdBits(field)) {
+      errors.push({
+        path: `${path} (${field.name})`,
+        message: `The 'id' of a 'field_id_delta' field must be between 0 and 2^${fieldIdBits(field)} - 1 for type '${field.type}', got ${computed.id}`
       });
     }
     // No target reference; accumulator is resolved at encode/decode time.

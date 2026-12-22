@@ -399,6 +399,13 @@ pub const BitStreamEncoder = struct {
         }
     }
 
+    /// Write a computed number in `size` bits. Fails with `error.InvalidValue` if
+    /// it does not fit, where `writeBits` would drop the high bits.
+    pub fn writeLengthBits(self: *BitStreamEncoder, value: u64, size: u7) Error!void {
+        if (size < 64 and value >> @intCast(size) != 0) return error.InvalidValue;
+        try self.writeBits(value, size);
+    }
+
     /// Patch a placeholder. Fails with `error.InvalidValue` if the value doesn't
     /// fit the width that was reserved.
     pub fn patch(self: *BitStreamEncoder, p: Placeholder, value: u64, endianness: Endianness) Error!void {

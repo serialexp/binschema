@@ -8,6 +8,7 @@ import { zigBitfieldType } from "./bitfield.js";
 import { zigOptionalType } from "./optional.js";
 import { zigUnionType } from "./union.js";
 import { isPointer, isRecursiveArray, withoutBox } from "./recursion.js";
+import { fieldIdBits } from "../../schema/field-id.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 
 /** Map a BinSchema endianness to the Zig runtime enum literal. */
@@ -46,7 +47,8 @@ export function zigPrimitiveType(field: any): string | null {
     case "float32": return "f32";
     case "float64": return "f64";
     case "bool": return "bool";
-    case "bit": return zigUintForBits(field.size ?? 1);
+    // The number in memory is the id, which may be larger than the delta in the bits.
+    case "bit": return zigUintForBits(field.computed?.type === "field_id_delta" ? fieldIdBits(field) : field.size ?? 1);
     case "int": return `i${field.size ?? 32}`;
     default: return null;
   }

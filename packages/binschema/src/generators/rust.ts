@@ -3,6 +3,7 @@
 
 import { type BinarySchema, type Field, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
+import { fieldIdBits } from "../schema/field-id.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
@@ -2314,7 +2315,7 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
 
   // Stateful accumulator for field_id_delta computed fields (mirrors encode).
   if (fields.some(f => (f as any).computed?.type === "field_id_delta")) {
-    lines.push(`        let mut __field_id_acc: i64 = 0;`);
+    lines.push(`        let mut __field_id_acc: u64 = 0;`);
     lines.push(`        let _ = &mut __field_id_acc;`);
   }
 
@@ -2592,6 +2593,9 @@ function generateDecodeFieldIdDelta(field: Field, varName: string, rustEndiannes
   const rustType = mapFieldToRustType(field);
   const deltaVar = `${varName}delta`;
   switch (field.type) {
+    case "bit":
+      lines.push(`${indent}let ${deltaVar} = decoder.read_bits(${field.size})?;`);
+      break;
     case "uint8":
     case "uint16":
     case "uint32":
@@ -2606,8 +2610,8 @@ function generateDecodeFieldIdDelta(field: Field, varName: string, rustEndiannes
     default:
       throw new Error(`field_id_delta unsupported field type '${field.type}'`);
   }
-  lines.push(`${indent}let ${varName} = (__field_id_acc + ${deltaVar} as i64) as ${rustType};`);
-  lines.push(`${indent}__field_id_acc = ${varName} as i64;`);
+  lines.push(`${indent}__field_id_acc = binschema_runtime::add_field_id_delta(__field_id_acc, ${deltaVar} as u64, ${fieldIdBits(field)})?;`);
+  lines.push(`${indent}let ${varName} = __field_id_acc as ${rustType};`);
   return lines;
 }
 

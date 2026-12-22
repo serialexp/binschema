@@ -156,6 +156,9 @@ const BitFieldSchema = z.strictObject({
     description: "Field type (always 'bit')"  
   }),
   size: z.number().int().min(1).max(64),
+  computed: ComputedFieldSchema.optional().meta({
+    description: "Marks this field as automatically computed. Only 'field_id_delta' fits in a bit field"
+  }),
   notes: NotesSchema,
   description: z.string().optional().meta({
     description: "Human-readable description of this field"
