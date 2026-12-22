@@ -301,12 +301,19 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   allocates a claimed length up front. A source that trickles one small chunk at
   a time still costs one attempt per chunk; only resumable decoders would avoid
   that.
-- [ ] **C4 Semantic validator accepts unresolved aliases and unconditional self-cycles.**
-  `packages/binschema/src/schema/validator.ts:141` skips ordinary references in
-  alias validation, and cycle detection (`:1871`, `:1917`) explicitly ignores
-  direct `Node → Node` hard self-edges, letting invalid recursive definitions
-  reach codegen. Validate alias targets and traverse all hard edges including
-  self-edges while preserving terminating recursion.
+- [x] **C4 Semantic validator accepts unresolved aliases and unconditional self-cycles.**
+  Aliases and inline optional values are validated like any other element, and
+  cycle detection follows everything a value always contains: aliases, fixed
+  arrays, compressed values, back references and generic arguments, including
+  references of a type to itself. It visits each type once; before, types that
+  share parts took exponential time. Covered by
+  `tests/schema/type-reference-validation.test.ts`.
+  Follow-ups:
+  - [ ] A union or choice of which every variant leads back to it has no finite
+    value either, but is still accepted; `discriminated-union-validation.test.ts`
+    says so on purpose.
+  - [ ] `Optional<T>`-style templates cannot use `T` (or a generic) as the
+    `value_type` of an `optional`: the validator rejects it.
 - [ ] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**
   - Zig (`zig/runtime/codecs.zig:23`, `:168`, `:183`): `resolveCodec` returns a
     copied raw `ctx` pointer after unlocking; unregister/replace + freeing old

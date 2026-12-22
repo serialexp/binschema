@@ -107,14 +107,19 @@ export function validateSchema(schema: BinarySchema): ValidationResult {
   }
 
   // Check for circular dependencies
+  const endless = findEndlessTypes(schema);
   for (const typeName of Object.keys(schema.types)) {
-    const cycle = findCircularDependency(typeName, schema, new Set());
-    if (cycle) {
-      errors.push({
-        path: `types.${typeName}`,
-        message: `Circular dependency detected: ${cycle.join(" → ")}`,
-      });
+    if (!endless.has(typeName)) continue;
+    const cycle: string[] = [];
+    let next = typeName;
+    while (!cycle.includes(next)) {
+      cycle.push(next);
+      next = endless.get(next)!;
     }
+    errors.push({
+      path: `types.${typeName}`,
+      message: `Circular dependency detected: ${[...cycle, next].join(" → ")}`,
+    });
   }
 
   return {
@@ -154,7 +159,8 @@ function validateTypeDef(
       return;
     }
 
-    // Other type aliases (primitives, arrays) don't need validation
+    // Anything else a field can be: another type, a string, an array, ...
+    validateElementType(typeDefAny, `types.${typeName}`, schema, errors);
     return;
   }
 
@@ -1317,7 +1323,9 @@ function validateOptional(
         message: "Optional bit is not allowed (use a 2-bit field instead - presence flag + value bit = 2 bits total)"
       });
     }
-    // Inline type object is self-contained — no need to check schema.types
+    if (innerType !== "optional" && innerType !== "bit") {
+      validateElementType(valueType, `${path}.value_type`, schema, errors);
+    }
     return;
   }
 
@@ -1356,6 +1364,42 @@ function validateOptional(
         message: `Invalid presence_type '${field.presence_type}' (must be 'uint8' or 'bit')`
       });
     }
+  }
+}
+
+/**
+ * Validate a compressed field
+ */
+function validateCompressed(
+  field: any,
+  path: string,
+  schema: BinarySchema,
+  errors: ValidationError[]
+): void {
+  const f = field;
+  // codec must be a non-empty string
+  if (typeof f.codec !== "string" || f.codec.length === 0) {
+    errors.push({
+      path: `${path} (${field.name || "compressed"})`,
+      message: "compressed field requires a non-empty 'codec' name (built-in: 'store', 'deflate', 'gzip'; or a custom name resolved at runtime)",
+    });
+  }
+  // v1: value_type must be a named type reference (inline inner types are a follow-up)
+  if (typeof f.value_type !== "string") {
+    errors.push({
+      path: `${path} (${field.name || "compressed"})`,
+      message: "compressed value_type must be a named type reference (string) in v1",
+    });
+  } else if (f.value_type === "compressed") {
+    errors.push({
+      path: `${path} (${field.name || "compressed"})`,
+      message: "compressed value_type cannot be another 'compressed' (no nested compression)",
+    });
+  } else if (!BUILT_IN_TYPES.includes(f.value_type) && !schema.types[f.value_type]) {
+    errors.push({
+      path: `${path} (${field.name || "compressed"})`,
+      message: `compressed value_type '${f.value_type}' not found in schema.types`,
+    });
   }
 }
 
@@ -1585,31 +1629,7 @@ function validateField(
 
   // Check compressed fields
   if (fieldType === "compressed") {
-    const f = field as any;
-    // codec must be a non-empty string
-    if (typeof f.codec !== "string" || f.codec.length === 0) {
-      errors.push({
-        path: `${path} (${field.name || "compressed"})`,
-        message: "compressed field requires a non-empty 'codec' name (built-in: 'store', 'deflate', 'gzip'; or a custom name resolved at runtime)",
-      });
-    }
-    // v1: value_type must be a named type reference (inline inner types are a follow-up)
-    if (typeof f.value_type !== "string") {
-      errors.push({
-        path: `${path} (${field.name || "compressed"})`,
-        message: "compressed value_type must be a named type reference (string) in v1",
-      });
-    } else if (f.value_type === "compressed") {
-      errors.push({
-        path: `${path} (${field.name || "compressed"})`,
-        message: "compressed value_type cannot be another 'compressed' (no nested compression)",
-      });
-    } else if (!BUILT_IN_TYPES.includes(f.value_type) && !schema.types[f.value_type]) {
-      errors.push({
-        path: `${path} (${field.name || "compressed"})`,
-        message: `compressed value_type '${f.value_type}' not found in schema.types`,
-      });
-    }
+    validateCompressed(field, path, schema, errors);
     return; // compressed has no further generic-typeref checks
   }
 
@@ -1711,6 +1731,12 @@ function validateElementType(
   // Check optional elements
   if (elementType === "optional") {
     validateOptional(element, path, schema, errors);
+    return;
+  }
+
+  // Check compressed elements
+  if (elementType === "compressed") {
+    validateCompressed(element, path, schema, errors);
     return;
   }
 
@@ -1826,104 +1852,74 @@ function validateEnumType(
   }
 }
 
+/** Type arguments nested deeper than this are not followed: a template can instantiate itself with ever larger ones. */
+const MAX_GENERIC_DEPTH = 16;
+
+/** The definition a type name stands for, with the type argument of a generic filled in. */
+function resolveTypeName(name: string, schema: BinarySchema): { typeDef: TypeDef; typeArg?: string } | null {
+  if (schema.types[name]) return { typeDef: schema.types[name] };
+  const generic = name.match(/^(\w+)<(.+)>$/);
+  const template = generic && schema.types[`${generic[1]}<T>`];
+  if (!template || name.split("<").length > MAX_GENERIC_DEPTH) return null;
+  return { typeDef: template, typeArg: generic[2] };
+}
+
 /**
- * Find circular dependencies in type definitions
+ * The types of which every value of `element` contains one.
+ *
+ * Optionals, unions, choices, conditional fields and arrays of variable length
+ * are left out. There the data decides: a value can end by taking another
+ * variant, an empty array or a false condition, so linked lists, trees and the
+ * like are fine. A back_reference takes no more than its offset on the wire, but
+ * following one that leads to itself never reaches a value.
  */
-function findCircularDependency(
-  typeName: string,
-  schema: BinarySchema,
-  visited: Set<string>,
-  path: string[] = []
-): string[] | null {
-  // If we've seen this type before in this path, we have a cycle
-  if (visited.has(typeName)) {
-    return [...path, typeName];
+function containedTypes(element: any, typeArg: string | undefined): string[] {
+  if (!element || element.conditional != null || element.if != null) return [];
+  const named = (name: unknown): string[] => {
+    if (typeof name !== "string") return containedTypes(name, typeArg);
+    const type = typeArg === undefined ? name : name.replace(/\bT\b/g, typeArg);
+    return BUILT_IN_TYPES.includes(type) ? [] : [type];
+  };
+  switch (element.type) {
+    case "array":
+      return element.kind === "fixed" && element.length > 0 ? named(element.items) : [];
+    case "compressed":
+      return named(element.value_type);
+    case "back_reference":
+      return named(element.target_type);
+    default:
+      return typeof element.type === "string" ? named(element.type) : [];
   }
+}
 
-  // Skip generic templates
-  if (typeName.includes("<T>")) {
-    return null;
-  }
+/**
+ * The types that have no finite value because they always contain themselves, or
+ * always contain a type that does. Maps each to the contained type at fault.
+ */
+function findEndlessTypes(schema: BinarySchema): Map<string, string> {
+  const endless = new Map<string, string>();
+  const state = new Map<string, "visiting" | "done">();
 
-  const typeDef = schema.types[typeName];
-  if (!typeDef) {
-    return null;
-  }
-
-  visited.add(typeName);
-  path.push(typeName);
-
-  // Enum types have no type dependencies
-  if (isEnumType(typeDef)) {
-    return null;
-  }
-
-  // Handle type aliases. Discriminated_union variants are "weak" edges
-  // (data-controlled — runtime picks one variant at a time), so we don't
-  // follow them when looking for hard cycles. See the comment further down
-  // about weak edges.
-  //
-  // back_reference is special: it's a pointer/offset, finite in size, but its
-  // `target_type` is the type whose value is reached by dereferencing. A
-  // pointer-to-self or A→B→A pointer chain is an unbounded dereferencing
-  // structure (you never reach a non-pointer payload), so we DO follow
-  // back_reference.target_type as a hard edge.
-  if (isTypeAlias(typeDef)) {
-    const td = typeDef as any;
-    if (td.type === "back_reference" && typeof td.target_type === "string") {
-      const targetType = td.target_type;
-      if (schema.types[targetType]) {
-        const cycle = findCircularDependency(
-          targetType,
-          schema,
-          new Set(visited),
-          [...path]
-        );
-        if (cycle) return cycle;
+  const visit = (name: string): void => {
+    state.set(name, "visiting");
+    const resolved = resolveTypeName(name, schema);
+    if (resolved && !isEnumType(resolved.typeDef)) {
+      const { typeDef, typeArg } = resolved;
+      const elements: any[] = isTypeAlias(typeDef) ? [typeDef] : getTypeFields(typeDef);
+      for (const contained of elements.flatMap((element) => containedTypes(element, typeArg))) {
+        if (!state.has(contained)) visit(contained);
+        if (state.get(contained) === "visiting" || endless.has(contained)) {
+          endless.set(name, contained);
+          break;
+        }
       }
     }
-    return null;
+    state.set(name, "done");
+  };
+  for (const name of Object.keys(schema.types)) {
+    if (!state.has(name)) visit(name);
   }
-
-  // Check all fields for type references.
-  //
-  // Note on "weak" edges: we skip recursion through `discriminated_union`
-  // variants, `choice` options, `array` items, `optional` value_types, and
-  // conditional fields. Those edges are data-controlled — encoding can
-  // terminate by picking a different variant / empty array / None /
-  // false-condition, so a type cycle that closes through one of them is a
-  // legitimate structural-recursion pattern (linked lists, ASTs, etc.) and
-  // not an unbounded definition. Code generators handle these via natural
-  // indirection (TS references, Go pointers, Rust `Box<T>` inserted at one
-  // edge per cycle). The validator was previously rejecting these schemas
-  // outright; that was too strict.
-  const fields = getTypeFields(typeDef);
-  for (const field of fields) {
-    if (!("type" in field)) continue;
-
-    const fieldType = field.type;
-    // Conditional fields are data-controlled — skip them as cycle edges.
-    if ((field as any).conditional != null || (field as any).if != null) {
-      continue;
-    }
-
-    // Skip built-in types entirely — their inner type references (array
-    // items, DU variants, choice options, optional value_type, back_reference
-    // targets) are all "weak" edges that don't establish a hard cycle.
-    if (BUILT_IN_TYPES.includes(fieldType)) {
-      continue;
-    }
-
-    // Extract base type (handle generics)
-    const referencedType = extractTypeReference(fieldType);
-
-    if (referencedType !== typeName && schema.types[referencedType]) {
-      const cycle = findCircularDependency(referencedType, schema, new Set(visited), [...path]);
-      if (cycle) return cycle;
-    }
-  }
-
-  return null;
+  return endless;
 }
 
 /**
