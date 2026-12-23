@@ -47,9 +47,9 @@ class Codec(ABC):
         """
 
 
-def _inflate_exact(data: bytes, expected_size: int, wbits: int) -> tuple[bytes, bytes]:
-    """Expand a whole DEFLATE stream to exactly ``expected_size`` bytes. Returns
-    the output and whatever follows the stream."""
+def _inflate_exact(data: bytes, expected_size: int, wbits: int) -> bytes:
+    """Expand ``data``, which must be one whole stream and nothing else, to
+    exactly ``expected_size`` bytes."""
     decompressor = zlib.decompressobj(wbits=wbits)
     # One byte more than declared is enough to tell that there is too much.
     out = decompressor.decompress(data, expected_size + 1)
@@ -58,7 +58,9 @@ def _inflate_exact(data: bytes, expected_size: int, wbits: int) -> tuple[bytes, 
         raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"Decompressed size mismatch: expected {expected_size}, got {actual}")
     if not decompressor.eof:
         raise BinSchemaError(ErrorCode.INVALID_ENCODING, "Compressed data ends before its end marker")
-    return out, decompressor.unused_data
+    if decompressor.unused_data:
+        raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"{len(decompressor.unused_data)} bytes after the compressed stream")
+    return out
 
 
 class StoreCodec(Codec):
@@ -79,7 +81,7 @@ class DeflateCodec(Codec):
         return out
 
     def decompress(self, data: bytes, expected_size: int) -> bytes:
-        return _inflate_exact(bytes(data), expected_size, -15)[0]
+        return _inflate_exact(bytes(data), expected_size, -15)
 
 
 class GzipCodec(Codec):
@@ -88,10 +90,7 @@ class GzipCodec(Codec):
 
     def decompress(self, data: bytes, expected_size: int) -> bytes:
         # wbits=31 expects a gzip header, and verifies the checksum in the trailer.
-        out, rest = _inflate_exact(bytes(data), expected_size, 31)
-        if rest:
-            raise BinSchemaError(ErrorCode.INVALID_ENCODING, f"{len(rest)} bytes after the gzip member")
-        return out
+        return _inflate_exact(bytes(data), expected_size, 31)
 
 
 _REGISTRY: dict[str, Codec] = {

@@ -92,9 +92,18 @@ func (deflateCodec) Decompress(data []byte, expectedSize int) ([]byte, error) {
 	if err := checkDeflateRatio(data, expectedSize); err != nil {
 		return nil, err
 	}
-	r := flate.NewReader(bytes.NewReader(data))
+	in := bytes.NewReader(data)
+	r := flate.NewReader(in)
 	defer r.Close()
-	return readExact(r, expectedSize)
+	out, err := readExact(r, expectedSize)
+	if err != nil {
+		return nil, err
+	}
+	// The region is one stream and nothing else, in every runtime.
+	if in.Len() > 0 {
+		return nil, NewErrorf(ErrorInvalidEncoding, "%d bytes after the DEFLATE stream", in.Len())
+	}
+	return out, nil
 }
 
 type gzipCodec struct{}

@@ -7,6 +7,11 @@ const FF = 0xff;
 
 // DEFLATE stored block: final flag + type 0, LEN and NLEN little-endian, bytes.
 const STORED_123456 = [0x01, 0x03, 0x00, 0xfc, FF, 0x12, 0x34, 0x56];
+const STORED_1234 = [0x01, 0x02, 0x00, 0xfd, FF, 0x12, 0x34];
+
+// The same two bytes in a block of fixed Huffman codes: 110 (final, type 1),
+// 01000010, 01100100, 0000000 (end of block), and six bits of padding.
+const FIXED_1234 = [0x13, 0x32, 0x01, 0x00];
 
 const WORD = { sequence: [{ name: "a", type: "uint16" as const }] };
 
@@ -63,11 +68,34 @@ export const compressedDeflateUntrustedTestSuite = defineTestSuite({
       bytes: [0, 0, 0, 2, 0, 0, 0, 3, 0x07, 0x12, 0x34],
       should_error: true,
     },
+    {
+      description: "A byte after a stored block",
+      value: { payload: { a: 0 } },
+      bytes: [0, 0, 0, 2, 0, 0, 0, 8, ...STORED_1234, 0x00],
+      should_error: true,
+    },
+    {
+      description: "A byte after a Huffman block",
+      value: { payload: { a: 0 } },
+      bytes: [0, 0, 0, 2, 0, 0, 0, 5, ...FIXED_1234, 0x00],
+      should_error: true,
+    },
+    {
+      description: "A second stream after the first",
+      value: { payload: { a: 0 } },
+      bytes: [0, 0, 0, 2, 0, 0, 0, 14, ...STORED_1234, ...STORED_1234],
+      should_error: true,
+    },
+    {
+      description: "A stored block whose length and its complement disagree",
+      value: { payload: { a: 0 } },
+      bytes: [0, 0, 0, 2, 0, 0, 0, 7, 0x01, 0x02, 0x00, 0xfc, FF, 0x12, 0x34],
+      should_error: true,
+    },
   ],
 });
 
 const GZIP_HEADER = [0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, FF];
-const STORED_1234 = [0x01, 0x02, 0x00, 0xfd, FF, 0x12, 0x34];
 
 export const compressedGzipUntrustedTestSuite = defineTestSuite({
   name: "compressed_gzip_untrusted",
@@ -92,6 +120,12 @@ export const compressedGzipUntrustedTestSuite = defineTestSuite({
       description: "Wrong checksum",
       value: { payload: { a: 0 } },
       bytes: [0, 0, 0, 2, 0, 0, 0, 25, ...GZIP_HEADER, ...STORED_1234, 0, 0, 0, 0, 2, 0, 0, 0],
+      should_error: true,
+    },
+    {
+      description: "A byte between the compressed data and a correct trailer",
+      value: { payload: { a: 0 } },
+      bytes: [0, 0, 0, 2, 0, 0, 0, 26, ...GZIP_HEADER, ...STORED_1234, 0x00, 0x99, 0x96, 0x99, 0x18, 2, 0, 0, 0],
       should_error: true,
     },
     {

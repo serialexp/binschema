@@ -87,7 +87,14 @@ impl Codec for DeflateCodec {
             .map_err(|err| BinSchemaError::InvalidEncoding(format!("deflate compress: {}", err)))
     }
     fn decompress(&self, data: &[u8], expected_size: usize) -> Result<Vec<u8>> {
-        read_exact_size(flate2::bufread::DeflateDecoder::new(data), data.len(), expected_size)
+        // The region is one stream and nothing else, in every runtime.
+        let mut decoder = flate2::bufread::DeflateDecoder::new(data);
+        let out = read_exact_size(&mut decoder, data.len(), expected_size)?;
+        let rest = decoder.into_inner().len();
+        if rest > 0 {
+            return Err(BinSchemaError::InvalidEncoding(format!("{} bytes after the DEFLATE stream", rest)));
+        }
+        Ok(out)
     }
 }
 

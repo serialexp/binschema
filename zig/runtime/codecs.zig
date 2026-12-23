@@ -92,9 +92,9 @@ fn flateDecompress(allocator: std.mem.Allocator, data: []const u8, expected_size
         const trailer = d.container_metadata.gzip;
         if (trailer.crc != std.hash.Crc32.hash(out)) return error.InvalidEncoding;
         if (trailer.count != @as(u32, @truncate(expected_size))) return error.InvalidEncoding;
-        // The region is one gzip member and nothing else, in every runtime.
-        if (in.bufferedLen() != 0) return error.InvalidEncoding;
     }
+    // The region is one stream or gzip member and nothing else, in every runtime.
+    if (in.bufferedLen() != 0) return error.InvalidEncoding;
     return out;
 }
 

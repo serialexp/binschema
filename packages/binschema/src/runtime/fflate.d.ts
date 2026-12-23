@@ -354,6 +354,10 @@ export declare class Inflate {
      * @param final Whether this is the final chunk
      */
     push(chunk: Uint8Array, final?: boolean): void;
+    /**
+     * Not in the original: how many of the bytes pushed so far follow the end of the stream
+     */
+    unused(): number;
 }
 /**
  * Asynchronous streaming DEFLATE decompression
@@ -422,6 +426,11 @@ export declare function inflateSync(data: Uint8Array): Uint8Array<ArrayBuffer>;
  * @returns The decompressed version of the data
  */
 export declare function inflateSync<TArrayBuffer extends ArrayBufferLike = ArrayBuffer>(data: Uint8Array, opts?: InflateOptions<TArrayBuffer>): Uint8Array<TArrayBuffer>;
+/**
+ * Not in the original: expands DEFLATE data into `out`, dropping what does not fit
+ * @returns The part of `out` that was filled, and how many bytes of `data` follow the end of the stream
+ */
+export declare function inflateWhole(data: Uint8Array, out: Uint8Array): { output: Uint8Array; unused: number };
 /**
  * Streaming GZIP compression
  */

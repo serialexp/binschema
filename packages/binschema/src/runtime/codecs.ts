@@ -16,7 +16,7 @@
  * wrong bytes.
  */
 
-import { Inflate, deflateSync, inflateSync, gzipSync } from "./fflate.js";
+import { Inflate, deflateSync, inflateWhole, gzipSync } from "./fflate.js";
 import type { BitStreamDecoder } from "./bit-stream.js";
 import { crc32 } from "./crc32.js";
 import { BinSchemaError, ErrorCode } from "./errors.js";
@@ -45,7 +45,16 @@ function sizeMismatch(expected: number, actual: string): BinSchemaError {
   return new BinSchemaError(ErrorCode.INVALID_ENCODING, `Decompressed size mismatch: expected ${expected}, got ${actual}`);
 }
 
-/** Inflate raw DEFLATE data that must expand to exactly `expectedSize` bytes. */
+function checkUnused(unused: number): void {
+  if (unused > 0) {
+    throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "Compressed data continues after the end of the DEFLATE stream");
+  }
+}
+
+/**
+ * Inflate raw DEFLATE data that must be one whole stream and expand to exactly
+ * `expectedSize` bytes.
+ */
 function inflateExact(data: Uint8Array, expectedSize: number): Uint8Array {
   if (data.length === 0) {
     throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "Empty DEFLATE stream");
@@ -58,11 +67,12 @@ function inflateExact(data: Uint8Array, expectedSize: number): Uint8Array {
   if (data.length <= INFLATE_CHUNK) {
     // fflate drops what does not fit the buffer, so leave room for one byte too
     // many: that tells a stream that is too long from one that fits exactly.
-    const out = inflateSync(data, { out: new Uint8Array(expectedSize + 1) });
-    if (out.length !== expectedSize) {
-      throw sizeMismatch(expectedSize, out.length > expectedSize ? "more" : String(out.length));
+    const { output, unused } = inflateWhole(data, new Uint8Array(expectedSize + 1));
+    if (output.length !== expectedSize) {
+      throw sizeMismatch(expectedSize, output.length > expectedSize ? "more" : String(output.length));
     }
-    return out;
+    checkUnused(unused);
+    return output;
   }
 
   // In one go, fflate would keep expanding a long stream after the output is
@@ -79,6 +89,7 @@ function inflateExact(data: Uint8Array, expectedSize: number): Uint8Array {
   for (let start = 0; start < data.length; start += INFLATE_CHUNK) {
     const end = start + INFLATE_CHUNK;
     inflate.push(data.subarray(start, end), end >= data.length);
+    checkUnused(inflate.unused());
   }
   if (size !== expectedSize) {
     throw sizeMismatch(expectedSize, String(size));

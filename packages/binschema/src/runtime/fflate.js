@@ -3,7 +3,11 @@
  * Copyright (c) 2023 Arjun Barrett.
  * Pure-JS DEFLATE/gzip/zlib implementation; no platform coupling, browser+Node safe.
  * Vendored (not a dependency) so the copied-source runtime is self-contained.
- * Only the synchronous APIs (deflateSync/inflateSync/gzipSync/gunzipSync) are used by codecs.ts.
+ * Only the synchronous APIs (deflateSync/gzipSync/Inflate) and inflateWhole are used by codecs.ts.
+ *
+ * Changed here, each place marked "Local change":
+ *   - a stored block whose length does not match its complement is an error
+ *   - inflateWhole and Inflate.prototype.unused tell what follows the stream
  */
 
 // DEFLATE is a complex format; to read this code, you should probably check the RFC first:
@@ -264,6 +268,9 @@ var inflt = function (dat, st, buf, dict) {
                         err(0);
                     break;
                 }
+                // Local change: verify NLEN, the one's complement of the length
+                if ((dat[s - 2] | (dat[s - 1] << 8)) != (l ^ 65535))
+                    err(1, 'stored block length does not match its complement');
                 // ensure size
                 if (resize)
                     cbuf(bt + l);
@@ -1198,6 +1205,10 @@ var Inflate = /*#__PURE__*/ (function () {
     Inflate.prototype.push = function (chunk, final) {
         this.e(chunk), this.c(final);
     };
+    // Local change: how many of the bytes pushed so far follow the end of the stream
+    Inflate.prototype.unused = function () {
+        return this.s.f && !this.s.l ? this.p.length - Math.ceil(this.s.p / 8) : 0;
+    };
     return Inflate;
 }());
 export { Inflate };
@@ -1228,6 +1239,12 @@ export function inflate(data, opts, cb) {
 }
 export function inflateSync(data, opts) {
     return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
+// Local change: inflateSync into a given buffer that also tells how many bytes follow the stream
+export function inflateWhole(data, out) {
+    var st = { i: 2 };
+    var output = inflt(data, st, out);
+    return { output: output, unused: data.length - Math.ceil(st.p / 8) };
 }
 // before you yell at me for not just using extends, my reason is that TS inheritance is hard to workerize.
 /**
