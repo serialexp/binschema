@@ -13,10 +13,10 @@ import { missingConditionalMessage, needsConditionalValue } from "./conditional-
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentFields, parentTargetPaths } from "./length-target.js";
+import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -205,71 +205,6 @@ function parseCorrespondingTarget(target: string): { levelsUp: number; arrayPath
     filterType: match[3],
     remainingPath: match[4] || "" // e.g., ".payload" or ""
   };
-}
-
-/**
- * Info about a back_reference variant in a discriminated union.
- */
-interface BackReferenceVariantInfo {
-  variantTypeName: string;      // e.g., "LabelPointer"
-  storage: string;              // e.g., "uint16"
-  offsetMask: string;           // e.g., "0x3FFF"
-  offsetFrom: string;           // e.g., "message_start"
-  targetType: string;           // e.g., "Label"
-  endianness?: string;          // e.g., "big_endian"
-}
-
-/**
- * Info about a discriminated union that contains back_reference variants.
- */
-interface DiscriminatedUnionBackRefInfo {
-  backRefVariants: BackReferenceVariantInfo[];
-  stringVariants: string[];     // Types that are string types (can be referenced by back_references)
-}
-
-/**
- * Analyze a discriminated union type to find back_reference variants and their target string types.
- * Returns null if the type is not a discriminated union or has no back_reference variants.
- */
-function getDiscriminatedUnionBackRefInfo(typeName: string, schema: BinarySchema): DiscriminatedUnionBackRefInfo | null {
-  const typeDef = schema.types[typeName];
-  if (!typeDef) return null;
-
-  // Check if it's a discriminated union
-  const typeDefAny = typeDef as any;
-  if (typeDefAny.type !== "discriminated_union") return null;
-
-  const variants = typeDefAny.variants || [];
-  if (variants.length === 0) return null;
-
-  const backRefVariants: BackReferenceVariantInfo[] = [];
-  const stringVariants: string[] = [];
-
-  for (const variant of variants) {
-    const variantTypeName = variant.type;
-    const variantTypeDef = schema.types[variantTypeName];
-    if (!variantTypeDef) continue;
-
-    const variantTypeDefAny = variantTypeDef as any;
-
-    if (variantTypeDefAny.type === "back_reference") {
-      backRefVariants.push({
-        variantTypeName,
-        storage: variantTypeDefAny.storage || "uint16",
-        offsetMask: variantTypeDefAny.offset_mask || "0x3FFF",
-        offsetFrom: variantTypeDefAny.offset_from || "message_start",
-        targetType: variantTypeDefAny.target_type,
-        endianness: variantTypeDefAny.endianness,
-      });
-    } else if (variantTypeDefAny.type === "string") {
-      stringVariants.push(variantTypeName);
-    }
-  }
-
-  // Only return info if there are back_reference variants
-  if (backRefVariants.length === 0) return null;
-
-  return { backRefVariants, stringVariants };
 }
 
 /**
@@ -641,20 +576,56 @@ function goNestedPath(path: string, fields: readonly Field[], typeName: string, 
   return { value, field: field!, written: conditions.join(" && ") || undefined };
 }
 
-/** Lines that tell `childCtx` the encoded sizes that a `length_of` in a type inside this struct may ask for. */
-function goFieldSizes(fields: readonly Field[], typeName: string, schema: BinarySchema): string[] {
-  return measuredParentFields(fields, schema).flatMap(({ path, field }) => {
+/** The local with the FieldSize of a field whose size depends on where it is. */
+function goSizeVar(field: Field): string {
+  return `size_${toGoFieldName(field.name)}`;
+}
+
+/**
+ * Lines that prepare the encoded sizes that `length_of` fields ask for: a local for each field
+ * whose size depends on where it is, and in `childCtx` what types inside this struct may
+ * refer to, if that is a context for this struct.
+ */
+function goFieldSizes(fields: readonly Field[], typeName: string, schema: BinarySchema, extended: boolean): string[] {
+  const measure = (field: Field, value: string, written: string | undefined) => [
+    `func() (uint64, error) {`,
+    ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema),
+    ...(written ? [`\t\treturn 0, nil`] : []),
+    `\t})`,
+  ];
+  const placed = placedSizeFields(fields, schema);
+  const lines = placed.flatMap((field) => {
+    const [first, ...rest] = measure(field, `m.${toGoFieldName(field.name)}`, goWrittenCondition(field, typeName, schema));
+    return [`\t${goSizeVar(field)} := runtime.NewPlacedFieldSize(${first}`, ...rest];
+  });
+  if (!extended) return lines;
+  return [...lines, ...measuredParentFields(fields, schema).flatMap(({ path, field }) => {
+    if (placed.includes(field)) return [`\tchildCtx.SetFieldSize("${path}", ${goSizeVar(field)})`];
     const nested = path.includes(".") ? goNestedPath(path, fields, typeName, schema) : undefined;
     if (path.includes(".") && !nested) return [];
-    const value = nested?.value ?? `m.${toGoFieldName(field.name)}`;
-    const written = nested ? nested.written : goWrittenCondition(field, typeName, schema);
-    return [
-      `\tchildCtx.SetFieldSize("${path}", func() (uint64, error) {`,
-      ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema),
-      ...(written ? [`\t\treturn 0, nil`] : []),
-      `\t})`,
-    ];
-  });
+    const [first, ...rest] = measure(
+      field, nested?.value ?? `m.${toGoFieldName(field.name)}`, nested ? nested.written : goWrittenCondition(field, typeName, schema));
+    return [`\tchildCtx.SetFieldSize("${path}", runtime.NewFieldSize(${first}`, ...rest.slice(0, -1), `\t}))`];
+  })];
+}
+
+/** Lines that encode a field of a struct, and that keep its size if a length needs that. */
+function generateEncodeStructField(field: Field, defaultEndianness: string, indent: string, fields: Field[], schema: BinarySchema | undefined, typeName: string): string[] {
+  const lines = generateEncodeField(field, defaultEndianness, indent, fields, schema, typeName);
+  if (!schema || !placedSizeFields(fields, schema).includes(field)) return lines;
+  const start = `start_${toGoFieldName(field.name)}`;
+  return [
+    ...(mayMeasureItself(field, schema) ? [
+      `${indent}if err := ${goSizeVar(field)}.Starts(childCtx); err != nil {`,
+      `${indent}\treturn nil, err`,
+      `${indent}}`,
+    ] : []),
+    `${indent}${start} := encoder.BitPosition()`,
+    ...lines,
+    `${indent}if err := ${goSizeVar(field)}.Written(encoder.BitPosition() - ${start}); err != nil {`,
+    `${indent}\treturn nil, err`,
+    `${indent}}`,
+  ];
 }
 
 /**
@@ -1599,7 +1570,7 @@ function generateFromAfterFieldEncoding(
       ));
       break;
     }
-    content.push(...generateEncodeField(fields[i], defaultEndianness, inner, fields, schema, containingTypeName));
+    content.push(...generateEncodeStructField(fields[i], defaultEndianness, inner, fields, schema, containingTypeName));
   }
 
   // The length may be conditional, what it covers is there anyway
@@ -1792,7 +1763,7 @@ function generateEncodeMethod(
       continue;
     }
 
-    lines.push(...generateEncodeField(field, defaultEndianness, "\t", fields, schema, name));
+    lines.push(...generateEncodeStructField(field, defaultEndianness, "\t", fields, schema, name));
   }
 
   bodyLines.push(``);
@@ -1827,7 +1798,8 @@ function generateEncodeMethod(
     const nested = [...(schema ? parentTargetPaths(schema) : [])]
       .filter((path) => path.includes("."))
       .flatMap((path) => goNestedPath(path, fields, name, schema!) ? [{ path, value: goNestedPath(path, fields, name, schema!)!.value }] : []);
-    if (isAlias || (schema && !encodeContextNeeds(name, schema).references)) {
+    const extended = !isAlias && (!schema || encodeContextNeeds(name, schema).references);
+    if (!extended) {
       out.push(`\tchildCtx := ctx`);
     } else {
       if (offered.length + nested.length === 0) {
@@ -1839,8 +1811,8 @@ function generateEncodeMethod(
         for (const { path, value } of nested) out.push(`\t\t"${path}": ${value},`);
         out.push(`\t})`);
       }
-      if (schema) out.push(...goFieldSizes(fields, name, schema));
     }
+    if (schema) out.push(...goFieldSizes(fields, name, schema, extended));
     out.push(``);
   }
 
@@ -2650,17 +2622,13 @@ function generateEncodeField(
     // Everything else is computed as a uint64 and narrowed by the checked write
     const computedVarName = `${toGoFieldName(field.name)}_computed`;
     const targetField = containingFields?.[targetIndex] as any;
-    if (computed.type === "length_of" && schema && targetField?.type !== "array" && dependsOnSurroundings(targetField, schema)) {
-      // CalculateSize knows only the value itself
-      const bytesVar = `${toGoFieldName(field.name)}_measured`;
-      // An inline union is an empty interface
-      const measured = `m.${toGoFieldName(target)}${computedValue === '__DU_LENGTH_OF__' ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}`;
-      lines.push(`${indent}var ${computedVarName} uint64`);
-      lines.push(`${indent}${written ? `if ${written} ` : ""}{`);
-      lines.push(`${indent}\t${bytesVar}, err := ${measured}.EncodeWithContext(childCtx.Measuring())`);
-      lines.push(`${indent}\tif err != nil {`, `${indent}\t\treturn nil, err`, `${indent}\t}`);
-      lines.push(`${indent}\t${computedVarName} = uint64(len(${bytesVar}))`);
-      lines.push(`${indent}}`);
+    if (computed.type === "length_of" && schema && placedSizeFields(containingFields ?? [], schema).includes(targetField) && !computed.encoding) {
+      lines.push(
+        `${indent}${computedVarName}, err := ${goSizeVar(targetField)}.Get(childCtx, 0)`,
+        `${indent}if err != nil {`,
+        `${indent}\treturn nil, err`,
+        `${indent}}`,
+      );
     } else if (computedValue === '__DU_LENGTH_OF__') {
       // An inline union is an interface value: assert that it can report its size
       lines.push(`${indent}// Compute length_of union field '${computed.target}'`);
@@ -2706,129 +2674,6 @@ function generateEncodeField(
   }
 
   return generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent, schema);
-}
-
-/**
- * Generates encoding code for arrays of discriminated unions with back_reference variants.
- * This handles DNS-style compression where string values are recorded in a compression dictionary,
- * and back_reference variants write compression pointers instead of re-encoding values.
- */
-function generateEncodeArrayWithBackReference(
-  field: any,
-  fieldName: string,
-  endianness: string,
-  runtimeEndianness: string,
-  indent: string,
-  schema: BinarySchema,
-  backRefInfo: DiscriminatedUnionBackRefInfo,
-  nextItem: string[]
-): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const items = field.items;
-  const arrName = field.name;
-  const itemVar = goItemVar(fieldName);
-
-  // Get all variants from the discriminated union
-  const itemTypeDef = schema.types[items.type] as any;
-  const variants = itemTypeDef.variants || [];
-
-  // Write length prefix for length_prefixed arrays
-  if (kind === "length_prefixed") {
-    lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
-  }
-
-  // Track terminal variants for null_terminated arrays
-  const terminalVariants = field.terminal_variants;
-  const hasTerminalVariants = terminalVariants && Array.isArray(terminalVariants) && terminalVariants.length > 0;
-  const terminatedVarName = `${itemVar}_terminated`;
-  if (kind === "null_terminated" && hasTerminalVariants) {
-    lines.push(`${indent}${terminatedVarName} := false`);
-  }
-
-  // Use a labeled loop if we need to break for terminal variants
-  const loopLabel = `${itemVar}Loop`;
-  if ((kind === "null_terminated" || kind === "variant_terminated") && hasTerminalVariants) {
-    lines.push(`${indent}${loopLabel}:`);
-  }
-
-  lines.push(`${indent}// Encode array with back_reference compression support`);
-  lines.push(`${indent}for _, ${itemVar} := range ${fieldName} {`);
-  lines.push(...nextItem.map((line) => `${indent}\t${line}`));
-  lines.push(`${indent}\tswitch v := ${itemVar}.(type) {`);
-
-  for (const variantTypeName of new Set<string>(variants.map((variant: any) => variant.type))) {
-    const goTypeName = toGoTypeName(variantTypeName);
-    const variantTypeDef = schema.types[variantTypeName];
-    const variantTypeDefAny = variantTypeDef as any;
-
-    lines.push(`${indent}\tcase *${goTypeName}:`);
-
-    if (variantTypeDefAny.type === "back_reference") {
-      // Back reference variant - check compression dictionary and write pointer or full value
-      const backRefVariant = backRefInfo.backRefVariants.find(b => b.variantTypeName === variantTypeName);
-      if (backRefVariant) {
-        const storage = backRefVariant.storage;
-        const offsetMask = backRefVariant.offsetMask;
-        const backRefEndianness = backRefVariant.endianness || endianness;
-        const backRefRuntimeEndianness = mapEndianness(backRefEndianness);
-
-        // The value in a back_reference struct is the target type value
-        lines.push(`${indent}\t\t// Check compression dictionary for back_reference`);
-        lines.push(`${indent}\t\tif existingOffset, found := childCtx.GetCompressionOffset(v.Value.Value); found {`);
-        lines.push(`${indent}\t\t\t// Write compression pointer`);
-
-        // Generate compression pointer with top bits set
-        if (storage === "uint8") {
-          lines.push(`${indent}\t\t\tencoder.WriteUint8(0xC0 | uint8(existingOffset & ${offsetMask}))`);
-        } else if (storage === "uint16") {
-          lines.push(`${indent}\t\t\tencoder.WriteUint16(0xC000 | uint16(existingOffset & ${offsetMask}), runtime.${backRefRuntimeEndianness})`);
-        } else if (storage === "uint32") {
-          lines.push(`${indent}\t\t\tencoder.WriteUint32(0xC0000000 | uint32(existingOffset & ${offsetMask}), runtime.${backRefRuntimeEndianness})`);
-        }
-
-        lines.push(`${indent}\t\t} else {`);
-        lines.push(`${indent}\t\t\t// First occurrence - record position and encode full value`);
-        lines.push(`${indent}\t\t\tchildCtx.SetCompressionOffset(v.Value.Value, childCtx.ByteOffset + encoder.Position())`);
-        lines.push(...generateNestedEncode(backRefVariant.targetType, schema, "v.Value", `${itemVar}_nested`, `${indent}\t\t\t`, `fmt.Errorf("failed to encode ${variantTypeName} target: %w", err)`));
-        lines.push(`${indent}\t\t}`);
-      }
-    } else if (variantTypeDefAny.type === "string") {
-      // String type variant - record in compression dictionary before encoding
-      lines.push(`${indent}\t\t// Record string value in compression dictionary`);
-      lines.push(`${indent}\t\tchildCtx.SetCompressionOffset(v.Value, childCtx.ByteOffset + encoder.Position())`);
-      lines.push(...generateNestedEncode(variantTypeName, schema, "v", `${itemVar}_nested`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
-    } else {
-      // Other variant types - just encode normally
-      lines.push(...generateNestedEncode(variantTypeName, schema, "v", `${itemVar}_nested`, `${indent}\t\t`, `fmt.Errorf("failed to encode ${variantTypeName}: %w", err)`));
-    }
-
-    // Check for terminal variants
-    if (hasTerminalVariants && terminalVariants.includes(variantTypeName)) {
-      if (kind === "null_terminated") {
-        lines.push(`${indent}\t\t${terminatedVarName} = true`);
-      }
-      lines.push(`${indent}\t\tbreak ${loopLabel} // Terminal variant - stop encoding`);
-    }
-  }
-
-  lines.push(`${indent}\tdefault:`);
-  lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown variant type in ${arrName}: %T", ${itemVar})`);
-  lines.push(`${indent}\t}`);
-  lines.push(`${indent}}`);
-
-  // Write null terminator for null_terminated arrays (only if no terminal variant was hit)
-  if (kind === "null_terminated") {
-    if (hasTerminalVariants) {
-      lines.push(`${indent}if !${terminatedVarName} {`);
-      lines.push(`${indent}\tencoder.WriteUint8(0)`);
-      lines.push(`${indent}}`);
-    } else {
-      lines.push(`${indent}encoder.WriteUint8(0)`);
-    }
-  }
-
-  return lines;
 }
 
 /**
@@ -2949,8 +2794,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
       break;
 
     case "back_reference":
-      // Back reference - encode the target type value
-      lines.push(...generateEncodeBackReferenceImpl(field as any, fieldName, indent, schema));
+      lines.push(...generateEncodeBackReferenceImpl(field as any, fieldName, runtimeEndianness, indent, schema));
       break;
 
     case "compressed":
@@ -3240,14 +3084,6 @@ function generateEncodeArrayItems(
   const kind = field.kind;
   const items = field.items;
 
-  // Items that can point back at an earlier one (DNS compression style)
-  if (schema?.types[items.type] && kind !== "byte_length_prefixed" && kind !== "length_prefixed_items") {
-    const backRefInfo = getDiscriminatedUnionBackRefInfo(items.type, schema);
-    if (backRefInfo) {
-      return generateEncodeArrayWithBackReference(field, fieldName, endianness, runtimeEndianness, indent, schema, backRefInfo, nextItem);
-    }
-  }
-
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {
     lines.push(goLengthPrefixWrite(field, `len(${fieldName})`, runtimeEndianness, indent));
@@ -3427,6 +3263,18 @@ function goNestedContext(definition: unknown, offset: string, schema?: BinarySch
   return references ? "childCtx" : "nil";
 }
 
+/** Tells where the string that comes next is, for the back references after it. */
+function goRecordText(value: string, indent: string, errorExpr: string): string[] {
+  return [
+    `${indent}// A later back reference may point here`,
+    `${indent}encoded, err := ${value}.Encode()`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, ${errorExpr}`,
+    `${indent}}`,
+    `${indent}childCtx.RecordValue(encoded, childCtx.ByteOffset+encoder.CompletedBytes())`,
+  ];
+}
+
 /** Write a value with the encodeContent of its type, from the bit the encoder is at. */
 function generateNestedEncode(
   typeName: string,
@@ -3437,7 +3285,16 @@ function generateNestedEncode(
   errorExpr: string = "err",
   context: string = goNestedContext({ type: typeName }, "encoder.CompletedBytes()", schema),
 ): string[] {
+  const union: any = schema?.types[typeName];
+  const texts = union?.type === "discriminated_union" && definitionContextNeeds(union, schema!).offsets && hasBackReferences(schema!)
+    ? [...new Set<string>(union.variants.map((variant: any) => variant.type))].filter((type) => (schema!.types[type] as any)?.type === "string")
+    : [];
   return [
+    ...texts.flatMap((type) => [
+      `${indent}if text, ok := ${valueExpr}.(*${toGoTypeName(type)}); ok {`,
+      ...goRecordText("text", `${indent}\t`, errorExpr),
+      `${indent}}`,
+    ]),
     `${indent}${nestedVar}, err := ${valueExpr}.encodeContent(encoder.BeginNested(), ${context})`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${errorExpr}`,
@@ -5393,8 +5250,13 @@ function generateEncodeInlineDiscriminatedUnion(
   lines.push(`${indent}switch v := ${fieldName}.(type) {`);
 
   for (const variantType of new Set<string>(variants.map((variant: any) => variant.type))) {
+    const error = `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`;
     lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
-    lines.push(...generateNestedEncode(variantType, schema, "v", "variantNested", `${indent}\t`, `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`));
+    if (schema && definitionContextNeeds(field, schema).offsets && hasBackReferences(schema) && (schema.types[variantType] as any)?.type === "string") {
+      lines.push(...goRecordText("v", `${indent}\t`, error), `${indent}\tencoder.WriteBytes(encoded)`);
+    } else {
+      lines.push(...generateNestedEncode(variantType, schema, "v", "variantNested", `${indent}\t`, error));
+    }
   }
 
   lines.push(`${indent}default:`);
@@ -5434,22 +5296,41 @@ function generateEncodeInlineChoice(
 }
 
 /**
- * Generates encoding code for back_reference field
+ * Generates encoding code for back_reference field: a pointer to where the same value was
+ * written before, or else the value itself.
  */
 function generateEncodeBackReferenceImpl(
   field: any,
   fieldName: string,
+  runtimeEndianness: string,
   indent: string,
   schema?: BinarySchema
 ): string[] {
-  const lines: string[] = [];
-  const targetType = field.target_type;
-  const targetTypeName = toGoTypeName(targetType);
+  const { target_type: targetType, storage = "uint16", offset_mask: offsetMask = "0x3FFF" } = field;
+  const error = `fmt.Errorf("failed to encode back_reference target: %w", err)`;
+  // The two highest bits tell a pointer from what may stand there instead
+  const writePointer = {
+    uint8: `encoder.WriteUint8(0xC0 | uint8(offset&${offsetMask}))`,
+    uint16: `encoder.WriteUint16(0xC000|uint16(offset&${offsetMask}), runtime.${runtimeEndianness})`,
+    uint32: `encoder.WriteUint32(0xC0000000|uint32(offset&${offsetMask}), runtime.${runtimeEndianness})`,
+  }[storage as string];
+  if (!writePointer) throw new Error(`Go generator: unsupported back_reference storage '${storage}'`);
 
-  // For encoding, we just encode the target value directly
-  // (full compression dictionary support would require more complex state tracking)
-  lines.push(`${indent}// Encode back_reference target value`);
-  lines.push(...generateNestedEncode(targetType, schema, fieldName, "targetNested", indent, `fmt.Errorf("failed to encode back_reference target: %w", err)`));
-
-  return lines;
+  const isText = (schema?.types[targetType] as any)?.type === "string";
+  const encodeText = schema && isStringTypeAlias(targetType, schema) ? `Encode${toGoTypeName(targetType)}(${fieldName})` : `${fieldName}.Encode()`;
+  return [
+    `${indent}// What it would be without anything before it to point to`,
+    `${indent}target, err := ${isText ? encodeText : `${fieldName}.EncodeWithContext(childCtx.OnItsOwn())`}`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, ${error}`,
+    `${indent}}`,
+    `${indent}if offset, ok := childCtx.RecordedOffset(target); ok {`,
+    `${indent}\t${writePointer}`,
+    `${indent}} else {`,
+    `${indent}\tchildCtx.RecordValue(target, childCtx.ByteOffset+encoder.CompletedBytes())`,
+    ...(isText
+      ? [`${indent}\tencoder.WriteBytes(target)`]
+      : generateNestedEncode(targetType, schema, fieldName, "targetNested", `${indent}\t`, error)),
+    `${indent}}`,
+  ];
 }

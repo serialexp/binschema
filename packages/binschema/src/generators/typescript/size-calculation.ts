@@ -19,6 +19,7 @@ import { convertConditionalToTypeScript, isFieldConditional } from "./conditiona
 import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
+import { hasPlacedSizes } from "../length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -488,9 +489,11 @@ export function generateFieldsSize(
  * back_reference can point to, and that of a trial run must not end up in the caller's.
  */
 export function measuringContext(contextVar: string, schema: BinarySchema): string {
-  return hasBackReferences(schema)
-    ? `{ ...${contextVar}, compressionDict: new Map(${contextVar}.compressionDict) }`
-    : contextVar;
+  const changes = [
+    ...(hasBackReferences(schema) ? [`compressionDict: new Map(${contextVar}.compressionDict)`] : []),
+    ...(hasPlacedSizes(schema) ? ["measuring: true"] : []),
+  ];
+  return changes.length > 0 ? `{ ...${contextVar}, ${changes.join(", ")} }` : contextVar;
 }
 
 /** The calculateSize() method of the encoder of a struct. */

@@ -15,7 +15,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentFields } from "./length-target.js";
+import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -567,7 +567,13 @@ function arrayTracking(
  * its fields and its arrays.
  */
 function structScope(name: string, fields: any[], valueVar: string, schema: BinarySchema, endianness: string, bitOrder: string): { enter: string; leave: string } {
-  if (!encodeContextNeeds(name, schema).references) return { enter: "", leave: "" };
+  const placed = placedSizeFields(fields, schema);
+  const placedSizes = placed.map((field) => {
+    const measure = `_measure${placedSizeVar(field, schema)}`;
+    return generateMeasureFunction(measure, field.name, field, fields, valueVar, endianness, schema, bitOrder)
+      + `${placedSizeVar(field, schema)} = _FieldSize(${measure}, placed=True)\n`;
+  }).join("");
+  if (!encodeContextNeeds(name, schema).references) return { enter: placedSizes, leave: "" };
   const arrays = arraysNamed(selectedArrays(schema), fields, schema);
   const tracked = arrays.map((array) => {
     const field = fields.find((candidate) => candidate.name === array);
@@ -581,15 +587,34 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
   });
   const uid = _varCounter++;
   const measured = measuredParentFields(fields, schema).map(({ path, field }, index) => {
+    if (placed.includes(field)) return { path, size: placedSizeVar(field, schema), code: "" };
     const name = `_size_${uid}_${index}`;
-    return { path, name, code: generateMeasureFunction(name, path, field, fields, valueVar, endianness, schema, bitOrder) };
+    return { path, size: `_FieldSize(${name})`, code: generateMeasureFunction(name, path, field, fields, valueVar, endianness, schema, bitOrder) };
   });
-  const sizes = measured.map(({ path, name }) => `"${path}": ${name}`).join(", ");
+  const sizes = measured.map(({ path, size }) => `"${path}": ${size}`).join(", ");
   return {
-    enter: measured.map(({ code }) => code).join("")
+    enter: placedSizes + measured.map(({ code }) => code).join("")
       + `_ctx.enter_struct(${valueVar}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
     leave: `_ctx.leave_struct()\n`,
   };
+}
+
+/**
+ * The variable with the _FieldSize of a field whose size depends on where it is. It has the
+ * name of the struct in it, since the code for a variant goes into that of the struct around it.
+ */
+function placedSizeVar(field: Field, schema: BinarySchema): string {
+  const struct = Object.keys(schema.types).find((name) => (schema.types[name] as any).sequence?.includes(field));
+  return `_placed_${struct}_${field.name}`;
+}
+
+/** The code that encodes a field of a struct, and that keeps its size if a length needs that. */
+function generateStructFieldEncode(field: any, valuePath: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string, fields: any[]): string {
+  const code = generateFieldEncode(field, valuePath, indent, endianness, schema, bitOrder, fields);
+  if (!placedSizeFields(fields, schema).includes(field)) return code;
+  const size = placedSizeVar(field, schema);
+  const starts = mayMeasureItself(field, schema) ? `${indent}${size}.starts(_ctx.measuring)\n` : "";
+  return `${starts}${indent}_start${size} = encoder.bit_position\n${code}${indent}${size}.written(encoder.bit_position - _start${size})\n`;
 }
 
 /**
@@ -846,7 +871,7 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
       // record where this one starts
       if (definitionContextNeeds(field, schema).offsets && (schema.types[variant.type] as any).type === "string") {
         code += `${indent}    _cd_key = __import__("json").dumps(_variant_data, sort_keys=True, default=str)\n`;
-        code += `${indent}    _ctx.compression_dict[_cd_key] = _ctx.absolute_byte_offset + encoder.byte_offset\n`;
+        code += `${indent}    _ctx.compression_dict.setdefault(_cd_key, _ctx.absolute_byte_offset + encoder.byte_offset)\n`;
       }
       code += generateNestedEncode(variant.type, "_variant_data", schema, indent + "    ");
     }
@@ -880,7 +905,7 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
         for (const subfield of typeDef.sequence) {
           const extent = fieldExtentRecording(subfield, choice.type, schema);
           code += indentLines(extent.start, indent + '    ');
-          code += generateFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
+          code += generateStructFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
           code += indentLines(extent.end, indent + '    ');
         }
         code += indentLines(scope.leave, indent + '    ');
@@ -1271,7 +1296,7 @@ function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: s
       // It covers all fields that are left
       return code + generateLengthAndContent(i, scope, indent);
     }
-    code += generateFieldEncode(field, "value", indent, endianness, schema, bitOrder, fields);
+    code += generateStructFieldEncode(field, "value", indent, endianness, schema, bitOrder, fields);
     code += indentLines(extent.end, indent);
   }
   return code;
@@ -1457,6 +1482,11 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
       targetFieldDef = tf;
       targetType = (tf as any).type;
     }
+  }
+
+  if (!field.computed.encoding && placedSizeFields(parentFields ?? [], schema).includes(targetFieldDef)) {
+    return `${indent}${lengthVar} = ${placedSizeVar(targetFieldDef, schema)}.get(_ctx.trial_mode, _ctx.measuring)${offset ? ` + ${offset}` : ""}\n`
+      + generateComputedWrite(field, lengthVar, indent, endianness);
   }
 
   // Nothing is written for a conditional target whose condition fails
@@ -2341,7 +2371,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _as_bytes, _decode_text, _logical_length, _until_zero${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _as_bytes, _decode_text, _logical_length, _until_zero${codecImport}`);
   lines.push(``);
   lines.push(``);
 

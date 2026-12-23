@@ -2,7 +2,7 @@
 
 import unittest
 
-from runtime.bitstream import EncodeContext
+from runtime.bitstream import EncodeContext, _FieldSize
 from runtime.errors import BinSchemaError
 
 
@@ -22,7 +22,7 @@ class ParentLengthTest(unittest.TestCase):
 
         context = EncodeContext()
         outer = {"text": "hé", "name": "hé", "head": {"text": "abc"}}
-        context.enter_struct(outer, {"name": size_of_name})
+        context.enter_struct(outer, {"name": _FieldSize(size_of_name)})
         context.track_array("outer", [])
         context.enter_struct({})
         context.track_array("inner", [])
@@ -44,6 +44,41 @@ class ParentLengthTest(unittest.TestCase):
         self.assertEqual([array.name for array in context.arrays], ["outer"])
         context.leave_struct()
         self.assertEqual(context.arrays, [])
+
+
+class PlacedFieldSizeTest(unittest.TestCase):
+    def setUp(self):
+        self.next = 4
+        self.size = _FieldSize(lambda _context: self.next, placed=True)
+
+    def get(self, trial=False):
+        return self.size.get(trial, EncodeContext)
+
+    def test_a_length_behind_the_field_has_the_size_it_was_written_with(self):
+        self.assertEqual(self.get(), 4)
+        self.size.written(32)
+        self.next = 2
+        self.assertEqual(self.get(), 4)
+
+    def test_a_wrong_length_in_front_of_the_field_is_an_error(self):
+        self.assertEqual(self.get(), 4)
+        with self.assertRaises(BinSchemaError):
+            self.size.written(16)
+
+    def test_what_a_trial_run_measured_does_not_count(self):
+        self.assertEqual(self.get(trial=True), 4)
+        self.next = 3
+        self.assertEqual(self.get(), 3)
+
+        self.size = _FieldSize(lambda _context: 4, placed=True)
+        self.assertEqual(self.get(trial=True), 4)
+        self.size.written(17)
+        self.assertEqual(self.get(), 3)
+
+    def test_a_length_in_the_field_has_the_size_from_before_it_started(self):
+        self.size.starts(EncodeContext)
+        self.next = 2
+        self.assertEqual(self.get(), 4)
 
 
 if __name__ == "__main__":

@@ -498,7 +498,9 @@ pub const EncodeContext = struct {
         return self.compression_dict.get(key);
     }
 
+    /// Remember where a value is written, unless it was before.
     pub fn compressionInsert(self: *EncodeContext, key: []const u8, offset: usize) Error!void {
+        if (self.compression_dict.contains(key)) return;
         const a = self.alloc();
         const owned = try a.dupe(u8, key);
         try self.compression_dict.put(a, owned, offset);

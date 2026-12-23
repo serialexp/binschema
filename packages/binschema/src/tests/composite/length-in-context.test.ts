@@ -164,3 +164,196 @@ export const lengthInContextUnionTestSuite = defineTestSuite({
     },
   ],
 });
+
+const NAME_TYPES = {
+  "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+  "LabelPointer": {
+    type: "back_reference", storage: "uint16", endianness: "big_endian",
+    offset_mask: "0x3FFF", offset_from: "message_start", target_type: "Label",
+  },
+  "Name": {
+    type: "discriminated_union",
+    discriminator: { peek: "uint8" },
+    variants: [{ type: "Label", when: "value < 0xC0" }, { type: "LabelPointer", when: "value >= 0xC0" }],
+  },
+};
+
+const label = (value: string) => ({ type: "Label", value });
+const pointer = (value: string) => ({ type: "LabelPointer", value });
+const ABC = [3, 0x61, 0x62, 0x63];
+
+export const lengthInContextWrittenBeforeTestSuite = defineTestSuite({
+  name: "length_in_context_written_before",
+  description: "length_of a field in front of it that wrote a name in full, which a back reference could point to by now",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...NAME_TYPES,
+      "Message": {
+        sequence: [
+          { name: "first", type: "Name" },
+          { name: "first_size", type: "uint8", computed: { type: "length_of", target: "first" } },
+          { name: "second", type: "Name" },
+          { name: "second_size", type: "uint8", computed: { type: "length_of", target: "second" } },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Nothing to point to yet, and then the first name",
+      value: { first: pointer("abc"), second: pointer("abc") },
+      decoded_value: { first: label("abc"), first_size: 4, second: pointer("abc"), second_size: 2 },
+      bytes: [...ABC, 4, 0xc0, 0x00, 2],
+    },
+  ],
+});
+
+export const lengthInContextWrittenBeforeNestedTestSuite = defineTestSuite({
+  name: "length_in_context_written_before_nested",
+  description: "length_of ../field for fields that were written with names in between, some of them under a condition",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...NAME_TYPES,
+      "Sizes": {
+        sequence: [
+          { name: "first", type: "uint8", computed: { type: "length_of", target: "../first" } },
+          { name: "second", type: "uint8", computed: { type: "length_of", target: "../second" } },
+          { name: "extra", type: "uint8", computed: { type: "length_of", target: "../extra" } },
+        ],
+      },
+      "Message": {
+        sequence: [
+          { name: "has_extra", type: "uint8" },
+          { name: "first", type: "Name" },
+          { name: "second", type: "Name" },
+          { name: "extra", type: "Name", conditional: "has_extra == 1" },
+          { name: "extra_size", type: "uint8", computed: { type: "length_of", target: "extra" } },
+          { name: "sizes", type: "Sizes" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The same name three times",
+      value: { has_extra: 1, first: pointer("abc"), second: pointer("abc"), extra: pointer("abc"), sizes: {} },
+      decoded_value: {
+        has_extra: 1, first: label("abc"), second: pointer("abc"), extra: pointer("abc"), extra_size: 2,
+        sizes: { first: 4, second: 2, extra: 2 },
+      },
+      bytes: [1, ...ABC, 0xc0, 0x01, 0xc0, 0x01, 2, 4, 2, 2],
+    },
+    {
+      description: "Without the field under a condition",
+      value: { has_extra: 0, first: label("abc"), second: pointer("abc"), sizes: {} },
+      decoded_value: {
+        has_extra: 0, first: label("abc"), second: pointer("abc"), extra_size: 0,
+        sizes: { first: 4, second: 2, extra: 0 },
+      },
+      bytes: [0, ...ABC, 0xc0, 0x01, 0, 4, 2, 0],
+    },
+  ],
+});
+
+export const lengthInContextBeforeNamesTestSuite = defineTestSuite({
+  name: "length_in_context_before_names",
+  description: "length_of the field right behind it, where a name is a pointer to an earlier field",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...NAME_TYPES,
+      "Message": {
+        sequence: [
+          { name: "first", type: "Name" },
+          { name: "second_size", type: "uint8", computed: { type: "length_of", target: "second" } },
+          { name: "second", type: "Name" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "A name that is there already",
+      value: { first: label("abc"), second: pointer("abc") },
+      decoded_value: { first: label("abc"), second_size: 2, second: pointer("abc") },
+      bytes: [...ABC, 2, 0xc0, 0x00],
+    },
+    {
+      description: "Another name",
+      value: { first: label("abc"), second: pointer("a") },
+      decoded_value: { first: label("abc"), second_size: 2, second: label("a") },
+      bytes: [...ABC, 2, 1, 0x61],
+    },
+  ],
+});
+
+export const backReferenceItemsTestSuite = defineTestSuite({
+  name: "back_reference_length_prefixed_items",
+  description: "Back references between the items of an array in which each has its size in front of it",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...NAME_TYPES,
+      "Message": {
+        sequence: [
+          {
+            name: "names", type: "array", kind: "length_prefixed_items", length_type: "uint8", item_length_type: "uint8",
+            items: { type: "Name" },
+          },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The second item points into the first",
+      value: { names: [pointer("abc"), pointer("abc")] },
+      decoded_value: { names: [label("abc"), pointer("abc")] },
+      bytes: [2, 4, ...ABC, 2, 0xc0, 0x02],
+    },
+    {
+      description: "Of two equal texts, the first one is pointed to",
+      value: { names: [label("abc"), label("abc"), pointer("abc")] },
+      bytes: [3, 4, ...ABC, 4, ...ABC, 2, 0xc0, 0x02],
+    },
+  ],
+});
+
+export const lengthInContextOfItselfTestSuite = defineTestSuite({
+  name: "length_in_context_of_itself",
+  description: "length_of the struct that the length is in, behind a name in that struct",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...NAME_TYPES,
+      "Body": {
+        sequence: [
+          { name: "name", type: "Name" },
+          { name: "size", type: "uint8", computed: { type: "length_of", target: "../body" } },
+          { name: "again", type: "Name" },
+        ],
+      },
+      "Message": {
+        sequence: [
+          { name: "body", type: "Body" },
+          { name: "after", type: "uint8", computed: { type: "length_of", target: "body" } },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "A new name, and a pointer to it",
+      value: { body: { name: pointer("abc"), again: pointer("abc") } },
+      decoded_value: { body: { name: label("abc"), size: 7, again: pointer("abc") }, after: 7 },
+      bytes: [...ABC, 7, 0xc0, 0x00, 7],
+    },
+  ],
+});

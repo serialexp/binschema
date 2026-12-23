@@ -457,6 +457,11 @@ export class BitStreamEncoder {
     return this.bytes.length;
   }
 
+  /** Where the next bit goes, counted in bits. */
+  get bitPosition(): number {
+    return this.bytes.length * 8 + this.bitOffset;
+  }
+
   /**
    * Bytes written so far, for use as a byte-length prefix. Throws when the last
    * byte is only partly written: no byte count describes that length.

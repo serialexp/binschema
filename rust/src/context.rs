@@ -2,7 +2,7 @@
 // ABOUTME: Holds their fields (`../field`), item positions, the current array item and the
 // ABOUTME: compression dictionary for back references (DNS-style)
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -25,6 +25,8 @@ pub enum FieldValue {
     Bytes(Vec<u8>),
     /// The length, of a field that is only measured.
     Count(usize),
+    /// The length, of a field whose size depends on what comes before it in the message.
+    Size(Rc<FieldSize>),
     /// The items of an array that something selects from, or adds up the sizes of.
     Items(ByType<Item>),
 }
@@ -46,6 +48,7 @@ impl FieldValue {
             FieldValue::F64(v) => *v as usize,
             FieldValue::Bytes(bytes) => bytes.len(),
             FieldValue::Count(count) => *count,
+            FieldValue::Size(size) => size.size.get(),
             FieldValue::Items(items) => items.len(),
         }
     }
@@ -65,7 +68,7 @@ impl FieldValue {
             FieldValue::F32(v) => crate::crc32(&v.to_le_bytes()),
             FieldValue::F64(v) => crate::crc32(&v.to_le_bytes()),
             FieldValue::Bytes(bytes) => crate::crc32(bytes),
-            FieldValue::Count(_) | FieldValue::Items(_) => {
+            FieldValue::Count(_) | FieldValue::Size(_) | FieldValue::Items(_) => {
                 return Err(BinSchemaError::ContextMissing(
                     "crc32_of a field whose content is not known".to_string(),
                 ))
@@ -84,6 +87,59 @@ impl FieldValue {
     /// The encoded sizes of the items of type `type_name`, added up.
     pub fn size_of_type(&self, type_name: &str) -> usize {
         self.items_of_type(type_name).iter().map(Item::encoded_size).sum()
+    }
+}
+
+/// The encoded size of a field that depends on what comes before the field in the message.
+/// Until that is written, the size is measured anew as more of the message is known; what
+/// counts is the size it is written with.
+#[derive(Debug, Default)]
+pub struct FieldSize {
+    size: Cell<usize>,
+    /// Whether a length in the message has this size.
+    used: Cell<bool>,
+    written: Cell<bool>,
+}
+
+impl FieldSize {
+    pub fn new() -> Rc<Self> {
+        Rc::default()
+    }
+
+    /// Before something that may ask for the size.
+    pub fn measure(&self, measure: impl FnOnce() -> Result<usize>) -> Result<()> {
+        if !self.used.get() && !self.written.get() {
+            self.size.set(measure()?);
+        }
+        Ok(())
+    }
+
+    /// The size, for a length that is encoded with the context `ctx`.
+    pub fn length(&self, ctx: &EncodeContext, measure: impl FnOnce() -> Result<usize>) -> Result<usize> {
+        self.measure(measure)?;
+        self.ask(ctx);
+        Ok(self.size.get())
+    }
+
+    fn ask(&self, ctx: &EncodeContext) {
+        if !ctx.measuring {
+            self.used.set(true);
+        }
+    }
+
+    /// The field is written, with this many bits. Fails when a length before it says otherwise.
+    pub fn written(&self, bits: usize) -> Result<()> {
+        let size = bits.div_ceil(8);
+        if self.used.get() && self.size.get() != size {
+            return Err(BinSchemaError::InvalidValue(format!(
+                "a length says that a field takes {} bytes, but with what is written in between it takes {}",
+                self.size.get(),
+                size
+            )));
+        }
+        self.size.set(size);
+        self.written.set(true);
+        Ok(())
     }
 }
 
@@ -273,7 +329,11 @@ impl EncodeContext {
         for _ in 1..levels_up {
             frame = frame.outer.as_ref()?;
         }
-        frame.fields.iter().find(|(name, _)| *name == field_name).map(|(_, value)| value)
+        let (_, value) = frame.fields.iter().find(|(name, _)| *name == field_name)?;
+        if let FieldValue::Size(size) = value {
+            size.ask(self);
+        }
+        Some(value)
     }
 
     // === Offsets of the fields and array items of enclosing structs ===
@@ -575,6 +635,37 @@ mod tests {
         let without = EncodeContext::new();
         without.record_compression(b"name", 12);
         assert_eq!(without.compression_offset(b"name"), None);
+    }
+
+    #[test]
+    fn a_field_size_is_what_the_field_was_written_with() {
+        let ctx = EncodeContext::new();
+        let size = FieldSize::new();
+        assert_eq!(size.length(&ctx, || Ok(4)).unwrap(), 4);
+        size.written(32).unwrap();
+        assert_eq!(size.length(&ctx, || Ok(2)).unwrap(), 4);
+
+        // Two bytes, where a length before it says four
+        let size = FieldSize::new();
+        size.length(&ctx, || Ok(4)).unwrap();
+        assert!(size.written(16).is_err());
+
+        // What a trial run asks for does not get into the message
+        let size = FieldSize::new();
+        assert_eq!(size.length(&ctx.as_measuring(), || Ok(4)).unwrap(), 4);
+        size.written(17).unwrap();
+        assert_eq!(size.length(&ctx, || Ok(4)).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_nested_type_that_asks_for_a_field_size_uses_it() {
+        let size = FieldSize::new();
+        size.measure(|| Ok(4)).unwrap();
+        let ctx = EncodeContext::new().extend_with_parent(vec![("name", FieldValue::Size(Rc::clone(&size)))]);
+        assert_eq!(ctx.as_measuring().get_parent_field(1, "name").unwrap().length(), 4);
+        size.measure(|| Ok(2)).unwrap();
+        assert_eq!(ctx.get_parent_field(1, "name").unwrap().length(), 2);
+        assert!(size.written(32).is_err());
     }
 
     #[test]

@@ -139,22 +139,58 @@ export function parentPosition(
 }
 
 /**
- * The size of a field that types inside the same struct ask for, measured when the first
- * one does. Fails when that needs the size itself: a length of variable width cannot
- * measure something it is in.
+ * The encoded size of a field, for the length_of fields that ask for it. It is measured
+ * when the first one does. The size of a field that is `placed` depends on what comes
+ * before it in the message, so what counts for that is the size it is written with.
  */
-export function sizeOnce(measure: () => number): () => number {
-  let size: number | undefined;
-  let measuring = false;
-  return () => {
-    if (size === undefined) {
-      if (measuring) throw new BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of");
-      measuring = true;
-      size = measure();
-      measuring = false;
+export class FieldSize {
+  private size: number | undefined;
+  /** Whether the size is of a trial run, which may know less of the message. */
+  private isProvisional = false;
+  private isMeasuring = false;
+  private isUsed = false;
+
+  constructor(private readonly measure: () => number, private readonly placed = false) {}
+
+  /**
+   * `whileMeasuring` tells that the length is for a trial run. When the size is needed to
+   * measure itself, this gives `standIn`. A length of variable width has none, since it
+   * cannot measure something it is in.
+   */
+  get(whileMeasuring = false, standIn?: number): number {
+    if (this.size === undefined || (this.isProvisional && !whileMeasuring)) {
+      if (this.isMeasuring) {
+        if (standIn !== undefined) return standIn;
+        throw new BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of");
+      }
+      this.isMeasuring = true;
+      this.size = this.measure();
+      this.isMeasuring = false;
+      this.isProvisional = this.placed && whileMeasuring;
     }
-    return size;
-  };
+    if (!whileMeasuring) this.isUsed = true;
+    return this.size;
+  }
+
+  /** The field comes next, and may hold its own length behind something that it writes. */
+  starts(): void {
+    if (this.isProvisional) this.size = undefined;
+    this.get(true);
+    this.isProvisional = false;
+  }
+
+  /** The field is written, with this many bits. Fails when a length before it says otherwise. */
+  written(bits: number): void {
+    const size = Math.ceil(bits / 8);
+    if (this.isUsed && this.size !== size) {
+      throw new BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        `A length says that a field takes ${this.size} bytes, but with what is written in between it takes ${size}`,
+      );
+    }
+    this.size = size;
+    this.isProvisional = false;
+  }
 }
 
 const utf8 = new TextEncoder();

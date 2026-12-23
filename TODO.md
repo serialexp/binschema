@@ -20,11 +20,21 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   array that comes earlier. Varlength `sum_of_sizes` and `position_of`, and a
   selector with a path behind it, are refused.
 
-- **To check: `length_of` an earlier sibling with back references** is measured with
-  a dictionary that already has its names, which may give too small a size.
+- **A `length_of` in front of a field with back references, with other names written
+  in between**, is an encode error in Go, Python, Rust and TypeScript if those names
+  change the size. Zig writes the right length. In Rust the error also comes when a
+  nested struct first writes such a name and then the length.
+
+- **The dictionary for back references goes by the JSON of the value** in Python and
+  TypeScript, and by its text in Zig. Two string types with another encoding or
+  prefix would share an offset. Go and Rust go by the encoded bytes.
+
+- **A back reference beyond its `offset_mask`** wraps silently instead of writing
+  the value in full.
 
 - **Rust `input.into()` leaves computed fields zero in nested values that need the
-  message around them** (`length_of ../body`), and a sibling varlength size that
+  message around them** (`length_of ../body`), and measures back references as if
+  nothing were written before them. A sibling varlength size that
   depends on them can be off by a byte. `encode()` computes all of them. The
   harness compares such cases by re-encoding and lists them. Belongs with the API
   decision in T5.
@@ -46,9 +56,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   and TypeScript when the length before it is a `varlength`. A position inside
   it is a generation error or refused at run time. Zig moves the positions after
   inserting the length, but refuses back references there.
-
-- **Go writes the strings of back-reference unions in a `length_prefixed_items`
-  array uncompressed.** The bytes are valid, but longer than those of the others.
 
 - **`position_of` targets that are not supported everywhere**: a dotted path
   (`../a.b`) throws at generation in Rust and TypeScript, and a field that comes

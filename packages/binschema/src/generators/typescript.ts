@@ -46,7 +46,8 @@ import {
   schemaUsesCompression
 } from "./typescript/compressed-support.js";
 import { hasBackReferences, needsEncodeContext } from "./encode-context.js";
-import { generateContextInterface, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
+import { mayMeasureItself, placedSizeFields } from "./length-target.js";
+import { fieldSizeVar, generateContextInterface, generateFieldSizes, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
 import { generateInterfaces, getFieldTypeScriptType as getFieldTypeScriptTypeFromInterface } from "./typescript/interface-generation.js";
 import { generateStreamingWrappers } from "./typescript/streaming-codegen.js";
 
@@ -934,7 +935,9 @@ function generateEncoder(
   const contextVar = nestedContextVar(schemaName, schema);
   const fieldsCode = generateEncodeFields(fields, 0, schema, globalEndianness, "    ", typeName, contextVar, addTraceLogs);
 
-  if (contextVar !== "context" && fieldsCode.includes(contextVar)) {
+  const sizesCode = generateFieldSizes(fields, contextVar, schema, "    ");
+  code += sizesCode;
+  if (contextVar !== "context" && (fieldsCode.includes(contextVar) || sizesCode.includes(contextVar))) {
     code += generateNestedContext(typeName, fields, schema, "    ");
   }
   code += fieldsCode;
@@ -960,6 +963,7 @@ function generateEncodeFields(
   addTraceLogs: boolean
 ): string {
   let code = "";
+  const placed = placedSizeFields(fields, schema);
   for (let i = first; i < fields.length; i++) {
     const field = fields[i] as any;
     if (field.computed?.type === "length_of" && field.computed.from_after_field) {
@@ -970,7 +974,12 @@ function generateEncodeFields(
         : undefined;
       return code + generateLengthAndContent(field, content, condition, globalEndianness, indent);
     }
-    code += generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, contextVar, addTraceLogs);
+    const fieldCode = generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, contextVar, addTraceLogs);
+    code += placed.includes(field)
+      ? (mayMeasureItself(field, schema) ? `${indent}${fieldSizeVar(field)}.starts();\n` : "")
+        + `${indent}const start_${field.name} = this.bitPosition;\n${fieldCode}`
+        + `${indent}${fieldSizeVar(field)}.written(this.bitPosition - start_${field.name});\n`
+      : fieldCode;
   }
   return code;
 }
@@ -1385,7 +1394,8 @@ function generateEncodeDiscriminatedUnion(
 
     // A string is something a later back_reference can point to
     if (hasBackReferences(schema) && (schema.types[payloadType] as any)?.type === "string") {
-      code += `${indent}  ${contextVar}.compressionDict.set(JSON.stringify(${valuePath}.value), ${contextVar}.byteOffset + this.byteOffset);\n`;
+      const key = `JSON.stringify(${valuePath}.value)`;
+      code += `${indent}  if (!${contextVar}.compressionDict.has(${key})) ${contextVar}.compressionDict.set(${key}, ${contextVar}.byteOffset + this.byteOffset);\n`;
     }
 
     code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ", contextVar);

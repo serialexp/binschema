@@ -7,6 +7,7 @@
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
 
 import { dependsOnSurroundings } from "./measurable-size.js";
+import { referencedTypes } from "./recursion.js";
 
 type StringEncoding = "ascii" | "utf8" | "utf16" | "latin1";
 
@@ -70,6 +71,44 @@ export function measuredParentFields(fields: readonly any[], schema: BinarySchem
     }
     return field ? [{ path, field }] : [];
   });
+}
+
+/**
+ * The fields of a struct that a `length_of` measures, in the struct or in the types inside
+ * it, and whose size depends on where they are: with a back reference in it, on the names
+ * written before. A length behind such a field holds the size that it turned out to have.
+ */
+export function placedSizeFields(fields: readonly any[], schema: BinarySchema): Field[] {
+  const measured = new Set(measuredParentPaths(schema));
+  for (const { computed } of fields) {
+    if (computed?.type === "length_of" && !computed.from_after_field && !computed.encoding) measured.add(computed.target);
+  }
+  return fields.filter((field) => measured.has(field.name) && !field.computed && field.const === undefined
+    && hasEncodedLength(field, schema) && dependsOnSurroundings(field, schema));
+}
+
+/**
+ * Whether a type inside this field may hold the length of the field itself. The size then has
+ * to be known before the first name in the field is written.
+ */
+export function mayMeasureItself(field: any, schema: BinarySchema): boolean {
+  const seen = new Set<string>();
+  const pending = [...referencedTypes(field, schema)];
+  while (pending.length > 0) {
+    const name = pending.pop()!;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const isOwnLength = ({ computed }: any) => computed?.type === "length_of" && typeof computed.target === "string"
+      && computed.target.startsWith("../") && computed.target.replace(/^(\.\.\/)+/, "") === field.name;
+    if (fieldsOf(name, schema).some(isOwnLength)) return true;
+    pending.push(...referencedTypes(schema.types[name], schema));
+  }
+  return false;
+}
+
+/** Whether a struct in the schema has fields whose size depends on where they are. */
+export function hasPlacedSizes(schema: BinarySchema): boolean {
+  return Object.keys(schema.types).some((name) => placedSizeFields(fieldsOf(name, schema), schema).length > 0);
 }
 
 /** The field that a path leads to from a value of a type. */

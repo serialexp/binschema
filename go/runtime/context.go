@@ -19,7 +19,7 @@ type EncodingContext struct {
 
 	// sizes has, for each of the Parents, how to tell the encoded size of those of its
 	// fields that a length_of with a ../ path measures.
-	sizes []map[string]*fieldSize
+	sizes []map[string]*FieldSize
 
 	// ArrayName is the name of the field that is being encoded, if its type is an
 	// array that selectors look items up in.
@@ -37,19 +37,82 @@ type EncodingContext struct {
 	// for values that hold something a back_reference or position_of can point to.
 	ByteOffset int
 
-	// CompressionDict maps serialized values to their byte offsets for back_reference compression.
-	// When a value is first encoded, its offset is recorded. Subsequent references can use
-	// compression pointers (like DNS name compression) instead of re-encoding the value.
-	// Shared across all contexts to enable cross-encoder compression.
+	// CompressionDict maps encoded values to where they were first written, for the
+	// back_references that follow. The contexts of one encode share it.
 	CompressionDict map[string]int
+
+	// measuring tells that the output is only measured, possibly before all that comes
+	// before it in the message is known.
+	measuring bool
 }
 
-// fieldSize is the encoded size of a field, which is measured once something asks for it.
-type fieldSize struct {
-	measure   func() (uint64, error)
-	size      uint64
-	measured  bool
-	measuring bool
+// FieldSize is the encoded size of a field, which is measured once something asks for it.
+type FieldSize struct {
+	measure     func() (uint64, error)
+	placed      bool // Whether it depends on what comes before the field in the message
+	size        uint64
+	measured    bool
+	provisional bool // Whether the size is of a trial run
+	measuring   bool
+	used        bool // Whether a length in the message has this size
+}
+
+// NewFieldSize creates the size of a field that is the same wherever the field is.
+func NewFieldSize(measure func() (uint64, error)) *FieldSize {
+	return &FieldSize{measure: measure}
+}
+
+// NewPlacedFieldSize creates the size of a field that depends on where the field is. What
+// counts is the size it is written with, which Written has to tell.
+func NewPlacedFieldSize(measure func() (uint64, error)) *FieldSize {
+	return &FieldSize{measure: measure, placed: true}
+}
+
+// Get tells the size to a length that is encoded with the context ctx. The value
+// whileMeasuring stands in for the size if this is asked to measure that size.
+func (f *FieldSize) Get(ctx *EncodingContext, whileMeasuring int) (uint64, error) {
+	trial := ctx != nil && ctx.measuring
+	if !f.measured || f.provisional && !trial {
+		if f.measuring {
+			if whileMeasuring == NotMeasurable {
+				return 0, NewErrorf(ErrorInvalidValue, "a length of variable width measures something that it is a part of")
+			}
+			return uint64(whileMeasuring), nil
+		}
+		f.measuring = true
+		size, err := f.measure()
+		f.measuring = false
+		if err != nil {
+			return 0, err
+		}
+		f.size, f.measured, f.provisional = size, true, f.placed && trial
+	}
+	if !trial {
+		f.used = true
+	}
+	return f.size, nil
+}
+
+// Starts tells that the field comes next, and may hold its own length behind something that
+// it writes.
+func (f *FieldSize) Starts(ctx *EncodingContext) error {
+	if f.provisional {
+		f.measured = false
+	}
+	_, err := f.Get(ctx.Measuring(), 0)
+	f.provisional = false
+	return err
+}
+
+// Written tells that the field is written, with this many bits. It fails when a length
+// before the field says otherwise.
+func (f *FieldSize) Written(bits int) error {
+	size := uint64(bits+7) / 8
+	if f.used && f.size != size {
+		return NewErrorf(ErrorInvalidValue, "a length says that a field takes %d bytes, but with what is written in between it takes %d", f.size, size)
+	}
+	f.size, f.measured, f.provisional = size, true, false
+	return nil
 }
 
 // NotMeasurable is for a length of variable width, which cannot measure something that
@@ -107,10 +170,11 @@ func NewEncodingContext() *EncodingContext {
 // offsets that this records for back_references are not those of the message.
 func (ctx *EncodingContext) Measuring() *EncodingContext {
 	if ctx == nil {
-		return NewEncodingContext()
+		ctx = NewEncodingContext()
 	}
 	measuring := *ctx
 	measuring.CompressionDict = maps.Clone(ctx.CompressionDict)
+	measuring.measuring = true
 	return &measuring
 }
 
@@ -146,13 +210,13 @@ func (ctx *EncodingContext) GetParentFieldPosition(levelsUp int, fieldName strin
 	return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, fieldName)
 }
 
-// SetFieldSize tells how to measure a field of the struct this context was extended with.
-func (ctx *EncodingContext) SetFieldSize(path string, measure func() (uint64, error)) {
+// SetFieldSize gives the size of a field of the struct this context was extended with.
+func (ctx *EncodingContext) SetFieldSize(path string, size *FieldSize) {
 	last := len(ctx.sizes) - 1
 	if ctx.sizes[last] == nil {
-		ctx.sizes[last] = make(map[string]*fieldSize)
+		ctx.sizes[last] = make(map[string]*FieldSize)
 	}
-	ctx.sizes[last][path] = &fieldSize{measure: measure}
+	ctx.sizes[last][path] = size
 }
 
 // ParentLength tells what a length_of field holds for a field of the struct N levels up:
@@ -161,23 +225,7 @@ func (ctx *EncodingContext) SetFieldSize(path string, measure func() (uint64, er
 func (ctx *EncodingContext) ParentLength(levelsUp int, path, encoding string, whileMeasuring int) (uint64, error) {
 	if ctx != nil && levelsUp >= 1 && levelsUp <= len(ctx.sizes) {
 		if field := ctx.sizes[len(ctx.sizes)-levelsUp][path]; field != nil {
-			if field.measured {
-				return field.size, nil
-			}
-			if field.measuring {
-				if whileMeasuring == NotMeasurable {
-					return 0, NewErrorf(ErrorInvalidValue, "a length of variable width measures something that it is a part of")
-				}
-				return uint64(whileMeasuring), nil
-			}
-			field.measuring = true
-			size, err := field.measure()
-			field.measuring = false
-			if err != nil {
-				return 0, err
-			}
-			field.size, field.measured = size, true
-			return size, nil
+			return field.Get(ctx, whileMeasuring)
 		}
 	}
 	return ctx.ParentText(levelsUp, path, encoding)
@@ -330,23 +378,35 @@ func LengthOf(value interface{}, encoding string) (uint64, error) {
 	return 0, fmt.Errorf("a %T has no length", value)
 }
 
-// GetCompressionOffset retrieves the byte offset for a serialized value from the compression dictionary.
-// Returns the offset and true if found, 0 and false otherwise.
-func (ctx *EncodingContext) GetCompressionOffset(valueKey string) (int, bool) {
-	if ctx == nil || ctx.CompressionDict == nil {
+// RecordedOffset tells where these bytes, an encoded value, were first written.
+func (ctx *EncodingContext) RecordedOffset(encoded []byte) (int, bool) {
+	if ctx == nil {
 		return 0, false
 	}
-	offset, ok := ctx.CompressionDict[valueKey]
+	offset, ok := ctx.CompressionDict[string(encoded)]
 	return offset, ok
 }
 
-// SetCompressionOffset records a value's byte offset in the compression dictionary.
-func (ctx *EncodingContext) SetCompressionOffset(valueKey string, offset int) {
+// RecordValue tells that these bytes are written at offset, unless they were before.
+func (ctx *EncodingContext) RecordValue(encoded []byte, offset int) {
 	if ctx == nil {
 		return
 	}
 	if ctx.CompressionDict == nil {
 		ctx.CompressionDict = make(map[string]int)
 	}
-	ctx.CompressionDict[valueKey] = offset
+	if _, ok := ctx.CompressionDict[string(encoded)]; !ok {
+		ctx.CompressionDict[string(encoded)] = offset
+	}
+}
+
+// OnItsOwn creates the context for encoding a value as if nothing were written yet.
+func (ctx *EncodingContext) OnItsOwn() *EncodingContext {
+	if ctx == nil {
+		return NewEncodingContext()
+	}
+	onItsOwn := *ctx
+	onItsOwn.CompressionDict = make(map[string]int)
+	onItsOwn.ByteOffset = 0
+	return &onItsOwn
 }

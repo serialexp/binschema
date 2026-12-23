@@ -559,6 +559,11 @@ impl BitStreamEncoder {
         self.base_offset + self.buffer.len()
     }
 
+    /// Where the next bit goes, counted in bits from where this encoder started.
+    pub fn bit_offset(&self) -> usize {
+        self.buffer.len() * 8 + usize::from(self.bit_position)
+    }
+
     /// The encoded length in bytes. Fails if the last byte is only partly
     /// written: such content has no byte length to put in a length prefix.
     #[inline]

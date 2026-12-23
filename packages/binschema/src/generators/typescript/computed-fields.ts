@@ -6,11 +6,11 @@
 import { BinarySchema, Field, Endianness } from "../../schema/binary-schema.js";
 import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { contextArgument, generateEncodedSize } from "./encode-context.js";
+import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentPaths } from "../length-target.js";
+import { fieldOfType, hasEncodedLength, hasPlacedSizes, lengthTargetEncoding, measuredParentPaths, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -416,14 +416,20 @@ export function generateEncodeComputedField(
       targetFieldDef = containingFields?.find(f => (f as any).name === targetFieldName);
     }
 
+    const offset: number = computed.offset ?? 0;
+    const plusOffset = offset !== 0 ? ` + ${offset}` : "";
+    const isPlaced = !selector && currentItemVar === undefined && !computed.encoding
+      && placedSizeFields(containingFields ?? [], schema).includes(targetFieldDef);
+    if (isPlaced) written = undefined; // its FieldSize knows
+
     if (written) {
       code += `${indent}if (${written}) {\n`;
       indent += "  ";
     }
 
-    const offset: number = computed.offset ?? 0;
-    const plusOffset = offset !== 0 ? ` + ${offset}` : "";
-    if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
+    if (isPlaced) {
+      code += `${indent}${computedVar} = ${fieldSizeVar(targetFieldDef)}.get(${contextVar}.measuring)${plusOffset};\n`;
+    } else if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
       code += generateEncodedSize(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
       if (offset !== 0) code += `${indent}${computedVar} += ${offset};\n`;
     } else {
@@ -433,9 +439,10 @@ export function generateEncodeComputedField(
       const parentPath = targetField.replace(/^(\.\.\/)+/, "");
       if (levelsUp && !computed.encoding && measuredParentPaths(schema).has(parentPath)) {
         // Which of the two it is depends on the struct that this one is in
+        const standIn = field.type === "varlength" ? "" : `, ${Math.max(0, -offset)}`;
         const size = `context.parentSizes[context.parentSizes.length - ${levelsUp}]["${parentPath}"]`;
         code += `${indent}const ${fieldName}_size = ${size};\n`;
-        code += `${indent}${computedVar} = ${fieldName}_size !== undefined ? ${fieldName}_size()${plusOffset} : ${contentLength};\n`;
+        code += `${indent}${computedVar} = ${fieldName}_size !== undefined ? ${fieldName}_size.get(${hasPlacedSizes(schema) ? "context.measuring" : "false"}${standIn})${plusOffset} : ${contentLength};\n`;
       } else {
         code += `${indent}${computedVar} = ${contentLength};\n`;
       }

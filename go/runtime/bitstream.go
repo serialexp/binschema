@@ -116,6 +116,11 @@ func AddFieldIDDelta(last, delta uint64, numBits int) (uint64, error) {
 	return id, nil
 }
 
+// BitPosition tells where the next bit goes, counted in bits.
+func (e *BitStreamEncoder) BitPosition() int {
+	return len(e.bytes)*8 + e.bitOffset
+}
+
 // CompletedBytes returns the number of bytes written in full. It is where the
 // offsets of an encoder from BeginNested start.
 func (e *BitStreamEncoder) CompletedBytes() int {

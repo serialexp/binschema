@@ -12,6 +12,7 @@ import {
   combineNeeds, contextNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, unionMembers,
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
+import { measuredParentPaths, placedSizeFields } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -32,6 +33,7 @@ import {
 
 const BY_TYPE = "binschema_runtime::context::ByType";
 const ITEM = "binschema_runtime::context::Item";
+const FIELD_SIZE = "binschema_runtime::context::FieldSize";
 
 const receiver = (place: string) => place.replace(/^\*/, "");
 const borrow = (place: string) => (place.startsWith("*") ? place.slice(1) : `&${place}`);
@@ -311,10 +313,46 @@ export function generateFromAfterContentHelpers(fields: Field[], typeName: strin
 /** The statements that write the fields at `indices`, after what they need to be known first. */
 function encodeBody(indices: number[], scope: EncodeScope, indent: string): string[] {
   const statements = encodeFields(indices, scope, indent);
-  return [
-    ...fieldIdAccumulator(statements, indent),
+  const body = [
     ...(mentions(statements, "child_ctx") ? [...parentFrame(scope, indent), ...positionPrepass(scope, indent)] : []),
     ...statements,
+  ];
+  return [
+    ...fieldIdAccumulator(statements, indent),
+    ...placedSizeFields(scope.fields, scope.schema)
+      .filter((field) => mentions(body, sizeVariable(field)))
+      .map((field) => `${indent}let ${sizeVariable(field)} = ${FIELD_SIZE}::new();`),
+    ...body,
+  ];
+}
+
+/** The variable with the FieldSize of a field whose size depends on where it is. */
+function sizeVariable(field: Field): string {
+  return `size_of_${field.name}`;
+}
+
+/** The statement that measures such a field for the types inside this struct, with the context `context`. */
+function measurePlaced(field: Field, scope: EncodeScope, indent: string, context: string): string {
+  const value = parentField(field, scope, indent, "length", (place, inner) => fieldValue(field, place, "length", context, scope, inner));
+  return `${sizeVariable(field)}.measure(|| Ok((${value}).length()))?;`;
+}
+
+/** The statements that write the field at `index`, and that keep the sizes that lengths ask for. */
+function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, indent: string): string[] {
+  const { fields, schema } = scope;
+  const field = fields[index];
+  const placed = placedSizeFields(fields, schema);
+  const lines = encodeField(field, aligned, scope, indent);
+  // A type in this field may ask for the size of it, or of a field after it. By now more names are written.
+  const isLater = fieldNeeds(fields.slice(0, index), schema).dictionary && contextNeeds(field, schema).parents;
+  const stale = isLater ? placed.filter((other) => fields.indexOf(other) >= index && measuredParentPaths(schema).has(other.name)) : [];
+  const measure = stale.map((other) => `${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()")}`);
+  if (!placed.includes(field)) return [...measure, ...lines];
+  return [
+    ...measure,
+    `${indent}let start_of_${field.name} = encoder.bit_offset();`,
+    ...lines,
+    `${indent}${sizeVariable(field)}.written(encoder.bit_offset() - start_of_${field.name})?;`,
   ];
 }
 
@@ -350,7 +388,7 @@ function encodeFields(indices: number[], scope: EncodeScope, indent: string): st
     const fromAfter = fromAfterIndexOf(fields[index], fields);
     return fromAfter === undefined ? [] : contentIndices(fields, fields[index], fromAfter);
   }));
-  return indices.flatMap((index) => (covered.has(index) ? [] : encodeField(fields[index], aligned(index), scope, indent)));
+  return indices.flatMap((index) => (covered.has(index) ? [] : encodeStructField(index, aligned(index), scope, indent)));
 }
 
 function encodeField(field: Field, aligned: boolean, scope: EncodeScope, indent: string): string[] {
@@ -867,6 +905,10 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
 
   const targetField = scope.fields.find((f) => f.name === target);
   if (!targetField) throw new Error(`Rust generator does not support the target '${target}' of computed field '${field.name}'`);
+  if (computed.type === "length_of" && !computed.encoding && placedSizeFields(scope.fields, scope.schema).includes(targetField)) {
+    const length = onTarget(targetField, scope, "0", (place) => targetLength(targetField, place, scope));
+    return bind(`${sizeVariable(targetField)}.length(ctx, || Ok(${length}))?`);
+  }
   return bind(onTarget(targetField, scope, "0", (place) => {
     switch (computed.type) {
       case "length_of": return targetLength(targetField, place, scope);
@@ -1032,6 +1074,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     const name = field.name!;
     const itemReads = holdsArray(field, schema) ? reads.items.get(name) : undefined;
     const entries = contextNeeds(field, schema).parents ? measured : known;
+    const isPlaced = placedSizeFields(fields, schema).includes(field);
     const add = (aspect: Aspect, emit: (place: string, indent: string) => string) => {
       entries.push(`("${aspectName(name, aspect)}", ${parentField(field, scope, deeper(indent), aspect, emit)})`);
     };
@@ -1044,6 +1087,11 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     }
     for (const aspect of reads.fields.get(name) ?? []) {
       if (aspect === "value" && itemReads) continue;
+      if (aspect === "length" && isPlaced) {
+        const size = measurePlaced(field, scope, deeper(indent), "&measuring_ctx");
+        entries.push(`("${aspectName(name, aspect)}", { ${size} FieldValue::Size(${sizeVariable(field)}.clone()) })`);
+        continue;
+      }
       add(aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
     }
   }

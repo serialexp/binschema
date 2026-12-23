@@ -1162,7 +1162,8 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
 
 /// Whether a value inside one of this type has a computed field that only the message around
 /// it can tell, like a `length_of ../body`. `From<Input> for Output` has no message, so it
-/// leaves those fields zero, and `encode` computes them.
+/// leaves those fields zero, and `encode` computes them. The same goes for a back reference:
+/// whether it is a pointer, and with that its size, depends on what is written before it.
 fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
     fn needs_message(computed: &serde_json::Value) -> bool {
         let is_sum = computed["type"].as_str().map_or(false, |kind| kind.starts_with("sum_of"));
@@ -1178,6 +1179,9 @@ fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
             continue;
         }
         let Some(type_def) = schema.types.get(name) else { continue };
+        if let TypeDef::BackReference { .. } = type_def {
+            return true;
+        }
         if let TypeDef::Sequence { sequence, .. } = type_def {
             if sequence.iter().filter_map(|field| field.computed.as_ref()).any(needs_message) {
                 return true;

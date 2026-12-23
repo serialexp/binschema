@@ -5,6 +5,7 @@ from .bitstream import (
     compute_crc32,
     _decode_text,
     EncodeContext,
+    _FieldSize,
     _as_bytes,
     _logical_length,
     _until_zero,

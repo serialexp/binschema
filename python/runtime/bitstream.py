@@ -140,14 +140,58 @@ class SelectedItem(NamedTuple):
 
 class _FieldSize:
     """How many bytes a field takes, measured once something asks for it. `measure`
-    gives the size in the context that it is called with."""
+    gives the size in the context that it is called with. The size of a field that is
+    `placed` depends on what comes before it in the message, so what counts for that is
+    the size it is written with."""
 
-    __slots__ = ("measure", "size", "measuring")
+    __slots__ = ("measure", "placed", "size", "provisional", "measuring", "used")
 
-    def __init__(self, measure: Callable[["EncodeContext"], int]):
+    def __init__(self, measure: Callable[["EncodeContext"], int], placed: bool = False):
         self.measure = measure
+        self.placed = placed
         self.size: int | None = None
+        # Whether the size is of a trial run, which may know less of the message
+        self.provisional = False
         self.measuring = False
+        # Whether a length in the message has this size
+        self.used = False
+
+    def get(self, trial: bool, context: Callable[[], "EncodeContext"], while_measuring: int | None = 0) -> int:
+        """The size, for a length that is written in a `trial` run or for real. `context`
+        gives the one to measure in. Asked by something inside the field that is being
+        measured, this gives `while_measuring`, or fails if that is None."""
+        if self.size is None or (self.provisional and not trial):
+            if self.measuring:
+                if while_measuring is None:
+                    raise BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of")
+                return while_measuring
+            self.measuring = True
+            self.size = self.measure(context())
+            self.measuring = False
+            self.provisional = self.placed and trial
+        if not trial:
+            self.used = True
+        return self.size
+
+    def starts(self, context: Callable[[], "EncodeContext"]) -> None:
+        """The field comes next, and may hold its own length behind something that it
+        writes."""
+        if self.provisional:
+            self.size = None
+        self.get(True, context)
+        self.provisional = False
+
+    def written(self, bits: int) -> None:
+        """The field is written, with this many bits. Fails when a length before it says
+        otherwise."""
+        size = (bits + 7) // 8
+        if self.used and self.size != size:
+            raise BinSchemaError(
+                ErrorCode.INVALID_VALUE,
+                f"A length says that a field takes {self.size} bytes, but with what is written in between it takes {size}",
+            )
+        self.size = size
+        self.provisional = False
 
 
 class _StructFrame:
@@ -208,13 +252,12 @@ class EncodeContext:
         context.compression_dict = self.compression_dict.copy()
         return context
 
-    def enter_struct(self, value: dict[str, Any], sizes: dict[str, Callable[["EncodeContext"], int]] | None = None) -> None:
-        """Before the fields of a struct. `sizes` measures those of them that the
-        types inside may ask the encoded size of."""
+    def enter_struct(self, value: dict[str, Any], sizes: dict[str, _FieldSize] | None = None) -> None:
+        """Before the fields of a struct. `sizes` has those of them that the types inside
+        may ask the encoded size of."""
         self.parents.append(value)
         self.field_offset_stacks.append({})
-        measured = {path: _FieldSize(measure) for path, measure in sizes.items()} if sizes else {}
-        self.frames.append(_StructFrame(measured, len(self.arrays), self.current_array))
+        self.frames.append(_StructFrame(sizes or {}, len(self.arrays), self.current_array))
 
     def leave_struct(self) -> None:
         self.parents.pop()
@@ -232,24 +275,18 @@ class EncodeContext:
             for name in path.split("."):
                 value = None if value is None else value.get(name)
             return _logical_length(value, encoding)
-        if size.size is not None:
-            return size.size
-        if size.measuring:
-            if while_measuring is None:
-                raise BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of")
-            return while_measuring
+        return size.get(self.trial_mode, lambda: self._measuring_parent(levels), while_measuring)
 
-        # Measure it where it is, with only the structs around it
+    def _measuring_parent(self, levels: int) -> "EncodeContext":
+        """The context for measuring a field of the struct `levels` levels up: where that
+        is, with only the structs around it."""
         context = self.measuring()
         inner = context.frames[-levels]
         del context.arrays[inner.array_count:]
         context.current_array = self.frames[-(levels + 1)].current_array
         for stack in (context.parents, context.field_offset_stacks, context.frames):
             del stack[-levels:]
-        size.measuring = True
-        size.size = size.measure(context)
-        size.measuring = False
-        return size.size
+        return context
 
     def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
         """Before a struct with an array that selectors look into, given the type and
