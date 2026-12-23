@@ -9,7 +9,7 @@ pub mod expr;
 pub mod text;
 
 pub use bitstream::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, set_max_nesting_depth};
-pub use context::{EncodeContext, FieldValue};
+pub use context::{number_length, EncodeContext, FieldValue};
 pub use text::TextEncoding;
 pub use codecs::{Codec, register_codec, resolve_codec, set_max_decompressed_size};
 

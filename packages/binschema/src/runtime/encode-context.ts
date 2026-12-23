@@ -303,12 +303,14 @@ const utf8 = new TextEncoder();
 /**
  * What a `length_of` field holds for a value that is not encoded for it, plus `offset`:
  * the bytes of a string in its encoding, the number of items of an array, or a number
- * itself.
+ * itself. A negative number is no length.
  */
 export function lengthOf(value: unknown, encoding: "ascii" | "utf8" | "utf16" | "latin1" = "utf8", offset = 0): number | bigint {
   switch (typeof value) {
-    case "number": return value + offset;
-    case "bigint": return value + BigInt(offset);
+    case "number":
+    case "bigint":
+      if (value < 0) throw new BinSchemaError(ErrorCode.INVALID_VALUE, `A length_of a number cannot be negative, got ${value}`);
+      return typeof value === "bigint" ? value + BigInt(offset) : value + offset;
     case "string":
       if (encoding === "utf8") return utf8.encode(value).length + offset;
       return value.length * (encoding === "utf16" ? 2 : 1) + offset;

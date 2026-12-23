@@ -275,6 +275,11 @@ const SummedField = struct { frame: *Frame, path: []const u8 };
 /// Where such a path starts: `levels` structs up.
 pub const SumTarget = struct { levels: usize, path: []const u8 };
 
+/// What a `length_of` a number gives: the number itself. Fails for one that is negative.
+pub fn numberLength(value: anytype) Error!u64 {
+    return std.math.cast(u64, value) orelse error.InvalidValue;
+}
+
 pub const EncodeContext = struct {
     arena: std.heap.ArenaAllocator,
     frames: std.ArrayListUnmanaged(*Frame) = .empty,

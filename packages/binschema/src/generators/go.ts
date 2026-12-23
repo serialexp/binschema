@@ -19,7 +19,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -2715,6 +2715,18 @@ function generateEncodeField(
         `${indent}if err != nil {`,
         `${indent}\treturn nil, err`,
         `${indent}}`,
+      );
+    } else if (computed.type === "length_of" && isNumberField(targetField)) {
+      const inner = written ? indent + "\t" : indent;
+      lines.push(
+        `${indent}var ${computedVarName} uint64`,
+        ...(written ? [`${indent}if ${written} {`] : []),
+        `${inner}if length, err := runtime.LengthOf(m.${toGoFieldName(target)}, ""); err != nil {`,
+        `${inner}\treturn nil, err`,
+        `${inner}} else {`,
+        `${inner}\t${computedVarName} = length`,
+        `${inner}}`,
+        ...(written ? [`${indent}}`] : []),
       );
     } else if (computedValue === '__DU_LENGTH_OF__') {
       // An inline union is an interface value: assert that it can report its size

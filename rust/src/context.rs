@@ -31,26 +31,31 @@ pub enum FieldValue {
     Items(ByType<Item>),
 }
 
+/// What a `length_of` a number gives: the number itself. Fails for one that is negative.
+pub fn number_length<T: TryInto<usize> + Copy + std::fmt::Display>(value: T) -> Result<usize> {
+    value.try_into().map_err(|_| BinSchemaError::InvalidValue(format!("{} is no length", value)))
+}
+
 impl FieldValue {
     /// What a `length_of` or `count_of` this field gives. For a number that is the
-    /// number itself, as in the TypeScript generator.
-    pub fn length(&self) -> usize {
-        match self {
-            FieldValue::U8(v) => *v as usize,
-            FieldValue::U16(v) => *v as usize,
-            FieldValue::U32(v) => *v as usize,
-            FieldValue::U64(v) => *v as usize,
-            FieldValue::I8(v) => *v as usize,
-            FieldValue::I16(v) => *v as usize,
-            FieldValue::I32(v) => *v as usize,
-            FieldValue::I64(v) => *v as usize,
-            FieldValue::F32(v) => *v as usize,
-            FieldValue::F64(v) => *v as usize,
+    /// number itself, see `number_length`.
+    pub fn length(&self) -> Result<usize> {
+        Ok(match self {
+            FieldValue::U8(v) => usize::from(*v),
+            FieldValue::U16(v) => usize::from(*v),
+            FieldValue::U32(v) => number_length(*v)?,
+            FieldValue::U64(v) => number_length(*v)?,
+            FieldValue::I8(v) => number_length(*v)?,
+            FieldValue::I16(v) => number_length(*v)?,
+            FieldValue::I32(v) => number_length(*v)?,
+            FieldValue::I64(v) => number_length(*v)?,
+            FieldValue::F32(v) => return Err(BinSchemaError::InvalidValue(format!("the fraction {} is no length", v))),
+            FieldValue::F64(v) => return Err(BinSchemaError::InvalidValue(format!("the fraction {} is no length", v))),
             FieldValue::Bytes(bytes) => bytes.len(),
             FieldValue::Count(count) => *count,
             FieldValue::Size(size) => size.size.get(),
             FieldValue::Items(items) => items.len(),
-        }
+        })
     }
 
     /// The CRC-32 of this field. Numbers count as little-endian bytes. Fails for
@@ -649,8 +654,8 @@ mod tests {
         let outer = EncodeContext::new().extend_with_parent(vec![("payload", FieldValue::Count(4))]);
         let inner = outer.extend_with_parent(vec![("header", FieldValue::U32(42))]);
 
-        assert_eq!(inner.get_parent_field(1, "header").unwrap().length(), 42);
-        assert_eq!(inner.get_parent_field(2, "payload").unwrap().length(), 4);
+        assert_eq!(inner.get_parent_field(1, "header").unwrap().length().unwrap(), 42);
+        assert_eq!(inner.get_parent_field(2, "payload").unwrap().length().unwrap(), 4);
         assert!(inner.get_parent_field(1, "payload").is_none());
         assert!(inner.get_parent_field(3, "payload").is_none());
         assert!(outer.get_parent_field(1, "header").is_none());
@@ -672,11 +677,11 @@ mod tests {
         items.push("A", Item::new(4, vec![("payload", FieldValue::Count(2))]));
         let value = FieldValue::Items(items);
 
-        assert_eq!(value.length(), 3);
+        assert_eq!(value.length().unwrap(), 3);
         let ctx = EncodeContext::new();
         assert_eq!(value.size_of_type("A", &ctx), Some(7));
         assert_eq!(value.size_of_type("C", &ctx), Some(0));
-        assert_eq!(value.items_of_type("A").last().unwrap().field("payload").unwrap().length(), 2);
+        assert_eq!(value.items_of_type("A").last().unwrap().field("payload").unwrap().length().unwrap(), 2);
         assert!(value.items_of_type("B")[0].field("payload").is_none());
     }
 
@@ -836,9 +841,9 @@ mod tests {
         let size = FieldSize::new();
         size.measure(|| Ok(4)).unwrap();
         let ctx = EncodeContext::new().extend_with_parent(vec![("name", FieldValue::Size(Rc::clone(&size)))]);
-        assert_eq!(ctx.as_measuring().get_parent_field(1, "name").unwrap().length(), 4);
+        assert_eq!(ctx.as_measuring().get_parent_field(1, "name").unwrap().length().unwrap(), 4);
         size.measure(|| Ok(2)).unwrap();
-        assert_eq!(ctx.get_parent_field(1, "name").unwrap().length(), 2);
+        assert_eq!(ctx.get_parent_field(1, "name").unwrap().length().unwrap(), 2);
         assert!(size.written(32).is_err());
     }
 

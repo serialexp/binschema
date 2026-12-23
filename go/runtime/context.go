@@ -520,6 +520,9 @@ func LengthOf(value interface{}, encoding string) (uint64, error) {
 	case reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		return v.Uint(), nil
 	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if v.Int() < 0 {
+			return 0, NewErrorf(ErrorInvalidValue, "a length_of a number cannot be negative, got %d", v.Int())
+		}
 		return uint64(v.Int()), nil
 	}
 	return 0, fmt.Errorf("a %T has no length", value)

@@ -15,7 +15,7 @@ import {
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { arrayDefinition, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { fieldByPath, fieldsOf, isPathIntoSibling, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
+import { fieldByPath, fieldsOf, isNumberField, isPathIntoSibling, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -407,7 +407,7 @@ function sizeVariable(field: Field): string {
 /** The statement that measures such a field for the types inside this struct, with the context `context`. */
 function measurePlaced(field: Field, scope: EncodeScope, indent: string, context: string): string {
   const value = parentField(field, scope, indent, "length", (place, inner) => fieldValue(field, place, "length", context, scope, inner));
-  return `${sizeVariable(field)}.measure(|| Ok((${value}).length()))?;`;
+  return `${sizeVariable(field)}.measure(|| (${value}).length())?;`;
 }
 
 /** Whether something asks this struct for sizes of the items of this field that depend on where they are. */
@@ -1063,7 +1063,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   if (computed.type === "sum_of_sizes") {
     return [
       `${indent}let mut ${variable}: usize = 0;`,
-      ...computed.targets.map((target: string) => `${indent}${variable} += ${parentValue(target, "length()")};`),
+      ...computed.targets.map((target: string) => `${indent}${variable} += ${parentValue(target, "length()?")};`),
     ];
   }
   if (computed.type === "sum_of_type_sizes") {
@@ -1087,7 +1087,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   if (!["length_of", "count_of", "crc32_of"].includes(computed.type)) {
     throw new Error(`Rust generator does not yet support computed type '${computed.type}' (field: ${field.name})`);
   }
-  const call = computed.type === "crc32_of" ? "crc32()?" : "length()";
+  const call = computed.type === "crc32_of" ? "crc32()?" : "length()?";
   if (selector) return selectedValue(field, selector, call, variable, scope.schema, indent);
   if (parseParentPath(target) || isPathIntoSibling(computed)) return bind(parentValue(target, call));
 
@@ -1141,6 +1141,7 @@ function textLength(field: any, encoding: string, place: string, { schema }: Enc
 function targetLength(target: any, place: string, scope: EncodeScope): string {
   if (target.type === "string") return stringLength(target.encoding, receiver(place));
   if (target.type === "array" || target.type === "bytes") return `${receiver(place)}.len()`;
+  if (isNumberField(target)) return `binschema_runtime::number_length(${place})?`;
   if (!hasEncoder(target)) throw new Error(`Rust generator does not support length_of a '${target.type}' field ('${target.name}')`);
   return takesContext(encoderNeeds(target, scope.schema))
     ? `${receiver(place)}.encode_with_context(&${contextFor(target, scope).replace(/^&/, "")}.as_measuring())?.len()`
@@ -1411,7 +1412,8 @@ function fieldValue(field: any, place: string, aspect: Aspect, context: string, 
   if (isBytes) return `FieldValue::Count(${receiver(place)}.len())`;
   if (aspect === "value" || aspect === "length") {
     if (type === "varlength") return `FieldValue::${isSignedVarlengthEncoding(field.encoding) ? "I64" : "U64"}(${place})`;
-    if (type === "bit" || type === "int" || (type === "bitfield" && !field.fields?.length)) return `FieldValue::U64(${place} as u64)`;
+    if (type === "int") return `FieldValue::I64(${place} as i64)`;
+    if (type === "bit" || (type === "bitfield" && !field.fields?.length)) return `FieldValue::U64(${place} as u64)`;
     // Of a type that names an array, the length is its encoded size
     if (type === "array" || (aspect === "value" && arrayAliasDepth(type, scope.schema) > 0)) return `FieldValue::Count(${itemCount(field, place, scope)})`;
   }

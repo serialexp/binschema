@@ -35,16 +35,18 @@ def _value_at(value: Any, path: str) -> Any:
 
 def _logical_length(value: Any, encoding: str) -> int:
     """What a length_of field holds for a value that is not encoded for it: the
-    number of items, or of bytes in a string of that encoding, or a number itself.
-    A field that is not there has length zero."""
+    number of items, or of bytes in a string of that encoding, or a number itself,
+    which cannot be negative. A field that is not there has length zero."""
     if value is None:
         return 0
     if isinstance(value, str):
         return len(_encode_text(value, encoding))
     if isinstance(value, (list, bytes, bytearray)):
         return len(value)
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        if value < 0:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"A length_of a number cannot be negative, got {value}")
+        return value
     raise BinSchemaError(ErrorCode.INVALID_VALUE, f"A length_of needs a list, a string, bytes or a number, not a {type(value).__name__}")
 
 

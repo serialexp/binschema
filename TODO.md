@@ -182,8 +182,9 @@ cases). Work through in order; each item is one commit.
   - [x] Go `generateFieldSizeCalculation` ignores bit fields and padding, and
     sizes computed/const varlengths from a struct field that does not exist
     (fixed with C9).
-  - [ ] `length_of ../field` on a negative signed scalar wraps to a uint64 in Go;
-    Zig fails.
+  - [x] `length_of ../field` on a negative signed scalar wrapped to a uint64 in Go
+    and Rust. It is an encode error everywhere now, and `length_of` a number of the
+    same struct works in Go, Rust and Zig too. Suites `length_of_number_*`.
   - [x] A `length_of` over a latin1 or utf16 string used the UTF-8 length in Zig,
     Python and Go, and the number of characters in TypeScript. (C16)
   - [x] Six of the new suites are baselined in `typecheck-baseline.json`, for the

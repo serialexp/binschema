@@ -25,15 +25,10 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
-import { hasEncodedLength, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, selectedItemPaths, summedPaths } from "../length-target.js";
+import { hasEncodedLength, isNumberField, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, selectedItemPaths, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
 import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, positionedNames, selectedArrays } from "../encode-context.js";
-
-const INT_FIELD_TYPES = new Set([
-  "uint8", "uint16", "uint32", "uint64",
-  "int8", "int16", "int32", "int64",
-]);
 
 /** Map a computed field's integer storage type to its placeholder method suffix. */
 export const PLACEHOLDER_SUFFIX: Record<string, "U8" | "U16" | "U32" | "U64"> = {
@@ -273,10 +268,9 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
 /**
  * The call by which a parent registers a field's `length_of` value so a child's
  * `length_of ../field` resolves synchronously: array/string/bytes -> `.len`
- * (element/byte count), integer scalar -> the value itself (matching the
- * reference generator's "int target → use the value" rule). Returns null for
- * fields that can't be a plain synchronous length target (structs, bool/float,
- * sub-byte) — a child referencing one will fault at runtime rather than silently
+ * (element/byte count), number -> the value itself (a negative one is not
+ * registered, as it is no length). Returns null for fields that can't be a plain
+ * synchronous length target (structs, bool/float) — a child referencing one will fault at runtime rather than silently
  * miscompute. With an `encoding`, it is the length of the text in that.
  */
 function frameLengthCall(field: any, ctx: EmitCtx, frameVar: string, encoding?: string): string | null {
@@ -285,7 +279,7 @@ function frameLengthCall(field: any, ctx: EmitCtx, frameVar: string, encoding?: 
   const { schema } = ctx;
   const access = `${ctx.selfPath}.${zigFieldName(field.name)}`;
   const setLen = `setLength(${frameVar}, "${name}", ${lengthOf(field, access, ctx, encoding)})`;
-  if (INT_FIELD_TYPES.has(field.type)) {
+  if (isNumberField(field)) {
     return `setScalarLength(${frameVar}, "${name}", ${field.conditional ? `(${access} orelse 0)` : access})`;
   }
   if (field.type === "string" || field.type === "bytes" || field.type === "array") {
@@ -392,11 +386,12 @@ export function valueLength(field: any, access: string, schema: any, textEncodin
   return `${sliceOf(field, access, schema)}.len`;
 }
 
-/** The length of a string, bytes or array field; 0 for a conditional one that is not written. */
+/** The length of a string, bytes, array or number field; 0 for a conditional one that is not written. */
 function lengthOf(field: any, access: string, ctx: EmitCtx, encoding?: string): string {
-  if (!field?.conditional) return valueLength(field, access, ctx.schema, encoding);
+  const lengthAt = (place: string) => isNumberField(field) ? `(try ${RT}.numberLength(${place}))` : valueLength(field, place, ctx.schema, encoding);
+  if (!field?.conditional) return lengthAt(access);
   const condition = translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema);
-  const length = `if (${access}) |present| ${valueLength(field, "present", ctx.schema, encoding)} else 0`;
+  const length = `if (${access}) |present| ${lengthAt("present")} else 0`;
   return `(if (${condition}) (${length}) else 0)`;
 }
 

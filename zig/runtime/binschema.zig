@@ -37,6 +37,7 @@ pub const decodeOwned = decoded.decodeOwned;
 
 // ---- context ----
 pub const EncodeContext = context.EncodeContext;
+pub const numberLength = context.numberLength;
 pub const Frame = context.Frame;
 pub const FieldInfo = context.FieldInfo;
 pub const ByteRange = context.ByteRange;

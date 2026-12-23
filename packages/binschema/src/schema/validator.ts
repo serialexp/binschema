@@ -617,6 +617,15 @@ function validateComputedField(
     return;
   }
 
+  if (computed.type === "length_of") {
+    const targets = targetFields(targetRef, parentFields, schema);
+    const isLengthless = ({ type }: any) => ["float32", "float64", "bool", "padding"].includes(type);
+    if (targets.length > 0 && targets.every(isLengthless)) {
+      errors.push({ path: `${path} (${field.name})`, message: `Computed field 'length_of' target '${targetRef}' has no length: it is a '${targets[0].type}' field` });
+      return;
+    }
+  }
+
   if (computed.type === "crc32_of") {
     const problem = checksumTargetProblem(targetRef, parentFields, schema);
     if (problem) {

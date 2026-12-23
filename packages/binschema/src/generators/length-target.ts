@@ -19,6 +19,11 @@ export function hasEncodedLength(field: any, schema: BinarySchema): boolean {
   return typeDef !== undefined && !isEnumType(typeDef);
 }
 
+/** Whether the field is an inline whole number, whose length is its value. */
+export function isNumberField(field: any): boolean {
+  return ["bit", "int", "varlength"].includes(field?.type) || /^u?int(8|16|32|64)$/.test(field?.type);
+}
+
 /** A field whose size nested types ask for with a `../` path. */
 export interface MeasuredParentField {
   /** The name of the size in the context */
