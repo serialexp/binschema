@@ -13,7 +13,7 @@ import {
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
-import { isPathIntoSibling, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
+import { arrayDefinition, isPathIntoSibling, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
 import { fieldByPath, fieldsOf, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
@@ -409,7 +409,7 @@ function measurePlaced(field: Field, scope: EncodeScope, indent: string, context
 /** Whether something asks this struct for sizes of the items of this field that depend on where they are. */
 function hasPlacedItems(field: Field, scope: EncodeScope): boolean {
   if (scope.context === "ctx" || !isInput(field) || !holdsArray(field, scope.schema)) return false;
-  return measuresItems(field.name, arrayAt(field, "", scope).field.items, scope.schema);
+  return measuresItems(field.name, arrayDefinition(field, scope.schema.types).items, scope.schema);
 }
 
 /** The statements that measure those items, with `child_ctx`. */
@@ -768,13 +768,16 @@ function encodeString(field: any, text: string, endianness: string, indent: stri
   }
 }
 
-function encodeOptional(field: any, place: string, scope: EncodeScope, indent: string): string[] {
+function encodeOptional(
+  field: any, place: string, scope: EncodeScope, indent: string,
+  encode = (value: any, inner: string) => encodeValue(value, "*value", scope, inner, false),
+): string[] {
   const presence = (present: 0 | 1) =>
     `${indent}    ${field.presence_type === "bit" ? `encoder.write_bits(${present}, 1)?;` : `encoder.write_uint8(${present});`}`;
   return [
     `${indent}if let Some(value) = ${borrow(place)} {`,
     presence(1),
-    ...encodeValue(optionalValue(field), "*value", scope, deeper(indent), false),
+    ...encode(optionalValue(field), deeper(indent)),
     `${indent}} else {`,
     presence(0),
     `${indent}}`,
@@ -1046,12 +1049,13 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   }));
 }
 
-/** Whether the field is an array, or of a type that names one. */
+/** Whether the field is an array, or of a type that names one, or an optional with either. */
 function holdsArray(field: Field, schema: BinarySchema): boolean {
-  return field.type === "array" || arrayAliasDepth(field.type, schema) > 0;
+  const { type } = field.type === "optional" ? optionalValue(field) : field;
+  return type === "array" || arrayAliasDepth(type, schema) > 0;
 }
 
-/** The array itself, for a field that `holdsArray`, and where it is: a type that names one is a struct around it. */
+/** The array itself, for a field that `holdsArray` and is no optional, and where it is: a type that names one is a struct around it. */
 function arrayAt(field: any, place: string, scope: EncodeScope): { field: any; place: string; scope: EncodeScope } {
   let array = field;
   let typeName = scope.typeName;
@@ -1230,10 +1234,16 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     };
     // The items are also a value: they have a count
     if (itemReads) {
-      add("value", (place, inner) => {
-        const array = arrayAt(field, place, scope);
+      const items = (value: Field, place: string, inner: string) => {
+        const array = arrayAt(value, place, scope);
         return arrayItems(array.field, array.place, itemReads, hasPlacedItems(field, scope), "&measuring_ctx", array.scope, inner);
-      });
+      };
+      add("value", (place, inner) => field.type !== "optional" ? items(field, place, inner) : [
+        `match ${borrow(place)} {`,
+        `${inner}    Some(value) => ${items(optionalValue(field), "*value", deeper(inner))},`,
+        `${inner}    None => ${noValue("value")},`,
+        `${inner}}`,
+      ].join("\n"));
     }
     for (const aspect of reads.fields.get(name) ?? []) {
       if (aspect === "value" && itemReads) continue;
@@ -1485,8 +1495,13 @@ function positionPrepass(scope: EncodeScope, indent: string): string[] {
     lines.push(
       `${inner}let mut positions = ${BY_TYPE}::new();`,
       ...onValue(field, scope, inner, (place, at) => {
-        const array = arrayAt(field, place, scope);
-        return encodeArray(array.field, array.place, { ...array.scope, recordsPositions: true }, at, false);
+        const record = (value: Field, valuePlace: string, valueIndent: string) => {
+          const array = arrayAt(value, valuePlace, scope);
+          return encodeArray(array.field, array.place, { ...array.scope, recordsPositions: true }, valueIndent, false);
+        };
+        return field.type === "optional"
+          ? encodeOptional(field, place, scope, at, (value, valueIndent) => record(value, "*value", valueIndent))
+          : record(field, place, at);
       }),
       `${inner}positioned = positioned.with_positions("${field.name}", positions);`,
     );

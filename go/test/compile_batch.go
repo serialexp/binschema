@@ -1038,6 +1038,11 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 				if valMap, ok := val.(map[string]interface{}); ok {
 					return "&" + formatStructValue(valMap, typeDef, types, typePrefix, valueType)
 				}
+
+				// Type reference to an array or bytes, which is a struct around the slice
+				if _, ok := val.([]interface{}); ok {
+					return fmt.Sprintf("ptrTo(%s)", formatValueWithSchema(val, map[string]interface{}{"type": valueType}, types, typePrefix, "", ""))
+				}
 			}
 			return formattedVal
 		}

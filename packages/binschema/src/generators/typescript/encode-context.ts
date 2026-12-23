@@ -14,7 +14,7 @@ import {
   type MeasuredParentField, hasEncodedLength, hasParentSizes, hasPlacedSizes, holderOf, measuredParentFields, measuresItems,
   placedSizeFields,
 } from "../length-target.js";
-import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
+import { fieldsBeforeValue, fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { generateArrayHeaderSize, generateFieldsSize, generatePathOffset, generateValueSize, measuringContext } from "./size-calculation.js";
 import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
@@ -292,12 +292,18 @@ function generateTrackedArray(typeName: string, fields: Field[], index: number, 
   code += `${inner}const tracked = ${NESTED_CONTEXT}.arrays = new __bs.TrackedArray("${name}", ${NESTED_CONTEXT}.arrays);\n`;
   if (hasPositions) {
     code += `${inner}let position = context.byteOffset;\n`;
-    code += generateFieldsSize("position", fields, 0, index, typeName, schema, inner);
+    const before = fieldsBeforeValue(fields, index);
+    code += generateFieldsSize("position", before.fields, 0, before.index, typeName, schema, inner);
   }
 
   let body = inner;
-  if (isFieldConditional(field)) {
-    code += `${inner}if (${convertConditionalToTypeScript((field as any).conditional, "value", { fields, schema })} && ${valueExpr} !== undefined) {\n`;
+  const written = [
+    ...(isFieldConditional(field) ? [convertConditionalToTypeScript((field as any).conditional, "value", { fields, schema })] : []),
+    ...(isFieldConditional(field) || field.type === "optional" ? [`${valueExpr} !== undefined`] : []),
+    ...(field.type === "optional" ? [`${valueExpr} !== null`] : []),
+  ];
+  if (written.length > 0) {
+    code += `${inner}if (${written.join(" && ")}) {\n`;
     body += "  ";
   }
   if (hasPositions) code += generateArrayHeaderSize(array, items, valueExpr, name, schema, body, "position");

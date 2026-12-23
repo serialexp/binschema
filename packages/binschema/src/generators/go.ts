@@ -18,8 +18,8 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, parentPath, parentTargetPaths, placedSizeFields } from "./length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, placedSizeFields } from "./length-target.js";
+import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -917,7 +917,8 @@ function collectChoiceTypes(schema: BinarySchema): Map<string, { choices: Array<
     // A named array is a struct with the array in its field "value".
     const fields: any[] = typeDef.sequence ?? (typeDef.type === "array" ? [{ ...typeDef, name: "value" }] : []);
     for (const field of fields) {
-      const union = field.type === "array" ? field.items : field;
+      const value = field.type === "optional" ? optionalValue(field) : field;
+      const union = value.type === "array" ? value.items : field;
       if (union?.type !== "choice") continue;
       const choices = union.choices || [];
 
@@ -1656,19 +1657,25 @@ function goUnionTypes(items: any, schema: BinarySchema): string[] | undefined {
  */
 function goTrackItems(fields: Field[], index: number, containingTypeName: string, defaultEndianness: string, schema: BinarySchema, indent: string): string[] {
   if (arraysNamed(selectedArrays(schema), [fields[index]], schema).length === 0) return [];
-  const array = { ...arrayDefinition(fields[index], schema.types), name: fields[index].name, conditional: (fields[index] as any).conditional };
+  const field = fields[index] as any;
+  const isOptional = field.type === "optional";
+  const array = { ...arrayDefinition(field, schema.types), name: field.name, conditional: field.conditional };
   const { items } = array;
   const unionTypes = goUnionTypes(items, schema);
   if (!unionTypes && isBuiltinFieldType(items.type)) return []; // a selector names a type of the schema
 
-  const written = goWrittenCondition(fields[index], containingTypeName, schema);
-  const valueExpr = `m.${toGoFieldName(array.name)}${".Value".repeat(arrayAliasDepth(fields[index].type, schema))}`;
+  const access = `m.${toGoFieldName(array.name)}`;
+  const conditions = [goWrittenCondition(field, containingTypeName, schema), isOptional ? `${access} != nil` : undefined];
+  const written = conditions.filter((condition) => condition !== undefined).join(" && ");
+  const { type } = isOptional ? optionalValue(field) : field;
+  const valueExpr = `${isOptional ? `(*${access})` : access}${".Value".repeat(arrayAliasDepth(type, schema))}`;
   const body = indent + "\t";
   const hasPositions = positionedArrays(schema).has(array.name);
   const position = hasPositions ? "childCtx.ByteOffset + offset" : "0";
   const itemPrefix = array.kind === "length_prefixed_items" ? fixedWidthOf(array.item_length_type || "uint32")! : 0;
 
   const before: string[] = [];
+  const header: string[] = [];
   if (hasPositions) {
     if (mustEncodeToMeasure([{ name: array.name, ...items }], schema)) {
       throw new Error(
@@ -1676,15 +1683,16 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
         + `because the size of an item is only known once it is encoded`,
       );
     }
-    before.push(...goFieldsSize("offset", fields, 0, index, containingTypeName, schema, body));
+    const preceding = fieldsBeforeValue(fields, index);
+    before.push(...goFieldsSize("offset", preceding.fields, 0, preceding.index, containingTypeName, schema, body));
     if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type || "uint8") === undefined) {
-      before.push(
+      header.push(
         `${body}itemsSize := 0`,
         ...generateItemsSize(array, items, valueExpr, array.name, schema, body, "itemsSize"),
         `${body}offset += ${goLengthPrefixSizeExpr(array, "itemsSize")} // Size prefix`,
       );
     } else {
-      before.push(...generateArrayHeaderSize(array, `len(${valueExpr})`, array.name, body, "offset"));
+      header.push(...generateArrayHeaderSize(array, `len(${valueExpr})`, array.name, body, "offset"));
     }
   }
 
@@ -1694,6 +1702,7 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
     `${body}tracked := childCtx.TrackArray("${array.name}")`,
     ...before,
     ...(written ? [`${body}if ${written} {`] : []),
+    ...header,
     `${body}for i := range ${valueExpr} {`,
     `${loop}item := ${unionTypes ? "" : "&"}${valueExpr}[i]`,
     ...(hasPositions && itemPrefix ? [`${loop}offset += ${itemPrefix} // Item size prefix`] : []),
@@ -2881,14 +2890,7 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
   }
 
   // Write value (dereference pointer)
-  const valueType = field.value_type;
-  let valueField: Field;
-  if (typeof valueType === "object") {
-    // Inline type object — spread all properties
-    valueField = { name: "", ...valueType };
-  } else {
-    valueField = { name: "", type: valueType };
-  }
+  const valueField: Field = optionalValue(field);
   // Use field-level endianness from inline object if available
   const valueEndianness = (valueField as any).endianness || endianness;
   const valueRuntimeEndianness = mapEndianness(valueEndianness);
@@ -3881,7 +3883,7 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
   // fields of the containing struct stay there next to it, for a length that is one of them.
   if (["array", "bytes", "choice"].includes(valueField.type)) {
     const inner = indent + "\t";
-    const goType = mapFieldToGoType(valueField, undefined, schema);
+    const goType = mapFieldToGoType({ ...valueField, name: field.name }, parentTypeName, schema);
     const container = parentTypeName ? toGoTypeName(parentTypeName) : undefined;
     lines.push(
       `${inner}${valueVar}, err := func() (${goType}, error) {`,
@@ -4179,7 +4181,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   // For choice arrays, use the unique interface name
   let itemType: string;
   if (items.type === "choice" && parentTypeName) {
-    itemType = `${parentTypeName}_${fieldName}_Choice`;
+    itemType = `${parentTypeName}_${toGoFieldName(field.name)}_Choice`;
   } else {
     itemType = mapFieldToGoType(items, parentTypeName, schema);
   }
@@ -4496,7 +4498,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(``);
 
     // Declare the item variable with the unique interface type
-    const choiceInterfaceName = parentTypeName ? `${parentTypeName}_${fieldName}_Choice` : "Choice";
+    const choiceInterfaceName = parentTypeName ? `${parentTypeName}_${toGoFieldName(field.name)}_Choice` : "Choice";
     lines.push(`${indent}\tvar ${itemVar} ${choiceInterfaceName}`);
     lines.push(`${indent}\tswitch discriminator {`);
 
@@ -4896,7 +4898,7 @@ function mapFieldToGoType(field: Field, parentTypeName?: string, schema?: Binary
       const valueType = (field as any).value_type;
       if (typeof valueType === "object") {
         // Inline type object — map it directly
-        return `*${mapFieldToGoType(valueType as Field, parentTypeName, schema)}`;
+        return `*${mapFieldToGoType(optionalValue(field), parentTypeName, schema)}`;
       }
       // String reference — check if it's a string type alias
       if (schema && isStringTypeAlias(valueType, schema)) {

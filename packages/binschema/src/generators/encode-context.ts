@@ -6,7 +6,7 @@
 
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { pointerLayout } from "./back-reference.js";
-import { fieldByPath } from "./length-target.js";
+import { fieldByPath, optionalValue } from "./length-target.js";
 import { nestingTypes, referencedTypes } from "./recursion.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
 
@@ -84,10 +84,10 @@ function visitNodes(node: any, visit: (node: any) => void): void {
   }
 }
 
-/** The definition of an array field, also when the array is a type of its own. */
+/** The definition of an array field, also when the array is a type of its own or in an optional. */
 export function arrayDefinition(field: any, types: Record<string, any>): any {
   const seen = new Set<string>();
-  let definition = field;
+  let definition = field?.type === "optional" ? optionalValue(field) : field;
   while (definition && definition.type !== "array" && !seen.has(definition.type)) {
     seen.add(definition.type);
     definition = types[definition.type];
@@ -304,7 +304,8 @@ export function positionedPaths(fields: readonly any[], schema: BinarySchema): s
 export function arraysNamed(names: ReadonlySet<string>, fields: readonly any[], schema: BinarySchema): string[] {
   const { types } = analyze(schema);
   const arrays = fields.filter((field) => names.has(field.name) && field.const === undefined && arrayDefinition(field, types));
-  for (const { name, type } of arrays) {
+  for (const field of arrays) {
+    const { name, type } = field.type === "optional" ? optionalValue(field) : field;
     if (nestingTypes(schema).has(type)) throw new Error(`A selector cannot look into '${name}': its type '${type}' is an array that contains itself`);
   }
   return arrays.map((field) => field.name);

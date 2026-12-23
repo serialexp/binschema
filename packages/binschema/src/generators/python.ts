@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, parentPath, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -256,6 +256,13 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
     code += generateComputedFieldEncode(field, valuePath, indent, endianness, schema, parentFields);
     return code;
   }
+
+  return code + generateValueEncode(field, fieldAccess, indent, endianness, schema, bitOrder);
+}
+
+/** Generate the Python code that encodes the value `fieldAccess` as the type of a field, which may be that in an optional. */
+function generateValueEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
+  let code = '';
 
   // User-defined type references resolve before the switch so the switch stays
   // exhaustive over the built-in keywords (see schema/field-types.ts).
@@ -587,13 +594,14 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
     while (schema.types[definition.type]) definition = schema.types[definition.type];
     const item = definition.type === "discriminated_union" ? `_i["value"]` : "_i";
     const written = field.conditional ? ` if ${convertConditionalToPython(field.conditional, valueVar, { fields, schema })} else []` : "";
+    const values = field.type === "optional" ? `${valueVar}.get("${array}") or []` : `${valueVar}["${array}"]`;
     let measure = "";
     if (measuresItems(array, items, schema)) {
       const name = `_measure_items_${uid}_${array}`;
       measureItems += generateMeasureFunction(name, array, field, fields, valueVar, endianness, schema, bitOrder);
       measure = `, ${name}`;
     }
-    return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written}${measure})\n`;
+    return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${values}]${written}${measure})\n`;
   });
   const measured = measuredParentFields(fields, schema).map((parentField, index) => {
     const { key, path, field } = parentField;
@@ -964,7 +972,6 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
 function generateOptionalEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
   let code = '';
   const presenceType = field.presence_type || "uint8";
-  const valueType = field.value_type;
 
   code += `${indent}if ${fieldAccess} is not None:\n`;
   // Write presence marker (1)
@@ -976,11 +983,7 @@ function generateOptionalEncode(field: any, fieldAccess: string, indent: string,
       code += `${indent}    encoder.write_uint8(1)\n`;
   }
   // Write value
-  if (typeof valueType === 'string') {
-    code += generateFieldEncode({ type: valueType, name: undefined }, fieldAccess, indent + '    ', endianness, schema, bitOrder);
-  } else {
-    code += generateFieldEncode({ ...valueType, name: undefined }, fieldAccess, indent + '    ', endianness, schema, bitOrder);
-  }
+  code += generateValueEncode(optionalValue(field), fieldAccess, indent + '    ', endianness, schema, bitOrder);
   code += `${indent}else:\n`;
   // Write absence marker (0)
   switch (presenceType) {

@@ -97,6 +97,18 @@ export function mayStartMidByte(fields: Field[], index: number, schema: BinarySc
   return joinBitRuns(fields.slice(0, index), schema).some((field) => mayEndMidByte(field, schema));
 }
 
+/**
+ * The fields of a struct up to the value of the one at `index`, to add up their sizes: the
+ * mark of presence of an optional counts as a field in front of it. Returns those fields,
+ * with the ones behind it, and the index of the value.
+ */
+export function fieldsBeforeValue(fields: Field[], index: number): { fields: Field[]; index: number } {
+  const { type, name, presence_type } = fields[index] as any;
+  if (type !== "optional") return { fields, index };
+  const presence: any = { name: `${name}_presence`, ...(presence_type === "bit" ? { type: "bit", size: 1 } : { type: "uint8" }) };
+  return { fields: [...fields.slice(0, index), presence, ...fields.slice(index)], index: index + 1 };
+}
+
 /** The sibling a computed varlength field measures, when that needs nothing but the sibling. */
 export function measuredSibling(field: any, containingFields: Field[] | undefined): any {
   const { type, target, from_after_field } = field.computed;

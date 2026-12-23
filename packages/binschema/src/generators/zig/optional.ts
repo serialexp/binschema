@@ -63,7 +63,7 @@ export function emitOptionalEncode(
   const lines: string[] = [];
   lines.push(`${indent}if (${value}) |${opt}| {`);
   lines.push(writePresence(kind, 1, indent + "    "));
-  lines.push(...recurse({ ...innerField(field), contentVar: field.contentVar }, opt, ctx, indent + "    "));
+  lines.push(...recurse({ ...innerField(field), name: field.name, contentVar: field.contentVar }, opt, ctx, indent + "    "));
   lines.push(`${indent}} else {`);
   lines.push(writePresence(kind, 0, indent + "    "));
   lines.push(`${indent}}`);

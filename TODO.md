@@ -56,10 +56,10 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   it is a generation error or refused at run time. Zig moves the positions after
   inserting the length, but refuses back references there.
 
-- **Selectors do not see the items of an array inside an `optional`**.
-
 - **`position_of ../head.body` when `head` may start in the middle of a byte** is a
-  generation error in Go and TypeScript.
+  generation error in Go and TypeScript. So is the position of an item in an optional
+  array with `presence_type: "bit"`, whose items start one bit further; the other
+  languages give the byte that the item starts in.
 
 - **`crc32_of ../field` of something that is not a byte array** is not refused by the
   validator, as it is for a field of the same struct. Each language does something
