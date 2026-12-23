@@ -67,14 +67,6 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 			continue
 		}
 
-		// Skip suites where test_type is a string type alias (no encode/decode methods).
-		// Go generator produces bare type aliases (type X = string) for these — encoding
-		// is inlined at call sites when used as struct fields, not standalone.
-		if isStringTypeAliasSuite(suite) {
-			fmt.Fprintf(os.Stderr, "Skipping suite %q: test_type %q is a string type alias (no standalone encode/decode)\n", suite.Name, suite.TestType)
-			continue
-		}
-
 		code, codeError := generated[suite.Name].Code, generated[suite.Name].CodeError
 		if code == "" && codeError == "" {
 			codeError = "the corpus has no such suite"
@@ -226,6 +218,10 @@ func prefixTypeNames(code string, typeName string, prefix string) string {
 	// Prefix type alias definitions: "type Foo = string" -> "type prefix_Foo = string"
 	typeAliasRegex := regexp.MustCompile(`\btype\s+([A-Z][a-zA-Z0-9_]*)\s*=\s*(\w+)`)
 	code = typeAliasRegex.ReplaceAllString(code, fmt.Sprintf("type %s_$1 = $2", prefix))
+
+	// Prefix the functions of a string alias: "func EncodeFoo(value Foo)" -> "func prefix_EncodeFoo(value prefix_Foo)"
+	aliasFuncRegex := regexp.MustCompile(`\bfunc\s+(\w+)\(value ([A-Z][a-zA-Z0-9_]*)\)`)
+	code = aliasFuncRegex.ReplaceAllString(code, fmt.Sprintf("func %s_${1}(value %s_${2})", prefix, prefix))
 
 	// Prefix value receiver methods: "func (x Foo)" -> "func (x prefix_Foo)" (no pointer)
 	valueReceiverRegex := regexp.MustCompile(`\bfunc\s+\(([a-z]+)\s+([A-Z][a-zA-Z0-9_]*)\)`)
@@ -442,6 +438,13 @@ func main() {
 		typePrefix := typePrefixes[i]
 		prefixedType := typePrefix + "_" + suite.TestType
 
+		// An alias of string has functions in place of methods
+		encodeCall, sizeCall := "testValue.Encode()", "testValue.CalculateSize()"
+		if isStringTypeAliasSuite(suite) {
+			encodeCall = fmt.Sprintf("%s_Encode%s(testValue)", typePrefix, suite.TestType)
+			sizeCall = fmt.Sprintf("%s_Calculate%sSize(testValue)", typePrefix, suite.TestType)
+		}
+
 		// Check if the test type has instance fields
 		hasInstanceFields := false
 		if types, ok := suite.Schema["types"].(map[string]interface{}); ok {
@@ -486,7 +489,7 @@ func main() {
 			// Encode-error case: the value must not encode.
 			if tc.ShouldErrorOnEncode {
 				harness += generateValueConstructionWithSchema(prefixedType, tc.Value, "testValue", suite, typePrefix)
-				harness += "\t\t\tif _, encErr := testValue.Encode(); encErr == nil {\n"
+				harness += fmt.Sprintf("\t\t\tif _, encErr := %s; encErr == nil {\n", encodeCall)
 				harness += "\t\t\t\tresult.Error = \"expected encode error but got none\"\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n"
@@ -545,14 +548,14 @@ func main() {
 			} else {
 				// Normal round-trip testing for types without instance fields
 				// Encode
-				harness += "\t\t\tencoded, encErr := testValue.Encode()\n"
+				harness += fmt.Sprintf("\t\t\tencoded, encErr := %s\n", encodeCall)
 				harness += "\t\t\tif encErr != nil {\n"
 				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"encode error: %v\", encErr)\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n"
 				harness += "\t\t\tresult.EncodedBytes = encoded\n\n"
 
-				harness += "\t\t\tif size := testValue.CalculateSize(); size != len(encoded) {\n"
+				harness += fmt.Sprintf("\t\t\tif size := %s; size != len(encoded) {\n", sizeCall)
 				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"CalculateSize() is %d for a value of %d bytes\", size, len(encoded))\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n\n"
@@ -1100,8 +1103,8 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 	return formatValueWithType(val, fieldType)
 }
 
-// isStringTypeAliasSuite checks if a suite's test_type resolves to a bare string type alias
-// (no standalone encode/decode methods in generated Go code).
+// isStringTypeAliasSuite checks if a suite's test_type resolves to a bare string type alias,
+// which has functions in place of methods in generated Go code.
 func isStringTypeAliasSuite(suite *TestSuite) bool {
 	if len(suite.TestCases) == 0 {
 		return false

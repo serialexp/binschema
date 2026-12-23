@@ -5,11 +5,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **Go test harness can't drive bare string-type-alias roots.** `dns_label_*`
-  tests fail because `Label` is `type X = string` and has no Encode/Decode
-  methods. Either generate wrapper structs for string types used as
-  `test_type`, or special-case string aliases in the harness.
-
 - **`_root.` lengths fail outside instances (TypeScript, Go, Rust).** A
   `length_field: "_root.width"` in a struct that is an ordinary field, array item
   or union variant is reported missing on decode; Python and Zig work. Rust

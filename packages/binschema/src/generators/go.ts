@@ -1138,6 +1138,7 @@ function generateTypeAlias(name: string, typeDef: any, defaultEndianness: string
     lines.push(`// ${goName} is a type alias for string (encoding config used inline at call sites)`);
     lines.push(`type ${goName} = string`);
     lines.push(``);
+    lines.push(...generateStringAliasFunctions(goName, typeDef, defaultEndianness, defaultBitOrder));
     return lines;
   }
 
@@ -1155,6 +1156,38 @@ function generateTypeAlias(name: string, typeDef: any, defaultEndianness: string
   lines.push(...generateDecodeFunction(name, [field], defaultEndianness, schema, defaultBitOrder));
 
   return lines;
+}
+
+/**
+ * Functions for a string type as a message of its own: an alias of string cannot have the
+ * methods that structs have. A string whose length is in another field is no message.
+ */
+function generateStringAliasFunctions(goName: string, typeDef: any, defaultEndianness: string, defaultBitOrder: string): string[] {
+  if (typeDef.kind === "field_referenced") return [];
+  const bitOrder = mapBitOrder(defaultBitOrder);
+  const field = { ...typeDef, name: "value" };
+  return [
+    `// Encode${goName} encodes a ${goName} that is a message of its own.`,
+    `func Encode${goName}(value ${goName}) ([]byte, error) {`,
+    `\tencoder := runtime.NewBitStreamEncoder(runtime.${bitOrder})`,
+    ...generateEncodeString(field, "value", defaultEndianness, "\t"),
+    `\treturn encoder.Finish(), nil`,
+    `}`,
+    ``,
+    `// Calculate${goName}Size is the number of bytes that Encode${goName} gives.`,
+    `func Calculate${goName}Size(value ${goName}) int {`,
+    `\treturn ${goStringSizeExpr(typeDef, "value")}`,
+    `}`,
+    ``,
+    `// Decode${goName} decodes a ${goName} that is a message of its own.`,
+    `func Decode${goName}(bytes []byte) (*${goName}, error) {`,
+    `\tdecoder := runtime.NewBitStreamDecoder(bytes, runtime.${bitOrder})`,
+    `\tvar result struct{ Value string }`,
+    ...generateDecodeString(field, "Value", "value", defaultEndianness, "\t"),
+    `\treturn &result.Value, nil`,
+    `}`,
+    ``,
+  ];
 }
 
 /** Declares `discriminator`: the value that a union peeks at to tell its variants apart. */
