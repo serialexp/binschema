@@ -8,7 +8,7 @@ default: test
 
 # Run all tests: the TypeScript reference first (it exports the corpus the other
 # harnesses read), then every language and every runtime's own unit tests.
-test: test-ts test-ts-tsc test-go test-rust test-python test-zig test-runtimes
+test: test-ts test-ts-tsc test-go test-rust test-python test-zig test-runtimes test-bench-rust
 
 # Run the TypeScript suites (exports the cross-language corpus) and Bun unit tests
 test-ts:
@@ -231,6 +231,12 @@ bench-rust:
     @echo "Running Rust benchmarks..."
     @bun benchmarks/generate-rust-bench.ts
     @cd benchmarks/rust-compare && cargo bench --bench dns_bench
+
+# Check that the Rust benchmarks build and that what they encode is right, without
+# measuring anything. The generated code is not in git.
+test-bench-rust:
+    bun benchmarks/generate-rust-bench.ts
+    cd benchmarks/rust-compare && cargo test --bins --benches
 
 # Run Go DNS comparison benchmarks (BinSchema vs Kaitai vs C)
 bench-go-compare:

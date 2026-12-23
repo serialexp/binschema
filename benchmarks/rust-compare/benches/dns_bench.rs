@@ -1,6 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use binschema_bench::dns_message::DnsMessage;
-use binschema_runtime::{BitStreamEncoder, BitOrder, EncodeContext};
+use binschema_runtime::{BitStreamEncoder, BitOrder};
 
 /// DNS query packet for "example.com" type A (29 bytes)
 /// Same packet used in the Go and TypeScript benchmarks.
@@ -74,8 +74,7 @@ fn bench_decode_response(c: &mut Criterion) {
 fn bench_encode_query(c: &mut Criterion) {
     let msg = DnsMessage::decode(DNS_QUERY_PACKET).expect("decode query for encode");
 
-    let encoded = msg.encode().expect("encode query");
-    assert!(!encoded.is_empty());
+    assert_eq!(msg.encode().expect("encode query"), DNS_QUERY_PACKET);
 
     c.bench_function("BinSchemaRust_QueryEncode", |b| {
         b.iter(|| {
@@ -87,12 +86,13 @@ fn bench_encode_query(c: &mut Criterion) {
 fn bench_encode_query_reuse(c: &mut Criterion) {
     let msg = DnsMessage::decode(DNS_QUERY_PACKET).expect("decode query for encode");
     let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-    let ctx = EncodeContext::new();
+    msg.encode_into(&mut encoder).expect("encode query");
+    assert_eq!(encoder.buffer(), DNS_QUERY_PACKET);
 
     c.bench_function("BinSchemaRust_QueryEncode_Reuse", |b| {
         b.iter(|| {
             encoder.clear();
-            black_box(&msg).encode_into_with_context(&mut encoder, &ctx).unwrap();
+            black_box(&msg).encode_into(&mut encoder).unwrap();
             black_box(&encoder);
         })
     });
@@ -101,8 +101,7 @@ fn bench_encode_query_reuse(c: &mut Criterion) {
 fn bench_encode_response(c: &mut Criterion) {
     let msg = DnsMessage::decode(DNS_RESPONSE_PACKET).expect("decode response for encode");
 
-    let encoded = msg.encode().expect("encode response");
-    assert!(!encoded.is_empty());
+    assert_eq!(msg.encode().expect("encode response"), DNS_RESPONSE_PACKET);
 
     c.bench_function("BinSchemaRust_ResponseEncode", |b| {
         b.iter(|| {
@@ -114,12 +113,13 @@ fn bench_encode_response(c: &mut Criterion) {
 fn bench_encode_response_reuse(c: &mut Criterion) {
     let msg = DnsMessage::decode(DNS_RESPONSE_PACKET).expect("decode response for encode");
     let mut encoder = BitStreamEncoder::new(BitOrder::MsbFirst);
-    let ctx = EncodeContext::new();
+    msg.encode_into(&mut encoder).expect("encode response");
+    assert_eq!(encoder.buffer(), DNS_RESPONSE_PACKET);
 
     c.bench_function("BinSchemaRust_ResponseEncode_Reuse", |b| {
         b.iter(|| {
             encoder.clear();
-            black_box(&msg).encode_into_with_context(&mut encoder, &ctx).unwrap();
+            black_box(&msg).encode_into(&mut encoder).unwrap();
             black_box(&encoder);
         })
     });

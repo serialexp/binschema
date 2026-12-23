@@ -44,8 +44,7 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **A length of a field inside another struct** (`head.name`, `../head.name`,
   `../items[first<T>].name`) whose size depends on its place (a varlength computed
   from `../` in it, or a back reference) is a generation error in Go, Python, Rust
-  and TypeScript. The `crc32_of` a whole selected item in Python is still taken of
-  the item as encoded on its own.
+  and TypeScript.
 
 - **A varlength `length_of ../field` of a named type or union** works in every
   language if the field comes first. In front of it, Zig refuses at run time, and
@@ -64,9 +63,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   languages give the byte that the item starts in.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
-
-- **`benchmarks/rust-compare/src/dns_message.rs`** uses a runtime API that no longer
-  exists. It has to be generated again.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -139,9 +135,9 @@ cases). Work through in order; each item is one commit.
   length or checksum selector inside a choice variant, and 0 for a parent
   reference it did not support there; Python could not checksum an item of an
   array that comes later. Follow-ups:
-  - [ ] `crc32_of` a whole selected item (no sub-field) works in Python only. Rust
-    and Zig refuse it at generation, Go at run time, and TS passes the item object
-    to `crc32`. Implement it or refuse it in the validator.
+  - [x] `crc32_of` a whole selected item (no sub-field) worked in Python only. It is
+    a validation error now, like that of any other struct: `crc32_of` covers byte
+    arrays only.
   - [x] TS and Python tell item types apart by the item's `type` key, so an array
     of one struct that has a field called `type` never matches a selector. (C16)
   - [x] The nine new suites are baselined in `typecheck-baseline.json`, for the

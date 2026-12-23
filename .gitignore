@@ -41,6 +41,7 @@ benchmarks/results-*.json
 benchmarks/*.0x/
 benchmarks/go-compare/go-compare.test
 benchmarks/rust-compare/target/
+benchmarks/rust-compare/src/dns_message.rs
 
 # Profiling artifacts
 benchmarks/perf.data
@@ -53,4 +54,4 @@ isolate-*.log
 
 # Test debug output
 go/test/tmp-go-debug/
-python/runtime/__pycache__/
+__pycache__/
