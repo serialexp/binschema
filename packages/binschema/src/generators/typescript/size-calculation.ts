@@ -15,39 +15,70 @@
 
 import type { Field, BinarySchema } from "../../schema/binary-schema.js";
 import { encoderClassName, valueTypeName } from "./type-utils.js";
-import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
+import { convertConditionalToTypeScript, generatePresenceCheck, isFieldConditional } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
-import { tracksMeasuring } from "./encode-context.js";
-import { fieldsOf, lengthTargetEncoding } from "../length-target.js";
+import { fieldsOf, lengthTargetEncoding, measuresInContext } from "../length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
+/** The locals with the size of a field, by its name, for the fields that a length counted before them measures. */
+type KnownSizes = ReadonlyMap<string, string>;
+
+/** Expression for the encoded size of a field of a named type, 0 if it is not written. */
+function siblingSize(sibling: any, schema: BinarySchema, objectPath: string, containingFields: Field[]): string {
+  const valueExpr = `${objectPath}.${sibling.name}`;
+  return whereWritten(sibling, `new ${encoderClassName(sibling.type)}().calculateSize(${valueExpr})`, schema, objectPath, containingFields);
+}
+
+function whereWritten(sibling: any, length: string, schema: BinarySchema, objectPath: string, containingFields: Field[]): string {
+  if (!isFieldConditional(sibling)) return length;
+  const condition = convertConditionalToTypeScript(sibling.conditional, objectPath, { fields: containingFields, schema });
+  return `(${condition} && ${objectPath}.${sibling.name} !== undefined ? ${length} : 0)`;
+}
+
 /**
- * Generate size calculation code for a single field of the object at
- * `objectPath`. The generated code adds to a variable named `size`.
+ * Generate size calculation code for fields of the object at `objectPath`. The generated
+ * code adds to a variable named `size`. What a length measures is measured once, for the
+ * width of the length and for itself: twice would double the work at every level of nesting.
  */
-function generateFieldSizeCalculation(
-  field: Field,
+function generateFieldSizeCalculations(
+  fields: Field[],
   schema: BinarySchema,
   indent: string,
   objectPath: string,
   containingFields: Field[]
 ): string {
+  const known = new Map<string, string>();
+  let code = "";
+  for (const field of fields as any[]) {
+    if (field.computed?.type !== "length_of" || field.computed.encoding || fixedWidthOf(field.type) !== undefined) continue;
+    const sibling = measuredSibling(field, containingFields);
+    if (!sibling || known.has(sibling.name) || !schema.types[sibling.type] || !fields.includes(sibling)) continue;
+    known.set(sibling.name, localName(sibling.name, "encodedSize"));
+    code += `${indent}const ${known.get(sibling.name)} = ${siblingSize(sibling, schema, objectPath, containingFields)};\n`;
+  }
+  return code + fields.map((field) => generateFieldSizeCalculation(field, schema, indent, objectPath, containingFields, known)).join("");
+}
+
+function generateFieldSizeCalculation(
+  field: Field,
+  schema: BinarySchema,
+  indent: string,
+  objectPath: string,
+  containingFields: Field[],
+  known: KnownSizes
+): string {
   const fieldAny = field as any;
   const valueExpr = `${objectPath}.${fieldAny.name}`;
   if (!isFieldConditional(field)) {
-    return generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent, objectPath, containingFields);
+    return generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent, objectPath, containingFields, known);
   }
   const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath, { fields: containingFields, schema });
-  // The encoder refuses the same values.
-  const check = needsConditionalValue(fieldAny)
-    ? `${indent}  if (${valueExpr} == null) throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(fieldAny))});\n`
-    : "";
   return `${indent}if (${condition}) {\n`
-    + check
-    + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields)
+    // The encoder refuses the same values
+    + generatePresenceCheck(field, valueExpr, `${indent}  `)
+    + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields, known)
     + `${indent}}\n`;
 }
 
@@ -57,7 +88,8 @@ function generateUnconditionalFieldSize(
   schema: BinarySchema,
   indent: string,
   objectPath: string,
-  containingFields: Field[]
+  containingFields: Field[],
+  known: KnownSizes
 ): string {
   const name = field.name;
   if (field.computed) {
@@ -68,19 +100,14 @@ function generateUnconditionalFieldSize(
     const targetExpr = `${objectPath}.${field.computed.target}`;
     // The number the encoder writes, see generateEncodeComputedField.
     let length: string;
-    if (field.computed.type === "count_of") {
-      length = `${targetExpr}.length`;
-    } else if (field.computed.encoding || sibling.type === "string") {
-      length = `Number(__bs.lengthOf(${targetExpr}, "${lengthTargetEncoding(field, containingFields, schema)}"))`;
-    } else if (schema.types[sibling.type]) {
-      length = `new ${encoderClassName(sibling.type)}().calculateSize(${targetExpr})`;
-    } else if (["array", "bytes"].includes(sibling.type)) {
-      length = `${targetExpr}.length`;
+    if (field.computed.type === "length_of" && !field.computed.encoding && schema.types[sibling.type]) {
+      length = known.get(sibling.name) ?? siblingSize(sibling, schema, objectPath, containingFields);
     } else {
-      length = `Number(${targetExpr})`;
-    }
-    if (isFieldConditional(sibling)) {
-      length = `(${convertConditionalToTypeScript(sibling.conditional, objectPath, { fields: containingFields, schema })} && ${targetExpr} !== undefined ? ${length} : 0)`;
+      const counted = field.computed.type === "count_of" || ["array", "bytes"].includes(sibling.type) && !field.computed.encoding ? `${targetExpr}.length`
+        : field.computed.encoding || sibling.type === "string"
+          ? `Number(__bs.lengthOf(${targetExpr}, "${lengthTargetEncoding(field, containingFields, schema)}"))`
+          : `Number(${targetExpr})`;
+      length = whereWritten(sibling, counted, schema, objectPath, containingFields);
     }
     if (field.computed.offset) length += ` + ${field.computed.offset}`;
     return `${indent}size += __bs.varlengthSize(${length}, "${field.encoding || "der"}"); // ${name} (computed ${field.computed.type} ${field.computed.target})\n`;
@@ -95,6 +122,8 @@ function generateUnconditionalFieldSize(
     return `${indent}size += ${width}; // ${name} (const)\n`;
   }
 
+  const knownSize = known.get(name);
+  if (knownSize) return `${indent}size += ${knownSize}; // ${name}\n`;
   return generateValueSize(field, valueExpr, name, schema, indent, "size");
 }
 
@@ -454,7 +483,7 @@ export function generateFieldsSize(
     );
   }
   const { code, sole } = foldConstantSizeLines(
-    measured.map((field) => generateFieldSizeCalculation(field, schema, indent + "  ", objectPath, fields)).join("")
+    generateFieldSizeCalculations(measured, schema, indent + "  ", objectPath, fields)
   );
   if (code === "") return "";
   if (sole) return `${indent}${total} += ${sole.value};${sole.comment ? ` // ${sole.comment}` : ""}\n`;
@@ -491,7 +520,7 @@ export function generatePathOffset(
 export function measuringContext(contextVar: string, schema: BinarySchema): string {
   const changes = [
     ...(hasBackReferences(schema) ? [`compressionDict: ${contextVar}.compressionDict && new Map(${contextVar}.compressionDict)`] : []),
-    ...(tracksMeasuring(schema) ? ["measuring: true"] : []),
+    ...(measuresInContext(schema) ? ["measuring: true"] : []),
   ];
   return changes.length > 0 ? `{ ...${contextVar}, ${changes.join(", ")} }` : contextVar;
 }
@@ -505,7 +534,7 @@ export function generateCalculateSizeMethod(
 ): string {
   const joined = joinBitRuns(fields, schema);
   return calculateSizeMethod(typeName, mustEncodeToMeasure(joined, schema, fields), schema, hasContext, () =>
-    joined.map((field) => generateFieldSizeCalculation(field, schema, "    ", "value", fields)).join(""));
+    generateFieldSizeCalculations(joined, schema, "    ", "value", fields));
 }
 
 /** The calculateSize() method of the encoder of an alias, whose value is the aliased type's. */

@@ -573,6 +573,11 @@ export class BitStreamEncoder {
     return this.bytes.length * 8 + this.bitOffset;
   }
 
+  /** The bytes that the output takes, counting one that is only partly written. */
+  get contentSize(): number {
+    return Math.ceil((this.bitPosition - this.startBit) / 8);
+  }
+
   /**
    * Bytes written so far, for use as a byte-length prefix. Throws when the last
    * byte is only partly written: no byte count describes that length.

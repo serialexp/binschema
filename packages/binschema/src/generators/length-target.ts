@@ -6,8 +6,9 @@
 
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
 
-import { bitWidthOf, dependsOnSurroundings, fixedWidthOf } from "./measurable-size.js";
+import { bitWidthOf, dependsOnSurroundings, fixedWidthOf, hasVarlengthPosition, isMeasuredByEncoding, mayStartMidByte } from "./measurable-size.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
+import { definitionContextNeeds, hasBackReferences, hasRequiredPointers, needsEncodeContext } from "./encode-context.js";
 import { referencedTypes } from "./recursion.js";
 
 type StringEncoding = "ascii" | "utf8" | "utf16" | "latin1";
@@ -194,12 +195,37 @@ export function measuredParentFields(fields: readonly any[], schema: BinarySchem
  * written before. A length behind such a field holds the size that it turned out to have.
  */
 export function placedSizeFields(fields: readonly any[], schema: BinarySchema): Field[] {
+  if (!hasBackReferences(schema) && !hasVarlengthPosition(schema.types, schema)) return [];
+  return measuredFields(fields, schema).filter((field) => dependsOnSurroundings(field, schema));
+}
+
+/** The fields of a struct of which a `length_of` or `sum_of_sizes`, in the struct or in the types inside it, takes the encoded size. */
+function measuredFields(fields: readonly any[], schema: BinarySchema): Field[] {
   const measured = new Set(measuredParentPaths(schema));
   for (const { computed } of fields) {
     if (computed?.type === "length_of" && !computed.from_after_field && !computed.encoding) measured.add(computed.target);
   }
   return fields.filter((field) => measured.has(field.name) && !field.computed && field.const === undefined
-    && hasEncodedLength(field, schema) && dependsOnSurroundings(field, schema));
+    && hasEncodedLength(field, schema));
+}
+
+/**
+ * Those of the measured fields that are encoded to measure them, and of which that output is
+ * written after the length. To encode them again for that would double the work at every
+ * level of nesting. The output has to start at the same bit as where it was measured, so
+ * these are fields with whole bytes before them. `alwaysEncodes` is for a generator that
+ * measures everything by encoding it.
+ */
+export function heldFields(fields: readonly any[], schema: BinarySchema, alwaysEncodes = false): Field[] {
+  return measuredFields(fields, schema).filter((field) => !hasVarlengthPosition(field, schema)
+    && (alwaysEncodes || isMeasuredByEncoding(withoutCondition(field), schema))
+    && !mayStartMidByte([...fields], fields.indexOf(field), schema));
+}
+
+/** The field as it is where its condition holds. */
+export function withoutCondition(field: any): any {
+  const { conditional, ...content } = field;
+  return content;
 }
 
 /**
@@ -375,4 +401,32 @@ export function pathSteps(path: string, fields: readonly any[], schema: BinarySc
 /** The field at the end of a path of field names, as a list of one or none. */
 function fieldAt(path: string[], fields: readonly any[], schema: BinarySchema): any[] {
   return pathSteps(path.join("."), fields, schema).slice(-1).map(({ field }) => field);
+}
+/** Whether an encoder may run only to measure a value that takes something from the context. */
+export function measuresInContext(schema: BinarySchema): boolean {
+  return hasPlacedSizes(schema) || hasRequiredPointers(schema)
+    || Object.keys(schema.types).some((name) => needsEncodeContext(name, schema) && isMeasuredByEncoding({ type: name }, schema));
+}
+
+/**
+ * Whether a computed field needs no value in a run that only measures: it has a fixed width,
+ * and to measure what it holds would double the work at every level of nesting.
+ */
+export function isLeftOutOfTrials(field: any, fields: readonly Field[], schema: BinarySchema): boolean {
+  return fixedWidthOf(field.type) !== undefined && usesEncodeContext(fields, schema) && measuresInContext(schema)
+    && holdsEncodedSize(field, fields, schema);
+}
+
+/** Whether encoding a definition takes anything from the context. */
+export function usesEncodeContext(definition: unknown, schema: BinarySchema): boolean {
+  const { references, offsets } = definitionContextNeeds(definition, schema);
+  return references || offsets;
+}
+
+/** Whether a computed field in a struct with these `fields` holds the encoded size of something, or a sum of those. */
+export function holdsEncodedSize(field: any, fields: readonly Field[], schema: BinarySchema): boolean {
+  const { type, target, encoding, from_after_field } = field.computed;
+  if (type === "sum_of_type_sizes" || type === "sum_of_sizes") return true;
+  if (type !== "length_of" || encoding || from_after_field || typeof target !== "string") return false;
+  return target.endsWith("]") || targetFields(target, fields, schema).some((found) => hasEncodedLength(found, schema));
 }

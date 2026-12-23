@@ -122,6 +122,35 @@ func (f *FieldSize) Written(bits int) error {
 // it is a part of.
 const NotMeasurable = -1
 
+// HeldContent is a field that is encoded to measure it. What that wrote is kept, to be written
+// after the length: encoding the field again would double the work at every level of nesting.
+type HeldContent struct {
+	encode  func() (*BitStreamEncoder, error)
+	content *BitStreamEncoder
+}
+
+// NewHeldContent creates the content of a field that encode writes to an encoder of its own.
+func NewHeldContent(encode func() (*BitStreamEncoder, error)) *HeldContent {
+	return &HeldContent{encode: encode}
+}
+
+// Size tells how many bytes the field takes.
+func (h *HeldContent) Size() (uint64, error) {
+	if h.content == nil {
+		content, err := h.encode()
+		if err != nil {
+			return 0, err
+		}
+		h.content = content
+	}
+	return uint64(h.content.ContentSize()), nil
+}
+
+// Content is what the field takes in the message, or nil if nothing asked for its size.
+func (h *HeldContent) Content() *BitStreamEncoder {
+	return h.content
+}
+
 // ArrayIteration tells which item of an array is being encoded.
 type ArrayIteration struct {
 	array      *TrackedArray // Nil if no selector looks into this array
@@ -295,6 +324,12 @@ func (ctx *EncodingContext) Measuring() *EncodingContext {
 // it in the message is known.
 func (ctx *EncodingContext) IsMeasuring() bool {
 	return ctx != nil && ctx.measuring
+}
+
+// OnlySizes tells that only the number of bytes matters, so that lengths of a fixed width need
+// no value. What back_references are looked up by is measured too, but has to be exact.
+func (ctx *EncodingContext) OnlySizes() bool {
+	return ctx != nil && ctx.measuring && !ctx.inFull
 }
 
 // IsInFull tells that no back_reference is written, and every value in full.

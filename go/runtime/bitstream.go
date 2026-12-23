@@ -64,6 +64,12 @@ func (e *BitStreamEncoder) WholeByteLength() (int, error) {
 	return len(e.bytes), nil
 }
 
+// ContentSize is the number of bytes that the output takes, counting one that is only
+// partly written.
+func (e *BitStreamEncoder) ContentSize() int {
+	return (e.BitPosition() - e.startBit + 7) / 8
+}
+
 // WriteLength writes a length, count, size or position as an unsigned integer of
 // width bytes (1, 2, 4 or 8). It fails if the value does not fit: a wrapped
 // length would decode, without any error, to different data.

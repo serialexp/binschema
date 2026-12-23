@@ -145,6 +145,37 @@ impl FieldSize {
     }
 }
 
+/// A field that is encoded to measure it. What that wrote is kept, to be written after the
+/// length: encoding the field again would double the work at every level of nesting.
+#[derive(Default)]
+pub struct HeldContent {
+    content: RefCell<Option<BitStreamEncoder>>,
+}
+
+impl HeldContent {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many bytes the field takes, which `encode` writes. It goes behind what `encoder`
+    /// has, with only whole bytes in between.
+    pub fn size(&self, encoder: &BitStreamEncoder, encode: impl FnOnce(&mut BitStreamEncoder) -> Result<()>) -> Result<usize> {
+        if let Some(content) = self.content.borrow().as_ref() {
+            return Ok(content.content_size());
+        }
+        let mut content = encoder.new_content();
+        encode(&mut content)?;
+        let size = content.content_size();
+        *self.content.borrow_mut() = Some(content);
+        Ok(size)
+    }
+
+    /// What the field takes in the message, or None if nothing asked for its size.
+    pub fn take(&self) -> Option<BitStreamEncoder> {
+        self.content.borrow_mut().take()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct KnownSize {
     size: usize,
@@ -357,6 +388,8 @@ pub struct EncodeContext {
     /// precedes it) and its bytes are discarded. Selector lookups that cannot resolve yet
     /// then yield a placeholder instead of an error; see `corresponding_position`.
     measuring: bool,
+    /// True when no back reference is written, and every value in full.
+    in_full: bool,
 }
 
 impl EncodeContext {
@@ -392,7 +425,7 @@ impl EncodeContext {
     /// This context for encoding a value without any back reference in it, which gives the
     /// bytes that `compression_offset` finds it by.
     pub fn in_full(&self) -> Self {
-        Self { measuring: true, dictionary: None, ..self.clone() }
+        Self { measuring: true, in_full: true, dictionary: None, ..self.clone() }
     }
 
     /// Whether back references can point to anything, and values are not all written in full.
@@ -403,6 +436,17 @@ impl EncodeContext {
     /// Whether this encode only measures; see the `measuring` field.
     pub fn is_measuring(&self) -> bool {
         self.measuring
+    }
+
+    /// Whether this encodes a value without any back reference in it; see `in_full`.
+    pub fn is_in_full(&self) -> bool {
+        self.in_full
+    }
+
+    /// Whether only the number of bytes matters, so that lengths of a fixed width need no
+    /// value. What back references are looked up by is measured too, but has to be exact.
+    pub fn only_sizes(&self) -> bool {
+        self.measuring && !self.in_full
     }
 
     // === Fields of enclosing structs ===
@@ -805,6 +849,28 @@ mod tests {
         in_full.record_compression(b"other", &encoder_at(3));
         assert_eq!(in_full.compression_offset(b"name"), None);
         assert_eq!(ctx.compression_offset(b"other"), None);
+    }
+
+    #[test]
+    fn only_a_trial_run_needs_no_more_than_sizes() {
+        let ctx = EncodeContext::new().with_compression();
+        assert!(!ctx.only_sizes());
+        assert!(ctx.as_measuring().only_sizes());
+        assert!(!ctx.in_full().only_sizes());
+        assert!(!ctx.in_full().as_measuring().extend_with_parent(vec![]).only_sizes());
+    }
+
+    #[test]
+    fn held_content_is_encoded_once() {
+        let mut encoder = BitStreamEncoder::new(crate::BitOrder::MsbFirst);
+        encoder.write_bits(1, 3).unwrap();
+        let held = HeldContent::new();
+        assert!(held.take().is_none());
+        let size = held.size(&encoder, |content| content.write_bits(0x1FF, 9));
+        assert_eq!(size.unwrap(), 2);
+        assert_eq!(held.size(&encoder, |_| unreachable!()).unwrap(), 2);
+        encoder.append_content(&held.take().unwrap());
+        assert_eq!(encoder.finish(), [0x3F, 0xF0]);
     }
 
     #[test]

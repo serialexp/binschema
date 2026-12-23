@@ -6,6 +6,7 @@ import {
   parseCondition, parseCount, resolveCondition,
   type ComparisonOperator, type Condition, type Operand,
 } from "../../schema/expression.js";
+import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
 
 /** Whether the field is only there when its `conditional` holds. */
 export function isFieldConditional(field: Field): boolean {
@@ -88,4 +89,10 @@ export function convertWhenToTypeScript(when: string, value: string, isNumber: b
 /** The TypeScript for a `count_expr` over the fields of the object at `basePath`: a number, or it throws. */
 export function convertCountToTypeScript(expression: string, basePath: string): string {
   return `__bs_count(${operandToTypeScript(parseCount(expression), accessIn(basePath))}, ${JSON.stringify(expression)})`;
+}
+
+/** Code that refuses a value without this field, for where its condition holds. */
+export function generatePresenceCheck(field: Field, valueExpr: string, indent: string): string {
+  if (!needsConditionalValue(field)) return "";
+  return `${indent}if (${valueExpr} == null) throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(field))});\n`;
 }

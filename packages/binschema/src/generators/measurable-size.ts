@@ -4,6 +4,7 @@
  */
 
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
+import { needsEncodeContext } from "./encode-context.js";
 import { referencedTypes } from "./recursion.js";
 
 /** Encoded bytes of a type that always takes the same whole number of them, or undefined. */
@@ -178,13 +179,75 @@ export function dependsOnSurroundings(definition: any, schema: BinarySchema, vis
   return false;
 }
 
+/** Whether this, or a type inside it, has a position in as many bytes as that takes. */
+export function hasVarlengthPosition(definition: any, schema: BinarySchema): boolean {
+  const contains = (node: any): boolean => !!node && typeof node === "object"
+    && ((node.type === "varlength" && node.computed?.type === "position_of") || Object.values(node).some(contains));
+  if (contains(definition)) return true;
+  const types = new Set(referencedTypes(definition, schema));
+  for (const name of types) {
+    if (contains(schema.types[name])) return true;
+    for (const inside of referencedTypes(schema.types[name], schema)) types.add(inside);
+  }
+  return false;
+}
+
 /**
  * Whether these fields have to be encoded to tell their size. `containingFields` are
  * those of their struct, if they are only some of them.
  */
 export function mustEncodeToMeasure(fields: Field[], schema: BinarySchema, containingFields: Field[] = fields): boolean {
+  return takesEncoding(fields, schema, containingFields)
+    || fields.some((field: any) => encodesInContext(field.computed ? varlengthSibling(field, containingFields) : field, schema));
+}
+
+/** The sibling that the width of a computed field depends on. */
+function varlengthSibling(field: any, containingFields: Field[]): any {
+  return fixedWidthOf(field.type) === undefined ? measuredSibling(field, containingFields) : undefined;
+}
+
+function takesEncoding(fields: Field[], schema: BinarySchema, containingFields: Field[]): boolean {
   return fields.some((field) => needsEncodingItself(field, schema, containingFields))
     || dependsOnSurroundings(fields, schema);
+}
+
+/**
+ * Whether something in this is encoded to measure it and refers to the structs around it for
+ * that. Those only know what to tell it when they are encoded too.
+ */
+function encodesInContext(definition: any, schema: BinarySchema): boolean {
+  if (!definition) return false;
+  const encoded = typesMeasuredByEncoding(schema);
+  return [...referencedTypes(definition, schema)].some((name) => encoded.has(name) && needsEncodeContext(name, schema));
+}
+
+const encodingTypes = new WeakMap<BinarySchema, ReadonlySet<string>>();
+
+/** The types of which the size is only known by encoding a value, or something in it. */
+function typesMeasuredByEncoding(schema: BinarySchema): ReadonlySet<string> {
+  const known = encodingTypes.get(schema);
+  if (known) return known;
+  const users = new Map<string, string[]>();
+  const found = new Set<string>();
+  for (const [name, typeDef] of Object.entries(schema.types) as [string, any][]) {
+    for (const used of referencedTypes(typeDef, schema)) users.set(used, [...(users.get(used) ?? []), name]);
+    if (isEnumType(typeDef)) continue;
+    const fields = typeDef.sequence ? joinBitRuns(typeDef.sequence, schema) : [typeDef];
+    if (takesEncoding(fields, schema, typeDef.sequence ?? fields)) found.add(name);
+  }
+  // A set is iterated over in order, including what is added meanwhile
+  for (const name of found) {
+    for (const user of users.get(name) ?? []) found.add(user);
+  }
+  encodingTypes.set(schema, found);
+  return found;
+}
+
+/** Whether telling the size of a value of this definition encodes it, or something in it. */
+export function isMeasuredByEncoding(definition: any, schema: BinarySchema): boolean {
+  if (takesEncoding([definition], schema, [definition])) return true;
+  const types = typesMeasuredByEncoding(schema);
+  return [...referencedTypes(definition, schema)].some((name) => types.has(name));
 }
 
 /**

@@ -729,6 +729,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     Let the harness compile the code as it was generated, in a module per suite: one
     that renames types with regular expressions cannot see this. Suites `type_names_*`.
 
+38. **Encoding a value to measure it, and then again to write it, is 2^depth.** Every level
+    doubles the work of the one below, and 60 levels never finish. Keep what the measuring
+    wrote and append it (`HeldContent`). That is only right if the bytes do not depend on
+    where they go. If they do (positions, back references), keep them only within a run
+    that is itself a trial, and never hand them from a trial to the message: the positions
+    in them are placeholders. In a trial that only needs sizes, write a length of a fixed
+    width as 0 without measuring anything. Suites `nested_lengths_*`,
+    `nested_positions_behind`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

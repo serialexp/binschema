@@ -10,7 +10,7 @@ import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
 import { fixedWidthOf } from "./measurable-size.js";
-import { convertConditionalToTypeScript, convertCountToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, isFieldConditional } from "./typescript/conditional.js";
+import { convertConditionalToTypeScript, convertCountToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, generatePresenceCheck, isFieldConditional } from "./typescript/conditional.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -33,7 +33,6 @@ import {
   generateEncodeString,
   generateDecodeString
 } from "./typescript/string-support.js";
-import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constLiteral, generateConstCheck } from "./typescript/const-support.js";
 import {
   generateEncodeArray,
@@ -47,7 +46,7 @@ import {
 } from "./typescript/compressed-support.js";
 import { isPointedTo, needsEncodeContext, pointsToLatest } from "./encode-context.js";
 import { mayMeasureItself, placedSizeFields } from "./length-target.js";
-import { backReferenceKey, fieldSizeVar, generateContextInterface, generateFieldSizes, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
+import { backReferenceKey, fieldSizeVar, generateContextInterface, generateFieldSizes, generateHeldContents, generateHeldWrite, generateNestedContext, nestedContextArgument, nestedContextVar, trialCondition } from "./typescript/encode-context.js";
 import { generateInterfaces, getFieldTypeScriptType as getFieldTypeScriptTypeFromInterface } from "./typescript/interface-generation.js";
 import { generateStreamingWrappers } from "./typescript/streaming-codegen.js";
 
@@ -899,11 +898,13 @@ function generateEncoder(
   const contextVar = nestedContextVar(schemaName, schema);
   const fieldsCode = generateEncodeFields(fields, 0, schema, globalEndianness, "    ", typeName, contextVar, addTraceLogs);
 
-  const sizesCode = generateFieldSizes(fields, contextVar, schema, "    ");
+  const encodeField = (field: Field, itemsContext: string, indent: string) =>
+    generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, itemsContext);
+  const sizesCode = generateFieldSizes(fields, contextVar, schema, "    ")
+    + generateHeldContents(fields, schema, contextVar, "    ", encodeField);
   code += sizesCode;
   if (contextVar !== "context" && (fieldsCode.includes(contextVar) || sizesCode.includes(contextVar))) {
-    code += generateNestedContext(typeName, fields, schema, "    ", (field, itemsContext, indent) =>
-      generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, itemsContext));
+    code += generateNestedContext(typeName, fields, schema, "    ", encodeField);
   }
   code += fieldsCode;
   code += `  }\n`;
@@ -929,6 +930,9 @@ function generateEncodeFields(
 ): string {
   let code = "";
   const placed = placedSizeFields(fields, schema);
+  const trial = trialCondition(fields, schema);
+  // The lengths in it need its size, except in a trial run
+  const generateStart = (field: Field) => `${indent}${trial ? `if (!(${trial})) ` : ""}${fieldSizeVar(field)}.starts();\n`;
   for (let i = first; i < fields.length; i++) {
     const field = fields[i] as any;
     if (field.computed?.type === "length_of" && field.computed.from_after_field) {
@@ -939,9 +943,10 @@ function generateEncodeFields(
         : undefined;
       return code + generateLengthAndContent(field, content, condition, globalEndianness, indent);
     }
-    const fieldCode = generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, contextVar, addTraceLogs);
+    const fieldCode = generateHeldWrite(field, fields, schema, contextVar, indent,
+      generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, contextVar, addTraceLogs));
     code += placed.includes(field)
-      ? (mayMeasureItself(field, schema) ? `${indent}${fieldSizeVar(field)}.starts();\n` : "")
+      ? (mayMeasureItself(field, schema) ? generateStart(field) : "")
         + `${indent}const start_${field.name} = this.bitPosition;\n${fieldCode}`
         + `${indent}${fieldSizeVar(field)}.written(this.bitPosition - start_${field.name});\n`
       : fieldCode;
@@ -1059,9 +1064,7 @@ function generateEncodeFieldCore(
     const basePath = lastDotIndex > 0 ? valuePath.substring(0, lastDotIndex) : "value";
     const tsCondition = convertConditionalToTypeScript(condition, basePath, containingFields && { fields: containingFields, schema });
     code += `${indent}if (${tsCondition}) {\n`;
-    if (needsConditionalValue(fieldAny)) {
-      code += `${indent}  if (${valuePath} == null) throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(missingConditionalMessage(fieldAny))});\n`;
-    }
+    code += generatePresenceCheck(field, valuePath, `${indent}  `);
     code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", contextVar);
     code += `${indent}}\n`;
   }

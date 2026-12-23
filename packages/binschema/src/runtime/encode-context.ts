@@ -5,6 +5,7 @@
  * imports this when it uses any of that.
  */
 
+import type { BitStreamEncoder } from "./bit-stream.js";
 import { BinSchemaError, ErrorCode } from "./errors.js";
 
 /** What an encoded value is looked up by: a string with a character for each byte. */
@@ -278,6 +279,28 @@ export class FieldSize {
     }
     this.size = size;
     this.isProvisional = false;
+  }
+}
+
+/**
+ * A field that is encoded to measure it. What that wrote is kept, to be written after the
+ * length: encoding the field again would double the work at every level of nesting.
+ */
+export class HeldContent {
+  private held: BitStreamEncoder | undefined;
+
+  /** `encode` writes the field to an encoder of its own. */
+  constructor(private readonly encode: () => BitStreamEncoder) {}
+
+  /** The size of the field in bytes. */
+  size(): number {
+    this.held ??= this.encode();
+    return this.held.contentSize;
+  }
+
+  /** What the field takes in the message, or undefined if nothing asked for its size. */
+  get content(): BitStreamEncoder | undefined {
+    return this.held;
   }
 }
 

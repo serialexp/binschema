@@ -6,12 +6,12 @@
 import { BinarySchema, Field, Endianness } from "../../schema/binary-schema.js";
 import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-context.js";
+import { contextArgument, fieldSizeVar, generateFieldLength, trialCondition } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { uniqueName } from "./unique-names.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, fieldsOf, hasEncodedLength, hasPlacedSizes, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
+import { fieldOfType, fieldsOf, hasEncodedLength, hasPlacedSizes, isLeftOutOfTrials, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
 
 /**
  * The variable for the value of a computed field. Inlined types can bring several
@@ -239,11 +239,30 @@ function generateRequiredItem(itemVar: string, selector: Selector, contextVar: s
   return code;
 }
 
-/**
- * Generate encoding code for computed field
- * Computes the value and writes it instead of reading from input
- */
+/** Generate the code that computes the value of a field and writes it. */
 export function generateEncodeComputedField(
+  field: Field,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  indent: string,
+  currentItemVar?: string,
+  containingTypeName?: string,
+  containingFields: Field[] = [],
+  contextVar: string = "context"
+): string {
+  const generate = (at: string) =>
+    generateComputedValue(field, schema, globalEndianness, at, currentItemVar, containingTypeName, containingFields, contextVar);
+  const trial = isLeftOutOfTrials(field, containingFields, schema)
+    ? trialCondition(containingFields, schema)
+    : undefined;
+  if (!trial) return generate(indent);
+
+  // To measure it for that as well would double the work at every level of nesting
+  return `${indent}if (${trial}) {\n${generateLengthWrite(field.type, "0", (field as any).endianness ?? globalEndianness, `${indent}  `)}`
+    + `${indent}} else {\n${generate(`${indent}  `)}${indent}}\n`;
+}
+
+function generateComputedValue(
   field: Field,
   schema: BinarySchema,
   globalEndianness: Endianness,
@@ -385,7 +404,8 @@ export function generateEncodeComputedField(
       const size = `${contextVar}.parentSizes[${contextVar}.parentSizes.length - 1]["${targetField}"]!`;
       code += `${indent}${computedVar} = ${size}.get(${hasPlacedSizes(schema) ? "context.measuring" : "false"}${standIn})${plusOffset};\n`;
     } else if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
-      code += generateEncodedSize(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
+      const siblings = selector || currentItemVar !== undefined || !containingFields ? [] : containingFields;
+      code += generateFieldLength(targetFieldDef, siblings, targetPath, computedVar, indent, contextVar, schema);
       if (offset !== 0) code += `${indent}${computedVar} += ${offset};\n`;
     } else {
       const encoding = lengthTargetEncoding(field, containingFields, schema);

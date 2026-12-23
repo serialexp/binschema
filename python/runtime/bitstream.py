@@ -327,6 +327,26 @@ class _FieldSize:
         self.provisional = False
 
 
+class _HeldField:
+    """A field that is encoded to measure it. What that wrote is kept, to be written after
+    the length: encoding the field again would double the work at every level of nesting."""
+
+    __slots__ = ("encode", "content")
+
+    def __init__(self, encode: Callable[["BitStreamEncoder", "EncodeContext | None"], None]):
+        self.encode = encode
+        # What the field takes in the message, once something has asked for its size
+        self.content: BitStreamEncoder | None = None
+
+    def size(self, encoder: "BitStreamEncoder", context: "EncodeContext | None" = None) -> int:
+        """How many bytes the field takes. `encoder` is the one it will be written to."""
+        if self.content is None:
+            content = encoder.begin_content()
+            self.encode(content, context)
+            self.content = content
+        return self.content.content_size
+
+
 class _StructFrame:
     """What the context of a struct has next to the struct itself."""
 
@@ -377,6 +397,12 @@ class EncodeContext:
         # Where the struct that is encoded next notes the places of its fields in the
         # message, if the one around it tells others about those
         self.inside: dict[str, int] | None = None
+
+    @property
+    def only_sizes(self) -> bool:
+        """Whether only the number of bytes matters, so that lengths of a fixed width need no
+        value. What back references are looked up by is measured too, but has to be exact."""
+        return self.trial_mode and self.compression_dict is not None
 
     def take_inside(self) -> dict[str, int]:
         """At the start of a struct: where to note the places of its fields. The structs in
@@ -938,6 +964,11 @@ class BitStreamEncoder:
         else:
             for i in range(8):
                 self._bytes[offset + i] = (value >> (i * 8)) & 0xFF
+
+    @property
+    def content_size(self) -> int:
+        """The bytes that the output takes, counting one that is only partly written."""
+        return (self.bit_position - self._start_bit + 7) // 8
 
     def whole_byte_length(self) -> int:
         """The encoded length in bytes. Fails if the last byte is only partly

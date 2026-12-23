@@ -55,6 +55,13 @@ impl BitStreamEncoder {
         }
     }
 
+    /// An empty encoder for content that starts at the bit this one is at.
+    pub(crate) fn new_content(&self) -> Self {
+        let mut content = Self::new(self.bit_order);
+        self.begin_content(&mut content, 0);
+        content
+    }
+
     /// Empty `content`, keeping its allocation, for content that goes behind its own
     /// length. It starts at the bit this encoder is at, which is also where the content
     /// will start: the length in between is a whole number of bytes. `base_offset` is
@@ -564,6 +571,11 @@ impl BitStreamEncoder {
     /// Where the next bit goes, counted in bits from where this encoder started.
     pub fn bit_offset(&self) -> usize {
         self.buffer.len() * 8 + usize::from(self.bit_position)
+    }
+
+    /// The number of bytes that the output takes, counting one that is only partly written.
+    pub fn content_size(&self) -> usize {
+        (self.bit_offset() - usize::from(self.start_bit)).div_ceil(8)
     }
 
     /// The encoded length in bytes. Fails if the last byte is only partly

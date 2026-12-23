@@ -7,15 +7,15 @@
 import { type BinarySchema, type Field, isEnumType } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import {
-  arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences, hasRequiredPointers,
+  arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences,
   needsEncodeContext, positionedArrays, positionedFields, positionedPaths, selectedArrays,
 } from "../encode-context.js";
 import {
-  type MeasuredParentField, fieldsOf, hasEncodedLength, hasParentSizes, hasPlacedSizes, measuredParentFields, measuresItems, parentTargetPaths, pathSteps,
-  placedSizeFields,
+  type MeasuredParentField, fieldsOf, hasEncodedLength, hasParentSizes, heldFields, mayMeasureItself, measuredParentFields, measuresInContext, measuresItems,
+  parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition,
 } from "../length-target.js";
 import { fieldsBeforeValue, fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
-import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
+import { convertConditionalToTypeScript, generatePresenceCheck, isFieldConditional } from "./conditional.js";
 import { generateArrayHeaderSize, generateFieldsSize, generatePathOffset, generateValueSize, measuringContext } from "./size-calculation.js";
 import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
 
@@ -75,7 +75,7 @@ export function generateContextInterface(schema: BinarySchema): string {
     members.push("/** The encoded sizes of fields of those structs */", "parentSizes: ReadonlyArray<{ [path: string]: __bs.FieldSize | undefined }>;");
     empty.push("parentSizes: []");
   }
-  if (tracksMeasuring(schema)) {
+  if (measuresInContext(schema)) {
     members.push("/** Whether the output is only measured, possibly before all that comes before it is known */", "measuring: boolean;");
     empty.push("measuring: false");
   }
@@ -106,9 +106,66 @@ export function generateContextInterface(schema: BinarySchema): string {
     + `const emptyContext = (): EncodingContext => ({${empty.length > 0 ? ` ${empty.join(", ")} ` : ""}});\n\n`;
 }
 
-/** Whether the context tells if the output is only measured. */
-export function tracksMeasuring(schema: BinarySchema): boolean {
-  return hasPlacedSizes(schema) || hasRequiredPointers(schema);
+/**
+ * Condition for a trial run in which only the number of bytes matters, so that lengths of a
+ * fixed width need no value. Undefined if a struct with these fields is never encoded in one.
+ * What back references are looked up by is measured too, but has to be exact.
+ */
+export function trialCondition(fields: Field[], schema: BinarySchema): string | undefined {
+  if (!measuresInContext(schema) || !usesEncodeContext(fields, schema)) return undefined;
+  return hasBackReferences(schema) ? "context.measuring && context.compressionDict !== undefined" : "context.measuring";
+}
+
+/**
+ * When a held field goes in the message as it was measured, or undefined if it always does.
+ * The positions in it are only right once the length in front of it is written, and so are
+ * the back references, so with those that is only while measuring.
+ */
+function holdCondition(field: Field, schema: BinarySchema): string | undefined {
+  if (!usesEncodeContext(field, schema)) return undefined;
+  return hasBackReferences(schema) ? "context.measuring && context.compressionDict === undefined" : "context.measuring";
+}
+
+/** The local with the HeldContent of a field. */
+function heldVar(field: Field): string {
+  return `held_${field.name}`;
+}
+
+/** Code that declares the HeldContent of each field that has one. It is used after the nested context is there. */
+export function generateHeldContents(fields: Field[], schema: BinarySchema, contextVar: string, indent: string, encodeField: EncodeField): string {
+  return heldFields(fields, schema).map((field) => {
+    const inner = `${indent}  `;
+    return `${indent}const ${heldVar(field)} = new __bs.HeldContent(() => {\n`
+      + generatePresenceCheck(field, `value.${field.name}`, inner)
+      + `${inner}const content = this.newContent();\n`
+      + encodeField(withoutCondition(field), contextVar, inner).replace(/\bthis\./g, "content.")
+      + `${inner}return content;\n${indent}});\n`;
+  }).join("");
+}
+
+/** The code that encodes a field, or adds what it was measured as if that is held. */
+export function generateHeldWrite(field: Field, fields: Field[], schema: BinarySchema, contextVar: string, indent: string, encodeCode: string): string {
+  if (!heldFields(fields, schema).includes(field)) return encodeCode;
+  // Something in it may ask for its size, so if that is held it comes first
+  const condition = holdCondition(field, schema);
+  const measureFirst = condition && hasBackReferences(schema) && mayMeasureItself(field, schema)
+    ? `${indent}if (${condition}) ${contextVar}.parentSizes[${contextVar}.parentSizes.length - 1]["${field.name}"]!.get(true);\n`
+    : "";
+  return `${measureFirst}${indent}if (${heldVar(field)}.content !== undefined) {\n`
+    + `${indent}  this.appendContent(${heldVar(field)}.content);\n`
+    + `${indent}} else {\n${encodeCode.replace(/^(?=.)/gm, "  ")}${indent}}\n`;
+}
+
+/** Code that sets `resultVar` to the encoded size of a field of the struct, which holds what it writes for that if it can. */
+export function generateFieldLength(
+  field: Field, fields: Field[], valuePath: string, resultVar: string, indent: string, contextVar: string, schema: BinarySchema
+): string {
+  const measured = (at: string) => generateEncodedSize(field, valuePath, resultVar, at, contextVar, schema);
+  if (!heldFields(fields, schema).includes(field)) return measured(indent);
+  const held = (at: string) => `${at}${resultVar} = ${heldVar(field)}.size();\n`;
+  const condition = holdCondition(field, schema);
+  if (!condition) return held(indent);
+  return `${indent}if (${condition}) {\n${held(`${indent}  `)}${indent}} else {\n${measured(`${indent}  `)}${indent}}\n`;
 }
 
 /** The variable with the context for what is inside a value of a struct type. */
@@ -135,7 +192,7 @@ export function nestedContextArgument(typeName: string, contextVar: string, sche
  * this take as many steps as the value has bytes, and not twice as many for each level.
  */
 export function backReferenceKey(typeName: string, valueExpr: string, contextVar: string, schema: BinarySchema): string {
-  const measuring = tracksMeasuring(schema) ? ", measuring: true" : "";
+  const measuring = measuresInContext(schema) ? ", measuring: true" : "";
   const context = needsEncodeContext(typeName, schema)
     ? `, { ...${contextVar}, byteOffset: 0, compressionDict: undefined${measuring} }`
     : "";
@@ -209,7 +266,8 @@ function generateMeasureFunction(
   absent.push("target === undefined", ...(isOptional ? ["target === null"] : []));
   code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
   if (hasEncodedLength(field, schema) && !isOptional) {
-    code += `${inner}let size: number;\n` + generateEncodedSize(field, "target", "size", inner, contextVar, schema);
+    const siblings = path.includes(".") ? [] : fields;
+    code += `${inner}let size: number;\n` + generateFieldLength(field, siblings, "target", "size", inner, contextVar, schema);
     return code + `${inner}return size;\n${indent}}`;
   }
 

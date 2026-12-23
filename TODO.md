@@ -67,7 +67,20 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   array with `presence_type: "bit"`, whose items start one bit further; the other
   languages give the byte that the item starts in.
 
-- **Rust measures nested types that need their parents at every level**: 2^depth.
+- **Some measuring still takes 2^depth steps** for types that contain themselves: a
+  varlength length in a schema with back references or varlength positions, sizes that a
+  selector or a sum asks of the items of an array (varlength in them, or in the run that
+  finds back references), `../head.body` paths, and fields that may start in the middle
+  of a byte. The rest encodes each value once and keeps it (`HeldContent`,
+  `nested-lengths.test.ts`).
+
+- **A varlength `length_of ../body` in a header, nested 60 deep, has no suite**, since
+  Zig refuses it (see above). The other four languages passed one while it was there.
+  When Zig can: `nested({ ...varlength, place: "head" })`, also with `extra: region`.
+
+- **Padding in a nested struct** is written relative to that struct by the TypeScript,
+  Go and Python encoders, but every decoder reads it relative to the message, so such a
+  value does not round-trip. Rust and Zig write what is read.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -517,8 +530,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     - [x] `sum_of_sizes` counts the content of its targets in every language: strings,
       bytes and arrays without prefix or terminator, numbers their width, a named
       type all its bytes, and what is absent nothing.
-    - [ ] The length of a struct field (`length_of`) is measured by encoding it, at
-      every level: 2^depth for nested ones, in TypeScript and Rust.
+    - [x] The length of a struct field (`length_of`) was measured by encoding it, at
+      every level: 2^depth for nested ones, in TypeScript, Go, Python and Rust. Such a
+      field is encoded once and kept. What is left is listed at the top.
     - [x] Back references: an offset that does not fit `offset_mask` was cut off
       silently, and the encoders ignored `offset_from: current_position`. Suites
       `back_reference_*`.

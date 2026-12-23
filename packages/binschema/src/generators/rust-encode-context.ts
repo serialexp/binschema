@@ -3,7 +3,8 @@
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
 import { isPointedTo } from "./encode-context.js";
-import { isPathIntoSibling } from "./length-target.js";
+import { heldFields, isPathIntoSibling } from "./length-target.js";
+import { nestingTypes } from "./recursion.js";
 
 // ===== Computed field targets =====
 
@@ -60,9 +61,15 @@ export interface ContextNeeds {
   correlation: boolean;
   /** Its bytes depend on the offset it is written at. An encoder knows that by itself, without a context. */
   offset: boolean;
+  /**
+   * It measures values that may hold values of its own type, and whose bytes depend on where
+   * they are. It has to know whether it is itself only measured, or every level would do the
+   * work of the ones below it twice.
+   */
+  trials: boolean;
 }
 
-export const NO_NEEDS: ContextNeeds = { parents: false, dictionary: false, records: false, correlation: false, offset: false };
+export const NO_NEEDS: ContextNeeds = { parents: false, dictionary: false, records: false, correlation: false, offset: false, trials: false };
 
 export function combineNeeds(all: ContextNeeds[]): ContextNeeds {
   return {
@@ -71,6 +78,7 @@ export function combineNeeds(all: ContextNeeds[]): ContextNeeds {
     records: all.some((needs) => needs.records),
     correlation: all.some((needs) => needs.correlation),
     offset: all.some((needs) => needs.offset),
+    trials: all.some((needs) => needs.trials),
   };
 }
 
@@ -125,6 +133,7 @@ export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
     records: false,
     correlation: targets.some((target) => parseSelector(target)?.selector === "corresponding"),
     offset: fields.some((field) => usesOffset(field, schema)),
+    trials: false,
   };
 }
 
@@ -157,6 +166,32 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   return { own: backReferenceNeeds(definition, schema), references: referencedTypes(definition, schema) };
 }
 
+/** Whether a type that contains itself measures a field, or the ones in front of one, by writing what depends on where it is. */
+function measuresItsOwnType(typeName: string, schema: BinarySchema): boolean {
+  const fields = (schema.types[typeName] as any)?.sequence as Field[] | undefined;
+  if (!fields || !nestingTypes(schema).has(typeName)) return false;
+  return heldFields(fields, schema, true).some((field) => reachesOffset(field, schema))
+    || fields.some((field, index) => fieldsUpToTarget(field, index, fields).some((between) => referencedTypes(between, schema).length > 0));
+}
+
+/** The fields between a position_of and the later field of the same struct that it points to. */
+export function fieldsUpToTarget(field: Field, index: number, fields: Field[]): Field[] {
+  const { computed } = field as any;
+  if (computed?.type !== "position_of") return [];
+  return fields.slice(index + 1, Math.max(index + 1, fields.findIndex((candidate) => candidate.name === computed.target)));
+}
+
+/** Whether the bytes of a field depend on the offset it is written at. */
+function reachesOffset(field: Field, schema: BinarySchema): boolean {
+  const reached = new Set(referencedTypes(field, schema));
+  for (const name of reached) {
+    const node = describeType(name, schema);
+    if (node.own.offset) return true;
+    for (const reference of node.references) reached.add(reference);
+  }
+  return false;
+}
+
 const needsCache = new WeakMap<BinarySchema, Map<string, ContextNeeds>>();
 
 /** What encoding a value of the named type needs, including what the types it refers to do. */
@@ -175,7 +210,7 @@ export function typeContextNeeds(typeName: string, schema: BinarySchema): Contex
   for (const name of reached) {
     if (!schema.types[name]) continue;
     const node = describeType(name, schema);
-    needs.push(node.own);
+    needs.push(node.own, { ...NO_NEEDS, trials: measuresItsOwnType(name, schema) });
     for (const reference of node.references) reached.add(reference);
   }
   const combined = combineNeeds(needs);
@@ -200,7 +235,7 @@ export function usesCompression(needs: ContextNeeds): boolean {
 
 /** Whether the encoder of something with these needs takes a context. */
 export function takesContext(needs: ContextNeeds): boolean {
-  return needs.parents || usesCompression(needs);
+  return needs.parents || needs.trials || usesCompression(needs);
 }
 
 // ===== What nested types read =====
@@ -251,6 +286,8 @@ export interface OuterReads {
   fieldPositions: Set<string>;
   /** Whether the size of some position depends on its value. */
   positionsVaryInSize: boolean;
+  /** The paths, and the arrays, of which a length has a width that depends on what it holds. */
+  widths: Set<string>;
 }
 
 function entry<V>(map: Map<string, V>, key: string, create: () => V): V {
@@ -269,7 +306,7 @@ export function outerReads(schema: BinarySchema): OuterReads {
   const cached = readsCache.get(schema);
   if (cached) return cached;
 
-  const reads: OuterReads = { fields: new Map(), items: new Map(), positions: new Set(), fieldPositions: new Set(), positionsVaryInSize: false };
+  const reads: OuterReads = { fields: new Map(), items: new Map(), positions: new Set(), fieldPositions: new Set(), positionsVaryInSize: false, widths: new Set() };
   const readField = (fields: Map<string, FieldReads>, name: string, computed: any) => {
     entry(fields, name, () => new Set()).add(aspectOf(computed));
   };
@@ -281,6 +318,7 @@ export function outerReads(schema: BinarySchema): OuterReads {
       for (const target of computedTargets(computed)) {
         const selector = parseSelector(target);
         const parent = parseParentPath(target);
+        if (type === "varlength") reads.widths.add(selector?.arrayPath ?? parent?.fieldName ?? target);
         if (selector) {
           const { arrayPath, itemField } = selector;
           if (computed.type === "position_of") reads.positions.add(arrayPath);

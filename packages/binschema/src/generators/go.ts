@@ -16,11 +16,11 @@ import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
-import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, heldFields, isLeftOutOfTrials, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition } from "./length-target.js";
+import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, isMeasuredByEncoding, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -552,7 +552,8 @@ function goPathWritten(
 /**
  * Lines that put the encoded size of a field with a named type, or a union, behind
  * `assign`: "x = " or "return ". They do that only under the condition `written`. The
- * size may depend on the values around it, which are in the context `measuringCtx`.
+ * size may depend on the values around it, which are in the context `measuringCtx`. With
+ * `isHeld` the field keeps what it is encoded as for that, if it can.
  */
 function goEncodedSizeLines(
   field: any,
@@ -561,29 +562,75 @@ function goEncodedSizeLines(
   written: string | undefined,
   measuringCtx: string,
   indent: string,
-  schema: BinarySchema
+  schema: BinarySchema,
+  isHeld = false
 ): string[] {
-  const inner = written ? `${indent}\t` : indent;
   // An inline union is an empty interface
   const isInterface = field.type === "choice" || field.type === "discriminated_union";
-  const withError = assign === "return " ? ", nil" : "";
-  let body: string[];
-  if (!isInterface && isStringTypeAlias(field.type, schema)) {
-    body = [`${inner}${assign}uint64(${goStringSizeExpr(schema.types[field.type], value)})${withError}`];
-  } else if (dependsOnSurroundings(field, schema)) {
-    // CalculateSize knows only the value itself
-    body = [
-      `${inner}measured, err := ${value}${isInterface ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}.EncodeWithContext(${measuringCtx})`,
-      `${inner}if err != nil {`,
-      `${inner}\treturn ${assign === "return " ? "0" : "nil"}, err`,
-      `${inner}}`,
-      `${inner}${assign}uint64(len(measured))${withError}`,
-    ];
-    if (!written && !withError) body = [`${indent}{`, ...body.map((line) => `\t${line}`), `${indent}}`];
-  } else {
-    body = [`${inner}${assign}uint64(${value}${isInterface ? ".(interface{ CalculateSize() int })" : ""}.CalculateSize())${withError}`];
-  }
-  return written ? [`${indent}if ${written} {`, ...body, `${indent}}`] : body;
+  const isReturn = assign === "return ";
+  const withError = isReturn ? ", nil" : "";
+  const measure = (call: string, size: string, at: string) => [
+    `${at}measured, err := ${call}`,
+    `${at}if err != nil {`,
+    `${at}\treturn ${isReturn ? "0" : "nil"}, err`,
+    `${at}}`,
+    `${at}${assign}${size}${withError}`,
+  ];
+  const held = (at: string) => measure(`${goHeldVar(field)}.Size()`, "measured", at);
+  const anew = (at: string) => {
+    if (!isInterface && isStringTypeAlias(field.type, schema)) {
+      return [`${at}${assign}uint64(${goStringSizeExpr(schema.types[field.type], value)})${withError}`];
+    }
+    if (measuresWithContext(field, schema)) {
+      // CalculateSize knows only the value itself
+      const call = `${value}${isInterface ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}.EncodeWithContext(${measuringCtx})`;
+      return measure(call, "uint64(len(measured))", at);
+    }
+    return [`${at}${assign}uint64(${value}${isInterface ? ".(interface{ CalculateSize() int })" : ""}.CalculateSize())${withError}`];
+  };
+
+  const condition = isHeld ? goHoldCondition(field, schema) : undefined;
+  const body = (at: string) => {
+    if (!isHeld) return anew(at);
+    if (!condition) return held(at);
+    return [`${at}if ${condition} {`, ...held(`${at}\t`), `${at}} else {`, ...anew(`${at}\t`), `${at}}`];
+  };
+  if (written) return [`${indent}if ${written} {`, ...body(`${indent}\t`), `${indent}}`];
+  const lines = body(indent);
+  // A variable of its own for the error
+  return isReturn || !lines[0].includes(":=") ? lines : [`${indent}{`, ...body(`${indent}\t`), `${indent}}`];
+}
+
+/** Whether only encoding a value of this definition with what is around it tells its size. */
+function measuresWithContext(definition: any, schema: BinarySchema): boolean {
+  return dependsOnSurroundings(definition, schema)
+    || (usesEncodeContext(definition, schema) && isMeasuredByEncoding(withoutCondition(definition), schema));
+}
+
+/**
+ * When a held field goes in the message as it was measured, or undefined if it always does.
+ * The positions in it are only right once the length in front of it is written, and so are
+ * the back references, so with those that is only while measuring.
+ */
+function goHoldCondition(field: Field, schema: BinarySchema): string | undefined {
+  if (!usesEncodeContext(field, schema)) return undefined;
+  return hasBackReferences(schema) ? "childCtx.IsInFull()" : "childCtx.IsMeasuring()";
+}
+
+/** The local with the HeldContent of a field, see heldFields(). */
+function goHeldVar(field: Field): string {
+  return `held_${toGoFieldName(field.name)}`;
+}
+
+/** Lines that declare the HeldContent of each field that has one. */
+function goHeldContents(fields: Field[], defaultEndianness: string, schema: BinarySchema, typeName: string): string[] {
+  return heldFields(fields, schema).flatMap((field) => [
+    `\t${goHeldVar(field)} := runtime.NewHeldContent(func() (*runtime.BitStreamEncoder, error) {`,
+    `\t\tencoder := encoder.NewContent()`,
+    ...generateEncodeField(field, defaultEndianness, "\t\t", fields, schema, typeName),
+    `\t\treturn encoder, nil`,
+    `\t})`,
+  ]);
 }
 
 /**
@@ -619,9 +666,10 @@ function goSizeVar(field: Field): string {
  * refer to, if that is a context for this struct.
  */
 function goFieldSizes(fields: readonly Field[], typeName: string, schema: BinarySchema, extended: boolean): string[] {
+  const held = heldFields(fields, schema);
   const measure = (field: Field, value: string, written: string | undefined) => [
     `func() (uint64, error) {`,
-    ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema),
+    ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema, held.includes(field)),
     ...(written ? [`\t\treturn 0, nil`] : []),
     `\t})`,
   ];
@@ -686,19 +734,46 @@ function goSummedSize({ key, path, field, width, isOptional }: MeasuredParentFie
 
 /** Lines that encode a field of a struct, and that keep its size if a length needs that. */
 function generateEncodeStructField(field: Field, defaultEndianness: string, indent: string, fields: Field[], schema: BinarySchema | undefined, typeName: string): string[] {
-  const lines = generateEncodeField(field, defaultEndianness, indent, fields, schema, typeName);
-  if (!schema || !placedSizeFields(fields, schema).includes(field)) return lines;
+  if (!schema) return generateEncodeField(field, defaultEndianness, indent, fields, schema, typeName);
+  const lines = generateHeldWrite(field, defaultEndianness, indent, fields, schema, typeName);
+  if (!placedSizeFields(fields, schema).includes(field)) return lines;
   const start = `start_${toGoFieldName(field.name)}`;
   return [
+    // The lengths in it need its size, except where only sizes matter
     ...(mayMeasureItself(field, schema) ? [
-      `${indent}if err := ${goSizeVar(field)}.Starts(childCtx); err != nil {`,
-      `${indent}\treturn nil, err`,
+      `${indent}if !childCtx.OnlySizes() {`,
+      `${indent}\tif err := ${goSizeVar(field)}.Starts(childCtx); err != nil {`,
+      `${indent}\t\treturn nil, err`,
+      `${indent}\t}`,
       `${indent}}`,
     ] : []),
     `${indent}${start} := encoder.BitPosition()`,
     ...lines,
     `${indent}if err := ${goSizeVar(field)}.Written(encoder.BitPosition() - ${start}); err != nil {`,
     `${indent}\treturn nil, err`,
+    `${indent}}`,
+  ];
+}
+
+/** Lines that encode a field of a struct, or that add what it was measured as if that is held. */
+function generateHeldWrite(field: Field, defaultEndianness: string, indent: string, fields: Field[], schema: BinarySchema, typeName: string): string[] {
+  const encode = (at: string) => generateEncodeField(field, defaultEndianness, at, fields, schema, typeName);
+  if (!heldFields(fields, schema).includes(field)) return encode(indent);
+  // Something in it may ask for its size, so if that is held it comes first
+  const condition = goHoldCondition(field, schema);
+  const measureFirst = condition && hasBackReferences(schema) && mayMeasureItself(field, schema);
+  return [
+    ...(measureFirst ? [
+      `${indent}if ${condition} {`,
+      `${indent}\tif _, err := childCtx.ParentLength(1, "${field.name}", "", 0); err != nil {`,
+      `${indent}\t\treturn nil, err`,
+      `${indent}\t}`,
+      `${indent}}`,
+    ] : []),
+    `${indent}if content := ${goHeldVar(field)}.Content(); content != nil {`,
+    `${indent}\tencoder.AppendContent(content)`,
+    `${indent}} else {`,
+    ...encode(`${indent}\t`),
     `${indent}}`,
   ];
 }
@@ -1838,7 +1913,8 @@ function generateEncodeMethod(
   bodyLines.push(`}`);
   bodyLines.push(``);
 
-  const usesChildCtx = bodyLines.some(l => /\bchildCtx\b/.test(l));
+  const held = schema ? goHeldContents(fields, defaultEndianness, schema, name) : [];
+  const usesChildCtx = [...held, ...bodyLines].some(l => /\bchildCtx\b/.test(l));
   const usesCtx = usesChildCtx || bodyLines.some(l => /\bctx\b/.test(l));
 
   const out: string[] = [];
@@ -1889,8 +1965,10 @@ function generateEncodeMethod(
         }
       }
     }
-    if (schema) out.push(...goFieldSizes(fields, name, schema, extended));
+    if (schema) out.push(...held, ...goFieldSizes(fields, name, schema, extended));
     out.push(``);
+  } else {
+    out.push(...held);
   }
 
   out.push(...bodyLines);
@@ -1967,7 +2045,7 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
 
   // Fold constant runs so an all-fixed struct collapses to a bare `return N`.
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    joined.flatMap((field) => generateFieldSizeCalculation(field, fields, name, schema, "\t")),
+    generateFieldSizeCalculations(joined, fields, name, schema, "\t"),
   );
   const body = sole !== null
     ? [`\treturn ${sole.value}${sole.comment ? ` // ${sole.comment}` : ""}`]
@@ -1996,7 +2074,7 @@ function goFieldsSize(
     );
   }
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    measured.flatMap((field) => generateFieldSizeCalculation(field, fields, containingTypeName, schema, indent + "\t")),
+    generateFieldSizeCalculations(measured, fields, containingTypeName, schema, indent + "\t"),
   );
   if (folded.length === 0 || sole) {
     return [`${indent}${variable} := ${sole?.value ?? 0}${sole?.comment ? ` // ${sole.comment}` : ""}`];
@@ -2039,22 +2117,62 @@ function goPathOffset(variable: string, path: string, fields: Field[], typeName:
   ];
 }
 
-/** Code that adds the encoded size of one of the `containingFields` of `m` to `size`. */
+/** The locals with the size of a field, by its name, for the fields that a length counted before them measures. */
+type KnownSizes = ReadonlyMap<string, string>;
+
+/**
+ * Code that adds the encoded sizes of `fields`, some of the `containingFields` of `m`, to
+ * `size`. What a length measures is measured once, for the width of the length and for
+ * itself: twice would double the work at every level of nesting.
+ */
+function generateFieldSizeCalculations(
+  fields: Field[],
+  containingFields: Field[],
+  containingTypeName: string,
+  schema: BinarySchema,
+  indent: string,
+): string[] {
+  const known = new Map<string, string>();
+  const lines: string[] = [];
+  for (const field of fields as any[]) {
+    if (field.computed?.type !== "length_of" || field.computed.encoding || fixedWidthOf(field.type) !== undefined) continue;
+    const sibling = measuredSibling(field, containingFields);
+    if (!sibling || known.has(sibling.name) || !hasEncodedLength(sibling, schema) || isStringTypeAlias(sibling.type, schema) || !fields.includes(sibling)) continue;
+    const variable = `size_${toGoFieldName(sibling.name)}`;
+    known.set(sibling.name, variable);
+    lines.push(`${indent}${variable} := 0`, ...goEncodedSizeOf(sibling, variable, containingTypeName, schema, indent));
+  }
+  return [...lines, ...fields.flatMap((field) => generateFieldSizeCalculation(field, containingFields, containingTypeName, schema, indent, known))];
+}
+
+/** Lines that set `variable` to what CalculateSize gives for a field, if that is written. */
+function goEncodedSizeOf(field: Field, variable: string, typeName: string, schema: BinarySchema, indent: string): string[] {
+  const value = `m.${toGoFieldName(field.name)}`;
+  // A union is an interface, which has no method to call when it is nil
+  const conditions = [goWrittenCondition(field, typeName, schema), (schema.types[field.type] as any).variants ? `${value} != nil` : undefined];
+  const written = conditions.filter((condition) => condition !== undefined).map((condition) => `(${condition})`).join(" && ");
+  const size = `${variable} = ${value}.CalculateSize()`;
+  return written ? [`${indent}if ${written} {`, `${indent}\t${size}`, `${indent}}`] : [`${indent}${size}`];
+}
+
 function generateFieldSizeCalculation(
   field: Field,
   containingFields: Field[],
   containingTypeName: string,
   schema: BinarySchema,
   indent: string,
+  known: KnownSizes,
 ): string[] {
+  const knownSize = known.get(field.name);
+  if (knownSize) return [`${indent}size += ${knownSize} // ${toGoFieldName(field.name)}`];
   // The encoder refuses a required pointer that is nil; there is nothing to measure.
   const written = goWrittenCondition(field, containingTypeName, schema);
   if (!written) {
-    return generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent);
+    return generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent, known);
   }
   return [
     `${indent}if ${written} {`,
-    ...generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent + "\t"),
+    ...generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent + "\t", known),
     `${indent}}`,
   ];
 }
@@ -2064,7 +2182,8 @@ function generateUnconditionalFieldSize(
   containingFields: Field[],
   containingTypeName: string | undefined,
   schema: BinarySchema,
-  indent: string
+  indent: string,
+  known: KnownSizes
 ): string[] {
   const name = toGoFieldName(field.name);
 
@@ -2074,6 +2193,8 @@ function generateUnconditionalFieldSize(
     // Only the length of a sibling is left, see mustEncodeToMeasure.
     const length = generateComputedValue(field.computed, field.type, indent, field.name, containingFields, schema);
     const offset = field.computed.offset ? ` + ${field.computed.offset}` : "";
+    const knownSize = field.computed.type === "length_of" && !field.computed.encoding ? known.get(field.computed.target) : undefined;
+    if (knownSize) return [`${indent}size += ${goVarlengthSizeExpr(field.encoding, `${goVarlengthNumberType(field.encoding)}(${knownSize}${offset})`)} // ${name} (computed)`];
     const written = goWrittenCondition(containingFields.find(f => f.name === field.computed.target), containingTypeName, schema);
     if (written) {
       return [
@@ -2571,6 +2692,7 @@ function goNestingGuard(): string[] {
  * @param indent - Current indentation
  * @param containingFields - Optional: all fields in the containing type (for position_of)
  * @param schema - Optional: schema for type lookups
+ * @param isMeasured - Whether a computed field is known to need its value here
  */
 function generateEncodeField(
   field: Field,
@@ -2578,7 +2700,8 @@ function generateEncodeField(
   indent: string,
   containingFields?: Field[],
   schema?: BinarySchema,
-  containingTypeName?: string
+  containingTypeName?: string,
+  isMeasured = false
 ): string[] {
   const lines: string[] = [];
   const fieldAny = field as any;
@@ -2639,6 +2762,17 @@ function generateEncodeField(
       return lines;
     }
     return generateEncodeFieldImpl(field, constValue.toString(), endianness, runtimeEndianness, indent, schema);
+  }
+
+  // In a run that only measures, a length of a fixed width needs no value
+  if (fieldAny.computed && schema && containingFields && !isMeasured && isLeftOutOfTrials(field, containingFields, schema)) {
+    return [
+      `${indent}if ctx.OnlySizes() {`,
+      ...generateComputedFieldWrite(field, "uint64(0)", runtimeEndianness, indent + "\t"),
+      `${indent}} else {`,
+      ...generateEncodeField(field, defaultEndianness, indent + "\t", containingFields, schema, containingTypeName, true),
+      `${indent}}`,
+    ];
   }
 
   // Handle computed fields - compute the value instead of reading from struct
@@ -2715,6 +2849,13 @@ function generateEncodeField(
         `${indent}if err != nil {`,
         `${indent}\treturn nil, err`,
         `${indent}}`,
+      );
+    } else if (computed.type === "length_of" && schema && !computed.encoding && targetField
+      && (heldFields(containingFields ?? [], schema).includes(targetField) || (hasEncodedLength(targetField, schema) && measuresWithContext(targetField, schema)))) {
+      const isHeld = heldFields(containingFields ?? [], schema).includes(targetField);
+      lines.push(
+        `${indent}var ${computedVarName} uint64`,
+        ...goEncodedSizeLines(targetField, `m.${toGoFieldName(target)}`, `${computedVarName} = `, written, "childCtx.Measuring()", indent, schema, isHeld),
       );
     } else if (computed.type === "length_of" && isNumberField(targetField)) {
       const inner = written ? indent + "\t" : indent;

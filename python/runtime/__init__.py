@@ -7,6 +7,7 @@ from .bitstream import (
     _encode_text,
     EncodeContext,
     _FieldSize,
+    _HeldField,
     _as_bytes,
     _logical_length,
     _until_zero,
