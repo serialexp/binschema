@@ -2808,7 +2808,14 @@ function encodeEntryPoint(valueType: string, bitOrder: string, needsContext: boo
   return [
     `    def encode(self, value: ${valueType}, _ctx: EncodeContext | None = None) -> bytes:`,
     `        encoder = BitStreamEncoder("${bitOrder}")`,
-    `        self.encode_content(encoder, value${needsContext ? ", _ctx" : ""})`,
+    ...(needsContext
+      ? [
+        `        context = EncodeContext() if _ctx is None else _ctx`,
+        `        self.encode_content(encoder, value, context)`,
+        `        if _ctx is None:`,
+        `            context.require_resolved()`,
+      ]
+      : [`        self.encode_content(encoder, value)`]),
     `        return encoder.finish()`,
     ``,
     `    def encode_content(self, encoder: BitStreamEncoder, value: ${valueType}${context}) -> None:`,

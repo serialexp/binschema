@@ -529,6 +529,14 @@ class EncodeContext:
         if waiting:
             self.deferred_patches[first:] = [p for p in waiting if not self._resolve_patch(encoder, p)]
 
+    def require_resolved(self) -> None:
+        """At the end of the message: a value that still waits would stay the zero that
+        holds its place."""
+        if self.deferred_patches:
+            patch = self.deferred_patches[0]
+            target = patch["field"] if patch["operation"] == "position" else patch["selected"].item_type
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"The position of '{target}' is still not known at the end of the message")
+
     def _resolve_patch(self, encoder: "BitStreamEncoder", p: dict[str, Any]) -> bool:
         """Each patch is a dict with:
           owner_encoder: the encoder that holds the field; re-pointed when its bytes

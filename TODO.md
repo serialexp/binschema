@@ -175,7 +175,8 @@ cases). Work through in order; each item is one commit.
     or outgrow the type are errors.
   - [x] TS emitted nothing for a `count_of` computed field; the other four
     implement it. Done with C13.
-  - [ ] Python leaves a deferred patch that never resolves as a zero.
+  - [x] Python leaves a deferred patch that never resolves as a zero. Now an encode
+    error; no suite had such a zero.
   - [ ] `position_of first/last` in a `vlq` field cannot hold the "no match"
     marker, so it is an encode error there.
   - [x] The schema accepts a non-integer computed `offset`.

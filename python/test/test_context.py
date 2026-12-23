@@ -172,6 +172,29 @@ class ItemSizesTest(unittest.TestCase):
         self.assertEqual(seen, [7, 4])
 
 
+class DeferredPositionTest(unittest.TestCase):
+    def setUp(self):
+        self.context = EncodeContext()
+        self.encoder = BitStreamEncoder()
+        self.encoder.write_uint8(0)
+        self.positions = {}
+        self.context.deferred_patches.append({
+            "local_position": 0, "patch_type": "uint8", "endianness": "big_endian", "operation": "position",
+            "owner_encoder": self.encoder, "positions": self.positions, "field": "body",
+        })
+
+    def test_a_position_that_got_known_is_filled_in(self):
+        self.positions["body"] = 7
+        self.context.resolve_patches(self.encoder, 0)
+        self.context.require_resolved()
+        self.assertEqual(self.encoder.finish(), b"\x07")
+
+    def test_a_position_that_never_gets_known_is_an_error(self):
+        self.context.resolve_patches(self.encoder, 0)
+        with self.assertRaisesRegex(BinSchemaError, "body"):
+            self.context.require_resolved()
+
+
 class ValueKeyTest(unittest.TestCase):
     def test_a_value_goes_by_its_bytes_in_full(self):
         test = self
