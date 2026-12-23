@@ -188,6 +188,16 @@ type BitStreamDecoder struct {
 	zeroWidthItems    int    // Array items decoded so far that took no input
 	decompressedBytes uint64 // What compressed regions so far declared they expand to
 	nestingDepth      uint64 // How many values of types that contain themselves are being decoded, one inside the other
+
+	inRoot     bool        // Whether the struct that the decode started with has claimed to be the root
+	rootValues []rootValue // What it has published so far
+}
+
+// rootValue is a decoded value of the message, for the types nested in it that
+// refer to it as `_root.<path>`.
+type rootValue struct {
+	path  string
+	value Int
 }
 
 // NewBitStreamDecoder creates a new decoder with the specified bit order
@@ -210,6 +220,7 @@ func (d *BitStreamDecoder) Reset(bytes []byte, bitOrder BitOrder) {
 	d.zeroWidthItems = 0
 	d.decompressedBytes = 0
 	d.nestingDepth = 0
+	d.LeaveRoot()
 }
 
 // Decoder pools for different bit orders
@@ -437,6 +448,40 @@ func (d *BitStreamDecoder) EnterNested() error {
 // LeaveNested ends what EnterNested started.
 func (d *BitStreamDecoder) LeaveNested() { d.nestingDepth-- }
 
+// EnterRoot reports whether the struct about to be decoded is the message itself:
+// the outermost one of this decode. That one publishes the values which nested
+// types refer to, and has to call LeaveRoot when it is done.
+func (d *BitStreamDecoder) EnterRoot() bool {
+	if d.inRoot {
+		return false
+	}
+	d.inRoot = true
+	return true
+}
+
+// LeaveRoot ends what EnterRoot started.
+func (d *BitStreamDecoder) LeaveRoot() {
+	d.inRoot = false
+	d.rootValues = d.rootValues[:0]
+}
+
+// SetRootValue publishes the value of the message's field at path, which starts
+// with `_root.`.
+func (d *BitStreamDecoder) SetRootValue(path string, value Int) {
+	d.rootValues = append(d.rootValues, rootValue{path, value})
+}
+
+// RootCount returns the length that the message's field at path holds. It fails
+// if the message has no such value, or has not decoded it yet.
+func (d *BitStreamDecoder) RootCount(path string) (int, error) {
+	for _, published := range d.rootValues {
+		if published.path == path {
+			return published.value.Count(path)
+		}
+	}
+	return Int{}.Count(path)
+}
+
 // EnterRegion returns a decoder for part of the value whose bytes are all there:
 // a decompressed region, or a run of the input. As in a frame, running out of
 // bytes inside it means the data is malformed. It continues from what d has used
@@ -451,6 +496,8 @@ func (d *BitStreamDecoder) EnterRegion(bytes []byte, bitOrder BitOrder) *BitStre
 		zeroWidthItems:    d.zeroWidthItems,
 		decompressedBytes: d.decompressedBytes,
 		nestingDepth:      d.nestingDepth,
+		inRoot:            d.inRoot,
+		rootValues:        d.rootValues,
 	}
 }
 

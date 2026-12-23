@@ -20,6 +20,7 @@ pub const expr = @import("expr.zig");
 // ---- bitstream ----
 pub const BitStreamEncoder = bitstream.BitStreamEncoder;
 pub const BitStreamDecoder = bitstream.BitStreamDecoder;
+pub const RootValue = bitstream.RootValue;
 pub const Endianness = bitstream.Endianness;
 pub const BitOrder = bitstream.BitOrder;
 pub const Placeholder = bitstream.Placeholder;

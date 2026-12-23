@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const err = @import("errors.zig");
+const expr = @import("expr.zig");
 const Error = err.Error;
 
 pub const Endianness = enum { big_endian, little_endian };
@@ -479,6 +480,13 @@ pub fn setMaxNestingDepth(levels: usize) void {
     max_nesting_depth.store(levels, .monotonic);
 }
 
+/// A decoded value of the message, in the stack frame that decodes it.
+pub const RootValue = struct {
+    path: []const u8,
+    value: ?i128,
+    next: ?*const RootValue,
+};
+
 /// Where a decoder stands and which bytes it may read.
 pub const DecodeView = struct {
     bytes: []const u8,
@@ -523,6 +531,10 @@ pub const BitStreamDecoder = struct {
     decompressed_bytes: u64 = 0,
     /// Values of recursive types being decoded right now.
     nesting_depth: usize = 0,
+    /// Whether the struct that the decode started with has claimed to be the root.
+    in_root: bool = false,
+    /// What that struct has published for `_root.<path>` so far, latest first.
+    root_values: ?*const RootValue = null,
 
     pub fn init(data: []const u8, bit_order: BitOrder) BitStreamDecoder {
         return .{ .bytes = data, .input = data, .bit_order = bit_order };
@@ -538,6 +550,8 @@ pub const BitStreamDecoder = struct {
         region.zero_width_items = self.zero_width_items;
         region.decompressed_bytes = self.decompressed_bytes;
         region.nesting_depth = self.nesting_depth;
+        region.in_root = self.in_root;
+        region.root_values = self.root_values;
         return region;
     }
 
@@ -569,6 +583,37 @@ pub const BitStreamDecoder = struct {
     /// End the value that the last `enterNested` that succeeded started.
     pub fn leaveNested(self: *BitStreamDecoder) void {
         self.nesting_depth -= 1;
+    }
+
+    /// Whether the struct about to be decoded is the message itself: the outermost
+    /// one of this decode. That one publishes the values which nested types refer
+    /// to, and has to call `leaveRoot` when it is done.
+    pub fn enterRoot(self: *BitStreamDecoder) bool {
+        if (self.in_root) return false;
+        self.in_root = true;
+        return true;
+    }
+
+    pub fn leaveRoot(self: *BitStreamDecoder) void {
+        self.in_root = false;
+        self.root_values = null;
+    }
+
+    /// Publish the value of the message's field at `path`, which starts with
+    /// `_root.`. The caller keeps `node` in place until `leaveRoot`.
+    pub fn setRootValue(self: *BitStreamDecoder, node: *RootValue, path: []const u8, value: ?i128) void {
+        node.* = .{ .path = path, .value = value, .next = self.root_values };
+        self.root_values = node;
+    }
+
+    /// The length that the message's field at `path` holds. Fails if the message
+    /// has no such value, or has not decoded it yet.
+    pub fn rootCount(self: *const BitStreamDecoder, path: []const u8) Error!usize {
+        var node = self.root_values;
+        while (node) |published| : (node = published.next) {
+            if (std.mem.eql(u8, published.path, path)) return expr.count(published.value);
+        }
+        return error.InvalidValue;
     }
 
     /// The error for a read past the readable bytes. A frame's bytes were all

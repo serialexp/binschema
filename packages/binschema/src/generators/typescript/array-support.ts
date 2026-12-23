@@ -355,11 +355,11 @@ export function generateDecodeArray(
 
     // Check for _root reference
     if (lengthField.startsWith('_root.')) {
-      // Reference to root object - access via context._root
+      // A field of the message, see withRoot
       const rootPath = lengthField.substring(6); // Remove "_root."
-      code += `${indent}const ${lengthVarName} = this.context?._root?.${rootPath};\n`;
+      code += `${indent}const ${lengthVarName} = _root?.${rootPath.split(".").join("?.")};\n`;
       code += `${indent}if (${lengthVarName} === undefined) {\n`;
-      code += `${indent}  throw new Error('Field-referenced array length field "${lengthField}" not found in context._root');\n`;
+      code += `${indent}  throw new Error('Field-referenced array length field "${lengthField}" not found in the message');\n`;
       code += `${indent}}\n`;
     } else {
       // Regular field reference - need to account for inline type decoding and array items

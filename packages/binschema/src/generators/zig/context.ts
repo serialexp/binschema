@@ -31,8 +31,8 @@ export function encodeArgs(): string {
 }
 
 /**
- * Parameter list for a `decodeWith`-style function. When the schema uses
- * `_root.…` decode references, the inherited root arrives as `root_in`
+ * Parameter list for a `decodeWith`-style function. When the schema has
+ * bare references to fields of its entry type, the inherited root arrives as `root_in`
  * (`?*const anyopaque`) and the body rebinds it to a `root` local (seeding self
  * at the entry); otherwise the lean signature names the param `root` directly.
  */

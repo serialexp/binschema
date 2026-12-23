@@ -36,7 +36,7 @@ import {
   classifyTypeDef,
 } from "./types.js";
 import { generateFieldEncode, emitEncodeValue, ZigNotImplemented, type EmitCtx } from "./encode.js";
-import { translateConditional } from "./expression.js";
+import { translateConditional, translateCountValue } from "./expression.js";
 import { generateFieldDecode, emitDecodeValue } from "./decode.js";
 import { emitNestingGuard, isRecursiveArray, recursiveAlias, withBoxes } from "./recursion.js";
 import { generateEnumCode } from "./enum.js";
@@ -61,7 +61,6 @@ import {
   trackedArrayFields,
   trackedArrayVar,
   frameFields,
-  schemaUsesRootDecode,
   schemaHasAncestorFieldRefs,
   emitFrameLengthRegistration,
   structHasFieldIdDelta,
@@ -71,6 +70,7 @@ import {
   FIELD_ID_ACC,
 } from "./computed.js";
 import { encodeContextNeeds } from "../encode-context.js";
+import { readsRoot, rootFields, rootPathsBelow } from "../root-values.js";
 
 export interface GeneratedZigCode {
   code: string;
@@ -97,13 +97,10 @@ export function generateZig(
   const defaultEndianness = schema.config?.endianness || "big_endian";
   const defaultBitOrder = schema.config?.bit_order || "msb_first";
 
-  // When any `_root.…` decode reference exists, decoders thread a `root` pointer
-  // (seeded to self at the entry) so descendants can read it. `_root` resolves
-  // against the schema's entry type, whose Zig name we pass to every emitter.
-  // Root threading turns on for explicit `_root.` refs AND for bare ancestor
-  // refs (a non-local length/count field that lives in the entry type, e.g. DNS
-  // `qdcount`): both resolve by casting the threaded `root` pointer to the entry.
-  const usesRoot = schemaUsesRootDecode(schema) || schemaHasAncestorFieldRefs(schema);
+  // When a bare ancestor ref exists (a non-local length/count field that lives in
+  // the entry type, e.g. DNS `qdcount`), decoders thread a `root` pointer (seeded
+  // to self by the entry type), which the ref casts back to the entry type.
+  const usesRoot = schemaHasAncestorFieldRefs(schema);
   const rootTypeNameZ = usesRoot ? zigTypeName(typeName) : undefined;
   // Zig-mangled field names of the entry type's own sequence, for resolving bare
   // ancestor refs against the root pointer.
@@ -331,17 +328,32 @@ function generateStructCode(
   const usesRoot = !!rootTypeName;
   lines.push(`    pub fn decodeWith(${decodeParams(usesRoot)}) ${ERR}!${typeNameZ} {`);
   const decBody: string[] = [];
+  const usesRootValues = readsRoot(name, schema);
+  const candidates = usesRootValues ? rootFields(typeDef.sequence || [], typeDef.instances) : [];
+  let published = 0;
+  /** Publishes what `_root.` paths find in a decoded field, if this struct is the message. */
+  const publish = (fieldName: string | undefined): string[] => !usesRootValues || !fieldName ? [] :
+    rootPathsBelow(fieldName, candidates, schema).flatMap((path) => {
+      const node = `_root_value_${published++}`;
+      return [
+        `        var ${node}: ${RT}.RootValue = undefined;`,
+        `        if (_is_root) ${DEC}.setRootValue(&${node}, "_root.${path}", ${translateCountValue(path, "result", candidates, schema)});`,
+      ];
+    });
+  if (usesRootValues) {
+    decBody.push(`        const _is_root = ${DEC}.enterRoot();`, `        defer if (_is_root) ${DEC}.leaveRoot();`);
+  }
   for (const field of fields) {
-    decBody.push(...generateFieldDecode(field, emit, "result"));
+    decBody.push(...generateFieldDecode(field, emit, "result"), ...publish(field.name));
   }
   // Random-access instance fields decode after the sequence (they may reference
   // already-decoded sibling/instance fields for their offsets).
-  decBody.push(...emitInstancesDecode(typeDef, emit));
+  decBody.push(...emitInstancesDecode(typeDef, emit, publish));
   if (structHasFieldIdDelta(fields)) {
     decBody.unshift(`        var ${FIELD_ID_ACC}: u64 = 0;`);
   }
   decBody.unshift(...emitNestingGuard(name, schema, "        "));
-  // In `_root` schemas the root pointer is threaded separately (seeded below);
+  // With ancestor refs the root pointer is threaded separately (seeded below);
   // discard only allocator/decoder here.
   const discardParams: [string, string][] = usesRoot
     ? [[ALLOC, ALLOC], [DEC, DEC]]
@@ -353,8 +365,10 @@ function generateStructCode(
   lines.push(`        ${resultDecl} result: ${typeNameZ} = undefined;`);
   if (usesRoot) {
     // Seed the effective root: self at the entry (inherited `root_in` is null),
-    // otherwise the inherited root. Descendants read `_root.…` through it.
-    lines.push(`        const ${ROOT}: ?*const anyopaque = ${PARENT_ROOT} orelse @as(*const anyopaque, @ptrCast(&result));`);
+    // otherwise the inherited root. Descendants cast it to the entry type, so no
+    // other type may put itself there.
+    const own = typeNameZ === rootTypeName ? ` orelse @as(*const anyopaque, @ptrCast(&result))` : "";
+    lines.push(`        const ${ROOT}: ?*const anyopaque = ${PARENT_ROOT}${own};`);
     if (!usesIdentifier(decBody, ROOT)) {
       lines.push(`        _ = ${ROOT};`);
     }

@@ -73,13 +73,13 @@ needs them.
 - A frame **stack** plus (Zig's insight) an append-only `all_frames` history, so
   an array loop can capture each element's frame for selector sub-field patches.
 
-**Decoder — threaded root, from commit 1 even while unused:**
-- A `_root` / context pointer **passed into every nested decode call** and seeded
-  to `self` at the top-level entry (`if root is None: root = result`). Decoders
-  are forward-only, but `../`, `_root.a.b`, bare ancestor-scope `length_field`/
-  `count_field`, and `instances` seeking all resolve through it. Retrofitting this
-  means touching every decode path you already wrote — so the param exists from
-  the first struct, even before anything reads it.
+**Decoder — the root within reach of every nested decode, from commit 1:**
+- `_root.a.b` means the struct the decode started with, however deep the reader
+  is. A dynamic language passes `_root` into every nested decode call, seeded at
+  the entry (`if root is None: root = result`). In a typed language the entry can
+  be any type, so keep the values **on the decoder**, which every nested decode
+  has already: the outermost struct publishes each one a path refers to
+  (`generators/root-values.ts` says which), and regions inherit them.
 - `seek` + `push/pop` position on the decoder, for `instances` (random access)
   and `back_reference` following.
 
@@ -361,13 +361,9 @@ verifies these suites decode-only via `expectEqualDeep`. Positions resolve from 
 literal `>=0` (absolute), literal `<0` (from EOF), a sibling field, or a dotted
 path into an earlier-decoded instance; `alignment` is validated. 18/21 instance
 suites land here — the other 3 are unblocked by the `_root.` work below), then
-**`_root.` cross-struct decode references** (`computed.ts` `schemaUsesRootDecode`
-+ `index.ts`: when any `length_field`/`count_field` reads `_root.a.b`, every
-struct's `decodeWith` seeds a `root: ?*const anyopaque` — `root_in orelse
-@ptrCast(&result)`, i.e. self at the entry, inherited otherwise — and forwards it
-to nested decoders; a descendant resolves `_root.a.b` by casting the pointer back
-to the entry type `@as(*const Root, @ptrCast(@alignCast(root.?))).a.b`. Schemas
-without any `_root` ref keep the lean param-named-`root` path untouched. This
+**`_root.` cross-struct decode references**: the struct the decode started with
+publishes the values on the decoder (`setRootValue`, in nodes on its own stack
+frame), and a nested decoder looks them up (`rootCount`). This
 unblocked the 3 elf/zip instance suites). DNS label compression now lands too:
 `back_reference` pointers (encode emits a pointer to a label's recorded offset
 via the runtime `compression_dict`, or registers + writes a literal on first
@@ -390,9 +386,9 @@ leading unused-bits byte). Bare ancestor-scope field refs now resolve too: a
 non-local `length_field`/`count_field` that names a field of the entry (root)
 type — e.g. a DNS payload struct (`DnsQuery`) whose `questions` array is
 `length_field: "qdcount"`, where `qdcount` lives in the outer `DnsFrame` header —
-is resolved on decode through the same threaded `root` pointer that `_root.` uses
-(`schemaHasAncestorFieldRefs` turns root threading on; `siblingRef` casts the
-pointer to the entry type). This closed `dns_protocol_query`/`_response`. The
+is resolved on decode through a threaded `root` pointer
+(`schemaHasAncestorFieldRefs` turns it on; `siblingRef` casts the pointer to the
+entry type, so only that type seeds it). This closed `dns_protocol_query`/`_response`. The
 `pcf_full` PCF-font suite now lands too: a bare alias to a *primitive*
 (`Uint8 -> uint8`, not to another named type) is resolved at every site
 (`zigDeclaredType`, encode/decode type-ref dispatch, and the harness value
@@ -641,6 +637,12 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     the bit the outer one is at, because the bits of a byte that is not on a boundary
     land elsewhere (`computed_inside_byte`, `from_after_field_inside_byte`). A size
     calculation joins the fields of such a run before it rounds to bytes.
+
+26. **A reference that some path resolves is not a reference that works.** `_root.`
+    lengths had suites, all of them with the reader in an instance, and TypeScript,
+    Go and Rust handed the root to instances only. Test a reference from an ordinary
+    field, an array item, a union variant, a recursive type and a region, with the
+    same name in a struct in between. (`root-length.test.ts`)
 
 ### Zig-specific
 

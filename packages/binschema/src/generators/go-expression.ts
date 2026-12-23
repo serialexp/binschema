@@ -103,12 +103,20 @@ export function convertWhenToGo(when: string, value: string, type: ScalarType): 
   return conditionToGo(resolveWhen(when, type), () => ({ code: value, pointers: [] }));
 }
 
-/** Lines that declare `variable`, an int, as the value of a `count_expr`. */
-export function goCount(variable: string, expression: string, struct: string, fields: Field[], schema: BinarySchema, containingType: string | undefined, indent: string): string[] {
+/** The value of a `count_expr` as a `runtime.Int`, and what has to hold for it to have one. */
+export function goCountValue(expression: string, struct: string, fields: Field[], schema: BinarySchema, containingType: string | undefined): { value: string; needed: string[] } {
   const { count, present } = resolveCount(expression, fields, schema, containingType);
   const access = accessIn(struct, schema);
+  return {
+    value: intOperand(count, access),
+    needed: [...present.map((condition) => conditionToGo(condition, access)), ...pointersIn(count, access).map((pointer) => `${pointer} != nil`)],
+  };
+}
+
+/** Lines that declare `variable`, an int, as the value of a `count_expr`. */
+export function goCount(variable: string, expression: string, struct: string, fields: Field[], schema: BinarySchema, containingType: string | undefined, indent: string): string[] {
+  const { value, needed } = goCountValue(expression, struct, fields, schema, containingType);
   const text = JSON.stringify(expression);
-  const needed = [...present.map((condition) => conditionToGo(condition, access)), ...pointersIn(count, access).map((pointer) => `${pointer} != nil`)];
   const missing = needed.length ? [
     `${indent}if !(${needed.join(" && ")}) {`,
     `${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "count '%s' cannot be evaluated", ${text})`,
@@ -116,7 +124,7 @@ export function goCount(variable: string, expression: string, struct: string, fi
   ] : [];
   return [
     ...missing,
-    `${indent}${variable}, err := ${intOperand(count, access)}.Count(${text})`,
+    `${indent}${variable}, err := ${value}.Count(${text})`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, err`,
     `${indent}}`,

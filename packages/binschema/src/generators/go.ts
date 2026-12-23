@@ -11,10 +11,11 @@ import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { constMismatchMessage } from "./const-message.js";
-import { convertConditionalToGo, convertWhenToGo, goCount } from "./go-expression.js";
+import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
+import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { lengthTargetEncoding } from "./string-length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
@@ -36,7 +37,8 @@ function getTypeFieldNames(typeName: string, schema: BinarySchema): Set<string> 
 
 /**
  * Check if a type has field_referenced arrays with length fields not present in the type itself.
- * Such types need context passing to access parent fields.
+ * Such types need context passing to access parent fields. A `_root.` length needs none: the
+ * decoder has it.
  */
 function typeNeedsContext(typeName: string, schema: BinarySchema): boolean {
   const typeDef = schema.types[typeName];
@@ -49,7 +51,7 @@ function typeNeedsContext(typeName: string, schema: BinarySchema): boolean {
   for (const field of typeDef.sequence) {
     if (field.type === "array" && (field as any).kind === "field_referenced") {
       const lengthField = (field as any).length_field;
-      if (lengthField && !localFields.has(lengthField)) {
+      if (lengthField && rootPath(lengthField) === undefined && !localFields.has(lengthField)) {
         return true;
       }
     }
@@ -2203,14 +2205,16 @@ function generatePositionResolution(position: number | string, indent: string): 
 
 /**
  * Generates code to decode instance fields using seek
- * @param rootFields - The sequence fields of the root/containing type (for _root.* references)
+ * @param sequenceFields - The sequence fields of the containing type
+ * @param publish - Lines that make the value of a decoded field available to `_root.` references
  */
 function generateInstanceFieldDecoding(
   instances: any[],
   schema: BinarySchema,
   defaultEndianness: string,
   indent: string,
-  rootFields: Field[]
+  sequenceFields: Field[],
+  publish: (fieldName: string) => string[]
 ): string[] {
   const lines: string[] = [];
 
@@ -2222,10 +2226,6 @@ function generateInstanceFieldDecoding(
   lines.push(`${indent}savedPosition := decoder.Position()`);
   lines.push(`${indent}savedView := decoder.ViewInput()`);
   lines.push(``);
-
-  // Track decoded instance fields so subsequent instances can reference them
-  // Format: { name: string, typeName: string }
-  const decodedInstanceFields: { name: string; typeName: string }[] = [];
 
   for (const instance of instances) {
     const fieldName = toGoFieldName(instance.name);
@@ -2252,36 +2252,11 @@ function generateInstanceFieldDecoding(
     lines.push(`${indent}\t}`);
 
     const isInlineUnion = typeof instanceType === "object" && instanceType.discriminator && instanceType.variants;
-    const decodedTypes: string[] = isInlineUnion ? instanceType.variants.map((variant: any) => variant.type) : [instanceType];
-    if (decodedTypes.some((type) => typeNeedsContext(type, schema))) {
-      // Build context with _root.* fields from the containing type (sequence fields + already-decoded instance fields)
-      lines.push(`${indent}\tinstanceCtx := map[string]interface{}{`);
-      for (const rootField of rootFields) {
-        lines.push(`${indent}\t\t"_root.${rootField.name}": result.${toGoFieldName(rootField.name)},`);
-      }
-      // Add already-decoded instance fields to context (expanded to include their sub-fields)
-      for (const { name: decodedFieldName, typeName: decodedTypeName } of decodedInstanceFields) {
-        const goDecodedFieldName = toGoFieldName(decodedFieldName);
-        // Add the instance field itself
-        lines.push(`${indent}\t\t"_root.${decodedFieldName}": result.${goDecodedFieldName},`);
-        // Also add nested fields from the instance type
-        const decodedTypeDef = schema.types[decodedTypeName];
-        if (decodedTypeDef && "sequence" in decodedTypeDef) {
-          for (const subField of decodedTypeDef.sequence) {
-            const goSubFieldName = toGoFieldName(subField.name);
-            lines.push(`${indent}\t\t"_root.${decodedFieldName}.${subField.name}": result.${goDecodedFieldName}.${goSubFieldName},`);
-          }
-        }
-      }
-      lines.push(`${indent}\t}`);
-    }
-    const decodeCall = (type: string) => typeNeedsContext(type, schema)
-      ? `decode${toGoTypeName(type)}WithDecoderAndContext(decoder, instanceCtx)`
-      : `decode${toGoTypeName(type)}WithDecoder(decoder)`;
+    const decodeCall = (type: string) => `decode${toGoTypeName(type)}WithDecoder(decoder)`;
 
     // Decode the type at that position
     if (isInlineUnion) {
-      lines.push(...generateInlineDiscriminatedUnionDecode(instance, rootFields, schema, defaultEndianness, indent + "\t", decodeCall));
+      lines.push(...generateInlineDiscriminatedUnionDecode(instance, sequenceFields, schema, defaultEndianness, indent + "\t", decodeCall));
     } else {
       lines.push(`${indent}\t${fieldName}Value, err := ${decodeCall(instanceType)}`);
       lines.push(`${indent}\tif err != nil {`);
@@ -2291,10 +2266,8 @@ function generateInstanceFieldDecoding(
     }
 
     lines.push(`${indent}}`);
+    lines.push(...publish(instance.name));
     lines.push(``);
-
-    // Track this instance field for subsequent decoding
-    decodedInstanceFields.push({ name: instance.name, typeName: typeof instanceType === 'string' ? instanceType : '' });
   }
 
   // Restore position (for sequential parsing after instance fields)
@@ -2377,15 +2350,24 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
     lines.push(``);
   }
 
+  const publish = goRootPublisher(name, fields, instances, schema, "\t");
+  if (readsRoot(name, schema)) {
+    lines.push(`\tisRoot := decoder.EnterRoot()`);
+    lines.push(`\tif isRoot {`);
+    lines.push(`\t\tdefer decoder.LeaveRoot()`);
+    lines.push(`\t}`);
+  }
+
   // Generate decoding logic for each field
   for (const field of fields) {
     lines.push(...generateDecodeField(field, defaultEndianness, "\t", schema, name));
+    lines.push(...publish(field.name));
   }
 
   // Generate instance field decoding (position-based)
   if (instances && instances.length > 0) {
     lines.push(``);
-    lines.push(...generateInstanceFieldDecoding(instances, schema, defaultEndianness, "\t", fields));
+    lines.push(...generateInstanceFieldDecoding(instances, schema, defaultEndianness, "\t", fields, publish));
   }
 
   lines.push(``);
@@ -2394,6 +2376,33 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
   lines.push(``);
 
   return lines;
+}
+
+/**
+ * Gives the lines that follow the decode of a field of `result`: they publish what `_root.`
+ * paths find in it, if this struct is the message.
+ */
+function goRootPublisher(typeName: string, fields: Field[], instances: any[] | undefined, schema: BinarySchema, indent: string): (fieldName: string) => string[] {
+  if (!readsRoot(typeName, schema)) return () => [];
+  const candidates = rootFields(fields, instances);
+  return (fieldName) => rootPathsBelow(fieldName, candidates, schema).flatMap((path) => {
+    const { value, needed } = goCountValue(path, "result", candidates, schema, typeName);
+    return [
+      `${indent}if ${["isRoot", ...needed].join(" && ")} {`,
+      `${indent}\tdecoder.SetRootValue("_root.${path}", ${value})`,
+      `${indent}}`,
+    ];
+  });
+}
+
+/** Lines that declare `variable`, an int, as the length a `_root.` reference gives. */
+function goRootCount(variable: string, lengthField: string, indent: string): string[] {
+  return [
+    `${indent}${variable}, err := decoder.RootCount("${lengthField}")`,
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, err`,
+    `${indent}}`,
+  ];
 }
 
 /** Count a decode of a type that contains itself towards the nesting limit. */
@@ -3994,9 +4003,11 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
 
       case "field_referenced": {
         const lengthField = field.length_field;
-        const lengthFieldGoName = toGoFieldPath(lengthField);
+        const isRootRef = rootPath(lengthField) !== undefined;
+        if (isRootRef) lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
+        const length = isRootRef ? `${varName}Length` : `result.${toGoFieldPath(lengthField)}`;
         const numUnitsVar = `${varName}NumUnits`;
-        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(result.${lengthFieldGoName})/2, 16)`);
+        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(${length})/2, 16)`);
         lines.push(`${indent}if err != nil {`);
         lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
         lines.push(`${indent}}`);
@@ -4071,8 +4082,10 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
     case "field_referenced": {
       // Length is determined by a separate field (already read into result struct)
       const lengthField = field.length_field;
-      const lengthFieldGoName = toGoFieldPath(lengthField);  // Use toGoFieldPath for dotted paths
-      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(int(result.${lengthFieldGoName}))`);
+      const isRootRef = rootPath(lengthField) !== undefined;
+      if (isRootRef) lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
+      const length = isRootRef ? `${varName}Length` : `int(result.${toGoFieldPath(lengthField)})`;
+      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(${length})`);
       lines.push(`${indent}if err != nil {`);
       lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
       lines.push(`${indent}}`);
@@ -4248,7 +4261,10 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
       fieldIsLocal = localFields.has(firstPart);
     }
 
-    if (fieldIsLocal) {
+    if (rootPath(lengthField) !== undefined) {
+      lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
+      lines.push(...countedLoop(`${varName}Length`));
+    } else if (fieldIsLocal) {
       // Field is local - access directly from result
       lines.push(...countedLoop(`result.${lengthFieldGo}`));
     } else {

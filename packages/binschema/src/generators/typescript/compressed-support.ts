@@ -116,7 +116,7 @@ export function generateDecodeCompressed(
   code += `${indent}const ${uSizeVar} = ${readSizeExpr(sizeType, globalEndianness)};\n`;
   code += `${indent}const ${cLenVar} = ${readSizeExpr(lengthType, globalEndianness)};\n`;
   code += `${indent}const ${decompVar} = decompressRegion(this, ${JSON.stringify(codec)}, ${uSizeVar}, ${cLenVar});\n`;
-  code += `${indent}const ${innerVar} = new ${decoderClassName(innerType)}(${decompVar});\n`;
+  code += `${indent}const ${innerVar} = new ${decoderClassName(innerType)}(${decompVar}, undefined, _root);\n`;
   code += `${indent}${innerVar}.adoptUsage(this);\n`;
   // The region is complete, so running out of bytes inside it is an error more input cannot fix.
   code += `${indent}try {\n`;

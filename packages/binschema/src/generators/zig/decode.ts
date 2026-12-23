@@ -3,6 +3,7 @@
 
 import { translateConditional, translateCount } from "./expression.js";
 import { DEC, ALLOC, ROOT, RT } from "./context.js";
+import { rootPath } from "../root-values.js";
 import { zigFieldLocal, zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
   zigEndianness,
@@ -739,8 +740,7 @@ function emitLengthPrefixDecode(
  * Reference to a field already decoded into the struct result var. Plain names
  * (`len`) and dotted sibling-nested paths (`header.uncompressed_length`,
  * `middle.deep_header.payload_length`) resolve against the local struct value.
- * Cross-struct `../parent` and `_root.` refs need parent/root threading and are
- * handled in a later Phase-3 layer.
+ * A `_root.` ref reads what the message published; a `../parent` ref is not supported.
  */
 function siblingRef(
   fieldRef: string,
@@ -749,19 +749,8 @@ function siblingRef(
   localFields?: any[],
   rootFieldNames?: Set<string>,
 ): string {
-  if (fieldRef.startsWith("_root")) {
-    // `_root.a.b` → read field `a.b` on the decoded entry struct. The threaded
-    // `root` pointer is `?*const anyopaque`; cast it back to the entry type. The
-    // entry decoder seeds `root` to itself, so this is non-null here.
-    if (!rootTypeName) {
-      throw new ZigNotImplemented(`_root reference '${fieldRef}' without a known root type`);
-    }
-    const segs = fieldRef.split(".").slice(1).map((s) => zigFieldName(s));
-    if (segs.length === 0) {
-      throw new ZigNotImplemented(`bare '_root' reference '${fieldRef}'`);
-    }
-    return `@as(*const ${rootTypeName}, @ptrCast(@alignCast(${ROOT}.?))).${segs.join(".")}`;
-  }
+  // The struct that the decode started with has published the value
+  if (rootPath(fieldRef) !== undefined) return `try ${DEC}.rootCount("${fieldRef}")`;
   if (fieldRef.startsWith("../")) {
     throw new ZigNotImplemented(`parent field reference '${fieldRef}' (cross-struct)`);
   }
@@ -777,10 +766,11 @@ function siblingRef(
     );
     if (!have.has(segs[0])) {
       // Not a local field: an ancestor-scope reference. When it names a field of
-      // the entry (root) type, resolve it through the threaded `root` pointer —
-      // the same mechanism `_root.a.b` uses (DNS `qdcount` lives in the header).
+      // the entry (root) type, resolve it through the threaded `root` pointer
+      // (DNS `qdcount` lives in the header). That is null when the decode started
+      // with another type.
       if (rootTypeName && rootFieldNames?.has(segs[0])) {
-        return `@as(*const ${rootTypeName}, @ptrCast(@alignCast(${ROOT}.?))).${segs.join(".")}`;
+        return `@as(*const ${rootTypeName}, @ptrCast(@alignCast(${ROOT} orelse return error.InvalidValue))).${segs.join(".")}`;
       }
       throw new ZigNotImplemented(`cross-struct field reference '${fieldRef}' (ancestor scope)`);
     }

@@ -2,7 +2,7 @@
 // ABOUTME: Plus back_reference / DNS-style label compression pointers (encode + decode).
 
 import type { BinarySchema } from "../../schema/binary-schema.js";
-import { RT, ENC, CTX, DEC, ALLOC } from "./context.js";
+import { RT, ENC, CTX, DEC, ALLOC, ROOT } from "./context.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
@@ -111,7 +111,7 @@ export function emitCompressedDecode(field: any, ctx: EmitCtx, lhs: string, inde
     sizeRead(lengthType, clen, e, indent),
     `${indent}const ${decomp} = try ${RT}.readCompressed(${DEC}, ${ALLOC}, "${codec}", ${usize}, ${clen});`,
     `${indent}var ${region} = ${DEC}.enterRegion(${decomp});`,
-    `${indent}${lhs} = try ${innerName}.decodeWith(${ALLOC}, &${region}, null);`,
+    `${indent}${lhs} = try ${innerName}.decodeWith(${ALLOC}, &${region}, ${ROOT});`,
     `${indent}${DEC}.leaveRegion(&${region});`,
   ];
 }

@@ -5,12 +5,8 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **`_root.` lengths fail outside instances (TypeScript, Go, Rust).** A
-  `length_field: "_root.width"` in a struct that is an ordinary field, array item
-  or union variant is reported missing on decode; Python and Zig work. Rust
-  passes such values in a `HashMap` that it fills per union or instance, and
-  counts a dotted path like `header.count` as one. A `position` of an instance
-  cannot use `_root.` at all in a nested type (rejected by the validator).
+- **A `position` of an instance cannot use `_root.` in a nested type**: the
+  validator rejects it.
 
 - **The Parquet example cannot be decoded as a whole**: the footer of
   `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.

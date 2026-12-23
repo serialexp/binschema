@@ -270,7 +270,7 @@ function generateEnumTypeCode(
 
   // Generate decoder class
   code += `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any, protected root?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
@@ -456,7 +456,7 @@ function generateInstanceClass(
 
       code += `            let value: any;\n`;
       code += generateVariantChain(union.variants, "discriminatorValue", union.discriminator.peek !== undefined, "            ", (variant, indent) =>
-        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n` +
+        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _rootDecoder: this._decoder }, this._root);\n` +
         `${indent}decoder.adoptUsage(this._decoder);\n` +
         `${indent}value = { type: '${variant.type}', value: decoder.decode() };\n` +
         `${indent}this._decoder.adoptUsage(decoder);\n`,
@@ -465,7 +465,7 @@ function generateInstanceClass(
       code += `            this._lazyCache.set('${instance.name}', value);\n`;
     } else {
       // Simple type reference
-      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(Number(position)), { _root: this._root, _rootDecoder: this._decoder });\n`;
+      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(Number(position)), { _rootDecoder: this._decoder }, this._root);\n`;
       code += `            decoder.adoptUsage(this._decoder);\n`;
       code += `            const value = decoder.decode();\n`;
       code += `            this._decoder.adoptUsage(decoder);\n`;
@@ -645,7 +645,7 @@ function generateTypeAliasDecoder(
 ): string {
   const typeName = sanitizeTypeName(schemaName);
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any, protected root?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
@@ -655,13 +655,14 @@ function generateTypeAliasDecoder(
     const nested = nestingTypes(schema).has(schemaName);
     code += `    let value: any = {};\n`;
     if (nested) code += `    this.enterNested();\n`;
-    code += generateDecodeFieldCoreImpl(
+    // Not a struct, so if the decode starts here a struct inside it is the message
+    code += withRoot(generateDecodeFieldCoreImpl(
       { ...aliasedType, name: 'result' },
       schema,
       globalEndianness,
       'result',
       '    '
-    );
+    ), "this.root");
     if (nested) code += `    this.leaveNested();\n`;
     code += `    return value.result;\n`;
   }
@@ -1276,7 +1277,15 @@ function generateEncodeChoice(
 
 /** Expression that decodes a `typeName` with a decoder of its own, from where this decoder is. */
 function decodeWithExpr(typeName: string, contextExpr: string): string {
-  return `this.decodeWith(new ${decoderClassName(typeName)}(this.inputBytes, ${contextExpr}))`;
+  return `this.decodeWith(new ${decoderClassName(typeName)}(this.inputBytes, ${contextExpr}, _root))`;
+}
+
+/**
+ * The body of a `decode` method, after a declaration of `_root` if it needs one: the value
+ * that `_root.` references start from, which is that of the outermost struct being decoded.
+ */
+function withRoot(body: string, value: string): string {
+  return /(?<![.\w])_root\b/.test(body) ? `    const _root: any = ${value};\n${body}` : body;
 }
 
 /**
@@ -1564,7 +1573,7 @@ function generateDecoder(
   const typeName = sanitizeTypeName(schemaName);
 
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
-  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
+  code += `  constructor(input: Uint8Array | number[] | string, protected context?: any, protected root?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
   code += `    super(reader, "${globalBitOrder}");\n`;
   code += `  }\n\n`;
@@ -1583,9 +1592,9 @@ function generateDecoder(
     }
 
     if (nested) code += `    this.enterNested();\n`;
-    for (const field of fields) {
-      code += generateDecodeField(field, schema, globalEndianness, "    ", addTraceLogs);
-    }
+    code += withRoot(
+      fields.map((field) => generateDecodeField(field, schema, globalEndianness, "    ", addTraceLogs)).join(""),
+      "this.root ?? value");
     if (nested) code += `    this.leaveNested();\n`;
 
     code += `    return value;\n`;
@@ -1625,17 +1634,16 @@ function generateDecoderWithLazyFields(
   const nested = nestingTypes(schema).has(schemaName);
   const typeName = sanitizeTypeName(schemaName);
   if (nested) code += `${indent}this.enterNested();\n`;
-  for (const field of fields) {
-    code += generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs);
-  }
+  code += withRoot(
+    fields.map((field) => generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs)).join(""),
+    "this.root ?? value");
   if (nested) code += `${indent}this.leaveNested();\n`;
 
   // Create class instance with lazy getters
   code += `\n${indent}// Create instance with lazy getters for position fields\n`;
   code += `${indent}// Pass root decoder (if available from context) so nested position fields can seek in full byte array\n`;
   code += `${indent}const decoder = this.context?._rootDecoder || this;\n`;
-  code += `${indent}const root = this.context?._root;\n`;
-  code += `${indent}const instance = new ${typeName}Instance(decoder, value, root);\n`;
+  code += `${indent}const instance = new ${typeName}Instance(decoder, value, this.root);\n`;
   code += `${indent}return instance as ${typeName};\n`;
 
   return code;
@@ -1922,7 +1930,7 @@ function generateDecodeDiscriminatedUnionBody(
 
     if (byteBudget) {
       // byte_budget mode: decode from the slice, which is already consumed
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(_budgetSlice, ${baseObject});\n`;
+      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(_budgetSlice, ${baseObject}, _root);\n`;
       c += `${vi}decoder.adoptUsage(this);\n`;
       c += `${vi}const ${resultVar} = decoder.decode();\n`;
       c += `${vi}this.adoptUsage(decoder);\n`;
@@ -2179,7 +2187,7 @@ function generateDecodeTypeReference(
   // A type that contains itself cannot be inlined
   if (nestingTypes(schema).has(typeRef)) {
     const context = typeDefAny.instances?.length > 0
-      ? "{ _root: this.context?._root || this, _rootDecoder: this.context?._rootDecoder || this }"
+      ? "{ _rootDecoder: this.context?._rootDecoder || this }"
       : getOwnerObjectPath(target);
     return `${indent}${target} = ${decodeWithExpr(typeRef, context)};\n`;
   }
@@ -2270,7 +2278,7 @@ function generateDecodeTypeReference(
     // Create instance using decoded data
     // Pass the root decoder (with full bytes) so position fields can seek correctly
     const rootDecoderExpr = "this.context?._rootDecoder || this";
-    code += `${indent}${target} = new ${typeRef}Instance(${rootDecoderExpr}, ${tempVar}, this.context?._root || this as any);\n`;
+    code += `${indent}${target} = new ${typeRef}Instance(${rootDecoderExpr}, ${tempVar}, _root);\n`;
 
     return code;
   }

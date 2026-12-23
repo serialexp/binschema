@@ -106,6 +106,11 @@ export function translateWhen(when: string, value: string, type: ScalarType): st
 
 /** The Zig for a `count_expr`: a usize, or an error when it is not a count. */
 export function translateCount(expression: string, struct: string, fields: Field[] | undefined, schema: BinarySchema): string {
+  return `try ${RT}.expr.count(${translateCountValue(expression, struct, fields, schema)})`;
+}
+
+/** The value of a `count_expr` as a `?i128`: null without the fields that it needs. */
+export function translateCountValue(expression: string, struct: string, fields: Field[] | undefined, schema: BinarySchema): string {
   const { count, present } = resolveCount(expression, fields ?? [], schema);
   const access = accessIn(struct);
   const value = intOperand(count, access);
@@ -113,5 +118,5 @@ export function translateCount(expression: string, struct: string, fields: Field
     ...present.map((condition) => conditionToZig(condition, access)),
     ...new Set(optionalsIn(count, access).map((optional) => `${optional} != null`)),
   ];
-  return `try ${RT}.expr.count(${needed.length ? `if (${needed.join(" and ")}) ${value} else null` : value})`;
+  return needed.length ? `if (${needed.join(" and ")}) ${value} else null` : value;
 }

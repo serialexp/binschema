@@ -150,13 +150,16 @@ export function rustDiscriminator(path: string, fields: Field[], schema: BinaryS
   return { value: accessIn("", schema)(target), type: target.type };
 }
 
-/** Lines that declare `variable`, a usize, as the value of a `count_expr` over decoded fields. */
-export function rustCount(variable: string, expression: string, fields: Field[], schema: BinarySchema, indent: string): string[] {
+/** The value of a `count_expr` over decoded fields as an `Option<i128>`: None without the fields that it needs. */
+export function rustCountValue(expression: string, fields: Field[], schema: BinarySchema): string {
   const { count, present } = resolveCount(expression, fields, schema);
   const access = accessIn("", schema);
-  const text = JSON.stringify(expression);
   const value = optionOperand(count, access);
-  // Without the fields that it needs, a count has no value
   const needed = present.map((condition) => conditionToRust(condition, access, present.length > 1)).join(" && ");
-  return [`${indent}let ${variable} = ${EXPR}::count(${needed ? `if ${needed} { ${value} } else { None }` : value}, ${text})?;`];
+  return needed ? `if ${needed} { ${value} } else { None }` : value;
+}
+
+/** Lines that declare `variable`, a usize, as the value of a `count_expr` over decoded fields. */
+export function rustCount(variable: string, expression: string, fields: Field[], schema: BinarySchema, indent: string): string[] {
+  return [`${indent}let ${variable} = ${EXPR}::count(${rustCountValue(expression, fields, schema)}, ${JSON.stringify(expression)})?;`];
 }

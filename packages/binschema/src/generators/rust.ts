@@ -19,7 +19,7 @@ import {
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
-import { convertConditionalToRust, convertWhenToRust, isFieldConditional, isOptionByCondition, rustCount, rustDiscriminator } from "./rust-expression.js";
+import { convertConditionalToRust, convertWhenToRust, isFieldConditional, isOptionByCondition, rustCount, rustCountValue, rustDiscriminator } from "./rust-expression.js";
 import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName,
   toRustLocalName, toRustTypeName,
@@ -27,6 +27,7 @@ import {
 import { joinBitRuns } from "./measurable-size.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
+import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 
 /**
  * Options for Rust code generation
@@ -485,10 +486,8 @@ function typeNeedsDecodeContext(typeName: string, schema: BinarySchema): boolean
     if (field.type === "array" && fieldAny.kind === "field_referenced") {
       const lengthField = fieldAny.length_field;
       if (!lengthField) continue;
-      // `_root.X` is unconditionally non-local.
-      if (typeof lengthField === "string" && lengthField.startsWith("_root.")) {
-        return true;
-      }
+      // The decoder has the value
+      if (rootPath(lengthField) !== undefined) continue;
       if (!localFields.has(lengthField)) {
         return true;
       }
@@ -2325,17 +2324,29 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     lines.push(`        let _ = &mut __field_id_acc;`);
   }
 
+  const usesRoot = schemaTypeName !== undefined && readsRoot(schemaTypeName, schema);
+  const rootStart = lines.length;
+  const candidates = usesRoot ? rootFields(fields, instances) : [];
+  /** Publishes what `_root.` paths find in a decoded field, if this struct is the message. */
+  const publish = (fieldName: string | undefined): string[] => !usesRoot || !fieldName ? [] :
+    rootPathsBelow(fieldName, candidates, schema).flatMap((path) => [
+      `        if is_root {`,
+      `            decoder.set_root_value("_root.${path}", ${rustCountValue(path, candidates, schema)});`,
+      `        }`,
+    ]);
+
   // Generate decoding logic for each field
   // Note: We decode ALL fields (including unnamed) because they may be referenced
   // by other fields (e.g., as length_field for arrays)
   for (let fieldIdx = 0; fieldIdx < fields.length; fieldIdx++) {
     const field = fields[fieldIdx];
     lines.push(...generateDecodeField(field, defaultEndianness, "        ", name, schema, fields, needsContext, alignments[fieldIdx]));
+    lines.push(...publish(field.name));
   }
 
   // Generate instance field decoding (position-based)
   if (hasInstances) {
-    lines.push(...generateInstanceFieldDecoding(instances!, name, fields, schema, defaultEndianness, "        "));
+    lines.push(...generateInstanceFieldDecoding(instances!, name, fields, schema, defaultEndianness, "        ", publish));
   }
 
   // Construct the result - only include named, non-padding fields in the struct
@@ -2363,6 +2374,11 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     }
   }
   lines.push(`        })`);
+  if (usesRoot) {
+    const body = lines.splice(rootStart);
+    const isRoot = body.some((line) => line.includes("if is_root {")) ? "is_root" : "_";
+    lines.push(`        decoder.as_root(|decoder, ${isRoot}| {`, ...indentBlock(body), `        })`);
+  }
   if (schemaTypeName) guardNesting(lines, bodyStart, schemaTypeName, schema);
   lines.push(`    }`);
 
@@ -2376,9 +2392,12 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
 function guardNesting(lines: string[], bodyStart: number, schemaTypeName: string, schema: BinarySchema): void {
   if (!nestingTypes(schema).has(schemaTypeName)) return;
   const body = lines.splice(bodyStart);
-  lines.push(`        decoder.nested(|decoder| {`);
-  for (const line of body) lines.push(line ? `    ${line}` : line);
-  lines.push(`        })`);
+  lines.push(`        decoder.nested(|decoder| {`, ...indentBlock(body), `        })`);
+}
+
+/** The lines one level deeper. */
+function indentBlock(lines: string[]): string[] {
+  return lines.map((line) => (line ? `    ${line}` : line));
 }
 
 /**
@@ -2429,7 +2448,8 @@ function generateInstanceFieldDecoding(
   sequenceFields: Field[],
   schema: BinarySchema,
   defaultEndianness: string,
-  indent: string
+  indent: string,
+  publish: (fieldName: string) => string[]
 ): string[] {
   const lines: string[] = [];
 
@@ -2441,10 +2461,6 @@ function generateInstanceFieldDecoding(
   lines.push(`${indent}// Decode instance fields (position-based)`);
   lines.push(`${indent}let outer_view = decoder.view_input();`);
   lines.push(``);
-
-  // Composite instances decoded so far, in order: a later instance may reference
-  // their scalar fields as `<instance>.<field>` (e.g. `end_of_central_dir.total_entries`).
-  const decodedInstances: { name: string; rustName: string; type: string }[] = [];
 
   for (const instance of instances) {
     const instanceType = instance.type;
@@ -2488,37 +2504,7 @@ function generateInstanceFieldDecoding(
       // Composite type - use appropriate decode_with_decoder (Output if split, plain if unified)
       const instNeedsSplit = typeNeedsInputOutputSplit(instanceType, schema);
       const instDecodeType = instNeedsSplit ? `${rustTypeName}Output` : rustTypeName;
-      const instNeedsCtx = typeNeedsDecodeContext(instanceType, schema);
-      if (instNeedsCtx) {
-        // Build a context HashMap of the parent's already-decoded scalar
-        // fields so the instance type can resolve `_root.X` references.
-        lines.push(`${indent}let mut __instance_ctx: HashMap<std::string::String, u64> = HashMap::new();`);
-        for (const sf of sequenceFields) {
-          if (!sf.name) continue;
-          const sfRust = toRustLocalName(sf.name);
-          const sfType = sf.type as string;
-          if (["uint8", "uint16", "uint32", "uint64"].includes(sfType)) {
-            lines.push(`${indent}__instance_ctx.insert("${sf.name}".to_string(), ${sfRust} as u64);`);
-          } else if (["int8", "int16", "int32", "int64"].includes(sfType)) {
-            lines.push(`${indent}__instance_ctx.insert("${sf.name}".to_string(), ${sfRust} as u64);`);
-          }
-        }
-        for (const prev of decodedInstances) {
-          const prevSequence = schema.types[prev.type] && "sequence" in schema.types[prev.type]
-            ? (schema.types[prev.type] as any).sequence as Field[]
-            : [];
-          for (const sub of prevSequence) {
-            if (!sub.name) continue;
-            const subType = sub.type as string;
-            if (!["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(subType)) continue;
-            lines.push(`${indent}__instance_ctx.insert("${prev.name}.${sub.name}".to_string(), ${prev.rustName}.${toRustFieldName(sub.name)} as u64);`);
-          }
-        }
-        lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder_and_context(decoder, Some(&__instance_ctx))?;`);
-      } else {
-        lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder(decoder)?;`);
-      }
-      decodedInstances.push({ name: instance.name, rustName: fieldName, type: instanceType });
+      lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder(decoder)?;`);
     } else if (typeDef && "variants" in typeDef) {
       // Discriminated union
       lines.push(`${indent}let ${fieldName} = ${rustTypeName}::decode_with_decoder(decoder)?;`);
@@ -2527,6 +2513,7 @@ function generateInstanceFieldDecoding(
       lines.push(`${indent}let ${fieldName} = ${rustTypeName}::decode_with_decoder(decoder)?;`);
     }
 
+    lines.push(...publish(instance.name));
     lines.push(``);
   }
 
@@ -3210,8 +3197,7 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
       }
       case "field_referenced": {
         const lengthField = field.length_field;
-        const lengthFieldRust = toRustLocalName(lengthField);
-        lines.push(`${indent}let num_units = ${lengthFieldRust} as usize / 2;`);
+        lines.push(`${indent}let num_units = ${rustLength(lengthField)} / 2;`);
         lines.push(`${indent}let mut code_units = Vec::with_capacity(decoder.capacity_hint(num_units));`);
         lines.push(`${indent}for _ in 0..num_units {`);
         lines.push(`${indent}    code_units.push(${emitDecoderRead("uint16", stringRustEndianness, aligned)});`);
@@ -3261,8 +3247,8 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
     case "field_referenced": {
       // Length is determined by another field that was already decoded
       const lengthField = field.length_field;
-      const lengthFieldRust = toRustLocalName(lengthField);
-      lines.push(`${indent}let bytes = decoder.read_bytes_vec(${lengthFieldRust} as usize)?;`);
+      lines.push(`${indent}let length = ${rustLength(lengthField)};`);
+      lines.push(`${indent}let bytes = decoder.read_bytes_vec(length)?;`);
       lines.push(generateBytesToString(varName, "bytes", encoding, indent));
       break;
     }
@@ -3272,6 +3258,13 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
   }
 
   return lines;
+}
+
+/** The length that another field gives, as a usize: a decoded one of this struct, or one of the message. */
+function rustLength(lengthField: string): string {
+  return rootPath(lengthField) === undefined
+    ? `${toRustLocalName(lengthField)} as usize`
+    : `decoder.root_count("${lengthField}")?`;
 }
 
 /**
@@ -3333,36 +3326,34 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
   } else if (kind === "field_referenced") {
     const lengthField = field.length_field;
 
-    // Check if the length field is local to the current type. `_root.X` is by
-    // definition non-local — it walks up to the root struct.
+    // Check if the length field is local to the current type
     let fieldIsLocal = true;
-    const isRootRef = typeof lengthField === "string" && lengthField.startsWith("_root.");
+    const isRootRef = rootPath(lengthField) !== undefined;
     if (containingTypeName && schema) {
       const localFields = getTypeFieldNames(containingTypeName, schema);
       const firstPart = lengthField.split('.')[0];
-      fieldIsLocal = !isRootRef && localFields.has(firstPart);
+      fieldIsLocal = isRootRef || localFields.has(firstPart);
     }
 
     if (fieldIsLocal) {
-      // Field is local - access directly. Safe to compute the Rust identifier
-      // here because _root references take the parent-context branch below.
-      const lengthFieldRust = toRustLocalName(lengthField);
-      if (bulkBytes) {
-        return [...lines, ...readBulkBytes(`${lengthFieldRust} as usize`)];
+      // The decoder has a value of the message. Reading it borrows the decoder, so
+      // it gets a variable of its own.
+      let length = rustLength(lengthField);
+      if (isRootRef) {
+        lines.push(`${indent}let ${varName}length = ${length};`);
+        length = `${varName}length`;
       }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${lengthFieldRust} as usize`, items, schema)});`);
-      lines.push(`${indent}for _ in 0..${lengthFieldRust} as usize {`);
+      if (bulkBytes) {
+        return [...lines, ...readBulkBytes(length)];
+      }
+      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(length, items, schema)});`);
+      lines.push(`${indent}for _ in 0..${length} {`);
     } else {
-      // Field is in parent context - look it up from ctx. Strip the `_root.`
-      // prefix when present so the lookup key is just the leaf field name; the
-      // root struct's instance dispatcher inserts its own scalar fields under
-      // those bare names.
-      const ctxKey = isRootRef ? lengthField.slice("_root.".length) : lengthField;
       lines.push(`${indent}// Length field "${lengthField}" is from parent context`);
       lines.push(`${indent}let ${varName}length = ctx`);
-      lines.push(`${indent}    .and_then(|c| c.get("${ctxKey}"))`);
+      lines.push(`${indent}    .and_then(|c| c.get("${lengthField}"))`);
       lines.push(`${indent}    .copied()`);
-      lines.push(`${indent}    .ok_or_else(|| binschema_runtime::BinSchemaError::ContextMissing("${ctxKey}".to_string()))? as usize;`);
+      lines.push(`${indent}    .ok_or_else(|| binschema_runtime::BinSchemaError::ContextMissing("${lengthField}".to_string()))? as usize;`);
       if (bulkBytes) {
         return [...lines, ...readBulkBytes(`${varName}length`)];
       }

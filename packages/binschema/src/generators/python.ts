@@ -1026,7 +1026,7 @@ function generateCompressedDecode(field: any, fieldAssign: string, indent: strin
   code += `${indent}${decompVar} = decompress_region(decoder, ${JSON.stringify(codec)}, ${uSizeVar}, ${cLenVar})\n`;
   code += `${indent}${regionVar} = ${innerType}Decoder(${decompVar})\n`;
   code += `${indent}decoder.enter_region(${regionVar})\n`;
-  code += `${indent}${fieldAssign} = ${regionVar}.decode()\n`;
+  code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.value_type)}(${regionVar}, _root)\n`;
   code += `${indent}decoder.leave_region(${regionVar})\n`;
   return code;
 }

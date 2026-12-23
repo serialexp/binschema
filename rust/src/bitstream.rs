@@ -3,6 +3,7 @@
 
 use crate::{BinSchemaError, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endianness {
@@ -617,6 +618,9 @@ pub struct BitStreamDecoder<'a> {
     decompressed_bytes: u64,
     /// Values of recursive types being decoded right now.
     nesting_depth: usize,
+    /// What the message being decoded has published for `_root.<path>`, once its
+    /// decode has started. Regions share it.
+    root_values: Option<Arc<Vec<(&'static str, Option<i128>)>>>,
 }
 
 /// The limit that applies until [`set_max_nesting_depth`] is called.
@@ -650,6 +654,7 @@ impl<'a> BitStreamDecoder<'a> {
             zero_width_items: 0,
             decompressed_bytes: 0,
             nesting_depth: 0,
+            root_values: None,
         }
     }
 
@@ -665,6 +670,7 @@ impl<'a> BitStreamDecoder<'a> {
             zero_width_items: self.zero_width_items,
             decompressed_bytes: self.decompressed_bytes,
             nesting_depth: self.nesting_depth,
+            root_values: self.root_values.clone(),
             ..BitStreamDecoder::new(bytes, bit_order)
         }
     }
@@ -694,6 +700,33 @@ impl<'a> BitStreamDecoder<'a> {
         let result = decode(self);
         self.nesting_depth -= 1;
         result
+    }
+
+    /// Decode a struct with `decode`, which is told whether the struct is the
+    /// message itself: the outermost one of this decode. That one publishes the
+    /// values which nested types refer to as `_root.<path>`.
+    pub fn as_root<T>(&mut self, decode: impl FnOnce(&mut Self, bool) -> Result<T>) -> Result<T> {
+        if self.root_values.is_some() {
+            return decode(self, false);
+        }
+        self.root_values = Some(Arc::default());
+        let result = decode(self, true);
+        self.root_values = None;
+        result
+    }
+
+    /// Publish the value of the message's field at `path`, which starts with `_root.`.
+    pub fn set_root_value(&mut self, path: &'static str, value: Option<i128>) {
+        Arc::make_mut(self.root_values.get_or_insert_default()).push((path, value));
+    }
+
+    /// The length that the message's field at `path` holds. Fails if the message
+    /// has no such value, or has not decoded it yet.
+    pub fn root_count(&self, path: &str) -> Result<usize> {
+        let value = self.root_values.iter().flat_map(|values| values.iter())
+            .find(|(published, _)| *published == path)
+            .and_then(|(_, value)| *value);
+        crate::expr::count(value, path)
     }
 
     /// Count a region that expands to `size` bytes towards the `limit` for the

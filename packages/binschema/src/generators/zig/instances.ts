@@ -117,7 +117,7 @@ function resolveInstancePosition(position: any): string {
  * (in declaration order, so a later instance may reference an earlier one's
  * fields), then restores the cursor.
  */
-export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, indent = "        "): string[] {
+export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, publish: (fieldName: string) => string[], indent = "        "): string[] {
   const insts = (typeDef.instances || []) as any[];
   if (insts.length === 0) return [];
   const lines: string[] = [];
@@ -134,7 +134,7 @@ export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, indent = "      
     lines.push(`${indent}    try ${DEC}.seek(${posVar});`);
     const lhs = `result.${zigFieldName(inst.name)}`;
     lines.push(...emitDecodeValue(boxedInstanceShape(inst, ctx.selfTypeName, ctx.schema), ctx, lhs, "result", indent + "    "));
-    lines.push(`${indent}}`);
+    lines.push(`${indent}}`, ...publish(inst.name));
   }
   lines.push(`${indent}try ${DEC}.popPosition();`);
   return lines;
