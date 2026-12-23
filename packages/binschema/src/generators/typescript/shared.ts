@@ -26,12 +26,17 @@ export interface DocBlock {
 }
 
 /**
- * TypeScript reserved types that conflict with schema type names
+ * Names that a schema type cannot have in TypeScript as they are: the types of the
+ * language, and what generated code uses or imports. `BitStream` and `SeekableBitStream`
+ * are among them for the names of their encoder and decoder class.
  */
 export const TS_RESERVED_TYPES = new Set([
   "string", "number", "boolean", "object", "symbol", "bigint",
   "undefined", "null", "any", "void", "never", "unknown",
   "Array", "Promise", "Map", "Set", "Date", "RegExp", "Error",
+  "Uint8Array", "Record", "AsyncGenerator", "ReadableStreamDefaultReader",
+  "BitStream", "BitStreamEncoder", "BitStreamDecoder", "SeekableBitStream", "SeekableBitStreamDecoder",
+  "BinSchemaError", "ErrorCode", "Endianness", "EncodingContext",
 ]);
 
 /**

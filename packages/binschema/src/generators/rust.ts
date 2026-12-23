@@ -1246,7 +1246,7 @@ function collectBitfieldTypes(schema: BinarySchema): Record<string, BitfieldDef>
       for (const field of (typeDef as any).sequence) {
         if (field.type === "bitfield" && field.fields && Array.isArray(field.fields) && field.fields.length > 0) {
           // Generate a unique struct name based on containing type and field name
-          const structName = `${toRustTypeName(typeName)}${toRustTypeName(field.name)}`;
+          const structName = inlineEnumName(typeName, field.name);
           bitfieldTypes[structName] = {
             size: field.size || 8,
             fields: field.fields,
@@ -1347,7 +1347,7 @@ function generateInputStruct(name: string, schemaTypeName: string, fields: Field
     // Special handling for bitfields with sub-fields - use generated struct name
     let rustType: string;
     if (field.type === "bitfield" && (field as any).fields && Array.isArray((field as any).fields) && (field as any).fields.length > 0) {
-      rustType = `${name}${toRustTypeName(field.name)}`;
+      rustType = inlineEnumName(name, field.name);
     } else {
       rustType = mapFieldToRustTypeForInput(field, schema, schemaTypeName);
     }
@@ -1385,7 +1385,7 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
     // Special handling for bitfields with sub-fields - use generated struct name
     let rustType: string;
     if (field.type === "bitfield" && (field as any).fields && Array.isArray((field as any).fields) && (field as any).fields.length > 0) {
-      rustType = `${name}${toRustTypeName(field.name)}`;
+      rustType = inlineEnumName(name, field.name);
     } else {
       rustType = mapFieldToRustType(field, schema, schemaTypeName);
     }
@@ -1437,7 +1437,7 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
     // Special handling for bitfields with sub-fields - use generated struct name
     let rustType: string;
     if (field.type === "bitfield" && (field as any).fields && Array.isArray((field as any).fields) && (field as any).fields.length > 0) {
-      rustType = `${name}${toRustTypeName(field.name)}`;
+      rustType = inlineEnumName(name, field.name);
     } else {
       rustType = mapFieldToRustType(field, schema, schemaTypeName);
     }
@@ -1493,7 +1493,7 @@ function generateSimpleStruct(name: string, fields: Field[], schemaTypeName?: st
     }
     let rustType: string;
     if (field.type === "bitfield" && (field as any).fields && Array.isArray((field as any).fields) && (field as any).fields.length > 0) {
-      rustType = `${name}${toRustTypeName(field.name)}`;
+      rustType = inlineEnumName(name, field.name);
     } else {
       rustType = mapFieldToRustType(field, undefined, schemaTypeName);
     }
@@ -2617,7 +2617,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       if (subFields && Array.isArray(subFields) && subFields.length > 0 && containingTypeName) {
         // Bitfield with sub-fields - use the struct's decode method
         // Note: decoder is already &mut, so pass it directly without additional &mut
-        const bitfieldStructName = `${containingTypeName}${toRustTypeName(field.name)}`;
+        const bitfieldStructName = inlineEnumName(containingTypeName, field.name);
         lines.push(`${indent}let ${varName} = ${bitfieldStructName}::decode(decoder)?;`);
       } else {
         // Bitfield without sub-fields - read as packed integer
@@ -2885,7 +2885,7 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
     case "bitfield": {
       const subFields = (field as any).fields;
       if (subFields && Array.isArray(subFields) && subFields.length > 0 && containingTypeName) {
-        const bitfieldStructName = `${containingTypeName}${toRustTypeName(field.name)}`;
+        const bitfieldStructName = inlineEnumName(containingTypeName, field.name);
         lines.push(`${indent}let ${varName} = ${bitfieldStructName}::decode(decoder)?;`);
       } else {
         const bitSize = (field as any).size || 8;

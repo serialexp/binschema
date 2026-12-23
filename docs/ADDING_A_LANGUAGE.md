@@ -722,6 +722,13 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     field: the budget of its union was ignored everywhere. Suites `byte_budget_*`,
     `instance_byte_budget*`.
 
+37. **A type name is anybody's word too** (see 13). A schema type called `Option`, `Error`
+    or `BitStream` hides the type, the global or the runtime class that generated code
+    uses under that name. Append a `_` to the names that are taken, in the one function
+    that names types, and use that function wherever a type is declared or referred to.
+    Let the harness compile the code as it was generated, in a module per suite: one
+    that renames types with regular expressions cannot see this. Suites `type_names_*`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

@@ -255,8 +255,9 @@ cases). Work through in order; each item is one commit.
     variant of that union: the dictionary keys differed. They are the bytes now.
   - [x] Rust encoding cloned subtrees when it converted Output to Input at every
     level. Output types now encode themselves.
-  - [ ] Rust code uses bare `Vec` and `Option`, which schema types of those names
-    hide.
+  - [x] Rust code uses bare `Vec` and `Option`, which schema types of those names
+    hide. Such a type gets a `_` behind its name now, as TypeScript did for some;
+    `BitStream` was a problem in TypeScript and Python as well. Suites `type_names_*`.
 - [x] **T17 Rust generator ignores inline `optional` value type config.**
   `packages/binschema/src/generators/rust.ts` (~8395–8410 encode, ~8623–8650
   decode) maps only the type of an inline `value_type` object, dropping

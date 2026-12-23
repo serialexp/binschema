@@ -112,13 +112,33 @@ export function toRustLocalName(name: string | undefined): string {
  * Converts a type name to Rust type name (PascalCase)
  */
 export function toRustTypeName(name: string): string {
-  if (!name) return name;
-  // Convert snake_case to PascalCase
-  return name
+  const pascal = toPascalCase(name);
+  return TAKEN_TYPE_NAMES.has(pascal) ? `${pascal}_` : pascal;
+}
+
+function toPascalCase(name: string): string {
+  return (name ?? "")
     .split('_')
     .map(part => part.charAt(0).toUpperCase() + part.slice(1))
     .join('');
 }
+
+/**
+ * Names that generated code uses without a path: the standard prelude, whose traits
+ * have to be in scope for their methods, and what the file imports. A schema type
+ * with one of these names would hide it, so that type gets a `_` behind its name.
+ * `String` is not among them: generated code writes `std::string::String`.
+ */
+export const TAKEN_TYPE_NAMES = new Set([
+  "Self",
+  "Send", "Sync", "Sized", "Copy", "Unpin", "Drop", "Fn", "FnMut", "FnOnce",
+  "Box", "ToOwned", "Clone", "PartialEq", "PartialOrd", "Eq", "Ord",
+  "AsRef", "AsMut", "Into", "From", "TryFrom", "TryInto", "Default",
+  "Iterator", "Extend", "IntoIterator", "DoubleEndedIterator", "ExactSizeIterator", "FromIterator",
+  "Option", "Some", "None", "Result", "Ok", "Err", "ToString", "Vec",
+  "BitStreamEncoder", "BitStreamDecoder", "Endianness", "BitOrder", "BinSchemaError",
+  "EncodeContext", "FieldValue", "HashMap",
+]);
 
 /**
  * Maps endianness string to Rust enum variant
@@ -145,5 +165,5 @@ export function mapBitOrder(bitOrder: string): string {
  * E.g., parentType="FloorEntry", fieldName="data" → "FloorEntryData"
  */
 export function inlineEnumName(parentTypeName: string, fieldName: string): string {
-  return `${toRustTypeName(parentTypeName)}${toRustTypeName(fieldName)}`;
+  return toRustTypeName(`${toPascalCase(parentTypeName)}${toPascalCase(fieldName)}`);
 }

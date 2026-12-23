@@ -1476,7 +1476,7 @@ function generateEncodeInFull(
 
   // Handle enum types - write the underlying repr value
   if (isEnumType(typeDef)) {
-    return generateEnumEncodeBody(typeRef, typeDefAny.repr, valuePath, indent, globalEndianness);
+    return generateEnumEncodeBody(sanitizeTypeName(typeRef), typeDefAny.repr, valuePath, indent, globalEndianness);
   }
 
   // Handle standalone string types - encode using the aliased string type
@@ -2047,7 +2047,7 @@ function generateDecodeTypeReference(
 
   // Handle enum types - read repr value and validate
   if (isEnumType(typeDef)) {
-    const reverseMapName = `${typeRef}_fromValue`;
+    const reverseMapName = `${sanitizeTypeName(typeRef)}_fromValue`;
     let code = '';
     let readExpr: string;
     switch (typeDefAny.repr) {
@@ -2129,7 +2129,7 @@ function generateDecodeTypeReference(
     }
 
     // Create instance using decoded data
-    code += `${indent}${target} = new ${typeRef}Instance(this, ${tempVar}, _root);\n`;
+    code += `${indent}${target} = new ${sanitizeTypeName(typeRef)}Instance(this, ${tempVar}, _root);\n`;
 
     return code;
   }

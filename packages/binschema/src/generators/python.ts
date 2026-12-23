@@ -53,6 +53,16 @@ function toPascalCase(name: string): string {
     .join('');
 }
 
+/**
+ * What the names of the classes for a schema type start with. The runtime has classes
+ * called `BitStreamEncoder` and `SeekableBitStreamDecoder`, which those of a type with
+ * such a name would replace, so they get a `_`.
+ */
+function pyClassName(name: string): string {
+  const pascal = toPascalCase(name);
+  return pascal === "BitStream" || pascal === "SeekableBitStream" ? `${pascal}_` : pascal;
+}
+
 // Unique counter for generated variable names to avoid collisions in nested arrays
 let _varCounter = 0;
 function uniqueVar(prefix: string): string {
@@ -143,7 +153,7 @@ function mapFieldToPythonType(field: any, schema: BinarySchema): string {
   if (!isBuiltinFieldType(fieldType)) {
     // Type reference - check if it's a known type in the schema
     if (fieldType && schema.types[fieldType]) {
-      return toPascalCase(fieldType);
+      return pyClassName(fieldType);
     }
     return "Any";
   }
@@ -970,7 +980,7 @@ function generateOptionalEncode(field: any, fieldAccess: string, indent: string,
 function generateEnumCheck(enumName: string, value: string, indent: string): string {
   return (
     `${indent}if ${value} not in _${toSnakeCase(enumName)}_from_value:\n` +
-    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid ${toPascalCase(enumName)} value: {${value.replace(/"/g, "'")}}")\n`
+    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid ${pyClassName(enumName)} value: {${value.replace(/"/g, "'")}}")\n`
   );
 }
 
@@ -1051,7 +1061,7 @@ function pyReadSize(sizeType: string, endianness: string): string {
  * `[uncompressed_size][compressed_length][compressed_bytes]`.
  */
 function generateCompressedEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema): string {
-  const innerType = toPascalCase(typeof field.value_type === "string" ? field.value_type : "");
+  const innerType = pyClassName(typeof field.value_type === "string" ? field.value_type : "");
   const codec: string = field.codec;
   const sizeType: string = field.size_type || "uint32";
   const lengthType: string = field.length_type || "uint32";
@@ -1074,7 +1084,7 @@ function generateCompressedEncode(field: any, fieldAccess: string, indent: strin
  * and expand the region, then decode the inner type from a decoder of its own.
  */
 function generateCompressedDecode(field: any, fieldAssign: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
-  const innerType = toPascalCase(typeof field.value_type === "string" ? field.value_type : "");
+  const innerType = pyClassName(typeof field.value_type === "string" ? field.value_type : "");
   const codec: string = field.codec;
   const sizeType: string = field.size_type || "uint32";
   const lengthType: string = field.length_type || "uint32";
@@ -1206,7 +1216,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       code += `${indent}${sumVar} = 0\n`;
       code += `${indent}_array_${field.name} = _ctx.tracked_array("${arrayName}")\n`;
       code += `${indent}for _item in _array_${field.name}.of_type("${elementType}") if _array_${field.name} else ():\n`;
-      code += `${indent}    ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_item, EncodeContext(trial_mode=True)))\n`;
+      code += `${indent}    ${sumVar} += len(${pyClassName(elementType)}Encoder().encode(_item, EncodeContext(trial_mode=True)))\n`;
     }
     const offset = computed.offset || 0;
     if (offset) code += `${indent}${sumVar} += ${offset}\n`;
@@ -1395,7 +1405,7 @@ function selectedValue(field: any, { path, filterType }: SelectorTarget, schema:
 }
 
 function encodedSelectedItem(field: any, selected: SelectorTarget, schema: BinarySchema): string {
-  return `${toPascalCase(selected.filterType)}Encoder().encode(${selectedValue(field, selected, schema)}, EncodeContext(trial_mode=True))`;
+  return `${pyClassName(selected.filterType)}Encoder().encode(${selectedValue(field, selected, schema)}, EncodeContext(trial_mode=True))`;
 }
 
 /** Python's name for the encoding in which a length_of field counts the bytes of a string. */
@@ -1536,7 +1546,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += `${indent}${lengthVar} = _logical_length(_target_val_${field.name}, ${encoding})\n`;
   } else if (resolvedType && schema.types[resolvedType]) {
     // Schema-typed target — trial-encode via the dedicated encoder.
-    const encClass = `${toPascalCase(resolvedType)}Encoder`;
+    const encClass = `${pyClassName(resolvedType)}Encoder`;
     const context = needsEncodeContext(resolvedType, schema) ? ", _ctx.measuring()" : "";
     code += `${indent}${lengthVar} = len(${encClass}().encode(_target_val_${field.name}${context}))\n`;
   } else if (isInlineComposite) {
@@ -2382,7 +2392,7 @@ export function generatePython(
 function generateStructCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
   _varCounter = 0; // Reset counter for each struct
   const lines: string[] = [];
-  const className = toPascalCase(name);
+  const className = pyClassName(name);
   const fields = typeDef.sequence || [];
 
   // Encoder class
@@ -2641,7 +2651,7 @@ function pyPositionPath(path: string): string {
 
 function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endianness: string): string[] {
   const lines: string[] = [];
-  const className = toPascalCase(name);
+  const className = pyClassName(name);
   const variants = typeDef.variants as Record<string, number>;
   const repr = typeDef.repr as string;
   const bitOrder = "msb_first"; // Enums don't use bit order
@@ -2700,7 +2710,7 @@ function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endi
 
 /** The encoder class, decode function and decoder class of a type that is no struct, by which a union can hold it too. */
 function generateValueTypeCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
-  const className = toPascalCase(name);
+  const className = pyClassName(name);
   // Named types are no Python types that an annotation could refer to
   const valueType = typeDef.type === "array" ? "list" : isBuiltinFieldType(typeDef.type) ? mapFieldToPythonType(typeDef, { ...schema, types: {} }) : "Any";
   const definition = { ...typeDef, name: undefined };
@@ -2788,7 +2798,7 @@ function generateNestedEncode(typeName: string, valueExpr: string, schema: Binar
   const lines = [`_nested = encoder.begin_nested()`];
   if (references) lines.push(`_sub_pos_before = encoder.byte_offset`, `_sub_dp_before = len(_ctx.deferred_patches)`);
   if (offsets) lines.push(`_saved_abs_off = _ctx.absolute_byte_offset`, `_ctx.absolute_byte_offset += encoder.byte_offset`);
-  lines.push(`${toPascalCase(typeName)}Encoder().encode_content(_nested, ${valueExpr}${context})`);
+  lines.push(`${pyClassName(typeName)}Encoder().encode_content(_nested, ${valueExpr}${context})`);
   if (offsets) lines.push(`_ctx.absolute_byte_offset = _saved_abs_off`);
   lines.push(`encoder.end_nested(_nested)`);
   if (references) {
@@ -2800,7 +2810,7 @@ function generateNestedEncode(typeName: string, valueExpr: string, schema: Binar
 /** Remember where a value of a named type starts, if a later back_reference may point to it. */
 function generateValueRecording(typeName: string, valueExpr: string, schema: BinarySchema, indent: string): string {
   if (!isPointedTo(typeName, schema)) return '';
-  return `${indent}_ctx.record_value(_ctx.value_key(${toPascalCase(typeName)}Encoder(), ${valueExpr}), encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
+  return `${indent}_ctx.record_value(_ctx.value_key(${pyClassName(typeName)}Encoder(), ${valueExpr}), encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
 }
 
 /** The type that a back_reference points to, which has an encoder class and a decode function of its own. */
@@ -2824,7 +2834,7 @@ function generateBackReferenceEncode(definition: any, valueExpr: string, indent:
   const endiannessArg = storage === "uint8" ? "" : `, "${definition.endianness || endianness}"`;
   const inFull = generateNestedEncode(target, valueExpr, schema, "    ").trimEnd();
   const lines = [
-    `_key = _ctx.value_key(${toPascalCase(target)}Encoder(), ${valueExpr})`,
+    `_key = _ctx.value_key(${pyClassName(target)}Encoder(), ${valueExpr})`,
     `_offset = _ctx.written_at(_key)`,
     ...(relative ? [
       `if _offset is not None:`,
@@ -2882,7 +2892,7 @@ function generateBackReferenceTypeCode(
   bitOrder: string
 ): string[] {
   const lines: string[] = [];
-  const className = toPascalCase(name);
+  const className = pyClassName(name);
 
   lines.push(`class ${className}Encoder(BitStreamEncoder):`);
   lines.push(`    def __init__(self):`);

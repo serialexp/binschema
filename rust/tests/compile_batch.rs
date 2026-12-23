@@ -111,6 +111,15 @@ fn find_test_files(dir: &str) -> Vec<PathBuf> {
 }
 
 #[derive(serde::Deserialize)]
+struct GeneratedCorpus {
+    suites: Vec<GeneratedSuite>,
+    taken_type_names: std::collections::HashSet<String>,
+}
+
+/// Names that the generator does not give to a schema type as they are
+static TAKEN_TYPE_NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+
+#[derive(serde::Deserialize)]
 struct GeneratedSuite {
     name: String,
     code: Option<String>,
@@ -124,189 +133,15 @@ fn generate_rust_code(tests_dir: &str) -> HashMap<String, Result<String, String>
         .output()
         .expect("Run bun");
     assert!(output.status.success(), "Code generation failed: {}", String::from_utf8_lossy(&output.stderr));
-    let suites: Vec<GeneratedSuite> = serde_json::from_slice(&output.stdout).expect("Parse generated suites");
-    suites
+    let corpus: GeneratedCorpus = serde_json::from_slice(&output.stdout).expect("Parse generated suites");
+    TAKEN_TYPE_NAMES.set(corpus.taken_type_names).expect("Generate the corpus once");
+    corpus.suites
         .into_iter()
         .filter_map(|suite| {
             let result = suite.code.map(Ok).or(suite.code_error.map(Err))?;
             Some((suite.name, result))
         })
         .collect()
-}
-
-/// Prefix all type names in generated code to avoid conflicts
-fn prefix_type_names(code: &str, prefix: &str) -> String {
-    // First, protect Rust standard library paths from replacement
-    // by replacing them with placeholders
-    let mut result = code.to_string();
-    result = result.replace("std::string::String", "__PLACEHOLDER_STD_STRING__");
-    result = result.replace("std::vec::Vec", "__PLACEHOLDER_STD_VEC__");
-    result = result.replace("std::option::Option", "__PLACEHOLDER_STD_OPTION__");
-    result = result.replace("std::result::Result", "__PLACEHOLDER_STD_RESULT__");
-    result = result.replace("std::boxed::Box", "__PLACEHOLDER_STD_BOX__");
-
-    // Find all struct, enum, and type alias definitions
-    let re_struct = regex::Regex::new(r"pub struct ([A-Z][a-zA-Z0-9_]*)").unwrap();
-    let re_enum = regex::Regex::new(r"pub enum ([A-Z][a-zA-Z0-9_]*)").unwrap();
-    let re_type = regex::Regex::new(r"pub type ([A-Z][a-zA-Z0-9_]*)").unwrap();
-
-    let mut type_names: Vec<String> = re_struct
-        .captures_iter(&code)
-        .map(|cap| cap[1].to_string())
-        .collect();
-
-    type_names.extend(
-        re_enum
-            .captures_iter(&code)
-            .map(|cap| cap[1].to_string())
-    );
-
-    type_names.extend(
-        re_type
-            .captures_iter(&code)
-            .map(|cap| cap[1].to_string())
-    );
-
-    // Collect enum variant names (first capture group) - these should NOT be prefixed in ::Variant( patterns
-    // Pattern: EnumVariant(TypeName) or EnumVariant(TypeName,
-    let re_variant_types = regex::Regex::new(r"\s+([A-Z][a-zA-Z0-9_]*)\(([A-Z][a-zA-Z0-9_]*)[\),]").unwrap();
-    let mut variant_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for cap in re_variant_types.captures_iter(&code) {
-        // Collect variant name (first group) - don't replace in ::VariantName( patterns
-        if let Some(variant_match) = cap.get(1) {
-            variant_names.insert(variant_match.as_str().to_string());
-        }
-        // Collect type name (second group) - add to types to be prefixed
-        if let Some(type_match) = cap.get(2) {
-            type_names.push(type_match.as_str().to_string());
-        }
-    }
-
-    // Remove duplicates
-    type_names.sort();
-    type_names.dedup();
-
-    // Sort by length (longest first) to avoid substring replacement issues
-    // E.g., replace "ChoiceTypeATypeB" before "TypeB" to avoid partial matches
-    type_names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-
-    for type_name in &type_names {
-        let prefixed = format!("{}_{}", prefix, type_name);
-
-        // Replace struct/enum/type alias definition
-        result = result.replace(
-            &format!("pub struct {}", type_name),
-            &format!("pub struct {}", prefixed),
-        );
-        result = result.replace(
-            &format!("pub enum {}", type_name),
-            &format!("pub enum {}", prefixed),
-        );
-        result = result.replace(
-            &format!("pub type {}", type_name),
-            &format!("pub type {}", prefixed),
-        );
-
-        // Replace impl block; a type called `Part` is no `PartialEq`
-        let re_impl = regex::Regex::new(&format!(r"\bimpl {}\b", regex::escape(type_name))).unwrap();
-        result = re_impl.replace_all(&result, format!("impl {}", prefixed)).to_string();
-
-        // Replace type references in various contexts:
-        // 1. Enum variant with tuple: `Variant(TypeName)` or `Variant(TypeName,`
-        let re_tuple_variant = regex::Regex::new(&format!(r"\b([A-Z][a-zA-Z0-9_]*)\({}([,\)])", regex::escape(type_name))).unwrap();
-        result = re_tuple_variant.replace_all(&result, format!("$1({}$2", prefixed)).to_string();
-
-        // 2. Field types ending with comma: `: Foo,`
-        result = result.replace(
-            &format!(": {},", type_name),
-            &format!(": {},", prefixed),
-        );
-
-        // 3. Field types ending with space: `: Foo `
-        result = result.replace(
-            &format!(": {} ", type_name),
-            &format!(": {} ", prefixed),
-        );
-
-        // 4. Generic parameters: `Vec<Foo>`
-        result = result.replace(
-            &format!("<{}>", type_name),
-            &format!("<{}>", prefixed),
-        );
-
-        // 4b. Newtype/tuple struct inner types: `(pub TypeName)` or `(pub TypeName,`
-        result = result.replace(
-            &format!("(pub {})", type_name),
-            &format!("(pub {})", prefixed),
-        );
-        result = result.replace(
-            &format!("(pub {},", type_name),
-            &format!("(pub {},", prefixed),
-        );
-
-        // 5. Method calls: `Foo::decode` or `EnumName::Variant`
-        // Use word boundary to avoid matching TypeB:: inside ChoiceTypeATypeB::
-        let re_method_call = regex::Regex::new(&format!(r"\b{}::", regex::escape(type_name))).unwrap();
-        result = re_method_call.replace_all(&result, format!("{}::", prefixed)).to_string();
-
-        // 6. Type alias right-hand side: `= TypeName;`
-        result = result.replace(
-            &format!("= {};", type_name),
-            &format!("= {};", prefixed),
-        );
-
-        // 7. Qualified enum variants in match/construction: `SomeEnum::TypeName(`
-        // This handles patterns like `ChoiceAB::TypeA(` in match arms
-        // IMPORTANT: Only replace if TypeName is NOT an enum variant name (variants should not be prefixed)
-        if !variant_names.contains(type_name) {
-            let re_qualified = regex::Regex::new(&format!(r"::{}([\(\,\)])", regex::escape(type_name))).unwrap();
-            result = re_qualified.replace_all(&result, format!("::{}{}", prefixed, "$1")).to_string();
-        }
-
-        // 7. Return type: `-> Foo`
-        result = result.replace(
-            &format!("-> {}", type_name),
-            &format!("-> {}", prefixed),
-        );
-
-        // 8. Let binding types: `let x: Foo =`
-        result = result.replace(
-            &format!(": {} =", type_name),
-            &format!(": {} =", prefixed),
-        );
-
-        // 9. From trait target type: `for TypeName {`
-        result = result.replace(
-            &format!("for {} {{", type_name),
-            &format!("for {} {{", prefixed),
-        );
-
-        // 10. Function parameter type: `o: TypeName)`
-        result = result.replace(
-            &format!(": {})", type_name),
-            &format!(": {})", prefixed),
-        );
-
-        // 11. Result/Option wrapped types: `Result<Foo>` or `Option<Foo>`
-        result = result.replace(
-            &format!("Result<{}>", type_name),
-            &format!("Result<{}>", prefixed),
-        );
-        result = result.replace(
-            &format!("Option<{}>", type_name),
-            &format!("Option<{}>", prefixed),
-        );
-
-    }
-
-    // Restore the protected Rust standard library paths
-    result = result.replace("__PLACEHOLDER_STD_STRING__", "std::string::String");
-    result = result.replace("__PLACEHOLDER_STD_VEC__", "std::vec::Vec");
-    result = result.replace("__PLACEHOLDER_STD_OPTION__", "std::option::Option");
-    result = result.replace("__PLACEHOLDER_STD_RESULT__", "std::result::Result");
-    result = result.replace("__PLACEHOLDER_STD_BOX__", "std::boxed::Box");
-
-    result
 }
 
 /// Check if a sequence type needs separate Input/Output structs.
@@ -378,8 +213,8 @@ fn main() {
 
     for (prefix, suite) in suites {
         // Convert test_type to PascalCase to match Rust generator naming
-        let type_pascal = to_pascal_case(&suite.test_type);
-        let prefixed_type = format!("{}_{}", prefix, type_pascal);
+        let type_pascal = rust_type_name(&suite.test_type);
+        let prefixed_type = format!("{}::{}", prefix, type_pascal);
         // Check if the test type needs Input/Output separation (has computed or const fields)
         let uses_input_output = type_needs_input_output_split(&suite.test_type, &suite.schema);
         let input_type = if uses_input_output {
@@ -1448,7 +1283,7 @@ fn format_array_alias(
     prefix: &str,
     suffix: &str,
 ) -> String {
-    let rust_type = format!("{}_{}", prefix, to_pascal_case(type_name));
+    let rust_type = format!("{}::{}", prefix, rust_type_name(type_name));
     // The enum of an inline union is named after the field that holds the array
     let items = Field { name: Some("value".to_string()), ..items.clone() };
     match value {
@@ -1471,7 +1306,7 @@ fn format_value_as_newtype(
     prefix: &str,
     schema: &Schema,
 ) -> String {
-    let rust_type = format!("{}_{}", prefix, to_pascal_case(type_name));
+    let rust_type = format!("{}::{}", prefix, rust_type_name(type_name));
 
     // Look up the type definition to see what it wraps
     if let Some(type_def) = schema.types.get(type_name) {
@@ -1535,7 +1370,7 @@ const ENUM_VALUE_END: &str = ").unwrap()";
 /// Format a value of an enum type
 fn format_enum_value(value: &serde_json::Value, type_name: &str, repr: &str, prefix: &str) -> String {
     let rust_repr = repr.replace("uint", "u");
-    format!("{}_{}::from_value({} as {}{}", prefix, to_pascal_case(type_name), value.as_u64().unwrap_or(0), rust_repr, ENUM_VALUE_END)
+    format!("{}::{}::from_value({} as {}{}", prefix, rust_type_name(type_name), value.as_u64().unwrap_or(0), rust_repr, ENUM_VALUE_END)
 }
 
 /// Format the payload of a union's variant, which holds the decoded form of its type
@@ -1566,7 +1401,7 @@ fn format_nested_struct_with_suffix(
 
     // Handle Direct types (type aliases) - they might have non-Object values
     if let Some(TypeDef::Direct { type_name: wrapped_type, .. }) = type_def {
-        let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
+        let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
         // Check what the wrapped type is
         if wrapped_type == "string" {
             // String wrapper - format as tuple struct
@@ -1595,7 +1430,7 @@ fn format_nested_struct_with_suffix(
 
     // Handle BackReference types - they wrap a target type (e.g., LabelPointer wraps Label)
     if let Some(TypeDef::BackReference { target_type, .. }) = type_def {
-        let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
+        let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
         // Format the value as the target type first, then wrap in BackReference
         let inner = if is_discriminated_union(schema, target_type) {
             // Boxed if the union can hold the pointer
@@ -1611,10 +1446,10 @@ fn format_nested_struct_with_suffix(
         serde_json::Value::Object(map) => map,
         serde_json::Value::String(s) => {
             // Non-object value for a type that's not Direct - might be a string wrapper
-            let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
+            let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
             return format!("{}({:?}.to_string())", rust_type_name, s);
         }
-        _ => return format!("{}_{} {{ }}", prefix, to_pascal_case(type_name)),
+        _ => return format!("{}::{} {{ }}", prefix, rust_type_name(type_name)),
     };
 
     // Get the type definition (for Sequence types)
@@ -1634,7 +1469,7 @@ fn format_nested_struct_with_suffix(
     };
 
     // Composite types use the specified suffix only if they need Input/Output split
-    let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
+    let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
     let needs_split = type_needs_input_output_split(type_name, schema);
     let rust_type_name = if needs_split {
         format!("{}{}", rust_type_name, suffix)
@@ -1752,7 +1587,7 @@ fn format_nested_object_simple(
     type_name: &str,
     prefix: &str,
 ) -> String {
-    let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
+    let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
     let mut result = format!("{} {{ ", rust_type_name);
 
     for (key, val) in value_map {
@@ -1997,10 +1832,10 @@ fn format_bitfield_struct_with_name(
 ) -> String {
     let value_map = match value {
         serde_json::Value::Object(map) => map,
-        _ => return format!("{}_{} {{ }}", prefix, struct_name),
+        _ => return format!("{}::{} {{ }}", prefix, struct_name),
     };
 
-    let rust_type_name = format!("{}_{}", prefix, struct_name);
+    let rust_type_name = format!("{}::{}", prefix, struct_name);
     let mut result = format!("{} {{ ", rust_type_name);
 
     for (key, val) in value_map {
@@ -2154,6 +1989,13 @@ fn get_bitfield_struct_name(type_name: &str, field_name: &str) -> String {
     format!("{}{}", type_pascal, field_pascal)
 }
 
+/// The Rust name of a schema type
+fn rust_type_name(name: &str) -> String {
+    let pascal = to_pascal_case(name);
+    let taken = TAKEN_TYPE_NAMES.get().expect("The generator has run");
+    if taken.contains(&pascal) { format!("{}_", pascal) } else { pascal }
+}
+
 /// Convert to PascalCase
 fn to_pascal_case(s: &str) -> String {
     let mut result = String::new();
@@ -2247,8 +2089,8 @@ fn format_discriminated_union_value(
         };
 
         if !variant_type.is_empty() {
-            let prefixed_enum = format!("{}_{}", prefix, to_pascal_case(enum_type_name));
-            let variant_pascal = to_pascal_case(variant_type);
+            let prefixed_enum = format!("{}::{}", prefix, rust_type_name(enum_type_name));
+            let variant_pascal = rust_type_name(variant_type);
 
             if let Some(payload_val) = payload {
                 // Enum variants use Output types (with const fields)
@@ -2284,8 +2126,8 @@ fn format_inline_discriminated_union_value(
 
         if !variant_type.is_empty() {
             // Build the enum name from parent type + field name
-            let enum_name = format!("{}_{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
-            let variant_pascal = to_pascal_case(variant_type);
+            let enum_name = format!("{}::{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
+            let variant_pascal = rust_type_name(variant_type);
 
             if let Some(payload_val) = payload {
                 // Format the variant payload - use Output suffix for enum variants
@@ -2319,7 +2161,7 @@ fn get_default_value_for_type(field_type: &str, schema: &Schema, prefix: &str) -
                 match type_def {
                     TypeDef::Sequence { sequence, .. } => {
                         // Create a struct with default values for all fields
-                        let rust_type_name = format!("{}_{}", prefix, to_pascal_case(field_type));
+                        let rust_type_name = format!("{}::{}", prefix, rust_type_name(field_type));
                         let mut fields = Vec::new();
                         for field in sequence {
                             if let Some(ref name) = field.name {
@@ -2341,7 +2183,7 @@ fn get_default_value_for_type(field_type: &str, schema: &Schema, prefix: &str) -
                     }
                     TypeDef::Direct { type_name: wrapped_type, .. } => {
                         // Type alias - generate proper default based on wrapped type
-                        let rust_type_name = format!("{}_{}", prefix, to_pascal_case(field_type));
+                        let rust_type_name = format!("{}::{}", prefix, rust_type_name(field_type));
                         // Check what the wrapped type is
                         if wrapped_type == "string" {
                             // String wrapper - use tuple struct constructor
@@ -2391,10 +2233,10 @@ fn format_choice_value(
     };
 
     // Build the choice enum name from parent type + field name
-    let prefixed_enum = format!("{}_{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
+    let prefixed_enum = format!("{}::{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
 
     // The variant name in Rust is PascalCase
-    let variant_pascal = to_pascal_case(variant_type);
+    let variant_pascal = rust_type_name(variant_type);
 
     // For choice types, the payload is the entire object except the "type" field
     // We need to construct the variant struct from the remaining fields
@@ -2525,16 +2367,15 @@ fn test_compile_and_run_all() {
             continue;
         }
 
-        // Suite names prefix the type names, so they must be unique: a second suite
+        // Suite names name the modules, so they must be unique: a second suite
         // of the same name finds its code already taken.
         let result = generated
             .remove(&suite.name)
             .unwrap_or_else(|| panic!("No generated code for '{}' ({}): is the name used twice?", suite.name, path.display()));
         match result {
             Ok(code) => {
-                let prefix = suite.name.replace("-", "_").replace(".", "_");
-                let prefixed_code = prefix_type_names(&code, &prefix);
-                codegen_success.push((prefix, suite, prefixed_code));
+                let module = suite.name.replace("-", "_").replace(".", "_");
+                codegen_success.push((module, suite, code));
             }
             Err(e) => {
                 codegen_failures.push((suite.name.clone(), e.clone()));
@@ -2570,12 +2411,11 @@ fn test_compile_and_run_all() {
     let src_dir = temp_dir.path().join("src");
     fs::create_dir_all(&src_dir).expect("Create src dir");
 
-    // Write all generated code files
+    // The code of each suite, as generated, in a module of its own
     let mut mod_content = String::new();
-    for (i, (prefix, _suite, code)) in all_suites.iter().enumerate() {
-        let filename = format!("gen_{}.rs", i);
-        fs::write(src_dir.join(&filename), code).expect("Write generated code");
-        mod_content.push_str(&format!("mod gen_{};\npub use gen_{}::*;\n", i, i));
+    for (module, _suite, code) in &all_suites {
+        fs::write(src_dir.join(format!("{}.rs", module)), code).expect("Write generated code");
+        mod_content.push_str(&format!("pub mod {};\n", module));
     }
 
     // Write lib.rs
@@ -2601,7 +2441,6 @@ edition = "2021"
 binschema-runtime = {{ path = "{}/rust" }}
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
-regex = "1.10"
 
 [profile.dev]
 debug = "line-tables-only"
