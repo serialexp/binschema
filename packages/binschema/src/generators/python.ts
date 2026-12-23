@@ -13,10 +13,10 @@ import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, parentPath, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, parentPath, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -828,15 +828,42 @@ function indentLines(code: string, indent: string): string {
   return code.replace(/^(?=.)/gm, indent);
 }
 
-/** Record where a field starts and ends, if a `../` path in the schema can ask for it. */
-function fieldExtentRecording(field: any, structName: string, schema: BinarySchema): { start: string; end: string } {
-  if (!field.name || !encodeContextNeeds(structName, schema).references || !(contextReferencedNames(schema).has(field.name) || positionedFields(schema).has(field.name))) return { start: "", end: "" };
-  const extents = `_ctx.field_offset_stacks[-1]`;
-  const position = positionedFields(schema).has(field.name) ? `, "position": _ctx.absolute_byte_offset + encoder.byte_offset` : "";
-  return {
-    start: `${extents}["${field.name}"] = {"encoder": encoder, "start": encoder.byte_offset${position}}\n`,
-    end: `${extents}["${field.name}"]["end"] = encoder.byte_offset\n`,
-  };
+/** Record where in the message a field starts, if a `../` path in the schema can ask for it. */
+function positionRecording(field: any, structName: string, schema: BinarySchema): string {
+  if (!field.name || !encodeContextNeeds(structName, schema).references || !positionedFields(schema).has(field.name)) return "";
+  return `_ctx.field_positions[-1]["${field.name}"] = _ctx.absolute_byte_offset + encoder.byte_offset\n`;
+}
+
+/**
+ * The paths by which a struct around one with these fields needs to know where something in
+ * it is: `body`, if that struct tells where `head.body` is.
+ */
+function pathsForOuter(fields: readonly any[], schema: BinarySchema): string[] {
+  const inside = [...positionedFields(schema)].flatMap((path) => path.split(".").map((_, index, names) => names.slice(index).join(".")).slice(1));
+  return [...new Set(inside)].filter((path) => fieldByPath(path, fields, schema));
+}
+
+/**
+ * Around the encoding of a field that a path to a position starts with or leads through. The
+ * encoder of a struct notes in `_ctx.inside` where its fields are, for the one around it.
+ */
+function insideRecording(field: any, structName: string, fields: readonly any[], schema: BinarySchema): { start: string; end: string } {
+  const isFromHere = (path: string) => path.split(".")[0] === field.name;
+  const forOuter = pathsForOuter(fields, schema).filter(isFromHere);
+  const forThis = encodeContextNeeds(structName, schema).references ? positionedPaths(fields, schema).filter(isFromHere) : [];
+  const targets = [
+    ...forOuter.map((path) => ({ path, assign: (position: string) => `_inside["${path}"] = ${position}\n` })),
+    ...forThis.map((path) => ({ path, assign: (position: string) => `_ctx.field_positions[-1]["${path}"] = ${position}\n` })),
+  ].filter(({ path }) => path.includes("."));
+
+  const here = `_ctx.absolute_byte_offset + encoder.byte_offset`;
+  const start = forOuter.includes(field.name) ? `_inside["${field.name}"] = ${here}\n` : "";
+  if (targets.length === 0) return { start, end: "" };
+  const at = `_at_${field.name}`;
+  const inside = `_inside_${field.name}`;
+  // Without the struct, what is in it would be where that would be
+  const found = targets.map(({ path, assign }) => assign(`${inside}.get("${path.slice(field.name.length + 1)}", ${at})`));
+  return { start: `${start}${at} = ${here}\n_ctx.inside = ${inside} = {}\n`, end: `_ctx.inside = None\n${found.join("")}` };
 }
 
 function generateArrayItemEncode(items: any, itemVarName: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
@@ -920,10 +947,8 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
         const scope = structScope(choice.type, typeDef.sequence, fieldAccess, schema, endianness, bitOrder);
         code += indentLines(scope.enter, indent + '    ');
         for (const subfield of typeDef.sequence) {
-          const extent = fieldExtentRecording(subfield, choice.type, schema);
-          code += indentLines(extent.start, indent + '    ');
+          code += indentLines(positionRecording(subfield, choice.type, schema), indent + '    ');
           code += generateStructFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
-          code += indentLines(extent.end, indent + '    ');
         }
         code += indentLines(scope.leave, indent + '    ');
       }
@@ -1135,26 +1160,8 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     if (selected) {
       code += generateSelectorCrc32(field, selected, indent, e);
     } else {
-      code += `${indent}# CRC32 computed field - write placeholder, back-patch later\n`;
-      code += `${indent}_crc_pos_${field.name} = encoder.bit_position\n`;
-      code += generatePlaceholderWrite(field.type, indent, e);
-      if (target && target.startsWith('../')) {
-        // Plain parent-ref crc32_of: capture parent's field dict for deferred
-        // resolution. The resolver computes CRC32 of the field's byte range.
-        let rem = target;
-        let levels = 0;
-        while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
-        const fieldName = rem;
-        code += `${indent}_ctx.deferred_patches.append({` +
-          `"local_position": _crc_pos_${field.name}, ` +
-          `"patch_type": "${field.type}", ` +
-          `"endianness": "${e}", ` +
-          `"operation": "crc32", ` +
-          `"owner_encoder": encoder, ` +
-          `"parent_field_dict": _ctx.field_offset_stacks[${-(levels + 1)}], ` +
-          `"parent_field_name": ${JSON.stringify(fieldName)}` +
-          `})\n`;
-      }
+      code += `${indent}# Computed: crc32_of ${target}\n`;
+      code += generateComputedWrite(field, `compute_crc32(${checksummedBytes(target, valuePath, schema, parentFields)})`, indent, e);
     }
   } else if (computed.type === "position_of") {
     const target = computed.target;
@@ -1177,23 +1184,21 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         `"owner_encoder": encoder, ` +
         `"selected": _selected_${field.name}` +
         `})\n`;
-    } else if (target && target.startsWith('../')) {
+    } else if (target.startsWith("../") || isPathIntoSibling(computed)) {
       // Plain parent-ref position_of: capture the target parent's field-offset
       // dict by reference. Resolution kicks in when the parent encodes that
       // field (records the offset in the captured dict) and the resolver
-      // runs at the parent's end-of-encode.
-      let rem = target;
-      let levels = 0;
-      while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
-      const fieldName = rem;
+      // runs at the parent's end-of-encode. A path like `head.body` starts in
+      // the struct with this field itself.
+      const { levelsUp: levels, path: fieldName } = isPathIntoSibling(computed) ? { levelsUp: 0, path: target } : parentPath(target);
       code += `${indent}_ctx.deferred_patches.append({` +
         `"local_position": _pos_${field.name}, ` +
         `"patch_type": "${field.type}", ` +
         `"endianness": "${e}", ` +
         `"operation": "position", ` +
         `"owner_encoder": encoder, ` +
-        `"parent_field_dict": _ctx.field_offset_stacks[${-(levels + 1)}], ` +
-        `"parent_field_name": ${JSON.stringify(fieldName)}` +
+        `"positions": _ctx.field_positions[${-(levels + 1)}], ` +
+        `"field": ${JSON.stringify(fieldName)}` +
         `})\n`;
     }
   } else if (computed.type === "sum_of_sizes") {
@@ -1252,6 +1257,20 @@ function resolveComputedTarget(target: string, valuePath: string): string {
   return `${valuePath}["${target}"]`;
 }
 
+/**
+ * An expression for the bytes that a crc32_of covers: what its target holds, without prefix
+ * or terminator, and nothing for a target that is not written.
+ */
+function checksummedBytes(target: string, valuePath: string, schema: BinarySchema, fields?: any[]): string {
+  if (target.startsWith("../")) {
+    const { levelsUp, path } = parentPath(target);
+    return `_ctx.parent_bytes(${levelsUp}, "${path}")`;
+  }
+  const bytes = `_as_bytes(${valuePath}.get("${target}"))`;
+  const conditional = fields?.find((f: any) => f.name === target)?.conditional;
+  return conditional ? `${bytes} if ${convertConditionalToPython(conditional, valuePath, { fields: fields!, schema })} else b""` : bytes;
+}
+
 /** What the code for the fields of a struct has to know about that struct. */
 interface StructEncodeScope {
   name: string;
@@ -1264,8 +1283,8 @@ interface StructEncodeScope {
 }
 
 /** The variable with the bit position of the zero that the value is patched into */
-const placeholderOf = (field: any): string => `_${field.computed.type === "position_of" ? "pos" : "crc_pos"}_${field.name}`;
-const isBackPatched = (field: any): boolean => field.computed?.type === "position_of" || field.computed?.type === "crc32_of";
+const placeholderOf = (field: any): string => `_pos_${field.name}`;
+const isBackPatched = (field: any): boolean => field.computed?.type === "position_of";
 
 /** Python code that encodes the fields of a struct from index `first` on. */
 function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: string): string {
@@ -1276,14 +1295,14 @@ function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: s
     if (scope.tracksOffsets && field.name) {
       code += `${indent}_field_offset_${field.name} = encoder.byte_offset\n`;
     }
-    const extent = fieldExtentRecording(field, name, schema);
-    code += indentLines(extent.start, indent);
+    const inside = insideRecording(field, name, fields, schema);
+    code += indentLines(positionRecording(field, name, schema) + inside.start, indent);
     if (field.computed?.type === "length_of" && field.computed.from_after_field) {
       // It covers all fields that are left
       return code + generateLengthAndContent(i, scope, indent);
     }
     code += generateStructFieldEncode(field, "value", indent, endianness, schema, bitOrder, fields);
-    code += indentLines(extent.end, indent);
+    code += indentLines(inside.end, indent);
   }
   return code;
 }
@@ -1294,7 +1313,7 @@ function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: s
  * about places in it has to follow when its bytes are added to the encoder around it.
  */
 function generateLengthAndContent(index: number, scope: StructEncodeScope, indent: string): string {
-  const { name, fields, schema, endianness } = scope;
+  const { fields, schema, endianness } = scope;
   const field = fields[index];
   const covered = fields.slice(index + 1);
   const uniq = `${field.name}_${_varCounter++}`;
@@ -1324,8 +1343,6 @@ function generateLengthAndContent(index: number, scope: StructEncodeScope, inden
   code += generateComputedWrite(field, length, written ? indent + "    " : indent, field.endianness || endianness);
 
   if (references) code += `${indent}_ctx.move_patches(_first_patch_${uniq}, encoder, encoder.byte_offset)\n`;
-  const extents = covered.filter((f) => fieldExtentRecording(f, name, schema).start !== "").map((f) => f.name);
-  if (extents.length > 0) code += `${indent}_ctx.move_fields(${JSON.stringify(extents)}, encoder, encoder.byte_offset)\n`;
   if (scope.tracksOffsets) {
     for (const f of covered) {
       if (f.name) code += `${indent}_field_offset_${f.name} += encoder.byte_offset\n`;
@@ -2415,6 +2432,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   }
   const scope = structScope(name, fields, "value", schema, endianness, bitOrder);
   if (scope.enter) lines.push(indentLines(scope.enter, "        ").trimEnd());
+  if (pathsForOuter(fields, schema).length > 0) lines.push(`        _inside = _ctx.take_inside()`);
 
   // Validate: error if user provides computed fields
   const computedFields = fields.filter((f: any) => f.computed);
@@ -2425,10 +2443,9 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
     }
   }
 
-  // Collect position_of and crc32_of fields for back-patching
+  // Collect position_of fields for back-patching
   const positionOfFields = fields.filter((f: any) => f.computed?.type === "position_of");
-  const crc32OfFields = fields.filter((f: any) => f.computed?.type === "crc32_of");
-  const needsFieldTracking = positionOfFields.length > 0 || crc32OfFields.length > 0;
+  const needsFieldTracking = positionOfFields.length > 0;
 
   // Stateful accumulator for field_id_delta computed fields (Thrift-style field-id
   // deltas). One per struct, advances only for fields actually emitted.
@@ -2437,7 +2454,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   }
 
   // Placeholders of fields that may be left out, for the back-patches below
-  for (const f of [...positionOfFields, ...crc32OfFields] as any[]) {
+  for (const f of positionOfFields) {
     if (f.conditional) lines.push(`        ${placeholderOf(f)} = None`);
   }
 
@@ -2468,41 +2485,13 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
 
     // Selectors and ../field paths go through the context: generateComputedEncode
     // looked them up, or left a patch for later.
-    if (target.includes('/') || parseSelector(target)) return lines;
+    if (target.includes('/') || parseSelector(target) || isPathIntoSibling(pfAny.computed)) return lines;
 
     lines.push(`        # Back-patch position_of ${target}`);
     lines.push(generatePatchCall(pfAny.type, `_pos_${pfAny.name}`, `_ctx.absolute_byte_offset + _field_offset_${target}`, '        ', e));
     return lines;
   };
   for (const pf of positionOfFields) pushPatch(pf, positionPatch(pf));
-
-  // Back-patch crc32_of fields
-  const crc32Patch = (cf: any): string[] => {
-    const lines: string[] = [];
-    const cfAny = cf as any;
-    const target = cfAny.computed.target;
-    const e = cfAny.endianness || endianness;
-
-    // Skip parent references (../field) - these can't be back-patched within this encoder
-    if (target.includes('/')) return lines;
-
-    // Find the field after target to know where target bytes end
-    const targetIdx = fields.findIndex((f: any) => f.name === target);
-    const nextFieldWithName = fields.slice(targetIdx + 1).find((f: any) => (f as any).name);
-
-    lines.push(`        # Back-patch crc32_of ${target}`);
-    lines.push(`        _crc_start = _field_offset_${target}`);
-    if (nextFieldWithName) {
-      lines.push(`        _crc_end = _field_offset_${(nextFieldWithName as any).name}`);
-    } else {
-      lines.push(`        _crc_end = encoder.byte_offset`);
-    }
-    lines.push(`        _crc_data = bytes(encoder._bytes[_crc_start:_crc_end])`);
-    lines.push(`        _crc_val = compute_crc32(_crc_data)`);
-    lines.push(generatePatchCall(cfAny.type, `_crc_pos_${cfAny.name}`, '_crc_val', '        ', e));
-    return lines;
-  };
-  for (const cf of crc32OfFields) pushPatch(cf, crc32Patch(cf));
 
   if (references) {
     // What still waits (for an array around this struct, say) is left to the

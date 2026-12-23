@@ -42,7 +42,9 @@ def _logical_length(value: Any, encoding: str) -> int:
 
 
 def _as_bytes(value: Any) -> bytes:
-    """The bytes that a crc32_of field covers, for a value inside a selected item."""
+    """The bytes that a crc32_of field covers for a value. A field that is not there has none."""
+    if value is None:
+        return b""
     if isinstance(value, str):
         return value.encode("utf-8")
     return bytes(value) if isinstance(value, (list, bytes, bytearray)) else bytes([int(value)])
@@ -314,7 +316,7 @@ class EncodeContext:
 
     __slots__ = (
         "parents",
-        "field_offset_stacks",
+        "field_positions",
         "frames",
         "arrays",
         "current_array",
@@ -322,13 +324,14 @@ class EncodeContext:
         "absolute_byte_offset",
         "compression_dict",
         "trial_mode",
+        "inside",
     )
 
     def __init__(self, trial_mode: bool = False):
         # The structs being encoded, outermost first
         self.parents: list[dict[str, Any]] = []
-        # For each of them, where the fields that `../` paths name start and end
-        self.field_offset_stacks: list[dict[str, dict[str, int]]] = []
+        # For each of them, where in the message the fields start that a position_of names
+        self.field_positions: list[dict[str, int]] = []
         self.frames: list[_StructFrame] = []
         # The arrays in those structs that selectors look into, outermost first
         self.arrays: list[TrackedArray] = []
@@ -342,13 +345,22 @@ class EncodeContext:
         self.compression_dict: dict[bytes, int] | None = {}
         # Whether the output is only measured, possibly before all of it is known
         self.trial_mode = trial_mode
+        # Where the struct that is encoded next notes the places of its fields in the
+        # message, if the one around it tells others about those
+        self.inside: dict[str, int] | None = None
+
+    def take_inside(self) -> dict[str, int]:
+        """At the start of a struct: where to note the places of its fields. The structs in
+        it do not get to see that."""
+        inside, self.inside = self.inside, None
+        return {} if inside is None else inside
 
     def measuring(self) -> "EncodeContext":
         """The context for encoding a value only to know its size. What encoders of
         nested types record in it does not get into the message."""
         context = EncodeContext(trial_mode=True)
         context.parents = self.parents.copy()
-        context.field_offset_stacks = self.field_offset_stacks.copy()
+        context.field_positions = self.field_positions.copy()
         context.frames = self.frames.copy()
         context.arrays = self.arrays.copy()
         context.current_array = self.current_array
@@ -360,12 +372,12 @@ class EncodeContext:
         """Before the fields of a struct. `sizes` has those of them that the types inside
         may ask the encoded size of."""
         self.parents.append(value)
-        self.field_offset_stacks.append({})
+        self.field_positions.append({})
         self.frames.append(_StructFrame(sizes or {}, len(self.arrays), self.current_array))
 
     def leave_struct(self) -> None:
         self.parents.pop()
-        self.field_offset_stacks.pop()
+        self.field_positions.pop()
         del self.arrays[self.frames.pop().array_count:]
 
     def parent_length(self, levels: int, path: str, encoding: str, while_measuring: int | None = 0, text: bool = False) -> int:
@@ -375,11 +387,18 @@ class EncodeContext:
         `while_measuring`, or fails if the width of the length depends on it."""
         size = None if text else self.frames[-(levels + 1)].sizes.get(path)
         if size is None:
-            value: Any = self.parents[-(levels + 1)]
-            for name in path.split("."):
-                value = None if value is None else value.get(name)
-            return _logical_length(value, encoding)
+            return _logical_length(self._parent_value(levels, path), encoding)
         return size.get(self.trial_mode, lambda: self._measuring_parent(levels), while_measuring)
+
+    def parent_bytes(self, levels: int, path: str) -> bytes:
+        """What a crc32_of field covers for a field of the struct `levels` levels up."""
+        return _as_bytes(self._parent_value(levels, path))
+
+    def _parent_value(self, levels: int, path: str) -> Any:
+        value: Any = self.parents[-(levels + 1)]
+        for name in path.split("."):
+            value = None if value is None else value.get(name)
+        return value
 
     def summed_size(self, levels: int, path: str) -> int:
         """What a sum_of_sizes counts of a field of the struct `levels` levels up: the bytes
@@ -401,7 +420,7 @@ class EncodeContext:
         context.current_array = self.frames[struct].current_array
         if struct + 1 < len(self.frames):
             del context.arrays[self.frames[struct + 1].array_count:]
-            for stack in (context.parents, context.field_offset_stacks, context.frames):
+            for stack in (context.parents, context.field_positions, context.frames):
                 del stack[struct + 1:]
         return context
 
@@ -502,17 +521,6 @@ class EncodeContext:
             patch["local_position"] += offset * 8
             patch["owner_encoder"] = encoder
 
-    def move_fields(self, names: Iterable[str], encoder: "BitStreamEncoder", offset: int) -> None:
-        """The bytes of these fields of the struct that is being encoded go into
-        `encoder`, where the encoder that had them starts at `offset`."""
-        for name in names:
-            extent = self.field_offset_stacks[-1].get(name)
-            if extent is not None:
-                extent["encoder"] = encoder
-                extent["start"] += offset
-                if "end" in extent:
-                    extent["end"] += offset
-
     def resolve_patches(self, encoder: "BitStreamEncoder", first: int) -> None:
         """Fill in the values that waited for a later part of the output, among
         the patches from index `first` on: those that were made since the caller
@@ -528,12 +536,11 @@ class EncodeContext:
           local_position: the bit_position of the field in that encoder
           patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
           endianness:    "big_endian" | "little_endian"
-          operation:     "position" | "crc32" | "selector_position"
+          operation:     "position" | "selector_position"
         """
         if p["owner_encoder"] is not encoder:
             return False
-        operation = p["operation"]
-        if operation == "selector_position":
+        if p["operation"] == "selector_position":
             selected = p["selected"]
             if selected is None:
                 value = _not_found_position(p["patch_type"])
@@ -543,15 +550,10 @@ class EncodeContext:
                     return False
                 value = position
         else:
-            extent = p["parent_field_dict"].get(p["parent_field_name"])
-            if extent is None:
+            position = p["positions"].get(p["field"])
+            if position is None:
                 return False
-            if operation == "crc32":
-                if "end" not in extent:
-                    return False
-                value = zlib.crc32(bytes(extent["encoder"]._bytes[extent["start"]:extent["end"]])) & 0xFFFFFFFF
-            else:
-                value = extent["position"]
+            value = position
         encoder.patch_length(p["local_position"], value, p["patch_type"], p["endianness"])
         return True
 

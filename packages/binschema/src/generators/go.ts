@@ -15,11 +15,11 @@ import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, parentPath, parentTargetPaths, placedSizeFields } from "./length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -384,9 +384,9 @@ function generateComputedValue(
   }
 }
 
-/** The variable with where a field starts within its struct. */
+/** The variable with where a field, or one inside it, starts within its struct. */
 function goPositionVar(target: string): string {
-  return `${toGoFieldName(target)}_position`;
+  return `${target.split(".").map(toGoFieldName).join("_")}_position`;
 }
 
 /**
@@ -725,9 +725,10 @@ function generateComputedFieldEncoding(
   if (selected) return generateSelectorEncoding(field, computed, selected, runtimeEndianness, indent, schema);
 
   if (computedType === "position_of") {
-    const { levelsUp, fieldName } = parseParentPath(target)!;
+    // The struct with this field tells itself where a path like `head.body` leads
+    const [context, { levelsUp, path }] = isPathIntoSibling(computed) ? ["childCtx", { levelsUp: 1, path: target }] : ["ctx", parentPath(target)];
     return [
-      `${indent}${computedVarName}, err := ctx.GetParentFieldPosition(${levelsUp}, "${fieldName}")`,
+      `${indent}${computedVarName}, err := ${context}.GetParentFieldPosition(${levelsUp}, "${path}")`,
       `${indent}if err != nil {`,
       `${indent}\treturn nil, fmt.Errorf("position_of ${target}: %w", err)`,
       `${indent}}`,
@@ -1736,15 +1737,15 @@ function generateEncodeMethod(
   if (schema) {
     for (let i = 0; i < fields.length; i++) {
       if (!isAlias) lines.push(...goTrackItems(fields, i, name, defaultEndianness, schema, "\t"));
-      if (!isAlias && positionedFields(schema).has(fields[i].name)) {
-        const variable = goPositionVar(fields[i].name);
-        lines.push(
-          `\t{ // Where ${fields[i].name} starts, for the fields that refer to that`,
-          ...goFieldsSize(variable, fields, 0, i, name, schema, "\t\t"),
-          `\t\tchildCtx.SetFieldPosition("${fields[i].name}", childCtx.ByteOffset+${variable})`,
-          `\t}`,
-        );
-      }
+    }
+    for (const path of isAlias ? [] : positionedPaths(fields, schema)) {
+      const variable = goPositionVar(path);
+      lines.push(
+        `\t{ // Where ${path} starts, for the fields that refer to that`,
+        ...goPathOffset(variable, path, fields, name, schema, "\t\t"),
+        `\t\tchildCtx.SetFieldPosition("${path}", childCtx.ByteOffset+${variable})`,
+        `\t}`,
+      );
     }
   }
 
@@ -1964,6 +1965,34 @@ function goFieldsSize(
     `${indent}\tsize := 0`,
     ...folded,
     `${indent}\t${variable} = size`,
+    `${indent}}`,
+  ];
+}
+
+/**
+ * Lines that declare `variable` as how far the field at a path like `head.body` is from the
+ * start of the struct `m`. In a struct that is absent, that is where the struct would be.
+ */
+function goPathOffset(variable: string, path: string, fields: Field[], typeName: string, schema: BinarySchema, indent: string): string[] {
+  const [name, ...inside] = path.split(".");
+  const index = fields.findIndex((field) => field.name === name);
+  const lines = goFieldsSize(variable, fields, 0, index, typeName, schema, indent);
+  if (inside.length === 0) return lines;
+
+  if (mayStartMidByte(fields, index, schema)) {
+    throw new Error(`Go generator: cannot tell the position of '${path}' in '${typeName}', because '${name}' may start in the middle of a byte`);
+  }
+  const field = fields[index];
+  const written = goWrittenCondition(field, typeName, schema);
+  const isPointer = goFieldIsPointer(typeName, field, schema);
+  const within = `${variable}_`;
+  return [
+    ...lines,
+    `${indent}${written ? `if ${written} ` : ""}{`,
+    `${indent}\tm := ${isPointer ? "" : "&"}m.${toGoFieldName(name)}`,
+    `${indent}\t_ = m`,
+    ...goPathOffset(within, inside.join("."), structFields(field.type, schema), field.type, schema, indent + "\t"),
+    `${indent}\t${variable} += ${within}`,
     `${indent}}`,
   ];
 }
@@ -2596,7 +2625,7 @@ function generateEncodeField(
     const hasParentRef = (target && target.startsWith("../")) ||
                          (targets && Array.isArray(targets) && targets.some((t: string) => t.startsWith("../")));
 
-    if (hasParentRef || computed.type === "sum_of_sizes" || computed.type === "sum_of_type_sizes") {
+    if (hasParentRef || isPathIntoSibling(computed) || computed.type === "sum_of_sizes" || computed.type === "sum_of_type_sizes") {
       // Parent reference or sum_of computed - use special encoding that accesses context
       return generateComputedFieldEncoding(field, computed, endianness, runtimeEndianness, indent, schema);
     }

@@ -92,6 +92,11 @@ function mayEndMidByte(definition: any, schema: BinarySchema, seen: ReadonlySet<
     : mayEndMidByte(typeDef, schema, within);
 }
 
+/** Whether the field at `index` may start in the middle of a byte, in a struct that starts at a byte. */
+export function mayStartMidByte(fields: Field[], index: number, schema: BinarySchema): boolean {
+  return joinBitRuns(fields.slice(0, index), schema).some((field) => mayEndMidByte(field, schema));
+}
+
 /** The sibling a computed varlength field measures, when that needs nothing but the sibling. */
 export function measuredSibling(field: any, containingFields: Field[] | undefined): any {
   const { type, target, from_after_field } = field.computed;

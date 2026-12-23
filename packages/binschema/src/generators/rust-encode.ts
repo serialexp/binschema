@@ -9,12 +9,12 @@ import {
   itemField, optionalValue, textPath,
 } from "./rust-common.js";
 import {
-  combineNeeds, contextNeeds, encoderNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, typeContextNeeds, unionMembers, usesCompression,
+  combineNeeds, contextNeeds, encoderNeeds, findsPathsIntoSiblings, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, typeContextNeeds, unionMembers, usesCompression,
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
-import { isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields, summedContent } from "./length-target.js";
+import { isPathIntoSibling, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
+import { fieldByPath, fieldsOf, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -151,7 +151,8 @@ interface EncodeScope {
 function encodeScope(fields: Field[], typeName: string, schema: BinarySchema): EncodeScope {
   // Only a struct has fields for `../` to refer to
   const definition = schema.types[typeName] as any;
-  const framed = definition?.sequence !== undefined && fields.some((field) => contextNeeds(field, schema).parents);
+  const framed = definition?.sequence !== undefined
+    && (findsPathsIntoSiblings(fields) || fields.some((field) => contextNeeds(field, schema).parents));
   return {
     fields, schema, typeName,
     endianness: schema.config?.endianness || "big_endian",
@@ -376,9 +377,13 @@ export function generateFromAfterContentHelpers(fields: Field[], typeName: strin
 
 /** The statements that write the fields at `indices`, after what they need to be known first. */
 function encodeBody(indices: number[], scope: EncodeScope, indent: string): string[] {
-  const statements = encodeFields(indices, scope, indent);
+  return prepared(encodeFields(indices, scope, indent), scope, indent, positionPrepass);
+}
+
+/** `statements` that write fields of a struct, after the variables and the context that they use. */
+function prepared(statements: string[], scope: EncodeScope, indent: string, positions: typeof positionPrepass = () => []): string[] {
   const body = [
-    ...(mentions(statements, "child_ctx") ? [...parentFrame(scope, indent), ...positionPrepass(scope, indent)] : []),
+    ...(mentions(statements, "child_ctx") ? [...parentFrame(scope, indent), ...positions(scope, indent)] : []),
     ...statements,
   ];
   return [
@@ -427,7 +432,11 @@ function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, 
   const { fields, schema } = scope;
   const field = fields[index];
   const placed = placedSizeFields(fields, schema);
-  const lines = encodeField(field, aligned, scope, indent);
+  const isPointedBack = fields.slice(index + 1).some((other) => isPositionOf(other, field.name));
+  const lines = [
+    ...(isPointedBack ? [`${indent}let ${positionVariable(field.name)} = encoder.byte_offset();`] : []),
+    ...encodeField(field, aligned, scope, indent),
+  ];
   // A type in this field may ask for the size of it, or of a field after it. By now more names are written.
   const isLater = fieldNeeds(fields.slice(0, index), schema).records && contextNeeds(field, schema).parents;
   const stale = isLater ? fields.slice(index) : [];
@@ -1121,23 +1130,35 @@ function selectedPosition(field: Field, { arrayPath, filterType, selector }: Sel
   return `ctx.${selector}_position("${arrayPath}", "${filterType}").unwrap_or(${notFoundPosition(field.type)})`;
 }
 
-/** The offset of a field that follows this one, or of one of an enclosing struct. */
+/** Whether a field has the position of the field `name` of the same struct. */
+function isPositionOf(field: Field, name: string): boolean {
+  const { computed } = field as any;
+  return computed?.type === "position_of" && computed.target === name;
+}
+
+/** The variable with the offset of a field that comes before one that needs it. */
+function positionVariable(name: string): string {
+  return `position_of_${name}`;
+}
+
+/** The offset of a field of the same struct, of one of an enclosing struct, or of one inside either. */
 function targetPosition(field: Field, target: string, scope: EncodeScope, indent: string): string {
   const { fields } = scope;
   const parent = parseParentPath(target);
+  if (isPathIntoSibling((field as any).computed)) {
+    const missing = missingTarget(`No field '${target}' in this struct`);
+    return `match child_ctx.field_position(1, "${target}") { Some(position) => position, None => ${missing} }`;
+  }
   if (parent) {
-    if (!/^\w+$/.test(parent.fieldName)) throw new Error(`Rust generator does not support the target '${target}' of position_of field '${field.name}'`);
     const missing = missingTarget(`Parent field '${parent.fieldName}' not found at level ${parent.levelsUp}`);
     return `match ctx.field_position(${parent.levelsUp}, "${parent.fieldName}") { Some(position) => position, None => ${missing} }`;
   }
+  const ownIndex = fields.findIndex((f) => f.name === field.name);
+  const targetIndex = fields.findIndex((f) => f.name === target);
+  if (targetIndex < ownIndex) return positionVariable(target);
   const size = staticFieldSize({ ...field, conditional: undefined } as Field);
   if (size === null) throw new Error(`Rust generator needs a fixed-width type for the position_of field '${field.name}'`);
 
-  const ownIndex = fields.findIndex((f) => f.name === field.name);
-  const targetIndex = fields.findIndex((f) => f.name === target);
-  if (targetIndex <= ownIndex) {
-    throw new Error(`Rust generator does not support the target '${target}' of position_of field '${field.name}', which does not follow it`);
-  }
   const between = fields.flatMap((_, index) => (index > ownIndex && index < targetIndex ? [index] : []));
   const sizes = between.map((index) => staticFieldSize(fields[index]));
   if (sizes.every((size) => size !== null)) return `encoder.byte_offset() + ${sizes.reduce<number>((sum, size) => sum + size!, size)}`;
@@ -1436,17 +1457,29 @@ function positionPrepass(scope: EncodeScope, indent: string): string[] {
   const { positions, fieldPositions, positionsVaryInSize } = outerReads(schema);
   const inner = deeper(indent);
   const lines: string[] = [];
+  const paths = [...fieldPositions].filter((path) => fieldByPath(path, fields, schema));
   let pending: number[] = [];
   fields.forEach((field, index) => {
     const tracksItems = positions.has(field.name!) && isInput(field) && holdsArray(field, schema);
-    if (!tracksItems && !fieldPositions.has(field.name!)) {
+    const pathsInside = paths.filter((path) => path.startsWith(`${field.name}.`));
+    if (!tracksItems && !paths.includes(field.name!) && pathsInside.length === 0) {
       pending.push(index);
       return;
     }
     lines.push(...passFields(pending, scope, inner));
     pending = tracksItems ? [] : [index];
-    if (fieldPositions.has(field.name!)) {
+    if (paths.includes(field.name!)) {
       lines.push(`${inner}positioned = positioned.with_field_position("${field.name}", encoder.byte_offset());`);
+    }
+    for (const path of pathsInside) {
+      lines.push(
+        `${inner}{`,
+        `${deeper(inner)}let mut inside = encoder.continued();`,
+        `${deeper(inner)}let encoder = &mut inside;`,
+        ...passInside(path.split("."), scope, deeper(inner)),
+        `${deeper(inner)}positioned = positioned.with_field_position("${path}", encoder.byte_offset());`,
+        `${inner}}`,
+      );
     }
     if (!tracksItems) return;
     lines.push(
@@ -1471,4 +1504,23 @@ function positionPrepass(scope: EncodeScope, indent: string): string[] {
     `${inner}positioned`,
     `${indent}};`,
   ];
+}
+
+/**
+ * The statements that move `encoder` from the start of the first field of a path to that of
+ * the last one. If a struct on the way is absent, they leave it where that would be.
+ */
+function passInside([name, ...inside]: string[], scope: EncodeScope, indent: string): string[] {
+  if (inside.length === 0) return [];
+  const { schema } = scope;
+  const field = scope.fields.find((candidate) => candidate.name === name)!;
+  const fields = fieldsOf(field.type, schema);
+  const index = fields.findIndex((candidate) => candidate.name === inside[0]);
+  const pass = (place: string, at: string): string[] => {
+    const own = { ...encodeScope(fields, field.type, schema), base: receiver(place) };
+    const lines = prepared([...passFields(fields.slice(0, index).map((_, before) => before), own, at), ...passInside(inside, own, at)], own, at);
+    // What is the context of a nested type here is that of the struct itself there
+    return mentions(lines, "ctx") ? [`${at}let ctx = &child_ctx;`, ...lines] : lines;
+  };
+  return [`${indent}{`, ...onValue(field, scope, deeper(indent), pass), `${indent}}`];
 }

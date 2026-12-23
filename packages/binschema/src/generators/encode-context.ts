@@ -6,6 +6,7 @@
 
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { pointerLayout } from "./back-reference.js";
+import { fieldByPath } from "./length-target.js";
 import { nestingTypes, referencedTypes } from "./recursion.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
 
@@ -25,6 +26,7 @@ interface ContextAnalysis {
   selectedArrays: ReadonlySet<string>;
   positionedArrays: ReadonlySet<string>;
   positionedFields: ReadonlySet<string>;
+  positionedNames: ReadonlySet<string>;
   referencedNames: ReadonlySet<string>;
   selectedFields: ReadonlySet<string>;
   hasBackReferences: boolean;
@@ -45,6 +47,14 @@ function isContextPath(path: unknown): path is string {
   return typeof path === "string" && /\.\.\/|[<[]/.test(path);
 }
 
+/**
+ * Whether this is the position of a field inside another field of the same struct, like
+ * `head.name`. The struct tells its own fields that just as it tells the types inside it.
+ */
+export function isPathIntoSibling(computed: any): boolean {
+  return computed?.type === "position_of" && /^\w+(\.\w+)+$/.test(computed.target);
+}
+
 /** A path without the `../` in front. */
 function bareName(path: string): string {
   return path.replace(/^(\.\.\/)+/, "");
@@ -59,6 +69,7 @@ function isSumOfItems(node: any): boolean {
 function contextPaths(node: any): string[] {
   if (isSumOfItems(node)) return [node.computed.target];
   const paths = [node.computed?.target, ...(node.computed?.targets ?? []), node.length_field, node.count_field].filter(isContextPath);
+  if (isPathIntoSibling(node.computed)) paths.push(node.computed.target);
   // `<` compares in a condition
   if (typeof node.conditional === "string" && node.conditional.includes("../")) paths.push(node.conditional);
   return paths;
@@ -192,7 +203,8 @@ function analyze(schema: BinarySchema): ContextAnalysis {
     }
   });
 
-  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets, optionalPointers, hasRequiredPointers };
+  const positionedNames = new Set([...positionedFields].flatMap((path) => path.split(".")));
+  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, positionedNames, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets, optionalPointers, hasRequiredPointers };
   const own = new Map<string, EncodeContextNeeds>();
   const users = new Map<string, string[]>(Object.keys(types).map((name) => [name, []]));
   for (const [name, typeDef] of Object.entries(types)) {
@@ -233,7 +245,7 @@ function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<Co
     if (paths.some((path) => path.includes("[corresponding<"))) correlates = true;
     if (node.type === "back_reference") offsets = true;
     // Positions count from the start of the message
-    if (node.computed?.type === "position_of" || analysis.positionedArrays.has(node.name) || analysis.positionedFields.has(node.name)) offsets = true;
+    if (node.computed?.type === "position_of" || analysis.positionedArrays.has(node.name) || analysis.positionedNames.has(node.name)) offsets = true;
     if (namedTypes(node).some((type) => canBePointedTo(type, analysis))) offsets = true;
   });
   return { references, correlates, offsets };
@@ -273,9 +285,19 @@ export function positionedArrays(schema: BinarySchema): ReadonlySet<string> {
   return analyze(schema).positionedArrays;
 }
 
-/** The fields that a position_of points to with a `../` path. */
+/** The paths, from the struct that has to know on, of the fields that a position_of finds through the context: `body` or `head.body`. */
 export function positionedFields(schema: BinarySchema): ReadonlySet<string> {
   return analyze(schema).positionedFields;
+}
+
+/** The names in those paths. */
+export function positionedNames(schema: BinarySchema): ReadonlySet<string> {
+  return analyze(schema).positionedNames;
+}
+
+/** Those of the paths that lead to a field from a struct with these fields. */
+export function positionedPaths(fields: readonly any[], schema: BinarySchema): string[] {
+  return [...positionedFields(schema)].filter((path) => fieldByPath(path, fields, schema));
 }
 
 /** Those of a struct's fields that are arrays with one of these names. */

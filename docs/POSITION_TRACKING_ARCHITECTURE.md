@@ -10,6 +10,9 @@ number that is on the wire.
 
 These rules are the same in every target language.
 
+- **`position_of` can have a path**: `../head.body`, or `head.body` for a field of the
+  same struct. The struct that has the first name in it (`positionedPaths()`) tells
+  where that leads. In a struct that is absent, that is where the struct would be.
 - **`position_of` counts from the start of the message**, also in a nested struct, for
   a sibling field, for `../field` and for a selected item.
 - **An item starts after its own framing.** In an array with a size prefix per item

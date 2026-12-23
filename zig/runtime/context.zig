@@ -64,6 +64,9 @@ pub const FieldInfo = struct {
     /// The bytes of what the field holds, for a `sum_of_sizes`, if those are not all of its
     /// range: a prefix, a terminator or a mark of presence is not part of it.
     content: ?u64 = null,
+    /// The bytes that a `crc32_of` this field covers: what it holds, without a prefix or
+    /// terminator.
+    bytes: ?[]const u8 = null,
     /// The frame of the struct in this field, once that is encoded and if a path like
     /// `../head.name` leads through it.
     frame: ?*Frame = null,
@@ -83,6 +86,14 @@ pub const FieldInfo = struct {
     /// What a `sum_of_sizes` counts of this field, or null if that is not known yet.
     fn summedSize(self: FieldInfo) ?u64 {
         return self.content orelse self.encodedSize();
+    }
+
+    /// What a `crc32_of` this field gives, or null if that is not known yet. A field that
+    /// does not consist of bytes is covered as it is in the message.
+    fn checksum(self: FieldInfo, message: []const u8) ?u64 {
+        if (self.bytes) |bytes| return bitstream.computeCrc32(bytes);
+        const range = self.range orelse return null;
+        return bitstream.computeCrc32(message[range.start..range.end]);
     }
 };
 
@@ -109,7 +120,7 @@ pub const Frame = struct {
             frame = outer.frame orelse {
                 // Nothing is written for a struct whose condition fails
                 const range = outer.range orelse return null;
-                return if (range.start == range.end) .{ .length = 0, .range = range } else null;
+                return if (range.start == range.end) .{ .length = 0, .range = range, .bytes = "" } else null;
             };
             rest = rest[dot + 1 ..];
         }
@@ -194,15 +205,15 @@ pub const Patch = union(enum) {
         slot: Placeholder,
         endianness: Endianness,
         frame: *Frame,
-        field_name: []const u8,
+        path: []const u8,
         alignment: usize = 1,
     },
-    /// `crc32_of(../field)` — CRC32 over an ancestor field's byte span.
+    /// `crc32_of(../field)` — CRC32 over the bytes that an ancestor field holds.
     parent_crc32: struct {
         slot: Placeholder,
         endianness: Endianness,
         frame: *Frame,
-        field_name: []const u8,
+        path: []const u8,
     },
     /// `length_of(../field)` of a field whose size is known once it is encoded.
     parent_length: struct {
@@ -235,7 +246,7 @@ pub const Patch = union(enum) {
         offset: i64 = 0,
     },
     /// `crc32_of(array[first<T>|last<T>|corresponding<T>].subfield)` — CRC32 over
-    /// the encoded byte range of a sub-field on the selected element.
+    /// the bytes that a sub-field of the selected element holds.
     selector_crc32: struct {
         slot: Placeholder,
         endianness: Endianness,
@@ -375,6 +386,14 @@ pub const EncodeContext = struct {
         const gop = try frame.fields.getOrPut(self.alloc(), name);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.content = size;
+    }
+
+    /// The bytes that a `crc32_of` this field covers. They have to stay until the patches
+    /// are resolved.
+    pub fn setBytes(self: *EncodeContext, frame: *Frame, name: []const u8, bytes: []const u8) Error!void {
+        const gop = try frame.fields.getOrPut(self.alloc(), name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.bytes = bytes;
     }
 
     /// Fill `slot` with the sizes of these fields together, once all are written. Fails if
@@ -632,15 +651,13 @@ pub const EncodeContext = struct {
         for (self.deferred_patches.items) |p| {
             const resolved: ?u64 = switch (p) {
                 .parent_position => |pp| blk: {
-                    const info = pp.frame.fields.get(pp.field_name) orelse break :blk null;
+                    const info = pp.frame.find(pp.path) orelse break :blk null;
                     const r = info.range orelse break :blk null;
                     break :blk @as(u64, applyAlignment(r.start, pp.alignment));
                 },
                 .parent_crc32 => |pc| blk: {
-                    const info = pc.frame.fields.get(pc.field_name) orelse break :blk null;
-                    const r = info.range orelse break :blk null;
-                    if (r.end <= r.start) break :blk @as(u64, bitstream.computeCrc32(""));
-                    break :blk bitstream.computeCrc32(enc.bytes.items[r.start..r.end]);
+                    const info = pc.frame.find(pc.path) orelse break :blk null;
+                    break :blk info.checksum(enc.bytes.items);
                 },
                 .parent_length => |pl| blk: {
                     const length = pl.frame.lengthOf(pl.path) orelse break :blk null;
@@ -666,9 +683,7 @@ pub const EncodeContext = struct {
                     const item = sp.item.find() orelse break :blk null;
                     const fr = item.frame orelse break :blk null;
                     const info = fr.fields.get(sp.sub_field) orelse break :blk null;
-                    const r = info.range orelse break :blk null;
-                    if (r.end <= r.start) break :blk @as(u64, bitstream.computeCrc32(""));
-                    break :blk @as(u64, bitstream.computeCrc32(enc.bytes.items[r.start..r.end]));
+                    break :blk info.checksum(enc.bytes.items);
                 },
                 .selector_sum => |sp| blk: {
                     var total: u64 = 0;
@@ -771,7 +786,7 @@ test "deferred parent_position patch resolves against captured frame after pop" 
         .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
-        .field_name = "data",
+        .path = "data",
     } });
     ctx.popParent(); // frame survives in arena
     try ctx.resolveDeferredPatches(&enc);
@@ -799,7 +814,7 @@ test "deferred parent_crc32 patch resolves over field range" {
         .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
-        .field_name = "data",
+        .path = "data",
     } });
     try ctx.resolveDeferredPatches(&enc);
 
@@ -810,6 +825,31 @@ test "deferred parent_crc32 patch resolves over field range" {
     try testing.expectEqual(@as(u8, 0xF4), out[1]);
     try testing.expectEqual(@as(u8, 0x39), out[2]);
     try testing.expectEqual(@as(u8, 0x26), out[3]);
+}
+
+test "a checksum covers what a field holds, not its prefix" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+
+    const parent = try ctx.pushParent();
+    try ctx.setBytes(parent, "data", "123456789");
+    try ctx.addDeferredPatch(.{ .parent_crc32 = .{
+        .slot = try enc.placeholderU32(),
+        .endianness = .big_endian,
+        .frame = parent,
+        .path = "data",
+    } });
+    const start = enc.byteOffset();
+    try enc.writeUint8(9);
+    try enc.writeBytes("123456789");
+    try ctx.setRange(parent, "data", start, enc.byteOffset());
+    try ctx.resolveDeferredPatches(&enc);
+
+    const out = try enc.finish();
+    defer testing.allocator.free(out);
+    try testing.expectEqualSlices(u8, &.{ 0xCB, 0xF4, 0x39, 0x26, 9 }, out[0..5]);
 }
 
 test "a deferred patch refuses a value wider than its slot" {
@@ -825,7 +865,7 @@ test "a deferred patch refuses a value wider than its slot" {
         .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
-        .field_name = "data",
+        .path = "data",
     } });
     try testing.expectError(error.InvalidValue, ctx.resolveDeferredPatches(&enc));
 }
@@ -1048,7 +1088,7 @@ test "insertLength moves what was noted about the content behind it" {
         .slot = slot,
         .endianness = .big_endian,
         .frame = inner,
-        .field_name = "data",
+        .path = "data",
     } });
     const content: [199]u8 = @splat(0xAA);
     try enc.writeBytes(&content);

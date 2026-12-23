@@ -20,8 +20,8 @@ import { missingConditionalMessage, needsConditionalValue } from "../conditional
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
 import { tracksMeasuring } from "./encode-context.js";
-import { lengthTargetEncoding } from "../length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
+import { fieldsOf, lengthTargetEncoding } from "../length-target.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
 /**
@@ -468,7 +468,8 @@ export function generateFieldsSize(
   to: number,
   typeName: string,
   schema: BinarySchema,
-  indent: string
+  indent: string,
+  objectPath = "value"
 ): string {
   const measured = measurableFields(fields, from, to, schema);
   if ("unmeasurable" in measured) {
@@ -478,11 +479,34 @@ export function generateFieldsSize(
     );
   }
   const { code, sole } = foldConstantSizeLines(
-    measured.map((field) => generateFieldSizeCalculation(field, schema, indent + "  ", "value", fields)).join("")
+    measured.map((field) => generateFieldSizeCalculation(field, schema, indent + "  ", objectPath, fields)).join("")
   );
   if (code === "") return "";
   if (sole) return `${indent}${total} += ${sole.value};${sole.comment ? ` // ${sole.comment}` : ""}\n`;
   return `${indent}{\n${indent}  let size = 0;\n${code}${indent}  ${total} += size;\n${indent}}\n`;
+}
+
+/**
+ * Code that adds to `total` how far the field at a path like `head.body` is from the start
+ * of the struct. In a struct that is absent, that is where the struct would be.
+ */
+export function generatePathOffset(
+  total: string, path: string, fields: Field[], typeName: string, schema: BinarySchema, indent: string, objectPath = "value"
+): string {
+  const [name, ...inside] = path.split(".");
+  const index = fields.findIndex((field) => field.name === name);
+  const code = generateFieldsSize(total, fields, 0, index, typeName, schema, indent, objectPath);
+  if (inside.length === 0) return code;
+
+  if (mayStartMidByte(fields, index, schema)) {
+    throw new Error(`TypeScript generator: cannot tell the position of '${path}' in '${typeName}', because '${name}' may start in the middle of a byte`);
+  }
+  const field = fields[index];
+  const valueExpr = `${objectPath}.${name}`;
+  const within = (at: string) => generatePathOffset(total, inside.join("."), fieldsOf(field.type, schema), field.type, schema, at, valueExpr);
+  if (!isFieldConditional(field)) return code + within(indent);
+  const condition = convertConditionalToTypeScript((field as any).conditional, objectPath, { fields, schema });
+  return code + `${indent}if (${condition} && ${valueExpr} !== undefined) {\n${within(indent + "  ")}${indent}}\n`;
 }
 
 /**

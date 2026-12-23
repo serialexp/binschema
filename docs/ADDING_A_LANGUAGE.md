@@ -690,6 +690,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     along: that names the enum and finds the length. Mapping only `value_type.type`
     gave types that do not exist in Go and Rust. Suites `optional_inline_*`.
 
+33. **Take a checksum from the value, not from the output.** `crc32_of` covers what its
+    target holds. The bytes the field takes in the message also have its length prefix
+    or terminator, so Python and Zig wrote other checksums than the rest for a
+    `length_prefixed` or `null_terminated` array; with only `fixed` and `field_referenced`
+    arrays in the corpus nobody saw it. From the value it needs no patch either, also for
+    `../packet.data`. A position does need the output: a path like `../head.body` leads
+    through structs that are not encoded yet, and one that is absent gives where it would
+    be. Suites `crc32_of_prefixed_array`, `position_of_nested_field`, `position_of_deep_field`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

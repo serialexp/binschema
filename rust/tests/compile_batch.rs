@@ -1188,8 +1188,9 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
 /// whether it is a pointer, and with that its size, depends on what is written before it.
 fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
     fn needs_message(computed: &serde_json::Value) -> bool {
-        let is_sum = computed["type"].as_str().map_or(false, |kind| kind.starts_with("sum_of"));
-        is_sum || computed["target"].as_str().map_or(false, |target| target.contains(['/', '[']) || target.starts_with("_root."))
+        // A position counts from the start of the message, wherever the value with it is
+        let is_outside = computed["type"].as_str().map_or(false, |kind| kind.starts_with("sum_of") || kind == "position_of");
+        is_outside || computed["target"].as_str().map_or(false, |target| target.contains(['/', '[']) || target.starts_with("_root."))
     }
     let mut seen = std::collections::HashSet::new();
     let mut pending = Vec::new();

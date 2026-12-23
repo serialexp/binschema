@@ -33,7 +33,8 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   `ALIGNMENT_REQUIRED` in every language. Null-terminated strings do work.
 
 - **Rust `input.into()` leaves computed fields zero in nested values that need the
-  message around them** (`length_of ../body`), and measures back references as if
+  message around them** (`length_of ../body`), counts a `position_of` in one from the
+  start of its own struct instead of the message, and measures back references as if
   nothing were written before them. A sibling varlength size that
   depends on them can be off by a byte. `encode()` computes all of them. The
   harness compares such cases by re-encoding and lists them. Belongs with the API
@@ -55,10 +56,14 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   it is a generation error or refused at run time. Zig moves the positions after
   inserting the length, but refuses back references there.
 
-- **`position_of` targets that are not supported everywhere**: a dotted path
-  (`../a.b`) throws at generation in Rust and TypeScript, and a field that comes
-  earlier in the same struct does in Rust. Selectors do not see the items of an
-  array inside an `optional`.
+- **Selectors do not see the items of an array inside an `optional`**.
+
+- **`position_of ../head.body` when `head` may start in the middle of a byte** is a
+  generation error in Go and TypeScript.
+
+- **`crc32_of ../field` of something that is not a byte array** is not refused by the
+  validator, as it is for a field of the same struct. Each language does something
+  else with a string: TypeScript computes nonsense, Rust takes its bytes.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
 

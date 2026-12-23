@@ -8,7 +8,7 @@ import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
-import { needsEncodeContext } from "../encode-context.js";
+import { isPathIntoSibling, needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
 import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, placedSizeFields } from "../length-target.js";
 
@@ -424,15 +424,18 @@ export function generateEncodeComputedField(
     const computedVar = makeUniqueComputedVar(fieldName);
     const targetField: string = computed.target;
     const selector = parseSelector(targetField);
-    const [, up, parentField] = targetField.match(/^((?:\.\.\/)+)(\w+)$/) ?? [];
+    // The struct with the first name of a path has where it leads to, also if that is the struct with this field
+    const [, up, path] = targetField.match(/^((?:\.\.\/)*)(\w+(?:\.\w+)*)$/) ?? [];
 
     code += `${indent}// Computed field '${fieldName}': position of '${targetField}' in the message\n`;
     if (selector) {
       const item = selectedItem(selector, contextVar);
       const position = selector.pick === "corresponding" ? `${item}.position` : `${item}?.position ?? ${notFoundPosition(field.type)}`;
       code += `${indent}const ${computedVar} = ${position};\n`;
-    } else if (parentField) {
-      code += `${indent}const ${computedVar} = __bs.parentPosition(context.parentPositions, ${up.length / 3}, "${parentField}");\n`;
+    } else if (up) {
+      code += `${indent}const ${computedVar} = __bs.parentPosition(context.parentPositions, ${up.length / 3}, "${path}");\n`;
+    } else if (isPathIntoSibling(computed)) {
+      code += `${indent}const ${computedVar} = __bs.parentPosition(${contextVar}.parentPositions, 1, "${path}");\n`;
     } else {
       const own = containingFields?.findIndex((f) => f.name === fieldName) ?? -1;
       const target = containingFields?.findIndex((f) => f.name === targetField) ?? -1;

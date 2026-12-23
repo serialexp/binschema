@@ -8,7 +8,7 @@ import { type BinarySchema, type Field, isEnumType } from "../../schema/binary-s
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import {
   arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences, hasRequiredPointers,
-  needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
+  needsEncodeContext, positionedArrays, positionedFields, positionedPaths, selectedArrays,
 } from "../encode-context.js";
 import {
   type MeasuredParentField, hasEncodedLength, hasParentSizes, hasPlacedSizes, holderOf, measuredParentFields, measuresItems,
@@ -16,7 +16,7 @@ import {
 } from "../length-target.js";
 import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { generateArrayHeaderSize, generateFieldsSize, generateValueSize, measuringContext } from "./size-calculation.js";
+import { generateArrayHeaderSize, generateFieldsSize, generatePathOffset, generateValueSize, measuringContext } from "./size-calculation.js";
 import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
 
 /** The local that holds the context for what is inside a struct. */
@@ -238,7 +238,7 @@ export type EncodeField = (field: Field, contextVar: string, indent: string) => 
  */
 export function generateNestedContext(typeName: string, fields: Field[], schema: BinarySchema, indent: string, encodeField: EncodeField): string {
   const parents = contextReferencedNames(schema);
-  const positioned = fields.filter((field) => positionedFields(schema).has(field.name));
+  const positioned = positionedPaths(fields, schema).map((path) => ({ path, variable: `position_${path.replaceAll(".", "$")}` }));
 
   let code = "";
   const members = ["...context"];
@@ -255,11 +255,11 @@ export function generateNestedContext(typeName: string, fields: Field[], schema:
     members.push(sizes.length > 0 ? `parentSizes: [...context.parentSizes, {\n${sizes.join("")}${indent}  }]` : "parentSizes: [...context.parentSizes, {}]");
   }
   if (positionedFields(schema).size > 0) {
-    for (const field of positioned) {
-      code += `${indent}let position_${field.name} = context.byteOffset;\n`;
-      code += generateFieldsSize(`position_${field.name}`, fields, 0, fields.indexOf(field), typeName, schema, indent);
+    for (const { path, variable } of positioned) {
+      code += `${indent}let ${variable} = context.byteOffset;\n`;
+      code += generatePathOffset(variable, path, fields, typeName, schema, indent);
     }
-    const positions = positioned.map((field) => `${field.name}: position_${field.name}`).join(", ");
+    const positions = positioned.map(({ path, variable }) => `"${path}": ${variable}`).join(", ");
     members.push(`parentPositions: [...context.parentPositions, {${positions ? ` ${positions} ` : ""}}]`);
   }
   code += `${indent}// For what is inside this struct\n`;

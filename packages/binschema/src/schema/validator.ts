@@ -539,6 +539,15 @@ function validateComputedField(
     }
   }
 
+  // Which struct a path starts from depends on where this one is used, but some struct has to have it
+  if (computed.type === "position_of" && /^(\.\.\/)*\w+(\.\w+)+$/.test(targetRef) && targetFields(targetRef, parentFields, schema).length === 0) {
+    errors.push({
+      path: `${path} (${field.name})`,
+      message: `Computed field '${field.name}' cannot have the position of '${targetRef}': no struct has such a field`
+    });
+    return;
+  }
+
   // Check for parent reference (../)
   if (targetRef.startsWith('../')) {
     // Parent field reference - cannot validate at schema level

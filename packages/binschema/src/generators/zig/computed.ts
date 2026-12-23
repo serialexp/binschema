@@ -13,8 +13,8 @@
 //   - position_of <sibling>           — a fixed-width placeholder is written
 //     now; the struct-level back-patch (emitComputedBackpatch) fills in the
 //     target field's start offset once every field has been encoded.
-//   - crc32_of <sibling>              — placeholder now; back-patched with the
-//     CRC32 over the target field's encoded byte range.
+//   - crc32_of <sibling>              — the CRC32 over the bytes that the target
+//     holds, without prefix or terminator, which are known from the input as well.
 //
 // Cross-struct (`../parent`) and selector (`first<T>`/`last<T>`/`corresponding<T>`)
 // targets need the threaded EncodeContext instead of local variables.
@@ -28,7 +28,7 @@ import { referencedTypes } from "../recursion.js";
 import { hasEncodedLength, measuredParentPaths, parentPath, parentTargetPaths, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
-import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
+import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, isPathIntoSibling, positionedFields, positionedNames, selectedArrays, selectedFields } from "../encode-context.js";
 
 const INT_FIELD_TYPES = new Set([
   "uint8", "uint16", "uint32", "uint64",
@@ -233,7 +233,7 @@ export function frameStartVar(name: string): string {
  */
 export function frameFields(fields: any[], schema: any): any[] {
   const summed = new Set([...summedPaths(schema)].flatMap((path) => path.split(".")));
-  const names = [contextReferencedNames(schema), positionedFields(schema), selectedFields(schema), summed];
+  const names = [contextReferencedNames(schema), positionedNames(schema), selectedFields(schema), summed];
   return fields.filter((field) => names.some((set) => set.has(field.name)));
 }
 
@@ -305,6 +305,35 @@ function sliceOf(field: any, access: string, schema: any): string {
   return typeof field?.type === "string" && isRecursiveArray(field.type, schema) ? `${access}.value` : access;
 }
 
+/**
+ * The bytes that a `crc32_of` covers for a field: what it holds, without prefix or
+ * terminator, and none for a conditional one that is not written. Returns null for a
+ * field whose value is not a slice of those bytes.
+ */
+function checksummedSlice(field: any, access: string, ctx: EmitCtx): string | null {
+  const definition = field.type in ctx.schema.types ? resolveAlias(ctx.schema, field.type) : field;
+  const isBytes = definition.type === "bytes"
+    || (definition.type === "array" && definition.items?.type === "uint8")
+    || (definition.type === "string" && ["utf8", "ascii"].includes(definition.encoding ?? "utf8"));
+  if (!isBytes) return null;
+  if (!field.conditional) return access;
+  return `(if (${translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema)}) (${access} orelse "") else "")`;
+}
+
+const checksummedNamesCache = new WeakMap<object, ReadonlySet<string>>();
+
+/** The names of the fields that a `crc32_of` in another struct covers. */
+function checksummedNames(schema: any): ReadonlySet<string> {
+  const known = checksummedNamesCache.get(schema);
+  if (known) return known;
+  const targets = Object.values<any>(schema.types)
+    .flatMap(({ sequence }) => sequence ?? [])
+    .filter(({ computed }: any) => computed?.type === "crc32_of" && (isParentRef(computed.target) || isSelector(computed.target)));
+  const names = new Set<string>(targets.flatMap(({ computed }: any) => computed.target.match(/\w+$/) ?? []));
+  checksummedNamesCache.set(schema, names);
+  return names;
+}
+
 /** The name in a frame of a field, or of its text in an encoding that a length_of states. */
 function textName(name: string, encoding: string | undefined): string {
   return encoding ? `${name}:${encoding}` : name;
@@ -349,9 +378,9 @@ function lengthOf(field: any, access: string, ctx: EmitCtx, encoding?: string): 
 }
 
 /**
- * Emit the eager parent-frame length registrations, run at the top of a struct's
- * encode (before any child is encoded) so `length_of ../field` children can read
- * the value synchronously.
+ * Emit the eager parent-frame registrations, run at the top of a struct's encode
+ * (before any child is encoded): the lengths, so that `length_of ../field` children can
+ * read the value synchronously, and the bytes that a `crc32_of` covers.
  */
 export function emitFrameLengthRegistration(
   fields: any[],
@@ -366,13 +395,17 @@ export function emitFrameLengthRegistration(
       if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
     }
     if (hasEncodedLength(f, ctx.schema)) lines.push(`${indent}try ${CTX}.setMeasured(${frameVar}, "${f.name}");`);
+    const covered = checksummedNames(ctx.schema).has(f.name) && !f.computed && f.const === undefined
+      ? checksummedSlice(f, `${ctx.selfPath}.${zigFieldName(f.name)}`, ctx)
+      : null;
+    if (covered) lines.push(`${indent}try ${CTX}.setBytes(${frameVar}, "${f.name}", ${covered});`);
   }
   return lines;
 }
 
 /** Whether a path like `../head.name` may lead through the struct in the field `name`. */
 export function isOnParentPath(name: string, schema: any): boolean {
-  return [...parentTargetPaths(schema)].some((path) => path.split(".").slice(0, -1).includes(name));
+  return [...parentTargetPaths(schema), ...positionedFields(schema)].some((path) => path.split(".").slice(0, -1).includes(name));
 }
 
 /** Local var with the frame history from before a field that is on such a path. */
@@ -400,7 +433,7 @@ export function checkMovable(content: unknown, lengthName: string, schema: any):
   }
 }
 
-/** Local var holding the end byte offset of a crc32 target field. */
+/** Local var holding the end byte offset of a field that a length measures. */
 export function fieldEndVar(name: string): string {
   return zigFieldLocal("_field_end_", name);
 }
@@ -477,8 +510,8 @@ export function isBackpatched(field: any, ctx: EmitCtx): boolean {
   const c = field.computed;
   if (field.type === "varlength") return false; // its width is not known before its value
   if (c?.from_after_field) return true;
-  if (!c?.target || isParentRef(c.target) || isSelector(c.target)) return false;
-  return c.type === "position_of" || c.type === "crc32_of"
+  if (!c?.target || isParentRef(c.target) || isSelector(c.target) || isPathIntoSibling(c)) return false;
+  return c.type === "position_of"
     || (c.type === "length_of" && lengthOfNeedsMeasure(c, ctx.schema, ctx.fields));
 }
 
@@ -492,7 +525,7 @@ export function emitConditionalPlaceholder(field: any, cond: string, indent: str
 /**
  * Emit the inline encode for a computed field (the write or placeholder at the
  * field's own position). The struct-level back-patch (emitComputedBackpatch)
- * later resolves position_of / crc32_of placeholders.
+ * later resolves the placeholders of positions and measured lengths.
  */
 export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): string[] {
   const computed = field.computed;
@@ -612,8 +645,11 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
   }
 
   if (t === "position_of") {
-    const parent = parsePlainParentRef(target);
-    if (parent) {
+    const intoSibling = isPathIntoSibling(computed);
+    if (intoSibling || (isParentRef(target) && !isSelector(target))) {
+      // A path like `head.body` starts in the frame of this struct itself
+      const { levelsUp, path } = intoSibling ? { levelsUp: 0, path: target as string } : parentPath(target as string);
+      const parent = { levels: levelsUp, name: path };
       // Cross-struct `position_of ../field`: the field's offset isn't known yet
       // (it is encoded later by the parent), so reserve a slot now and register
       // a deferred patch capturing the parent's frame. The resolver fills it in
@@ -631,24 +667,21 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       }
       return emitSelectorPositionPatch(field, intType, sel, e, indent, computed.alignment || 1);
     }
-    if (isParentRef(target)) {
-      throw new ZigNotImplemented(`position_of target '${target}' (dotted/_root parent ref, later phase)`);
-    }
     // Same-struct: reserve a slot now; the back-patch fills in the target's
     // start offset once it has been encoded.
     return [`${indent}const ${placeholderVar(field.name)} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`];
   }
 
   if (t === "crc32_of") {
-    const parent = parsePlainParentRef(target);
-    if (parent) {
-      return emitParentDeferredPatch(field, intType, parent, e, "parent_crc32", indent, 1);
+    if (isParentRef(target) && !isSelector(target)) {
+      const { levelsUp, path } = parentPath(target as string);
+      return emitParentDeferredPatch(field, intType, { levels: levelsUp, name: path }, e, "parent_crc32", indent, 1);
     }
     const sel = parseSelectorTarget(target);
     if (sel) {
       // `crc32_of arr[first<T>|…].subfield`: defer a selector_crc32 patch that
-      // CRCs the chosen element's sub-field encoded byte range (read from its
-      // frame) once the whole tree is encoded.
+      // CRCs the bytes of the chosen element's sub-field (read from its frame)
+      // once the whole tree is encoded.
       if (!sel.subPath) {
         throw new ZigNotImplemented(`crc32_of selector without a sub-field (element byte range — Phase 4)`);
       }
@@ -657,10 +690,10 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       }
       return emitSelectorFramePatch(field, intType, sel, e, "selector_crc32", indent);
     }
-    if (isParentRef(target)) {
-      throw new ZigNotImplemented(`crc32_of target '${target}' (dotted/_root parent ref, later phase)`);
-    }
-    return [`${indent}const ${placeholderVar(field.name)} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`];
+    const targetField = ctx.fields?.find((f) => f.name === target);
+    const covered = targetField && checksummedSlice(targetField, `${ctx.selfPath}.${zigFieldName(targetField.name)}`, ctx);
+    if (!covered) throw new ZigNotImplemented(`crc32_of '${target}', which is not a byte array`);
+    return writeValue(`${RT}.computeCrc32(${covered})`);
   }
 
   if (t === "sum_of_type_sizes") {
@@ -696,8 +729,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
 /**
  * Emit a placeholder + a deferred `parent_position` / `parent_crc32` patch that
  * captures the ancestor frame `levels` up. The runtime resolves it after the
- * whole tree is encoded (the parent records the target field's byte range when
- * it encodes it).
+ * whole tree is encoded, when that frame knows of the target field.
  */
 function emitParentDeferredPatch(
   field: any,
@@ -717,13 +749,13 @@ function emitParentDeferredPatch(
     lines.push(
       `${indent}try ${CTX}.addDeferredPatch(.{ .parent_position = .{ ` +
         `.slot = ${ph}, .endianness = ${e}, ` +
-        `.frame = ${frame}, .field_name = "${parent.name}", .alignment = ${alignment} } });`,
+        `.frame = ${frame}, .path = "${parent.name}", .alignment = ${alignment} } });`,
     );
   } else {
     lines.push(
       `${indent}try ${CTX}.addDeferredPatch(.{ .parent_crc32 = .{ ` +
         `.slot = ${ph}, .endianness = ${e}, ` +
-        `.frame = ${frame}, .field_name = "${parent.name}" } });`,
+        `.frame = ${frame}, .path = "${parent.name}" } });`,
     );
   }
   return lines;
@@ -752,8 +784,8 @@ function emitSelectorPositionPatch(field: any, intType: string, sel: SelectorTar
 /**
  * Emit a placeholder + a deferred `selector_length` / `selector_crc32` patch for
  * `length_of`/`crc32_of arr[first<T>|last<T>|corresponding<T>].subfield`, which
- * reads the sub-field from the item's frame: its length (selector_length) or its
- * encoded bytes (selector_crc32). With `content` the length is the number of items, or
+ * reads the sub-field from the item's frame: its length (selector_length) or the
+ * bytes it holds (selector_crc32). With `content` the length is the number of items, or
  * of bytes of text, whatever the type. A length without a sub-field is the item's own
  * encoded size.
  */
@@ -779,32 +811,29 @@ function emitSelectorFramePatch(
   ];
 }
 
-/** Field names that are same-struct position_of / crc32_of / measured-length targets. */
+/** Field names that are same-struct position_of / measured-length targets. */
 export interface ComputedTargets {
   posTargets: Set<string>;
-  crcTargets: Set<string>;
   /** length_of targets that need a measured byte span (struct / union targets). */
   lenTargets: Set<string>;
 }
 
 export function computedTargets(fields: any[], schema?: any): ComputedTargets {
   const posTargets = new Set<string>();
-  const crcTargets = new Set<string>();
   const lenTargets = new Set<string>();
   for (const f of fields) {
     const c = f.computed;
-    if (!c || !c.target || isParentRef(c.target) || isSelector(c.target)) continue;
+    if (!c || !c.target || isParentRef(c.target) || isSelector(c.target) || isPathIntoSibling(c)) continue;
     if (c.type === "position_of") posTargets.add(c.target);
-    if (c.type === "crc32_of") crcTargets.add(c.target);
     if (c.type === "length_of" && lengthOfNeedsMeasure(c, schema, fields)) lenTargets.add(c.target);
   }
-  return { posTargets, crcTargets, lenTargets };
+  return { posTargets, lenTargets };
 }
 
 /**
- * Emit the struct-level back-patch for same-struct position_of / crc32_of
- * computed fields and from_after_field lengths, run after every field of the
- * struct has been encoded. Reads the `_field_off_<target>` (and `_field_end_<target>` for CRC) offsets recorded
+ * Emit the struct-level back-patch for same-struct position_of computed fields and
+ * measured lengths, run after every field of the struct has been encoded. Reads the
+ * `_field_off_<target>` (and `_field_end_<target>` for a length) offsets recorded
  * around the target field's encode.
  */
 export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: string): string[] {
@@ -832,11 +861,6 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
       } else {
         lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${fieldOffVar(c.target)}, ${e});`);
       }
-    } else if (c.type === "crc32_of") {
-      lines.push(
-        `${inner}try ${ENC}.patch(${placeholder}, ` +
-          `${RT}.computeCrc32((try ${ENC}.view())[${fieldOffVar(c.target)}..${fieldEndVar(c.target)}]), ${e});`,
-      );
     } else {
       // Measured byte span: end - start of the target field's encoded bytes,
       // plus any constant `offset` (e.g. a BIT STRING's leading unused-bits byte).

@@ -26,6 +26,7 @@ import {
   toRustLocalName, toRustTypeName,
 } from "./rust-names.js";
 import { pointerLayout } from "./back-reference.js";
+import { fieldsOf } from "./length-target.js";
 import { joinBitRuns } from "./measurable-size.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
@@ -1875,20 +1876,8 @@ function generateComputeComputedValue(
   if (computed.type === "position_of") {
     const target = computed.target;
     if (isContextDependentTarget(target)) return null;
-    const targetIdx = allFields.findIndex((f) => f.name === target);
-    if (targetIdx < 0) return null;
-
-    // Sum byte sizes of fields preceding the target. Each piece must produce
-    // a Rust usize expression we can add up.
-    const fieldsBefore = joinBitRuns(allFields.slice(0, targetIdx), schema);
-    const sizePieces: string[] = [];
-    for (const f of fieldsBefore) {
-      if (!f.name) continue;
-      const piece = generateFieldByteSizeExpr(f, schema, selfRef, allFields);
-      if (piece === null) return null; // bail to placeholder
-      sizePieces.push(piece);
-    }
-    const sumExpr = sizePieces.length === 0 ? "0usize" : sizePieces.join(" + ");
+    const sumExpr = generatePathOffsetExpr(target, schema, selfRef, allFields);
+    if (sumExpr === null) return null; // bail to placeholder
     return {
       lines: [`${indent}let ${computedVarName}: usize = ${sumExpr};`],
       valueExpr: computedVarName,
@@ -1897,6 +1886,34 @@ function generateComputeComputedValue(
 
   // sum_of_type_sizes, sum_of_sizes — all require parent context. Skip.
   return null;
+}
+
+/**
+ * How far the field at a path like `head.body` is from the start of the struct, as a Rust
+ * usize expression, or null if that takes running the encoder. In a struct that is absent,
+ * that is where the struct would be.
+ */
+function generatePathOffsetExpr(path: string, schema: BinarySchema, selfRef: string, allFields: Field[]): string | null {
+  const [name, ...inside] = path.split(".");
+  const index = allFields.findIndex((f) => f.name === name);
+  if (index < 0) return null;
+  const pieces = joinBitRuns(allFields.slice(0, index), schema)
+    .filter((f) => f.name)
+    .map((f) => generateFieldByteSizeExpr(f, schema, selfRef, allFields));
+
+  if (inside.length > 0) {
+    const field = allFields[index];
+    const accessor = `${selfRef}.${toRustFieldName(name)}`;
+    const within = (ref: string) => generatePathOffsetExpr(inside.join("."), schema, ref, fieldsOf(field.type, schema));
+    const isOption = isOptionByCondition(field);
+    const present = within(isOption ? "value" : accessor);
+    const condition = isFieldConditional(field) ? convertConditionalToRust((field as any).conditional, `${selfRef}.`, allFields, schema) : null;
+    if (present === null || condition === null) pieces.push(present);
+    else if (!isOption) pieces.push(`(if ${condition} { ${present} } else { 0usize })`);
+    else pieces.push(`(match &${accessor} { Some(${/\bvalue\b/.test(present) ? "value" : "_"}) if ${condition} => ${present}, _ => 0usize })`);
+  }
+  if (pieces.includes(null)) return null;
+  return pieces.length === 0 ? "0usize" : pieces.join(" + ");
 }
 
 /**

@@ -286,12 +286,17 @@ export function fieldOfType(typeName: string, path: string, schema: BinarySchema
   return fieldAt(path.split("."), fieldsOf(typeName, schema), schema)[0];
 }
 
+/** The field that a path leads to from a struct with these fields. */
+export function fieldByPath(path: string, fields: readonly any[], schema: BinarySchema): Field | undefined {
+  return fieldAt(path.split("."), fields, schema)[0];
+}
+
 /** The encoding of a string field. A string of a named type has an encoded length instead. */
 function stringEncoding(field: any): StringEncoding | undefined {
   return field.type === "string" ? field.encoding ?? "utf8" : undefined;
 }
 
-function fieldsOf(typeName: string, schema: BinarySchema): any[] {
+export function fieldsOf(typeName: string, schema: BinarySchema): any[] {
   return (schema.types[typeName] as any)?.sequence ?? [];
 }
 

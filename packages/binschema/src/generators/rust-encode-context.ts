@@ -2,7 +2,7 @@
 // ABOUTME: and what an enclosing struct has to put in it for the types nested in it
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
-import { isPointedTo } from "./encode-context.js";
+import { isPathIntoSibling, isPointedTo } from "./encode-context.js";
 
 // ===== Computed field targets =====
 
@@ -107,14 +107,19 @@ function usesOffset(field: Field, schema: BinarySchema): boolean {
   if (field.type === "padding") return true;
   if (computed?.type === "position_of") return parseParentPath(computed.target) === null;
   const { positions, fieldPositions } = outerReads(schema);
-  return positions.has(field.name) || fieldPositions.has(field.name);
+  return positions.has(field.name) || [...fieldPositions].some((path) => path.split(".")[0] === field.name);
+}
+
+/** Whether a field has the position of one inside another field of the struct, which the frame of the struct has. */
+export function findsPathsIntoSiblings(fields: Field[]): boolean {
+  return fields.some((field) => isPathIntoSibling((field as any).computed));
 }
 
 /** What the fields of a struct themselves need, besides the types they refer to. */
 export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
   const targets = fields.flatMap((field) => computedTargets((field as any).computed));
   return {
-    parents: targets.some((target) => parseParentPath(target) !== null),
+    parents: targets.some((target) => parseParentPath(target) !== null) || findsPathsIntoSiblings(fields),
     dictionary: false,
     records: false,
     correlation: targets.some((target) => parseSelector(target)?.selector === "corresponding"),
@@ -241,7 +246,7 @@ export interface OuterReads {
   items: Map<string, ItemReads>;
   /** The arrays whose items have to have their positions known. */
   positions: Set<string>;
-  /** The fields that have to have their own position known. */
+  /** The paths, like `body` or `head.body`, of the fields that have to have their own position known. */
   fieldPositions: Set<string>;
   /** Whether the size of some position depends on its value. */
   positionsVaryInSize: boolean;
@@ -284,6 +289,8 @@ export function outerReads(schema: BinarySchema): OuterReads {
           itemReads(parent.fieldName).size = true;
         } else if (parent && computed.type === "position_of") {
           reads.fieldPositions.add(parent.fieldName);
+        } else if (isPathIntoSibling(computed)) {
+          reads.fieldPositions.add(target);
         } else if (parent) {
           readField(reads.fields, parent.fieldName, computed);
         }

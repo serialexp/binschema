@@ -258,7 +258,7 @@ function generateStructCode(
   // particular struct's body doesn't reference, so the generated Zig compiles
   // without "unused parameter" errors regardless of feature mix.
   lines.push(`    pub fn encodeInto(self: ${typeNameZ}, ${encodeParams()}) ${ERR}!void {`);
-  const { posTargets, crcTargets, lenTargets } = computedTargets(fields, schema);
+  const { posTargets, lenTargets } = computedTargets(fields, schema);
   const encBody: string[] = [];
   for (const array of trackedArrays) {
     encBody.push(`        const ${trackedArrayVar(array)} = try ${CTX}.trackArray("${array}");`);
@@ -275,14 +275,14 @@ function generateStructCode(
   fields.forEach((field: any, index: number) => {
     // A varlength in front of this field moves it, and with it the places noted here
     const declare = measured.some((m) => m.index < index && index <= m.last) ? "var" : "const";
-    const tracked = field.name && (posTargets.has(field.name) || crcTargets.has(field.name) || lenTargets.has(field.name));
+    const tracked = field.name && (posTargets.has(field.name) || lenTargets.has(field.name));
     if (tracked) {
       encBody.push(`        ${declare} ${fieldOffVar(field.name)} = ${ENC}.byteOffset();`);
     }
     if (measured.some((m) => m.index === index)) {
       checkMovable(fields.slice(index + 1, measured.find((m) => m.index === index)!.last + 1), field.name, schema);
-      if (crcTargets.has(field.name) || lenTargets.has(field.name)) {
-        throw new ZigNotImplemented(`a checksum or length of '${field.name}', a varlength that is itself measured,`);
+      if (lenTargets.has(field.name)) {
+        throw new ZigNotImplemented(`a length of '${field.name}', a varlength that is itself measured,`);
       }
       // Pending while a length before it is inserted
       const moves = measured.some((m) => m.index < index && index <= m.last && m.last < measured.find((own) => own.index === index)!.last);
@@ -297,12 +297,12 @@ function generateStructCode(
       const code = generateFieldEncode(contentVar ? { ...field, contentVar } : field, emit);
       const placeholder = `const ${placeholderVar(field.name)} =`;
       encBody.push(...(declare === "var" && isBackpatched(field, emit) ? code.map((line) => line.replace(placeholder, placeholder.replace("const", "var"))) : code));
-      if (field.name && (crcTargets.has(field.name) || lenTargets.has(field.name))) {
+      if (field.name && lenTargets.has(field.name)) {
         encBody.push(`        ${declare} ${fieldEndVar(field.name)} = ${ENC}.byteOffset();`);
       }
       if (recorded.includes(field)) {
-        // Record the field's encoded byte range so descendants' position_of /
-        // crc32_of `../field` patches can resolve against it.
+        // Record the field's encoded byte range so descendants' position_of
+        // `../field` patches can resolve against it.
         encBody.push(
           `        try ${CTX}.setRange(_frame, "${field.name}", ${frameStartVar(field.name)}, ${ENC}.byteOffset());`,
         );
@@ -312,7 +312,7 @@ function generateStructCode(
     }
     // The innermost first, which is the last one that started
     for (const m of [...measured].reverse()) {
-      if (m.last === index) encBody.push(...emitMeasuredLength(m, measured, { posTargets, crcTargets, lenTargets }, recorded, emit, "        "));
+      if (m.last === index) encBody.push(...emitMeasuredLength(m, measured, { posTargets, lenTargets }, recorded, emit, "        "));
     }
   });
   encBody.push(...emitComputedBackpatch(fields, emit, "        "));
@@ -419,7 +419,7 @@ function measuredLengths(fields: any[], schema: any): MeasuredLength[] {
 function emitMeasuredLength(
   { index, first, last }: MeasuredLength,
   measured: MeasuredLength[],
-  { posTargets, crcTargets, lenTargets }: ComputedTargets,
+  { posTargets, lenTargets }: ComputedTargets,
   recorded: any[],
   emit: EmitCtx,
   indent: string,
@@ -439,8 +439,8 @@ function emitMeasuredLength(
     if (!name) continue;
     const pending = measured.find((m) => m.index === i && m.last > last);
     if (pending) moves.push(`${contentStartVar(name)}.byte += width;`);
-    if (posTargets.has(name) || crcTargets.has(name) || lenTargets.has(name)) moves.push(`${fieldOffVar(name)} += width;`);
-    if (crcTargets.has(name) || lenTargets.has(name)) moves.push(`${fieldEndVar(name)} += width;`);
+    if (posTargets.has(name) || lenTargets.has(name)) moves.push(`${fieldOffVar(name)} += width;`);
+    if (lenTargets.has(name)) moves.push(`${fieldEndVar(name)} += width;`);
     if (isBackpatched(fields[i], emit) && !measured.some((m) => m.index === i)) {
       moves.push(fields[i].conditional
         ? `if (${placeholderVar(name)}) |*present| present.offset += width;`
