@@ -124,24 +124,22 @@ impl BitStreamEncoder {
         &self.buffer
     }
 
-    /// Writes the low `num_bits` bits of `value`. Fails unless `num_bits` is 1 to 64.
+    /// Writes `value` in `num_bits` bits. Fails if it needs more, or if `num_bits` is not 1 to 64.
     #[inline]
     pub fn write_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
         if num_bits == 0 || num_bits > 64 {
             return Err(BinSchemaError::InvalidValue(format!("Invalid bit size: {} (must be 1-64)", num_bits)));
         }
 
-        let mask = if num_bits == 64 { u64::MAX } else { (1u64 << num_bits) - 1 };
-        let value = value & mask;
+        if num_bits < 64 && value >> num_bits != 0 {
+            return Err(BinSchemaError::InvalidValue(format!("{} does not fit in {} bits", value, num_bits)));
+        }
 
         // Fast path: MSB-first writes of <=8 bits that fit in current byte
         if self.bit_order == BitOrder::MsbFirst && num_bits <= 8 {
             let bits_available = 8 - self.bit_position;
             if num_bits <= bits_available {
-                let shift = bits_available - num_bits;
-                // Use u16 to avoid overflow when num_bits == 8
-                let byte_mask = ((1u16 << num_bits) - 1) as u8;
-                self.current_byte |= ((value as u8) & byte_mask) << shift;
+                self.current_byte |= (value as u8) << (bits_available - num_bits);
                 self.bit_position += num_bits;
                 if self.bit_position == 8 {
                     self.flush_byte();
@@ -160,6 +158,20 @@ impl BitStreamEncoder {
             self.write_single_bit(bit);
         }
         Ok(())
+    }
+
+    /// Writes `value` as a two's complement number of `num_bits` bits. Fails if such a
+    /// number cannot hold it, or if `num_bits` is not 1 to 64.
+    #[inline]
+    pub fn write_signed_bits(&mut self, value: i64, num_bits: u8) -> Result<()> {
+        if num_bits == 0 || num_bits > 64 {
+            return Err(BinSchemaError::InvalidValue(format!("Invalid bit size: {} (must be 1-64)", num_bits)));
+        }
+        let unused = 64 - num_bits;
+        if (value << unused) >> unused != value {
+            return Err(BinSchemaError::InvalidValue(format!("{} does not fit in {} signed bits", value, num_bits)));
+        }
+        self.write_bits(((value as u64) << unused) >> unused, num_bits)
     }
 
     #[inline]
@@ -368,16 +380,6 @@ impl BitStreamEncoder {
     pub fn write_u64_be(&mut self, value: u64) {
         debug_assert_eq!(self.bit_position, 0, "write_u64_be called when not byte-aligned");
         self.buffer.extend_from_slice(&value.to_be_bytes());
-    }
-
-    /// Write a computed number in `num_bits` bits. Fails if it does not fit, where
-    /// `write_bits` would drop the high bits.
-    #[inline]
-    pub fn write_length_bits(&mut self, value: u64, num_bits: u8) -> Result<()> {
-        if num_bits < 64 && value >> num_bits != 0 {
-            return Err(BinSchemaError::InvalidValue(format!("length {} does not fit in {} bits", value, num_bits)));
-        }
-        self.write_bits(value, num_bits)
     }
 
     /// Write a length, count, size or position as an unsigned integer of
@@ -916,6 +918,14 @@ impl<'a> BitStreamDecoder<'a> {
         }
 
         Ok(result)
+    }
+
+    /// Reads a two's complement number of `num_bits` bits (1 to 64).
+    #[inline]
+    pub fn read_signed_bits(&mut self, num_bits: u8) -> Result<i64> {
+        let value = self.read_bits(num_bits)?;
+        let unused = 64 - num_bits;
+        Ok(((value << unused) as i64) >> unused)
     }
 
     #[inline]
@@ -1560,6 +1570,42 @@ mod tests {
             assert_eq!(read_leb(&bytes, "leb128_canonical").unwrap(), value);
         }
         assert_eq!(read_leb(&U64_MAX_LEB, "leb128_canonical").unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn bits_that_do_not_fit_are_rejected() {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+            for width in [1u8, 3, 8, 12, 63] {
+                let mut encoder = BitStreamEncoder::new(order);
+                assert!(matches!(encoder.write_bits(1 << width, width), Err(BinSchemaError::InvalidValue(_))), "{width}");
+                encoder.write_bits((1 << width) - 1, width).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn signed_bits_keep_their_sign_and_range() {
+        for order in [BitOrder::MsbFirst, BitOrder::LsbFirst] {
+            for width in [1u8, 4, 12, 63, 64] {
+                let lowest = -1i64 << (width - 1);
+                for value in [lowest, -1, 0, -(lowest + 1)] {
+                    let mut encoder = BitStreamEncoder::new(order);
+                    encoder.write_signed_bits(value, width).unwrap();
+                    let bytes = encoder.finish();
+                    assert_eq!(BitStreamDecoder::new(&bytes, order).read_signed_bits(width).unwrap(), value, "{width}");
+                }
+                if width < 64 {
+                    for value in [lowest - 1, -lowest] {
+                        let written = BitStreamEncoder::new(order).write_signed_bits(value, width);
+                        assert!(matches!(written, Err(BinSchemaError::InvalidValue(_))), "{value} in {width}");
+                    }
+                }
+            }
+            for width in [0u8, 65] {
+                assert!(BitStreamEncoder::new(order).write_signed_bits(0, width).is_err());
+                assert!(BitStreamDecoder::new(&[0; 16], order).read_signed_bits(width).is_err());
+            }
+        }
     }
 
     #[test]

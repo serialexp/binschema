@@ -88,15 +88,6 @@ func (e *BitStreamEncoder) WriteLength(value uint64, width int, endianness Endia
 	return nil
 }
 
-// WriteLengthBits writes a computed number in numBits bits. It fails if the value
-// does not fit, where WriteBits would drop the high bits.
-func (e *BitStreamEncoder) WriteLengthBits(value uint64, numBits int) error {
-	if numBits < 64 && value>>numBits != 0 {
-		return NewErrorf(ErrorInvalidValue, "length %d does not fit in %d bits", value, numBits)
-	}
-	return e.WriteBits(value, numBits)
-}
-
 // FieldIDDelta is what a field_id_delta field writes: how far id is past the last
 // one written. It fails when that is backwards.
 func FieldIDDelta(id, last uint64) (uint64, error) {
@@ -712,10 +703,13 @@ func (e *BitStreamEncoder) WriteBit(bit uint8) {
 // WriteBits writes numBits from value respecting bit order setting
 // MSB first: Write MSB of value first (video codecs, network protocols)
 // LSB first: Write LSB of value first (hardware bitfields)
-// numBits must be 1 to 64.
+// numBits must be 1 to 64. It fails if value needs more bits than that.
 func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) error {
 	if numBits < 1 || numBits > 64 {
 		return NewErrorf(ErrorInvalidValue, "invalid bit size: %d (must be 1-64)", numBits)
+	}
+	if numBits < 64 && value>>numBits != 0 {
+		return NewErrorf(ErrorInvalidValue, "%d does not fit in %d bits", value, numBits)
 	}
 
 	// Fast path: MSB-first writes of <=8 bits that fit in current byte
@@ -723,9 +717,7 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) error {
 		bitsAvailable := 8 - e.bitOffset
 		if numBits <= bitsAvailable {
 			// All bits fit in current byte
-			shift := bitsAvailable - numBits
-			mask := uint8((1 << numBits) - 1)
-			e.currentByte |= (uint8(value) & mask) << shift
+			e.currentByte |= uint8(value) << (bitsAvailable - numBits)
 			e.bitOffset += numBits
 			if e.bitOffset == 8 {
 				e.bytes = append(e.bytes, e.currentByte)
@@ -748,6 +740,29 @@ func (e *BitStreamEncoder) WriteBits(value uint64, numBits int) error {
 		}
 	}
 	return nil
+}
+
+// WriteSignedBits writes value as a two's complement number of numBits bits (1 to 64).
+// It fails if such a number cannot hold it.
+func (e *BitStreamEncoder) WriteSignedBits(value int64, numBits int) error {
+	if numBits < 1 || numBits > 64 {
+		return NewErrorf(ErrorInvalidValue, "invalid bit size: %d (must be 1-64)", numBits)
+	}
+	unused := 64 - numBits
+	if value<<unused>>unused != value {
+		return NewErrorf(ErrorInvalidValue, "%d does not fit in %d signed bits", value, numBits)
+	}
+	return e.WriteBits(uint64(value)<<unused>>unused, numBits)
+}
+
+// ReadSignedBits reads a two's complement number of numBits bits (1 to 64).
+func (d *BitStreamDecoder) ReadSignedBits(numBits int) (int64, error) {
+	value, err := d.ReadBits(numBits)
+	if err != nil {
+		return 0, err
+	}
+	unused := 64 - numBits
+	return int64(value<<unused) >> unused, nil
 }
 
 // ReadUint16 reads a 16-bit unsigned integer

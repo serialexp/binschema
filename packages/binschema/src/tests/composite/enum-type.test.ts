@@ -183,6 +183,32 @@ export const invalidEnumValueTestSuite = defineTestSuite({
   ]
 });
 
+/** The same check where the enum is part of something else. */
+export const invalidEnumInStructTestSuite = defineTestSuite({
+  name: "invalid_enum_in_struct",
+  description: "Decoding a field, item or optional with a value its enum does not have",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Status: { type: "enum", repr: "uint16", variants: { Active: 0, Inactive: 1, Unknown: 256 } },
+      Report: {
+        sequence: [
+          { name: "status", type: "Status" },
+          { name: "history", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Status" } },
+          { name: "next", type: "optional", value_type: "Status" },
+        ],
+      },
+    },
+  },
+  test_type: "Report",
+  test_cases: [
+    { description: "Values it has", value: { status: 1, history: [0, 256], next: 1 }, bytes: [0, 1, 2, 0, 0, 1, 0, 1, 0, 1] },
+    { description: "Unknown value in the field", value: undefined, bytes: [0, 2, 0, 0], should_error: true, error_message: "Invalid Status value" },
+    { description: "Unknown value in an item", value: undefined, bytes: [0, 1, 1, 0, 9, 0], should_error: true, error_message: "Invalid Status value" },
+    { description: "Unknown value in the optional", value: undefined, bytes: [0, 1, 0, 1, 1, 1], should_error: true, error_message: "Invalid Status value" },
+  ],
+});
+
 /**
  * Test suite for non-contiguous enum values (gaps in numbering)
  */

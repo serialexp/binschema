@@ -71,21 +71,22 @@ pub const BitStreamEncoder = struct {
         self.total_bits_written += 1;
     }
 
+    /// Write `value` in `size` bits. Fails with `error.InvalidValue` if it needs
+    /// more, or if `size` is not 1 to 64.
     pub fn writeBits(self: *BitStreamEncoder, value: u64, size: u7) Error!void {
         if (size < 1 or size > 64) return error.InvalidValue;
-
-        const masked: u64 = if (size == 64) value else value & ((@as(u64, 1) << @intCast(size)) - 1);
+        if (size < 64 and value >> @intCast(size) != 0) return error.InvalidValue;
 
         if (self.bit_order == .lsb_first) {
             var i: u7 = 0;
             while (i < size) : (i += 1) {
-                try self.writeBit(@intCast((masked >> @intCast(i)) & 1));
+                try self.writeBit(@intCast((value >> @intCast(i)) & 1));
             }
         } else {
             var i: u7 = size;
             while (i > 0) {
                 i -= 1;
-                try self.writeBit(@intCast((masked >> @intCast(i)) & 1));
+                try self.writeBit(@intCast((value >> @intCast(i)) & 1));
             }
         }
     }
@@ -405,13 +406,6 @@ pub const BitStreamEncoder = struct {
             u64 => try self.writeUint64(v, endianness),
             else => @compileError("writeLength takes u8, u16, u32 or u64"),
         }
-    }
-
-    /// Write a computed number in `size` bits. Fails with `error.InvalidValue` if
-    /// it does not fit, where `writeBits` would drop the high bits.
-    pub fn writeLengthBits(self: *BitStreamEncoder, value: u64, size: u7) Error!void {
-        if (size < 64 and value >> @intCast(size) != 0) return error.InvalidValue;
-        try self.writeBits(value, size);
     }
 
     /// Patch a placeholder. Fails with `error.InvalidValue` if the value doesn't
@@ -1107,6 +1101,16 @@ test "signed and float round-trip" {
     try testing.expectEqual(@as(i32, -123456), try dec.readInt32(.little_endian));
     try testing.expectEqual(@as(f32, 1.5), try dec.readFloat32(.big_endian));
     try testing.expectEqual(@as(f64, -2.25), try dec.readFloat64(.little_endian));
+}
+
+test "bits that do not fit are rejected" {
+    var enc = newEncoder();
+    defer enc.deinit();
+    try testing.expectError(error.InvalidValue, enc.writeBits(8, 3));
+    try testing.expectError(error.InvalidValue, enc.writeBits(1 << 63, 63));
+    try testing.expectEqual(@as(usize, 0), enc.total_bits_written);
+    try enc.writeBits(7, 3);
+    try enc.writeBits(std.math.maxInt(u64), 64);
 }
 
 test "bit-level packing msb_first" {

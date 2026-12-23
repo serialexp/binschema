@@ -120,7 +120,7 @@ function encodeField(field: any, path: string, value: any, schema: BinarySchema,
 
   switch (type) {
     case "bit": return out.writeBits(numeric(value), field.size);
-    case "int": return out.writeBits(BigInt.asUintN(field.size, BigInt(value)), field.size);
+    case "int": return out.writeSignedBits(numeric(value), field.size);
     case "bool": return out.writeUint8(value ? 1 : 0);
     case "uint8": return out.writeUint8(Number(value));
     case "uint16": return out.writeUint16(Number(value), endianness);

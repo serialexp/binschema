@@ -1216,7 +1216,7 @@ function generateGoEnumType(name: string, typeDef: any, defaultEndianness: strin
   lines.push(`\t\tresult := ${goName}(val)`);
   lines.push(`\t\treturn &result, nil`);
   lines.push(`\tdefault:`);
-  lines.push(`\t\treturn nil, fmt.Errorf("invalid ${goName} value: %d", val)`);
+  lines.push(`\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "invalid ${goName} value: %d", val)`);
   lines.push(`\t}`);
   lines.push(`}`);
   lines.push(``);
@@ -2647,7 +2647,7 @@ function generateEncodeField(
       lines.push(`${indent}if err != nil { return nil, err }`);
       lines.push(`${indent}__fieldIdAcc = ${id}`);
       lines.push(...(field.type === "bit"
-        ? [`${indent}if err := encoder.WriteLengthBits(${computedVarName}, ${field.size}); err != nil { return nil, err }`]
+        ? [`${indent}if err := encoder.WriteBits(${computedVarName}, ${field.size}); err != nil { return nil, err }`]
         : generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)));
       return lines;
     }
@@ -2819,9 +2819,11 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
       lines.push(`${indent}encoder.WriteFloat64(${fieldName}, runtime.${runtimeEndianness})`);
       break;
 
-    case "bit":
-    case "int": {
-      // Bitfield - write individual bits
+    case "int":
+      lines.push(`${indent}if err := encoder.WriteSignedBits(int64(${fieldName}), ${(field as any).size}); err != nil { return nil, err }`);
+      break;
+
+    case "bit": {
       const bitSize = (field as any).size || 1;
       lines.push(`${indent}if err := encoder.WriteBits(uint64(${fieldName}), ${bitSize}); err != nil { return nil, err }`);
       break;
@@ -3738,9 +3740,9 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
 
     case "int": {
       // Signed int bitfield
-      const bitSize = (field as any).size || 8;
+      const bitSize = (field as any).size;
       const goType = mapFieldToGoType(field);
-      lines.push(`${indent}${varName}Bits, err := decoder.ReadBits(${bitSize})`);
+      lines.push(`${indent}${varName}Bits, err := decoder.ReadSignedBits(${bitSize})`);
       lines.push(`${indent}if err != nil {`);
       lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name || 'int value'}: %w", err)`);
       lines.push(`${indent}}`);
@@ -4578,9 +4580,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   // Determine if item is a struct type (decode returns pointer, need to dereference)
   // Note: discriminated_union returns an interface, not a pointer, so don't dereference
   // Also check if the item type references a discriminated_union in the schema
-  const isDiscriminatedUnionTypeRef = schema && schema.types[items.type] &&
-    ((schema.types[items.type] as any).type === "discriminated_union" ||
-     (schema.types[items.type] as any).variants !== undefined);
+  const isDiscriminatedUnionTypeRef = (schema?.types[items.type] as any)?.type === "discriminated_union";
   const isStringAlias = schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema);
   const isStructItem = items.type === "back_reference"
     ? (schema?.types[items.target_type] as any)?.type !== "discriminated_union"

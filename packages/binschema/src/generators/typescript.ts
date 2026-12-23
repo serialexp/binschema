@@ -322,7 +322,7 @@ function generateEnumDecodeBody(typeName: string, reverseMapName: string, repr: 
   let code = `${indent}const rawValue = ${readExpr};\n`;
   code += `${indent}const enumValue = ${reverseMapName}.get(rawValue);\n`;
   code += `${indent}if (enumValue === undefined) {\n`;
-  code += `${indent}  throw new Error(\`Invalid ${typeName} value: \${rawValue}\`);\n`;
+  code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, \`Invalid ${typeName} value: \${rawValue}\`);\n`;
   code += `${indent}}\n`;
   code += `${indent}return enumValue;\n`;
   return code;
@@ -1143,10 +1143,7 @@ function generateEncodeFieldCoreImpl(
       return `${indent}this.writeBits(${valuePath}, ${field.size});\n`;
 
     case "int":
-      // Arbitrary-width signed integer. `asUintN` is the two's-complement
-      // reinterpretation the bit writer needs, matching what the Go, Rust and
-      // Zig generators emit for this type.
-      return `${indent}this.writeBits(BigInt.asUintN(${(field as any).size}, BigInt(${valuePath})), ${(field as any).size});\n`;
+      return `${indent}this.writeSignedBits(${valuePath}, ${field.size});\n`;
 
     case "uint8":
       return `${indent}this.writeUint8(${valuePath});\n`;
@@ -1796,8 +1793,7 @@ function generateDecodeFieldCoreImpl(
       return `${indent}${target} = Number(this.readBits(${field.size}));\n`;
 
     case "int": {
-      // Signed counterpart of `bit`: `asIntN` sign-extends the two's-complement
-      // bit pattern the encoder wrote.
+      // `asIntN` extends the sign of the two's complement number
       const intSize = (field as any).size;
       if (intSize > 53) {
         return `${indent}${target} = BigInt.asIntN(${intSize}, this.readBits(${intSize}));\n`;
@@ -2231,7 +2227,7 @@ function generateDecodeTypeReference(
     code += `${indent}  const rawValue = ${readExpr};\n`;
     code += `${indent}  const enumValue = ${reverseMapName}.get(rawValue);\n`;
     code += `${indent}  if (enumValue === undefined) {\n`;
-    code += `${indent}    throw new Error(\`Invalid ${typeRef} value: \${rawValue}\`);\n`;
+    code += `${indent}    throw new BinSchemaError(ErrorCode.INVALID_VALUE, \`Invalid ${typeRef} value: \${rawValue}\`);\n`;
     code += `${indent}  }\n`;
     code += `${indent}  ${target} = enumValue;\n`;
     code += `${indent}}\n`;

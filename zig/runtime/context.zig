@@ -1116,12 +1116,13 @@ test "insertLength in the middle of a byte" {
     // What the length and the content look like when written in order
     inline for (.{ .msb_first, .lsb_first }) |bit_order| {
         inline for (.{ 0, 5, 8, 13 }) |content_bits| {
+            const content = 0b1_0110_0111_0101 % (1 << content_bits);
             const whole = content_bits % 8 == 0;
             var expected = BitStreamEncoder.init(testing.allocator, bit_order);
             defer expected.deinit();
             try expected.writeBits(0b101, 3);
             try expected.writeVarlengthDer(300);
-            if (content_bits > 0) try expected.writeBits(0b1_0110_0111_0101, content_bits);
+            if (content_bits > 0) try expected.writeBits(content, content_bits);
 
             var ctx = EncodeContext.init(testing.allocator);
             defer ctx.deinit();
@@ -1129,7 +1130,7 @@ test "insertLength in the middle of a byte" {
             defer enc.deinit();
             try enc.writeBits(0b101, 3);
             const start = ctx.startContent(&enc);
-            if (content_bits > 0) try enc.writeBits(0b1_0110_0111_0101, content_bits);
+            if (content_bits > 0) try enc.writeBits(content, content_bits);
             if (whole) try testing.expectEqual(@as(usize, content_bits / 8), try enc.wholeBytesSince(start.byte, start.bit));
             _ = try ctx.insertLength(&enc, start, BitStreamEncoder.writeVarlengthDer, 300);
 

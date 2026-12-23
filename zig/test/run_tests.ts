@@ -141,6 +141,9 @@ function loadSuite(path: string): Suite | null {
 
 class UnsupportedValue extends Error {}
 
+/** For a value the generated type cannot hold, such as 8 in a `u3`: no program can hand it to the encoder. */
+class OutsideType extends UnsupportedValue {}
+
 function stripBigInt(s: string): string {
   return s.endsWith("n") ? s.slice(0, -1) : s;
 }
@@ -149,6 +152,15 @@ function intLiteral(v: any): string {
   if (typeof v === "string") return stripBigInt(v);
   if (typeof v === "number" && Number.isInteger(v)) return String(v);
   throw new UnsupportedValue(`int literal from ${JSON.stringify(v)}`);
+}
+
+/** An integer literal for a `uN` or `iN`. */
+function fittingLiteral(v: any, zigType: string): string {
+  const literal = intLiteral(v);
+  const bits = Number(zigType.slice(1));
+  const fits = zigType.startsWith("i") ? BigInt.asIntN(bits, BigInt(literal)) : BigInt.asUintN(bits, BigInt(literal));
+  if (fits !== BigInt(literal)) throw new OutsideType(`${literal} as ${zigType}`);
+  return literal;
 }
 
 function floatLiteral(v: any, zigType: string): string {
@@ -301,7 +313,7 @@ function valueExpr(field: any, value: any, schema: any, alias: string): string {
       case "float32": return floatLiteral(value, "f32");
       case "float64": return floatLiteral(value, "f64");
       case "bool": return value ? "true" : "false";
-      default: return intLiteral(value);
+      default: return fittingLiteral(value, prim);
     }
   }
 
@@ -385,7 +397,7 @@ function bitfieldType(field: any): string {
 function bitfieldValue(field: any, value: any): string {
   if (value == null || typeof value !== "object") throw new UnsupportedValue(`bitfield value ${JSON.stringify(value)}`);
   const parts = (field.fields || []).map(
-    (f: any) => `.${zigFieldName(f.name)} = ${intLiteral(value[f.name])}`,
+    (f: any) => `.${zigFieldName(f.name)} = ${fittingLiteral(value[f.name], `u${f.size || 1}`)}`,
   );
   return parts.length === 0 ? ".{}" : `.{ ${parts.join(", ")} }`;
 }
@@ -555,8 +567,9 @@ interface SuiteResult {
   emittedCases: number;
   /** Cases skipped because the harness couldn't build the Zig value (not error cases). */
   constructSkips?: number;
-  /** Encode-error cases that supply a computed field: `encode` recomputes it, so
-   *  the Zig value cannot express the mistake. Named, never reported as passing. */
+  /** Encode-error cases whose mistake a Zig value cannot express: they supply a
+   *  computed field, which `encode` recomputes, or a number outside the field's
+   *  integer type. Named, never reported as passing. */
   inexpressible?: string[];
   /** Emitted cases that compare only re-encoded bytes, never the decoded value. */
   reencodeOnly?: number;
@@ -639,6 +652,10 @@ function main() {
               ? structValueExpr(alias, suite, tc.value)
               : aliasValueExpr(alias, suite, tc.value);
           } catch (e: any) {
+            if (e instanceof OutsideType) {
+              inexpressible.push(tc.description ?? `#${ci}`);
+              continue;
+            }
             if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(error) ${suite.name}#${ci}: ${e?.message}`);
             constructSkips++;
             continue;
@@ -864,7 +881,7 @@ function report(results: SuiteResult[], output: string, exitCode: number) {
   const validationNote = validation.length > 0 ? ` (+${validation.length} validation-only, not codegen targets)` : "";
   console.log(`\nZig harness: ${codegenTotal} codegen suites — ${ok.length} generated, ${skipped.length} codegen-skipped, ${errored.length} errored${validationNote}`);
   console.log(`Test cases: ${emittedCases} emitted, ${passed} passed, ${failed} failed (zig exit ${exitCode})`);
-  console.log(`Not run: ${inexpressible.length} supplying a computed field (encode recomputes it), ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
+  console.log(`Not run: ${inexpressible.length} whose value the types cannot state (a computed field, or a number its field cannot hold), ${constructSkipTotal} not constructible, ${codegenSkippedCases} in codegen-skipped suites`);
   console.log(`Decoded value not compared (re-encoded bytes only): ${reencodeOnlyTotal}`);
 
   const failures = harnessFailures(results, exitCode);

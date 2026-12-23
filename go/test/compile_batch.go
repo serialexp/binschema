@@ -965,6 +965,10 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 					}
 					return fmt.Sprintf("%s(%s)", helper, formatValueWithSchema(val, vtMap, types, typePrefix, parentTypeName, fieldName))
 				}
+				if valueType == "bit" || valueType == "int" {
+					size, _ := vtMap["size"].(float64)
+					return fmt.Sprintf("ptrTo(%s(%s))", bitItemGoType(valueType, int(size)), formatValueWithType(val, valueType))
+				}
 			}
 		}
 		formattedVal := formatValueWithType(val, valueType)
@@ -1017,6 +1021,10 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 
 				if typeDefType == "back_reference" {
 					return "&" + formatPointerValue(val, valueType, typeDef, types, typePrefix)
+				}
+
+				if typeDefType == "enum" {
+					return fmt.Sprintf("ptrTo(%s(%s))", goTypeName, formattedVal)
 				}
 
 				// An optional union points to the interface value
@@ -1334,6 +1342,10 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 				result += "\t\t\t\t\t" + formatStructValue(elemMap, typeDef, types, typePrefix, itemType) + ",\n"
 			} else if elemArr, ok := elem.([]interface{}); ok && typeDefType == "array" {
 				result += "\t\t\t\t\t{Value: " + formatArrayTypeAliasValue(elemArr, typeDef, types, typePrefix, itemType) + "},\n"
+			} else if typeDefType == "enum" {
+				result += "\t\t\t\t\t" + formatValueWithType(elem, "uint32") + ",\n"
+			} else {
+				panic(fmt.Sprintf("cannot state an item of type %s in Go: %v", itemType, elem))
 			}
 		}
 		result += "\t\t\t\t}"

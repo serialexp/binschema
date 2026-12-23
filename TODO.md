@@ -216,8 +216,11 @@ cases). Work through in order; each item is one commit.
     variant in turn.
   - [ ] Go `length_prefixed_items` emits only a comment for an unsupported
     primitive item type (`go.ts`, "Unsupported primitive type").
-  - [ ] Python raises a plain `ValueError`, not `BinSchemaError`, for an unknown
-    enum value.
+  - [x] Python raised a plain `ValueError`, not `BinSchemaError`, for an unknown
+    enum value, and accepted one in an enum inside a struct. TypeScript and Go also
+    raise their own error type now.
+  - [ ] No encoder but Rust's refuses an enum value that the enum does not have: it
+    writes a number that every decoder rejects.
 - [x] **T14 Float edge cases untested.** The corpus covers NaN, negative zero,
   subnormals and the largest finite values, also in arrays, optionals, conditionals
   and at unaligned positions. Every harness now compares decoded floats exactly:
@@ -225,8 +228,8 @@ cases). Work through in order; each item is one commit.
   integers included, within 1.5%. The exporter dropped the sign of negative zero,
   and Rust read NaN and both infinities as null.
   Follow-up:
-  - [ ] A finite value too large for a `float32` field encodes as infinity in TS and
-    raises a plain `OverflowError` in Python.
+  - [x] A finite value too large for a `float32` field encoded as infinity in TS and
+    raised a plain `OverflowError` in Python. Both report `INVALID_VALUE`.
 - [ ] **T15 No cross-language interop test** (decision pending): every harness
   checks its own encoder/decoder against pinned bytes; nothing encodes in one
   language and decodes in another.
@@ -357,9 +360,16 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   "delta"` wraps around at the item's width in every target; before, TS threw on
   64-bit items, Zig trapped, and TS and Python decoded a wrapped value wrongly.
   Follow-up:
-  - [ ] The fixed-width writers of TypeScript and Python still mask a value that
-    does not fit (`writeUint8(300)` writes 44). Go, Rust and Zig cannot be given
-    one.
+  - [x] The fixed-width writers of TypeScript and Python masked a value that does
+    not fit (`writeUint8(300)` wrote 44), and `bit`, `int` and bitfield writers did so
+    in every target. All of them fail now. `int` fields had no suite: Go, Rust and
+    Python did not extend the sign when decoding.
+  - [ ] Characters that an `ascii` or `latin1` string cannot hold: Rust writes the low
+    byte of the code point, TypeScript takes U+0080 to U+00FF in an `ascii` string,
+    Python raises a plain `UnicodeEncodeError`, and Zig writes the UTF-8 bytes of an
+    `ascii` string. Go was not checked.
+  - [ ] Text longer than its `fixed` string is cut off without an error, at least in
+    TypeScript and Rust.
 - [x] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.** All of
   these are fixed. Rust's `write_bits` also ignored widths outside 1..64; it
   returns a `Result` now, and Go's `WriteBits` and `WriteVarlengthEBML` an error.

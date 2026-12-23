@@ -664,8 +664,10 @@ function encodeValue(field: any, place: string, scope: EncodeScope, indent: stri
     case "bool":
       return [`${indent}${emitEncoderWrite("uint8", `${place} as u8`, "BigEndian", aligned)}`];
 
-    case "bit":
     case "int":
+      return [`${indent}encoder.write_signed_bits(${place} as i64, ${field.size})?;`];
+
+    case "bit":
       return [`${indent}encoder.write_bits(${place} as u64, ${field.size || 1})?;`];
 
     case "bitfield":
@@ -1024,7 +1026,7 @@ function encodeComputed(field: Field, scope: EncodeScope, indent: string): strin
     ...computedValue(field, variable, scope, indent),
     ...(computed.type === "length_of" ? emitLengthOffset(variable, computed.offset, indent) : []),
     field.type === "bit"
-      ? `${indent}encoder.write_length_bits(${variable}, ${field.size})?;`
+      ? `${indent}encoder.write_bits(${variable}, ${field.size})?;`
       : `${indent}${emitLengthWrite(field.type, encoding, variable, mapEndianness(endianness || scope.endianness))}`,
   ];
 }

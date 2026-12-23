@@ -506,7 +506,7 @@ export function emitFieldIdDeltaEncode(field: any, ctx: EmitCtx, indent: string)
   const id = field.computed.id ?? 0;
   const delta = uniqueVar("_fid_delta");
   const write =
-    field.type === "bit" ? [`${indent}try ${ENC}.writeLengthBits(${delta}, ${field.size});`] :
+    field.type === "bit" ? [`${indent}try ${ENC}.writeBits(${delta}, ${field.size});`] :
     field.type === "varlength" ? [`${indent}try ${ENC}.${varlengthWriteMethod(field)}(${delta});`] :
     emitIntWrite(field.type, delta, zigEndianness(field.endianness, ctx.endianness), indent);
   return [

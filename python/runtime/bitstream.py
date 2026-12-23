@@ -91,6 +91,10 @@ _MAX_LENGTH = {
 }
 
 
+def _does_not_fit(value: int | float, field: str) -> BinSchemaError:
+    return BinSchemaError(ErrorCode.INVALID_VALUE, f"{value} does not fit in {field}")
+
+
 def _check_length(value: int, length_type: str) -> None:
     """Fail if `length_type` cannot hold `value`. A wrapped length would decode,
     without any error, to different data."""
@@ -609,7 +613,8 @@ class BitStreamEncoder:
         if size < 1 or size > 64:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid bit size: {size} (must be 1-64)")
 
-        value = value & ((1 << size) - 1)
+        if value >> size:
+            raise _does_not_fit(value, f"{size} bits")
 
         if self._bit_order == "lsb_first":
             for i in range(size):
@@ -618,14 +623,30 @@ class BitStreamEncoder:
             for i in range(size - 1, -1, -1):
                 self._write_bit((value >> i) & 1)
 
+    def write_signed_bits(self, value: int, size: int) -> None:
+        """Write a two's complement number of `size` bits."""
+        if 1 <= size <= 64:
+            limit = 1 << (size - 1)
+            if not -limit <= value < limit:
+                raise _does_not_fit(value, f"{size} signed bits")
+            value &= (1 << size) - 1
+        self.write_bits(value, size)
+
+    # A negative value shifted right stays negative, so `value >> width` is zero
+    # exactly when `value` fits in `width` bits.
+
     def write_uint8(self, value: int) -> None:
+        if value >> 8:
+            raise _does_not_fit(value, "uint8")
         if self._bit_offset == 0:
-            self._bytes.append(value & 0xFF)
+            self._bytes.append(value)
         else:
             for i in range(8):
                 self._write_bit((value >> i) & 1)
 
     def write_uint16(self, value: int, endianness: Endianness) -> None:
+        if value >> 16:
+            raise _does_not_fit(value, "uint16")
         if endianness == "big_endian":
             self.write_uint8((value >> 8) & 0xFF)
             self.write_uint8(value & 0xFF)
@@ -634,6 +655,8 @@ class BitStreamEncoder:
             self.write_uint8((value >> 8) & 0xFF)
 
     def write_uint32(self, value: int, endianness: Endianness) -> None:
+        if value >> 32:
+            raise _does_not_fit(value, "uint32")
         if endianness == "big_endian":
             self.write_uint8((value >> 24) & 0xFF)
             self.write_uint8((value >> 16) & 0xFF)
@@ -646,6 +669,8 @@ class BitStreamEncoder:
             self.write_uint8((value >> 24) & 0xFF)
 
     def write_uint64(self, value: int, endianness: Endianness) -> None:
+        if value >> 64:
+            raise _does_not_fit(value, "uint64")
         if endianness == "big_endian":
             for i in range(7, -1, -1):
                 self.write_uint8((value >> (i * 8)) & 0xFF)
@@ -654,24 +679,31 @@ class BitStreamEncoder:
                 self.write_uint8((value >> (i * 8)) & 0xFF)
 
     def write_int8(self, value: int) -> None:
-        unsigned = (256 + value) if value < 0 else value
-        self.write_uint8(unsigned)
+        if not -0x80 <= value <= 0x7F:
+            raise _does_not_fit(value, "int8")
+        self.write_uint8(value & 0xFF)
 
     def write_int16(self, value: int, endianness: Endianness) -> None:
-        unsigned = (65536 + value) if value < 0 else value
-        self.write_uint16(unsigned, endianness)
+        if not -0x8000 <= value <= 0x7FFF:
+            raise _does_not_fit(value, "int16")
+        self.write_uint16(value & 0xFFFF, endianness)
 
     def write_int32(self, value: int, endianness: Endianness) -> None:
-        unsigned = (4294967296 + value) if value < 0 else value
-        self.write_uint32(unsigned & 0xFFFFFFFF, endianness)
+        if not -0x8000_0000 <= value <= 0x7FFF_FFFF:
+            raise _does_not_fit(value, "int32")
+        self.write_uint32(value & 0xFFFF_FFFF, endianness)
 
     def write_int64(self, value: int, endianness: Endianness) -> None:
-        unsigned = ((1 << 64) + value) if value < 0 else value
-        self.write_uint64(unsigned, endianness)
+        if not -0x8000_0000_0000_0000 <= value <= 0x7FFF_FFFF_FFFF_FFFF:
+            raise _does_not_fit(value, "int64")
+        self.write_uint64(value & 0xFFFF_FFFF_FFFF_FFFF, endianness)
 
     def write_float32(self, value: float, endianness: Endianness) -> None:
         fmt = "<f" if endianness == "little_endian" else ">f"
-        data = struct.pack(fmt, value)
+        try:
+            data = struct.pack(fmt, value)
+        except OverflowError:
+            raise _does_not_fit(value, "float32") from None
         for b in data:
             self.write_uint8(b)
 
@@ -798,13 +830,6 @@ class BitStreamEncoder:
 
     def get_byte_position(self) -> int:
         return len(self._bytes)
-
-    def write_length_bits(self, value: int, size: int) -> None:
-        """Write a computed number in `size` bits. Fails if it does not fit,
-        where `write_bits` would drop the high bits."""
-        if value < 0 or value >> size:
-            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Length {value} does not fit in {size} bits")
-        self.write_bits(value, size)
 
     def write_length(self, value: int, length_type: str, endianness: Endianness) -> None:
         """Write a length, count, size or position. Fails if `length_type`
@@ -1154,6 +1179,11 @@ class BitStreamDecoder:
             self._bit_offset = 0
 
         return bit
+
+    def read_signed_bits(self, size: int) -> int:
+        """Read a two's complement number of `size` bits."""
+        value = self.read_bits(size)
+        return value - (1 << size) if value >> (size - 1) else value
 
     def read_bits(self, size: int) -> int:
         if size < 1 or size > 64:

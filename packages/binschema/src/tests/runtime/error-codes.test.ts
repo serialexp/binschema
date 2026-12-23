@@ -131,6 +131,58 @@ function testInvalidBitSizeReader() {
   if (err) throw new Error(err);
 }
 
+type Write = (encoder: BitStreamEncoder, value: any) => void;
+
+/** Each integer writer with the lowest and highest value it takes. */
+const INTEGER_WRITERS: Array<{ name: string; write: Write; min: number | bigint; max: number | bigint; bytes: number }> = [
+  { name: "writeUint8", write: (e, v) => e.writeUint8(v), min: 0, max: 0xff, bytes: 1 },
+  { name: "writeUint16", write: (e, v) => e.writeUint16(v, "big_endian"), min: 0, max: 0xffff, bytes: 2 },
+  { name: "writeUint32", write: (e, v) => e.writeUint32(v, "big_endian"), min: 0, max: 0xffffffff, bytes: 4 },
+  { name: "writeUint64", write: (e, v) => e.writeUint64(v, "big_endian"), min: 0n, max: 2n ** 64n - 1n, bytes: 8 },
+  { name: "writeInt8", write: (e, v) => e.writeInt8(v), min: -0x80, max: 0x7f, bytes: 1 },
+  { name: "writeInt16", write: (e, v) => e.writeInt16(v, "big_endian"), min: -0x8000, max: 0x7fff, bytes: 2 },
+  { name: "writeInt32", write: (e, v) => e.writeInt32(v, "big_endian"), min: -(2 ** 31), max: 2 ** 31 - 1, bytes: 4 },
+  { name: "writeInt64", write: (e, v) => e.writeInt64(v, "big_endian"), min: -(2n ** 63n), max: 2n ** 63n - 1n, bytes: 8 },
+  { name: "writeBits 8", write: (e, v) => e.writeBits(v, 8), min: 0, max: 0xff, bytes: 1 },
+  { name: "writeBits 8 of a bigint", write: (e, v) => e.writeBits(v, 8), min: 0n, max: 0xffn, bytes: 1 },
+  { name: "writeBits 32", write: (e, v) => e.writeBits(v, 32), min: 0, max: 0xffffffff, bytes: 4 },
+  { name: "writeBits 40", write: (e, v) => e.writeBits(v, 40), min: 0, max: 2 ** 40 - 1, bytes: 5 },
+  { name: "writeSignedBits 8", write: (e, v) => e.writeSignedBits(v, 8), min: -0x80, max: 0x7f, bytes: 1 },
+  { name: "writeSignedBits 32", write: (e, v) => e.writeSignedBits(v, 32), min: -(2 ** 31), max: 2 ** 31 - 1, bytes: 4 },
+  { name: "writeSignedBits 40", write: (e, v) => e.writeSignedBits(v, 40), min: -(2 ** 39), max: 2 ** 39 - 1, bytes: 5 },
+];
+
+function testIntegersThatDoNotFit() {
+  for (const { name, write, min, max, bytes } of INTEGER_WRITERS) {
+    const big = typeof min === "bigint";
+    const outside: any[] = big ? [(min as bigint) - 1n, (max as bigint) + 1n] : [(min as number) - 1, (max as number) + 1, 0.5, NaN, Infinity];
+    for (const value of outside) {
+      const encoder = new BitStreamEncoder();
+      const err = expectErrorCode(() => write(encoder, value), ErrorCode.INVALID_VALUE);
+      if (err) throw new Error(`${name}(${value}): ${err}`);
+      if (encoder.finish().length !== 0) throw new Error(`${name}(${value}) wrote something`);
+    }
+    for (const value of [min, max]) {
+      const encoder = new BitStreamEncoder();
+      write(encoder, value);
+      const written = encoder.finish().reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
+      const expected = BigInt.asUintN(bytes * 8, BigInt(value));
+      if (written !== expected) throw new Error(`${name}(${value}) wrote ${written}, expected ${expected}`);
+    }
+  }
+}
+
+function testFloat32ThatDoesNotFit() {
+  const highest = (2 - 2 ** -23) * 2 ** 127;
+  for (const value of [2 ** 128, -(2 ** 128), Number.MAX_VALUE]) {
+    const err = expectErrorCode(() => new BitStreamEncoder().writeFloat32(value, "big_endian"), ErrorCode.INVALID_VALUE);
+    if (err) throw new Error(`${value}: ${err}`);
+  }
+  for (const value of [highest, -highest, Infinity, -Infinity, NaN]) {
+    new BitStreamEncoder().writeFloat32(value, "big_endian");
+  }
+}
+
 function testNegativeDER() {
   const e = new BitStreamEncoder();
   const err = expectErrorCode(() => e.writeVarlengthDER(-1), ErrorCode.INVALID_VALUE);
@@ -433,6 +485,8 @@ export function runErrorCodeTests(): { passed: number; failed: number; checks: T
     // INVALID_VALUE
     { name: "Invalid bit size on writer throws INVALID_VALUE", fn: testInvalidBitSizeWriter },
     { name: "Invalid bit size on reader throws INVALID_VALUE", fn: testInvalidBitSizeReader },
+    { name: "Integers outside the range of their field throw INVALID_VALUE", fn: testIntegersThatDoNotFit },
+    { name: "Finite numbers too large for a float32 throw INVALID_VALUE", fn: testFloat32ThatDoesNotFit },
     { name: "Negative DER value throws INVALID_VALUE", fn: testNegativeDER },
     { name: "Negative LEB128 value throws INVALID_VALUE", fn: testNegativeLEB128 },
     { name: "Negative EBML value throws INVALID_VALUE", fn: testNegativeEBML },

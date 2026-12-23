@@ -281,8 +281,10 @@ function generateValueEncode(field: any, fieldAccess: string, indent: string, en
     case "padding":
       code += generatePaddingEncode(field, indent);
       break;
-    case "bit":
     case "int":
+      code += `${indent}encoder.write_signed_bits(${fieldAccess}, ${field.size})\n`;
+      break;
+    case "bit":
       code += `${indent}encoder.write_bits(${fieldAccess}, ${field.size || 1})\n`;
       break;
     case "bool":
@@ -1588,7 +1590,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
 
 function generateComputedWrite(field: any, valueExpr: string, indent: string, endianness: string): string {
   if (field.type === "bit") {
-    return `${indent}encoder.write_length_bits(${valueExpr}, ${field.size})\n`;
+    return `${indent}encoder.write_bits(${valueExpr}, ${field.size})\n`;
   }
   const lengthType = field.type === "varlength" ? `varlength_${field.encoding || "der"}` : field.type;
   return generateLengthPrefixEncode(lengthType, valueExpr, indent, endianness);
@@ -1688,8 +1690,10 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
     case "padding":
       code += generatePaddingDecode(field, indent);
       break;
-    case "bit":
     case "int":
+      code += `${indent}${fieldAssign} = decoder.read_signed_bits(${field.size})\n`;
+      break;
+    case "bit":
       code += `${indent}${fieldAssign} = decoder.read_bits(${field.size || 1})\n`;
       break;
     case "bool":
@@ -2349,6 +2353,8 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
         code += `${indent}${fieldAssign} = decoder.read_uint32(${pyEndianness(e)})\n`;
         break;
     }
+    code += `${indent}if ${fieldAssign} not in _${toSnakeCase(field.type)}_from_value:\n`;
+    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid ${toPascalCase(field.type)} value: {${fieldAssign.replace(/"/g, "'")}}")\n`;
   } else if ('sequence' in typeDef || (typeDef as any).type === 'back_reference' || nestingTypes(schema).has(field.type)) {
     code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.type)}(decoder, _root)\n`;
   } else if ((typeDef as any).type === 'string') {
@@ -2749,20 +2755,7 @@ function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endi
   lines.push(`        super().__init__(data, "${bitOrder}")`);
   lines.push(``);
   lines.push(`    def decode(self) -> int:`);
-  switch (repr) {
-    case "uint8":
-      lines.push(`        raw = self.read_uint8()`);
-      break;
-    case "uint16":
-      lines.push(`        raw = self.read_uint16(${pyEndianness(endianness)})`);
-      break;
-    case "uint32":
-      lines.push(`        raw = self.read_uint32(${pyEndianness(endianness)})`);
-      break;
-  }
-  lines.push(`        if raw not in _${toSnakeCase(name)}_from_value:`);
-  lines.push(`            raise ValueError(f"Invalid ${className} value: {raw}")`);
-  lines.push(`        return raw`);
+  lines.push(`        return decode_${toSnakeCase(name)}(self)`);
 
   return lines;
 }

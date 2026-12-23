@@ -699,6 +699,13 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     through structs that are not encoded yet, and one that is absent gives where it would
     be. Suites `crc32_of_prefixed_array`, `position_of_nested_field`, `position_of_deep_field`.
 
+34. **A writer of bits checks its value, and a signed one is a function of its own.** The
+    type that holds a `bit` or `int` in memory is usually wider than the field, so
+    `write_bits` has to fail on what does not fit: masking writes another number. It then
+    cannot take a negative number either, so `int` needs `write_signed_bits`, and its
+    counterpart that extends the sign when reading. Go, Rust and Python lacked the latter
+    unnoticed, because no suite had an `int` field. Suites `signed_*`, `*_out_of_range`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

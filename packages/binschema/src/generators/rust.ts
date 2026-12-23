@@ -2598,9 +2598,8 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     }
 
     case "int": {
-      const bitSize = (field as any).size || 8;
       const rustType = mapFieldToRustType(field);
-      lines.push(`${indent}let ${varName} = decoder.read_bits(${bitSize})? as ${rustType};`);
+      lines.push(`${indent}let ${varName} = decoder.read_signed_bits(${(field as any).size})? as ${rustType};`);
       break;
     }
 
@@ -2876,9 +2875,8 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
       break;
     }
     case "int": {
-      const bitSize = (field as any).size || 8;
       const rustType = mapFieldToRustType(field);
-      lines.push(`${indent}let ${varName} = decoder.read_bits(${bitSize})? as ${rustType};`);
+      lines.push(`${indent}let ${varName} = decoder.read_signed_bits(${(field as any).size})? as ${rustType};`);
       break;
     }
     case "varlength": {
@@ -3465,9 +3463,9 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       break;
     case "bit":
     case "int": {
-      const bitSize = items.size || 1;
+      const read = items.type === "int" ? "read_signed_bits" : "read_bits";
       const rustType = mapFieldToRustType(items);
-      lines.push(`${indent}let item = decoder.read_bits(${bitSize})? as ${rustType};`);
+      lines.push(`${indent}let item = decoder.${read}(${items.size})? as ${rustType};`);
       break;
     }
     case "varlength": {

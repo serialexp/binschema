@@ -1840,6 +1840,12 @@ fn format_array_with_field(
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
+            TypeDef::Enum { repr, .. } => {
+                let formatted: Vec<String> = arr.iter()
+                    .map(|v| format_enum_value(v, item_type, repr, prefix))
+                    .collect();
+                return format!("vec![{}]", formatted.join(", "));
+            }
             _ => {}
         }
     }
@@ -1937,6 +1943,12 @@ fn format_array_with_field_and_suffix(
             TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
                 let formatted: Vec<String> = arr.iter()
                     .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
+                    .collect();
+                return format!("vec![{}]", formatted.join(", "));
+            }
+            TypeDef::Enum { repr, .. } => {
+                let formatted: Vec<String> = arr.iter()
+                    .map(|v| format_enum_value(v, item_type, repr, prefix))
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }

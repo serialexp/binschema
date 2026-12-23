@@ -44,6 +44,11 @@ function checkedInteger(value: number | bigint, min: bigint, max: bigint, encodi
   return integer;
 }
 
+/** For a value that is not one of the integers its field can hold: out of range, or no integer at all. */
+function doesNotFit(value: unknown, field: string): BinSchemaError {
+  return new BinSchemaError(ErrorCode.INVALID_VALUE, `${value} does not fit in ${field}`);
+}
+
 /** Decoded varlengths are numbers where a number can hold them exactly, and bigints beyond. */
 function numberIfSafe(value: bigint): number | bigint {
   return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
@@ -87,7 +92,7 @@ export class BitStreamEncoder {
 
   /**
    * Write bits to stream
-   * @param value - Value to write (will be masked to size)
+   * @param value - Value to write; fails if it needs more than `size` bits
    * @param size - Number of bits to write (1-64)
    *
    * Note: bitOrder controls byte-level bit packing (via writeBit),
@@ -101,7 +106,8 @@ export class BitStreamEncoder {
     // Optimization: Use Number operations for sizes <= 31 (much faster than BigInt)
     // Note: size=32 needs special handling because (1 << 32) overflows in JS
     if (size <= 31 && typeof value !== 'bigint') {
-      let val = (value >>> 0) & ((1 << size) - 1); // Mask to size
+      const val = value & ((1 << size) - 1);
+      if (val !== value) throw doesNotFit(value, `${size} bits`);
 
       if (this.bitOrder === "lsb_first") {
         for (let i = 0; i < size; i++) {
@@ -117,7 +123,8 @@ export class BitStreamEncoder {
 
     // Fast path for size=32 with Number input (common case)
     if (size === 32 && typeof value !== 'bigint') {
-      let val = value >>> 0; // No mask needed, >>> 0 gives us all 32 bits
+      const val = value >>> 0;
+      if (val !== value) throw doesNotFit(value, "32 bits");
 
       if (this.bitOrder === "lsb_first") {
         for (let i = 0; i < 32; i++) {
@@ -132,9 +139,7 @@ export class BitStreamEncoder {
     }
 
     // BigInt path for sizes > 32 or bigint input
-    let val = typeof value === 'bigint' ? value : BigInt(value);
-    const mask = (1n << BigInt(size)) - 1n;
-    val = val & mask;
+    const val = checkedInteger(value, 0n, (1n << BigInt(size)) - 1n, `${size}-bit`);
 
     if (this.bitOrder === "lsb_first") {
       for (let i = 0; i < size; i++) {
@@ -147,6 +152,24 @@ export class BitStreamEncoder {
         this.writeBit(bit);
       }
     }
+  }
+
+  /**
+   * Write a two's complement number of `size` bits (1-64). Fails if such a
+   * number cannot hold the value.
+   */
+  writeSignedBits(value: number | bigint, size: number): void {
+    if (size >= 1 && size <= 32 && typeof value !== "bigint") {
+      const unused = 32 - size;
+      if ((value << unused) >> unused !== value) throw doesNotFit(value, `${size} signed bits`);
+      this.writeBits((value << unused) >>> unused, size);
+      return;
+    }
+    if (size < 1 || size > 64) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid bit size: ${size} (must be 1-64)`);
+    }
+    const limit = 1n << BigInt(size - 1);
+    this.writeBits(BigInt.asUintN(size, checkedInteger(value, -limit, limit - 1n, `Signed ${size}-bit`)), size);
   }
 
   /**
@@ -178,9 +201,11 @@ export class BitStreamEncoder {
    * Optimized to write directly when byte-aligned
    */
   writeUint8(value: number): void {
+    // The bitwise operators round to a 32-bit integer, so a fraction or NaN differs too
+    if ((value & 0xFF) !== value) throw doesNotFit(value, "uint8");
     if (this.bitOffset === 0) {
       // Byte-aligned: write directly
-      this.bytes.push(value & 0xFF);
+      this.bytes.push(value);
     } else {
       // Not byte-aligned: write LSB-first (standard for byte values)
       for (let i = 0; i < 8; i++) {
@@ -194,6 +219,7 @@ export class BitStreamEncoder {
    * Write uint16
    */
   writeUint16(value: number, endianness: Endianness): void {
+    if ((value & 0xFFFF) !== value) throw doesNotFit(value, "uint16");
     if (endianness === "big_endian") {
       this.writeUint8((value >> 8) & 0xFF);
       this.writeUint8(value & 0xFF);
@@ -207,6 +233,7 @@ export class BitStreamEncoder {
    * Write uint32
    */
   writeUint32(value: number, endianness: Endianness): void {
+    if ((value >>> 0) !== value) throw doesNotFit(value, "uint32");
     if (endianness === "big_endian") {
       this.writeUint8((value >>> 24) & 0xFF);
       this.writeUint8((value >>> 16) & 0xFF);
@@ -224,6 +251,7 @@ export class BitStreamEncoder {
    * Write uint64 (as bigint)
    */
   writeUint64(value: bigint, endianness: Endianness): void {
+    if (BigInt.asUintN(64, value) !== value) throw doesNotFit(value, "uint64");
     if (endianness === "big_endian") {
       this.writeUint8(Number((value >> 56n) & 0xFFn));
       this.writeUint8(Number((value >> 48n) & 0xFFn));
@@ -249,38 +277,39 @@ export class BitStreamEncoder {
    * Write int8 (two's complement)
    */
   writeInt8(value: number): void {
-    const unsigned = value < 0 ? 256 + value : value;
-    this.writeUint8(unsigned);
+    if ((value << 24) >> 24 !== value) throw doesNotFit(value, "int8");
+    this.writeUint8(value & 0xFF);
   }
 
   /**
    * Write int16 (two's complement)
    */
   writeInt16(value: number, endianness: Endianness): void {
-    const unsigned = value < 0 ? 65536 + value : value;
-    this.writeUint16(unsigned, endianness);
+    if ((value << 16) >> 16 !== value) throw doesNotFit(value, "int16");
+    this.writeUint16(value & 0xFFFF, endianness);
   }
 
   /**
    * Write int32 (two's complement)
    */
   writeInt32(value: number, endianness: Endianness): void {
-    const unsigned = value < 0 ? 4294967296 + value : value;
-    this.writeUint32(unsigned >>> 0, endianness);
+    if ((value | 0) !== value) throw doesNotFit(value, "int32");
+    this.writeUint32(value >>> 0, endianness);
   }
 
   /**
    * Write int64 (two's complement)
    */
   writeInt64(value: bigint, endianness: Endianness): void {
-    const unsigned = value < 0n ? (1n << 64n) + value : value;
-    this.writeUint64(unsigned, endianness);
+    if (BigInt.asIntN(64, value) !== value) throw doesNotFit(value, "int64");
+    this.writeUint64(BigInt.asUintN(64, value), endianness);
   }
 
   /**
    * Write float32 (IEEE 754)
    */
   writeFloat32(value: number, endianness: Endianness): void {
+    if (Number.isFinite(value) && !Number.isFinite(Math.fround(value))) throw doesNotFit(value, "float32");
     floatScratch.setFloat32(0, value, endianness === "little_endian");
 
     for (let i = 0; i < 4; i++) {
@@ -491,18 +520,6 @@ export class BitStreamEncoder {
       case "uint32": return this.writeUint32(Number(value), endianness);
       case "uint64": return this.writeUint64(BigInt(value), endianness);
     }
-  }
-
-  /**
-   * Write a computed number in `size` bits. Fails if it does not fit, where
-   * `writeBits` would drop the high bits.
-   */
-  writeLengthBits(value: number, size: number): void {
-    // Written so that NaN fails too.
-    if (!(value >= 0 && value < 2 ** size)) {
-      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Length ${value} does not fit in ${size} bits`);
-    }
-    this.writeBits(value, size);
   }
 
   /**
