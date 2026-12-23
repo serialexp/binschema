@@ -321,3 +321,38 @@ export function lengthOf(value: unknown, encoding: "ascii" | "utf8" | "utf16" | 
   }
   return length + offset;
 }
+
+/** The number of bits up to and including the highest one that is set, of a number that is not negative. */
+function bitLength(value: number | bigint): number {
+  if (typeof value === "bigint") {
+    if (value > 0xFFFFFFFFn) return 32 + bitLength(value >> 32n);
+    value = Number(value);
+  }
+  // clz32 looks at the lowest 32 bits of the whole part
+  return value > 0xFFFFFFFF ? 64 - Math.clz32(value / 0x100000000) : 32 - Math.clz32(value);
+}
+
+/** The number of bytes that a varlength takes for a value. Whether it can hold the value is for the encoder to check. */
+export function varlengthSize(
+  value: number | bigint,
+  encoding: "der" | "leb128" | "leb128_canonical" | "leb128_signed" | "zigzag" | "ebml" | "vlq",
+): number {
+  switch (encoding) {
+    case "der":
+      // From 128 on, the number of bytes comes first
+      return value < 128 ? 1 : 1 + Math.ceil(bitLength(value) / 8);
+    case "leb128":
+    case "leb128_canonical":
+    case "vlq":
+      return Math.max(1, Math.ceil(bitLength(value) / 7));
+    case "ebml":
+      // The value with all bits set is reserved in every width
+      return Math.max(1, Math.ceil(bitLength(typeof value === "bigint" ? value + 1n : value + 1) / 7));
+    case "zigzag":
+    case "leb128_signed": {
+      // A bit for the sign, and a negative number counts from -1
+      const magnitude = value >= 0 ? value : typeof value === "bigint" ? -value - 1n : -value - 1;
+      return Math.floor(bitLength(magnitude) / 7) + 1;
+    }
+  }
+}

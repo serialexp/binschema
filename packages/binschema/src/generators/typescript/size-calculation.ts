@@ -25,31 +25,6 @@ import { bitWidthOf, fixedWidthOf, joinBitRuns, mayStartMidByte, measurableField
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
 /**
- * Runtime expression for the encoded byte width of a varlength value in the
- * given encoding. DER: one byte below 128, else 0x80|N plus N big-endian bytes.
- * LEB128 and VLQ: 7 value bits per byte. EBML: 7·n − 1 usable bits in n bytes
- * (the all-ones value of each width is reserved).
- */
-function generateVarlengthSizeExpr(encoding: string, valueExpr: string): string {
-  switch (encoding) {
-    case "der":
-      return `((raw: number | bigint) => { let v = BigInt(raw); if (v < 128n) return 1; let n = 0; while (v > 0n) { n++; v >>= 8n; } return 1 + n; })(${valueExpr})`;
-    case "leb128":
-    case "leb128_canonical":
-    case "vlq":
-      return `((raw: number | bigint) => { let v = BigInt(raw); let n = 1; while (v >= 128n) { n++; v >>= 7n; } return n; })(${valueExpr})`;
-    case "ebml":
-      return `((raw: number | bigint) => { const v = BigInt(raw); let n = 1; while (n < 8 && v >= (1n << BigInt(7 * n)) - 1n) n++; return n; })(${valueExpr})`;
-    case "zigzag":
-      return `((raw: number | bigint) => { const s = BigInt(raw); let u = s >= 0n ? (s << 1n) : ((-s << 1n) - 1n); let n = 1; while (u >= 128n) { n++; u >>= 7n; } return n; })(${valueExpr})`;
-    case "leb128_signed":
-      return `((raw: number | bigint) => { let v = BigInt(raw); let n = 0; while (true) { const b = v & 0x7fn; v >>= 7n; n++; if ((v === 0n && (b & 0x40n) === 0n) || (v === -1n && (b & 0x40n) !== 0n)) return n; } })(${valueExpr})`;
-    default:
-      throw new Error(`Unknown varlength encoding: ${encoding}`);
-  }
-}
-
-/**
  * Generate size calculation code for a single field of the object at
  * `objectPath`. The generated code adds to a variable named `size`.
  */
@@ -108,7 +83,7 @@ function generateUnconditionalFieldSize(
       length = `(${convertConditionalToTypeScript(sibling.conditional, objectPath, { fields: containingFields, schema })} && ${targetExpr} !== undefined ? ${length} : 0)`;
     }
     if (field.computed.offset) length += ` + ${field.computed.offset}`;
-    return `${indent}size += ${generateVarlengthSizeExpr(field.encoding || "der", length)}; // ${name} (computed ${field.computed.type} ${field.computed.target})\n`;
+    return `${indent}size += __bs.varlengthSize(${length}, "${field.encoding || "der"}"); // ${name} (computed ${field.computed.type} ${field.computed.target})\n`;
   }
 
   if (field.const !== undefined) {
@@ -147,7 +122,7 @@ export function generateValueSize(
   switch (type) {
     case "varlength": {
       const encoding = definition.encoding || "der";
-      return `${indent}${total} += ${generateVarlengthSizeExpr(encoding, valueExpr)}; // ${name} (${encoding})\n`;
+      return `${indent}${total} += __bs.varlengthSize(${valueExpr}, "${encoding}"); // ${name} (${encoding})\n`;
     }
 
     case "string":
@@ -215,7 +190,7 @@ export function generateValueSize(
 /** Expression for the size of a length prefix that holds `lengthExpr`. */
 function lengthPrefixSize(lengthType: string, lengthEncoding: string | undefined, lengthExpr: string): string {
   const width = fixedWidthOf(lengthType);
-  return width !== undefined ? String(width) : generateVarlengthSizeExpr(lengthEncoding || "der", lengthExpr);
+  return width !== undefined ? String(width) : `__bs.varlengthSize(${lengthExpr}, "${lengthEncoding || "der"}")`;
 }
 
 function generateStringSize(definition: any, valueExpr: string, name: string, indent: string, total: string): string {
@@ -332,7 +307,7 @@ export function generateArrayHeaderSize(
     case "length_prefixed_items":
       return `${indent}${total} += ${lengthPrefixSize(array.length_type, array.length_encoding, count)}; // ${name} length prefix (${array.length_type})\n`;
     case "packed_count":
-      return `${indent}${total} += ${count} < 15 ? 1 : 1 + ${generateVarlengthSizeExpr("leb128", count)}; // ${name} packed header\n`;
+      return `${indent}${total} += ${count} < 15 ? 1 : 1 + __bs.varlengthSize(${count}, "leb128"); // ${name} packed header\n`;
     default:
       return "";
   }

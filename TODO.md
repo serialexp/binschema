@@ -436,8 +436,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [x] A second `encode()` on one generated TS encoder appended to the first output.
   - [x] Generated TS names contained a timestamp and a random suffix
     (`makeUniqueComputedVar`), so the output differed on every run.
-  - [ ] TS varlength sizes are inline BigInt functions; a runtime helper would be
-    smaller and faster.
+  - [x] TS varlength sizes were inline BigInt functions. They call `varlengthSize`
+    of the runtime now, which needs no BigInt for a number.
 - [x] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
   - `go.ts:3254`, `:6473`: inline instance decoder parses `when` by slicing
     after `==`, turning non-`==` predicates into comments and breaking compound
