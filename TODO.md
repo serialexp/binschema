@@ -510,9 +510,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     - [x] The offset of a back reference in a `length_prefixed_items` array left
       out the item's length prefix in TypeScript, and the positions of the items
       left it out in every language. (C16)
-    - [ ] Selectors look for the closest array of that name and ignore the number of
-      `../`s before it: `../../items` works where only `../items` exists. Only
-      Rust's `length_of` counts them. The validator should check the path.
+    - [x] Selectors look for the closest array of that name and ignore the number of
+      `../`s before it: `../../items` worked where only `../items` exists. The
+      validator now rejects a path that is wrong wherever the type is used.
     - [x] `sum_of_sizes` counts the content of its targets in every language: strings,
       bytes and arrays without prefix or terminator, numbers their width, a named
       type all its bytes, and what is absent nothing.

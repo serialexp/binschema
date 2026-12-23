@@ -16,6 +16,8 @@ import { isSummable, targetFields } from "../generators/length-target.js";
 import { rootFields, rootPath } from "../generators/root-values.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
+import { arrayPlaces } from "./enclosing-arrays.js";
+import { monomorphizeTemplates } from "./monomorphize.js";
 import { resolveAlias } from "./type-alias.js";
 import { type ScalarType, discriminatorType, peekedType, resolveCondition, resolveCount, resolvePath, resolveWhen } from "./expression.js";
 
@@ -140,10 +142,46 @@ export function validateSchema(schema: BinarySchema): ValidationResult {
     });
   }
 
+  // Only a schema that is right otherwise tells which structs are around which
+  if (errors.length === 0) validateArrayPaths(schema, errors);
+
   return {
     valid: errors.length === 0,
     errors,
   };
+}
+
+/**
+ * Report paths like `../../items[first<Item>]` that do not lead to the closest array of
+ * that name. That is the one encoders use, whatever number of `../`s the path has. A type
+ * used at several depths has no path that is right everywhere, so one place will do.
+ */
+function validateArrayPaths(schemaInput: BinarySchema, errors: ValidationError[]): void {
+  let schema: BinarySchema;
+  try {
+    schema = monomorphizeTemplates(schemaInput);
+  } catch (error) {
+    errors.push({ path: "types", message: (error as Error).message });
+    return;
+  }
+
+  const placeOf = arrayPlaces(schema);
+  for (const [typeName, typeDef] of Object.entries(schema.types)) {
+    for (const { name, computed } of getTypeFields(typeDef) as any[]) {
+      const target: unknown = computed?.target;
+      if (typeof target !== "string") continue;
+      const [, up, array] =
+        target.match(computed.type === "sum_of_type_sizes" ? /^((?:\.\.\/)+)(\w+)$/ : /^((?:\.\.\/)+)(\w+)\[/) ?? [];
+      const place = array ? placeOf(typeName, array, up.length / 3) : undefined;
+      if (!place || place.isAtLevel) continue;
+      errors.push({
+        path: `types.${typeName} (${name})`,
+        message: `Computed field '${name}' cannot use '${target}' in type '${typeName}': ` + (place.otherLevel === undefined
+          ? `no struct around '${typeName}' has an array of that name`
+          : `the closest array of that name is at '${"../".repeat(place.otherLevel)}${array}'`),
+      });
+    }
+  }
 }
 
 /**
