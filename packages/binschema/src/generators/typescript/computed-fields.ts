@@ -10,7 +10,7 @@ import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-con
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { isPathIntoSibling, needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, placedSizeFields } from "../length-target.js";
+import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -24,14 +24,19 @@ function makeUniqueComputedVar(fieldName: string): string {
 }
 
 /**
- * When `target` names a conditional field next to the computed one: the
+ * When `target` is a conditional field next to the computed one, or is in one: the
  * condition under which the encoder writes it. Undefined for any other target.
  */
-function writtenCondition(target: string, targetPath: string, basePath: string, containingFields: Field[] | undefined, schema: BinarySchema): string | undefined {
-  const sibling = containingFields?.find((field) => (field as any).name === target);
-  return sibling && isFieldConditional(sibling)
-    ? `${convertConditionalToTypeScript((sibling as any).conditional, basePath, { fields: containingFields!, schema })} && ${targetPath} !== undefined`
-    : undefined;
+function writtenCondition(target: string, basePath: string, containingFields: Field[] | undefined, schema: BinarySchema): string | undefined {
+  let struct = basePath;
+  const conditions = pathSteps(target, containingFields ?? [], schema).flatMap(({ field, fields }) => {
+    const condition = isFieldConditional(field)
+      ? [convertConditionalToTypeScript(field.conditional, struct, { fields: fields as Field[], schema }), `${struct}.${field.name} !== undefined`]
+      : [];
+    struct += `.${field.name}`;
+    return condition;
+  });
+  return conditions.length > 0 ? conditions.join(" && ") : undefined;
 }
 
 /** Code that throws when the parent that `targetPath` goes through is not there. Empty for a path within the value itself. */
@@ -324,7 +329,7 @@ export function generateEncodeComputedField(
   } else if (computed.type === "count_of") {
     const target: string = computed.target;
     const targetPath = resolveComputedFieldPath(target, baseObjectPath);
-    const written = writtenCondition(target, targetPath, baseObjectPath, containingFields, schema);
+    const written = writtenCondition(target, baseObjectPath, containingFields, schema);
     const count = written ? `(${written}) ? ${targetPath}.length : 0` : `${targetPath}.length`;
     const computedVar = makeUniqueComputedVar(fieldName);
 
@@ -354,7 +359,7 @@ export function generateEncodeComputedField(
     } else {
       targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
       code += parentAccessCheck(targetPath, indent);
-      written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields, schema);
+      written = writtenCondition(targetField, baseObjectPath, containingFields, schema);
       const targetFieldName = targetField.split('/')[0]; // Handle paths like "field/subfield"
       targetFieldDef = containingFields?.find(f => (f as any).name === targetFieldName);
     }
@@ -414,9 +419,11 @@ export function generateEncodeComputedField(
       code += `${indent}const ${computedVar} = crc32(${itemVar}.value${selector.rest});\n`;
     } else {
       const targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
-      code += parentAccessCheck(targetPath, indent);
-      const written = writtenCondition(targetField, targetPath, baseObjectPath, containingFields, schema);
-      code += `${indent}const ${computedVar} = ${written ? `${written} ? crc32(${targetPath}) : 0` : `crc32(${targetPath})`};\n`;
+      // Only the struct that the path starts from has to be there: without the rest there are no bytes
+      code += parentAccessCheck(targetPath.split("!.")[0], indent);
+      const checksum = `crc32(${targetPath.split("!.").join("?.")})`;
+      const written = writtenCondition(targetField, baseObjectPath, containingFields, schema);
+      code += `${indent}const ${computedVar} = ${written ? `${written} ? ${checksum} : 0` : checksum};\n`;
     }
 
     code += `${indent}this.writeUint32(${computedVar}, "${endianness}");\n`;

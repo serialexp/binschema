@@ -15,7 +15,7 @@ import {
   rustLengthPrefixSizeExpr, textPath,
 } from "./rust-common.js";
 import {
-  generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
+  checksumAtPath, generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
   generateStructEncoder, generateUnionEncoder, stringLengthCall,
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
@@ -1853,24 +1853,10 @@ function generateComputeComputedValue(
   if (computed.type === "crc32_of") {
     const target = computed.target;
     if (isContextDependentTarget(target)) return null;
-    const targetField = allFields.find((f) => f.name === target);
-    if (!targetField) return null;
-    const targetRust = toRustFieldName(target as string);
-    const targetPath = `${selfRef}.${targetRust}`;
-    const lines: string[] = [];
-
-    if ((targetField.type as string) === "array") {
-      const items = (targetField as any).items;
-      if (items?.type === "uint8") {
-        lines.push(`${indent}let ${computedVarName}: u32 = ${isFieldConditional(targetField) ? `binschema_runtime::crc32(${callOnTarget(targetField, targetPath, "as_slice()", "&[]", allFields, schema)})` : `binschema_runtime::crc32(&${targetPath})`};`);
-        return { lines, valueExpr: computedVarName };
-      }
-    }
-    if (schema.types && schema.types[targetField.type as string]) {
-      lines.push(`${indent}let ${computedVarName}: u32 = ${callOnTarget(targetField, targetPath, "encode().map(|b| binschema_runtime::crc32(&b)).unwrap_or(0)", "0", allFields, schema)};`);
-      return { lines, valueExpr: computedVarName };
-    }
-    return null;
+    return {
+      lines: [`${indent}let ${computedVarName}: u32 = ${checksumAtPath(target, selfRef, allFields, schema)};`],
+      valueExpr: computedVarName,
+    };
   }
 
   if (computed.type === "position_of") {

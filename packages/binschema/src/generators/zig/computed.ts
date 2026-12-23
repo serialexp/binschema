@@ -25,7 +25,7 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
-import { hasEncodedLength, measuredParentPaths, parentPath, parentTargetPaths, summedPaths } from "../length-target.js";
+import { hasEncodedLength, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
 import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, isPathIntoSibling, positionedFields, positionedNames, selectedArrays, selectedFields } from "../encode-context.js";
@@ -318,6 +318,21 @@ function checksummedSlice(field: any, access: string, ctx: EmitCtx): string | nu
   if (!isBytes) return null;
   if (!field.conditional) return access;
   return `(if (${translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema)}) (${access} orelse "") else "")`;
+}
+
+/** The same for the field that a path leads to from the struct being encoded. A struct on the way may be absent. */
+function checksummedPath(path: string, ctx: EmitCtx): string | null {
+  const steps = pathSteps(path, ctx.fields ?? [], ctx.schema);
+  const covered = (index: number, struct: string): string | null => {
+    const { field, fields } = steps[index];
+    const place = { ...ctx, selfPath: struct, fields: fields as any[] };
+    const access = `${struct}.${zigFieldName(field.name)}`;
+    if (index === steps.length - 1) return checksummedSlice(field, access, place);
+    if (!field.conditional) return covered(index + 1, access);
+    const inside = covered(index + 1, `step_${index}`);
+    return inside && `(if (${translateConditional(field.conditional, struct, place.fields, ctx.schema)}) (if (${access}) |step_${index}| ${inside} else "") else "")`;
+  };
+  return steps.length > 0 ? covered(0, ctx.selfPath) : null;
 }
 
 const checksummedNamesCache = new WeakMap<object, ReadonlySet<string>>();
@@ -690,8 +705,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       }
       return emitSelectorFramePatch(field, intType, sel, e, "selector_crc32", indent);
     }
-    const targetField = ctx.fields?.find((f) => f.name === target);
-    const covered = targetField && checksummedSlice(targetField, `${ctx.selfPath}.${zigFieldName(targetField.name)}`, ctx);
+    const covered = checksummedPath(target ?? "", ctx);
     if (!covered) throw new ZigNotImplemented(`crc32_of '${target}', which is not a byte array`);
     return writeValue(`${RT}.computeCrc32(${covered})`);
   }

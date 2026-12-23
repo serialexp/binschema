@@ -18,7 +18,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -361,10 +361,7 @@ function generateComputedValue(
       }
 
       // CRC32 calculation for local byte array field
-      const goFieldName = toGoFieldName(target);
-      // Directly compute CRC32 of the byte array
-      // The target should be a []uint8 or []byte array
-      return `runtime.CRC32(m.${goFieldName})`;
+      return `runtime.CRC32(m.${toGoFieldPath(target)})`;
     }
 
     case "sum_of_sizes": {
@@ -530,6 +527,18 @@ function goWrittenCondition(
   return goFieldIsPointer(containingTypeName, field, schema)
     ? `(${condition}) && ${value}.${toGoFieldName(field.name)} != nil`
     : condition;
+}
+
+/** The condition under which the encoder writes the field that a path leads to from the struct `m`; undefined when it always does. */
+function goPathWritten(path: string, fields: readonly Field[] | undefined, containingTypeName: string | undefined, schema: BinarySchema | undefined): string | undefined {
+  if (!schema) return undefined;
+  let struct = "m";
+  const conditions = pathSteps(path, fields ?? [], schema, containingTypeName).flatMap(({ field, typeName }) => {
+    const condition = goWrittenCondition(field, typeName, schema, struct);
+    struct += `.${toGoFieldName(field.name)}`;
+    return condition === undefined ? [] : [condition];
+  });
+  return conditions.length > 1 ? conditions.map((condition) => `(${condition})`).join(" && ") : conditions[0];
 }
 
 /**
@@ -2653,7 +2662,7 @@ function generateEncodeField(
       if (targetIndex < 0 || !schema || !containingTypeName) throw new Error(`Go generator: position_of '${target}': no such field`);
       lines.push(...goFieldsSize(goPositionVar(target), containingFields!, 0, targetIndex, containingTypeName, schema, indent));
     }
-    const written = goWrittenCondition(containingFields?.[targetIndex], containingTypeName, schema);
+    const written = goPathWritten(target, containingFields, containingTypeName, schema);
 
     // Checksums are full-width values of the field's own type
     if (computed.type === "crc32_of" && written) {

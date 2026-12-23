@@ -14,7 +14,7 @@ import {
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { arrayDefinition, isPathIntoSibling, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { fieldByPath, fieldsOf, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields, summedContent } from "./length-target.js";
+import { fieldByPath, fieldsOf, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -147,6 +147,9 @@ interface EncodeScope {
   /** Whether to add where the items of the array start to the variable `positions`. */
   recordsPositions?: boolean;
 }
+
+/** The part of it that says where the fields of a struct are. */
+type StructPlace = Pick<EncodeScope, "fields" | "schema" | "base">;
 
 function encodeScope(fields: Field[], typeName: string, schema: BinarySchema): EncodeScope {
   // Only a struct has fields for `../` to refer to
@@ -532,7 +535,7 @@ function onlyIfPresent(field: Field, scope: EncodeScope, indent: string, emit: (
   return [`${indent}if ${conditionOf(field, scope)} {`, ...emit(deeper(indent)), `${indent}}`];
 }
 
-function conditionOf(field: Field, scope: EncodeScope): string {
+function conditionOf(field: Field, scope: StructPlace): string {
   return convertConditionalToRust((field as any).conditional, `${scope.base}.`, scope.fields, scope.schema);
 }
 
@@ -950,12 +953,38 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
 
 // ===== Computed fields =====
 
+/**
+ * A name for the value of a field of the struct at `scope.base`. The condition of the field still
+ * looks at the struct, which may itself be bound to `name`, as a step on a path is.
+ */
+function bindingIn({ base }: StructPlace, name: string): string {
+  const [struct] = base.split(".");
+  return struct.endsWith(name) ? `inner_${struct}` : name;
+}
+
 /** An expression on the value of `target`, or `absent` when that is conditional and not written. */
-function onTarget(target: Field, scope: EncodeScope, absent: string, emit: (place: string) => string): string {
+function onTarget(target: Field, scope: StructPlace, absent: string, emit: (place: string) => string): string {
+  const binding = bindingIn(scope, "target");
   const path = `${scope.base}.${toRustFieldName(target.name)}`;
   if (!isFieldConditional(target)) return emit(path);
   if (!isOptionByCondition(target)) return `if ${conditionOf(target, scope)} { ${emit(path)} } else { ${absent} }`;
-  return `match &${path} { Some(target) if ${conditionOf(target, scope)} => ${emit("*target")}, _ => ${absent} }`;
+  return `match &${path} { Some(${binding}) if ${conditionOf(target, scope)} => ${emit(`*${binding}`)}, _ => ${absent} }`;
+}
+
+/**
+ * The checksum of the byte array that a path leads to from the struct at `base`, which has these
+ * `fields`: 0, that of no bytes, if something on the way is not written.
+ */
+export function checksumAtPath(path: string, base: string, fields: Field[], schema: BinarySchema): string {
+  const steps = pathSteps(path, fields, schema);
+  if (steps.length === 0) throw new Error(`Rust generator: crc32_of '${path}' leads to no field`);
+  const checksum = (index: number, struct: string): string => {
+    const step = steps[index];
+    return onTarget(step.field, { fields: step.fields as Field[], schema, base: struct }, "0", (place) => (
+      index === steps.length - 1 ? `binschema_runtime::crc32(${borrow(place)})` : checksum(index + 1, receiver(place))
+    ));
+  };
+  return checksum(0, base);
 }
 
 /** What a length in a measuring encode is as long as the size that it holds is not known. Its own width may not depend on that. */
@@ -1033,6 +1062,8 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   if (selector) return selectedValue(field, selector, call, variable, scope.schema, indent);
   if (parseParentPath(target)) return bind(parentValue(target, call));
 
+  if (computed.type === "crc32_of") return bind(checksumAtPath(target, scope.base, scope.fields, scope.schema));
+
   const targetField = scope.fields.find((f) => f.name === target);
   if (!targetField) throw new Error(`Rust generator does not support the target '${target}' of computed field '${field.name}'`);
   if (computed.type === "length_of" && !computed.encoding && placedSizeFields(scope.fields, scope.schema).includes(targetField)) {
@@ -1043,8 +1074,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     switch (computed.type) {
       case "length_of":
         return computed.encoding ? textLength(targetField, computed.encoding, place, scope) : targetLength(targetField, place, scope);
-      case "count_of": return itemCount(targetField, place, scope);
-      default: return targetChecksum(targetField, place, scope);
+      default: return itemCount(targetField, place, scope);
     }
   }));
 }
@@ -1086,23 +1116,6 @@ function targetLength(target: any, place: string, scope: EncodeScope): string {
   return takesContext(encoderNeeds(target, scope.schema))
     ? `${receiver(place)}.encode_with_context(&${contextFor(target, scope).replace(/^&/, "")}.as_measuring())?.len()`
     : `${receiver(place)}.encode_measuring()?.len()`;
-}
-
-function targetChecksum(target: any, place: string, scope: EncodeScope): string {
-  const bytes = checksummedBytes(target, place, scope);
-  if (bytes === null) throw new Error(`Rust generator does not support crc32_of a '${target.type}' field ('${target.name}')`);
-  return `binschema_runtime::crc32(${bytes})`;
-}
-
-function checksummedBytes(target: any, place: string, scope: EncodeScope): string | null {
-  if (target.type === "bytes" || (target.type === "array" && target.items.type === "uint8")) return borrow(place);
-  if (target.type === "string" && (target.encoding ?? "utf8") === "utf8") return `${receiver(place)}.as_bytes()`;
-  if (!hasEncoder(target)) return null;
-  const needs = encoderNeeds(target, scope.schema);
-  if (needs.dictionary) return null;
-  return takesContext(needs)
-    ? `&${receiver(place)}.encode_with_context(${contextFor(target, scope)})?`
-    : `&${receiver(place)}.encode()?`;
 }
 
 /** Binds `variable` to the length or checksum of what a selector picks. */
@@ -1318,9 +1331,10 @@ function parentField(
   if (!isOptionByCondition(field)) {
     return `if ${conditionOf(field, scope)} { ${emit(path, indent)} } else { ${noValue(aspect)} }`;
   }
+  const binding = bindingIn(scope, "value");
   return [
     `match &${path} {`,
-    `${indent}    Some(value) if ${conditionOf(field, scope)} => ${emit("*value", deeper(indent))},`,
+    `${indent}    Some(${binding}) if ${conditionOf(field, scope)} => ${emit(`*${binding}`, deeper(indent))},`,
     `${indent}    _ => ${noValue(aspect)},`,
     `${indent}}`,
   ].join("\n");

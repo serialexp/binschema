@@ -9,6 +9,7 @@ from .bitstream import (
     _as_bytes,
     _logical_length,
     _until_zero,
+    _value_at,
     set_max_nesting_depth,
 )
 from . import expr

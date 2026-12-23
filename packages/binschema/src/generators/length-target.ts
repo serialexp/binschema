@@ -332,9 +332,26 @@ export function targetFields(target: string, fields: readonly Field[] | undefine
   return fieldAt(target.split("."), fields ?? [], schema);
 }
 
+/** A field on a path, with the struct it is in. */
+export interface PathStep {
+  field: any;
+  fields: readonly any[];
+  /** The type of that struct. Undefined for the first one if the caller did not say. */
+  typeName: string | undefined;
+}
+
+/** The fields that a path leads through from a struct with these `fields`, the target last. None if it leads nowhere. */
+export function pathSteps(path: string, fields: readonly any[], schema: BinarySchema, typeName?: string): PathStep[] {
+  const [name, ...rest] = path.split(".");
+  const field = fields.find((candidate) => candidate.name === name);
+  if (!field) return [];
+  const step = { field, fields, typeName };
+  if (rest.length === 0) return [step];
+  const inside = pathSteps(rest.join("."), fieldsOf(field.type, schema), schema, field.type);
+  return inside.length > 0 ? [step, ...inside] : [];
+}
+
 /** The field at the end of a path of field names, as a list of one or none. */
 function fieldAt(path: string[], fields: readonly any[], schema: BinarySchema): any[] {
-  const field = fields.find((candidate) => candidate.name === path[0]);
-  if (!field || path.length === 1) return field ? [field] : [];
-  return fieldAt(path.slice(1), fieldsOf(field.type, schema), schema);
+  return pathSteps(path.join("."), fields, schema).slice(-1).map(({ field }) => field);
 }

@@ -26,6 +26,13 @@ def compute_crc32(data: bytes | bytearray) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
 
 
+def _value_at(value: Any, path: str) -> Any:
+    """What a path of field names leads to from a struct: None if something on the way is absent."""
+    for name in path.split("."):
+        value = None if value is None else value.get(name)
+    return value
+
+
 def _logical_length(value: Any, encoding: str) -> int:
     """What a length_of field holds for a value that is not encoded for it: the
     number of items, or of bytes in a string of that encoding, or a number itself.
@@ -395,10 +402,7 @@ class EncodeContext:
         return _as_bytes(self._parent_value(levels, path))
 
     def _parent_value(self, levels: int, path: str) -> Any:
-        value: Any = self.parents[-(levels + 1)]
-        for name in path.split("."):
-            value = None if value is None else value.get(name)
-        return value
+        return _value_at(self.parents[-(levels + 1)], path)
 
     def summed_size(self, levels: int, path: str) -> int:
         """What a sum_of_sizes counts of a field of the struct `levels` levels up: the bytes

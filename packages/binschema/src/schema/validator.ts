@@ -339,6 +339,17 @@ function sumTargetProblem(target: string, schema: BinarySchema): string | undefi
   return undefined;
 }
 
+/** Why a crc32_of cannot have this target, or undefined if it can: a byte array, or a whole item that a selector picks. */
+function checksumTargetProblem(target: string, siblings: Field[], schema: BinarySchema): string | undefined {
+  if (target.endsWith("]")) return undefined;
+  const fields = targetFields(target, siblings, schema);
+  // Which struct a path starts from depends on where this one is used: that shows when encoding
+  if (fields.some(({ type, items }) => type === "bytes" || (type === "array" && items?.type === "uint8"))) return undefined;
+  if (fields.length === 0) return "not found: no struct has such a field";
+  const [{ type, items }] = fields;
+  return `must be a byte array, got ${type === "array" ? `array of '${items?.type}'` : `'${type}'`}`;
+}
+
 /**
  * Validate a computed field
  */
@@ -548,6 +559,14 @@ function validateComputedField(
     return;
   }
 
+  if (computed.type === "crc32_of") {
+    const problem = checksumTargetProblem(targetRef, parentFields, schema);
+    if (problem) {
+      errors.push({ path: `${path} (${field.name})`, message: `Computed field 'crc32_of' target '${targetRef}' ${problem}` });
+      return;
+    }
+  }
+
   // Check for parent reference (../)
   if (targetRef.startsWith('../')) {
     // Parent field reference - cannot validate at schema level
@@ -594,30 +613,6 @@ function validateComputedField(
       return;
     }
 
-    // Validate target type based on computation type. Anything has a length.
-    if (computed.type === "crc32_of") {
-      const targetType = (targetField as any).type;
-
-      // Target must be array of uint8 (byte array)
-      if (targetType !== "array") {
-        errors.push({
-          path: `${path} (${field.name})`,
-          message: `Computed field 'crc32_of' target '${targetRef}' must be array, got '${targetType}'`
-        });
-      } else {
-        const itemType = (targetField as any).items?.type;
-        if (itemType !== "uint8") {
-          errors.push({
-            path: `${path} (${field.name})`,
-            message: `Computed field 'crc32_of' target '${targetRef}' must be array of uint8 (byte array), got array of '${itemType}'`
-          });
-        }
-      }
-    } else if (computed.type === "position_of") {
-      // Target must be a field name (position where that field starts in the encoded output)
-      // No specific type requirements - any field can have its position tracked
-      // Note: The target field can appear after the computed field (forward reference)
-    }
   }
 }
 

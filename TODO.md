@@ -61,9 +61,9 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   array with `presence_type: "bit"`, whose items start one bit further; the other
   languages give the byte that the item starts in.
 
-- **`crc32_of ../field` of something that is not a byte array** is not refused by the
-  validator, as it is for a field of the same struct. Each language does something
-  else with a string: TypeScript computes nonsense, Rust takes its bytes.
+- **`length_of head.name`, a path into a field of the same struct**, passes the
+  validator, but Go, Python, Rust and Zig have no code for it. `crc32_of` and
+  `position_of` do take such paths.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
 

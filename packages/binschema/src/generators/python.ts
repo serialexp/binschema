@@ -1269,8 +1269,9 @@ function checksummedBytes(target: string, valuePath: string, schema: BinarySchem
     const { levelsUp, path } = parentPath(target);
     return `_ctx.parent_bytes(${levelsUp}, "${path}")`;
   }
-  const bytes = `_as_bytes(${valuePath}.get("${target}"))`;
-  const conditional = fields?.find((f: any) => f.name === target)?.conditional;
+  const [first, ...inside] = target.split(".");
+  const bytes = `_as_bytes(${inside.length > 0 ? `_value_at(${valuePath}, "${target}")` : `${valuePath}.get("${target}")`})`;
+  const conditional = fields?.find((f: any) => f.name === first)?.conditional;
   return conditional ? `${bytes} if ${convertConditionalToPython(conditional, valuePath, { fields: fields!, schema })} else b""` : bytes;
 }
 
@@ -2380,7 +2381,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _as_bytes, _decode_text, _logical_length, _until_zero${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _as_bytes, _decode_text, _logical_length, _until_zero, _value_at${codecImport}`);
   lines.push(``);
   lines.push(``);
 
