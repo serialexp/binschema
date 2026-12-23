@@ -8,19 +8,17 @@ import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
+import { uniqueName } from "./unique-names.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
 import { fieldOfType, fieldsOf, hasEncodedLength, hasPlacedSizes, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
 
 /**
- * Generate a unique variable name for a computed field.
- * When nested types are inlined, multiple fields with the same name (e.g., "length")
- * would create variable name collisions. This adds a unique suffix to prevent that.
+ * The variable for the value of a computed field. Inlined types can bring several
+ * fields with the same name, such as "length", into one scope.
  */
 function makeUniqueComputedVar(fieldName: string): string {
-  // Use timestamp + random string for uniqueness
-  const suffix = `_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
-  return `${fieldName}_computed${suffix}`;
+  return uniqueName(`${fieldName}_computed`);
 }
 
 /**

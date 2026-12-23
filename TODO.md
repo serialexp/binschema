@@ -426,8 +426,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     last two. A struct now offers the types inside it only what it writes. Suites
     `unwritten_field_*`.
   - [ ] A second `encode()` on one generated TS encoder appends to the first output.
-  - [ ] Generated TS names contain a timestamp and a random suffix
-    (`makeUniqueComputedVar`), so the output differs on every run.
+  - [x] Generated TS names contained a timestamp and a random suffix
+    (`makeUniqueComputedVar`), so the output differed on every run.
   - [ ] TS varlength sizes are inline BigInt functions; a runtime helper would be
     smaller and faster.
 - [x] **C10 Go inline instance union predicates & repeated inline-union type-switch cases.**
@@ -522,8 +522,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     did not know whether the parent writes it. (C9, `unwritten_field_*`)
   - [x] The generated TypeScript of `count_of` with `../` does not pass strict
     `tsc`, like the other parent references in `typecheck-baseline.json`. (C16)
-  - [ ] `makeUniqueComputedVar` puts the time and a random string into the
-    generated TypeScript, so its output differs on every run.
+  - [x] `makeUniqueComputedVar` put the time and a random string into the
+    generated TypeScript, so its output differed on every run. The example data in
+    the HTML documentation left out conditional fields at random; it has them all now.
 - [x] **C14 Clean `npm pack` tarball omits bundled runtimes.**
   `scripts/package-files.ts` stages the runtimes in `prepack` and removes them
   in `postpack`; `src/cli/runtime-sources.ts` is the one list of what belongs to

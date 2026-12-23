@@ -18,6 +18,7 @@ import {
 import {
   generateEncodeComputedField, generateLengthAndContent, getVarlengthWriteMethod
 } from "./typescript/computed-fields.js";
+import { resetUniqueNames, uniqueName } from "./typescript/unique-names.js";
 import {
   generateAliasCalculateSizeMethod,
   generateCalculateSizeMethod
@@ -78,6 +79,7 @@ export interface GenerateTypeScriptOptions {
 }
 
 export function generateTypeScript(schemaInput: BinarySchema, options?: GenerateTypeScriptOptions): string {
+  resetUniqueNames();
   const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
   const globalEndianness = schema.config?.endianness || "big_endian";
   const globalBitOrder = schema.config?.bit_order || "msb_first";
@@ -1069,10 +1071,7 @@ function generateEncodeFieldCore(
   // Log field start/end (only for non-computed, non-const fields to keep logs clean)
   const isSpecialField = fieldAny.computed || fieldAny.const !== undefined;
   const shouldLog = addTraceLogs && !isSpecialField;
-  // Use timestamp to make variable names unique across nested/repeated fields
-  const startPosVar = shouldLog
-    ? `${fieldName}_startPos_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
-    : "";
+  const startPosVar = shouldLog ? uniqueName(`${fieldName}_startPos`) : "";
 
   if (shouldLog) {
     code += `${indent}const ${startPosVar} = this.byteOffset;\n`;

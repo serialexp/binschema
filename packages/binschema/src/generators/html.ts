@@ -563,18 +563,11 @@ function generateExampleData(typeName: string, typeDef: TypeDef, schema: BinaryS
     if (!('type' in field)) continue;
 
     const fieldType = field.type;
-    const isOptional = 'optional' in field && field.optional;
-    const isConditional = 'conditional' in field && field.conditional;
     const isComputed = 'computed' in field && field.computed;
     const hasConstValue = 'const' in field && field.const !== undefined;
 
     // Skip computed fields (they're auto-calculated) and const fields (they're auto-filled)
     if (isComputed || hasConstValue) continue;
-
-    // Skip some optional/conditional fields to keep examples concise
-    if ((isOptional || isConditional) && Math.random() > 0.5) {
-      continue;
-    }
 
     switch (fieldType) {
       case 'bool':
