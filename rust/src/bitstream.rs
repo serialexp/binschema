@@ -58,7 +58,7 @@ impl BitStreamEncoder {
     /// An empty encoder for content that starts at the bit this one is at.
     pub(crate) fn new_content(&self) -> Self {
         let mut content = Self::new(self.bit_order);
-        self.begin_content(&mut content, 0);
+        self.begin_content(&mut content, self.byte_offset());
         content
     }
 

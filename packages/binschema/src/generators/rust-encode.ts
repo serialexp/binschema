@@ -16,6 +16,7 @@ import {
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { arrayDefinition, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
 import { fieldByPath, fieldsOf, heldFields, holdsEncodedSize, isNumberField, isPathIntoSibling, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
+import { hasPadding, refusePaddingBehindLength } from "./measurable-size.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -368,7 +369,14 @@ export function generateFromAfterContentHelpers(fields: Field[], typeName: strin
   return fields.flatMap((field) => {
     const fromAfter = fromAfterIndexOf(field, fields);
     if (fromAfter === undefined) return [];
-    const body = encodeBody(contentIndices(fields, field, fromAfter), scope, "        ");
+    const covered = contentIndices(fields, field, fromAfter);
+    // How much padding there is depends on where the content starts
+    const before = covered.some((index) => hasPadding(fields[index], schema)) ? fields.flatMap((_, index) => (covered.includes(index) ? [] : [index])) : [];
+    const body = prepared([
+      ...passFields(before, scope, "        "),
+      ...(before.length > 0 ? [`        encoder.forget_written();`] : []),
+      ...encodeFields(covered, scope, "        "),
+    ], scope, "        ", positionPrepass);
     const compression = usesCompression(structNeeds(fields, typeName, schema)) ? ".with_compression()" : "";
     return [
       ``,
@@ -475,9 +483,48 @@ function unlessLeftOut(name: string, statements: string[], schema: BinarySchema,
 }
 
 /** The statement that measures such a field for the types inside this struct, with the context `context`. */
-function measurePlaced(field: Field, scope: EncodeScope, indent: string, context: string): string {
+function measurePlaced(field: Field, scope: EncodeScope, indent: string, context: string, from: number): string {
+  if (hasPadding(field, scope.schema)) return `${sizeVariable(field)}.measure(|| Ok(${paddedSize(field, { ...scope, context }, indent, from)}))?;`;
   const value = parentField(field, scope, indent, "length", (place, inner) => fieldValue(field, place, "length", context, scope, inner));
   return `${sizeVariable(field)}.measure(|| (${value}).length())?;`;
+}
+
+/**
+ * An expression for the encoded size of a field with padding in it. How much that is depends
+ * on where the field starts, so it is measured behind the fields from the one at index `from`
+ * on, which `encoder` is at.
+ */
+function paddedSize(field: Field, scope: EncodeScope, indent: string, from: number): string {
+  const inner = deeper(indent);
+  const before = scope.fields.slice(0, scope.fields.indexOf(field)).flatMap((_, index) => (index >= from ? [index] : []));
+  const lines = [
+    ...passFields(before, scope, inner),
+    `${inner}let start = encoder.bit_offset();`,
+    ...encodeField(field, false, scope, inner),
+  ];
+  const measured = "(encoder.bit_offset() - start).div_ceil(8)";
+  const condition = holdCondition(field, scope);
+  const held = condition === undefined ? [] : [
+    `${indent}${condition === "always" ? "" : `if ${condition} `}{`,
+    `${inner}let mut scratch = encoder.continued();`,
+    `${inner}let encoder = &mut scratch;`,
+    ...passFields(before, scope, inner),
+    `${inner}${heldVariable(field)}.size(encoder, |encoder: &mut BitStreamEncoder| {`,
+    ...encodeField(field, false, scope, deeper(inner)),
+    `${inner}    Ok(())`,
+    `${inner}})?`,
+    `${indent}}`,
+  ];
+  if (condition === "always") return held.join("\n").trimStart();
+  return [
+    ...(held.length > 0 ? [`${held.join("\n").trimStart()} else {`] : ["{"]),
+    ...measuringContexts(lines, scope, inner),
+    `${inner}let mut scratch = encoder.continued();`,
+    `${inner}let encoder = &mut scratch;`,
+    ...lines,
+    `${inner}${measured}`,
+    `${indent}}`,
+  ].join("\n");
 }
 
 /** Whether something asks this struct for sizes of the items of this field that depend on where they are. */
@@ -486,10 +533,13 @@ function hasPlacedItems(field: Field, scope: EncodeScope): boolean {
   return measuresItems(field.name, arrayDefinition(field, scope.schema.types).items, scope.schema);
 }
 
-/** The statements that measure those items, with `child_ctx`. */
-function measurePlacedItems(field: Field, scope: EncodeScope, indent: string): string[] {
+/** The statements that measure those items, with `child_ctx`, before the field at index `from`. */
+function measurePlacedItems(field: Field, scope: EncodeScope, indent: string, from: number): string[] {
   const inner = deeper(indent);
-  const lines = encodeField(field, false, scope, inner);
+  const before = hasPadding(field, scope.schema)
+    ? scope.fields.slice(0, scope.fields.indexOf(field)).flatMap((_, index) => (index >= from ? [index] : []))
+    : [];
+  const lines = [...passFields(before, scope, inner), ...encodeField(field, false, scope, inner)];
   return [
     `${indent}child_ctx.measure_items("${field.name}", || {`,
     ...measuringContexts(lines, scope, inner),
@@ -516,8 +566,8 @@ function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, 
   const stale = isLater ? fields.slice(index) : [];
   const measure = [
     ...stale.filter((other) => placed.includes(other) && measuredParentPaths(schema).has(other.name))
-      .flatMap((other) => unlessLeftOut(other.name, [`${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()")}`], schema, indent)),
-    ...stale.filter((other) => hasPlacedItems(other, scope)).flatMap((other) => unlessLeftOut(other.name, measurePlacedItems(other, scope, indent), schema, indent)),
+      .flatMap((other) => unlessLeftOut(other.name, [`${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()", index)}`], schema, indent)),
+    ...stale.filter((other) => hasPlacedItems(other, scope)).flatMap((other) => unlessLeftOut(other.name, measurePlacedItems(other, scope, indent, index), schema, indent)),
   ];
   if (!placed.includes(field)) return [...measure, ...lines];
   return [
@@ -632,12 +682,16 @@ function encodeConst(field: Field, scope: EncodeScope, indent: string, aligned: 
 /** A from_after_field length and all it covers. A condition is only about the length itself. */
 function encodeLengthAndContent(field: Field, covered: number[], scope: EncodeScope, indent: string): string[] {
   const { computed, encoding, endianness } = field as any;
+  const needs = fieldNeeds(covered.map((index) => scope.fields[index]), scope.schema);
+  if (LENGTH_WIDTHS[field.type] === undefined && covered.some((index) => hasPadding(scope.fields[index], scope.schema))) {
+    throw new Error(`Rust generator cannot tell the length '${field.name}': there is padding in what it covers, and where that starts depends on how many bytes the length takes`);
+  }
   return [
     `${indent}// '${field.name}' holds the length of what follows '${computed.from_after_field}', so that is encoded first`,
     ...encodeFramed({
       lengthType: field.type,
       writtenWhen: isFieldConditional(field) ? conditionOf(field, scope) : undefined,
-      dependsOnOffset: fieldNeeds(covered.map((index) => scope.fields[index]), scope.schema).offset,
+      dependsOnOffset: needs.offset,
       content: (inner) => encodeFields(covered, scope, inner),
       writeLength: (at) => onlyIfPresent(field, scope, at, (inner) => [
         ...emitLengthOffset("framed_length", computed.offset, inner),
@@ -928,6 +982,7 @@ function arrayStatements(field: any, place: string, scope: EncodeScope, indent: 
     const itemSize = FIXED_SIZES[items.type];
     if (itemSize === undefined) {
       const needs = contextNeeds(items, schema);
+      refusePaddingBehindLength(field, items, field.name, schema);
       return encodeFramed({
         lengthType: field.length_type || "uint8",
         dependsOnOffset: needs.offset || scope.recordsPositions === true,
@@ -1184,7 +1239,9 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   const targetField = scope.fields.find((f) => f.name === target);
   if (!targetField) throw new Error(`Rust generator does not support the target '${target}' of computed field '${field.name}'`);
   if (computed.type === "length_of" && !computed.encoding && placedSizeFields(scope.fields, scope.schema).includes(targetField)) {
-    const length = onTarget(targetField, scope, "0", (place) => targetLength(targetField, place, scope, indent));
+    const length = hasPadding(targetField, scope.schema)
+      ? paddedSize(targetField, scope, indent, scope.fields.indexOf(field))
+      : onTarget(targetField, scope, "0", (place) => targetLength(targetField, place, scope, indent));
     return bind(`${sizeVariable(targetField)}.length(ctx, || Ok(${length}))?`);
   }
   return bind(onTarget(targetField, scope, "0", (place) => {
@@ -1321,8 +1378,15 @@ function passFields(indices: number[], scope: EncodeScope, indent: string): stri
 /** The statements that write as many bytes as the field at `index` takes by itself. */
 function measureField(index: number, scope: EncodeScope, indent: string): string[] {
   const field = scope.fields[index];
-  if (fromAfterIndexOf(field, scope.fields) === undefined) return encodeField(field, false, scope, indent);
+  const { computed } = field as any;
   const width = LENGTH_WIDTHS[field.type];
+  if (width === undefined || computed == null) {
+    const target = computed?.type === "length_of" ? scope.fields.find(({ name }) => name === computed.target) : undefined;
+    if (target && scope.fields.indexOf(target) > index && hasPadding(target, scope.schema)) {
+      throw new Error(`Rust generator cannot tell the length of '${target.name}': it has padding, and where it starts depends on how many bytes '${field.name}' takes`);
+    }
+  }
+  if (computed == null || (width === undefined && fromAfterIndexOf(field, scope.fields) === undefined)) return encodeField(field, false, scope, indent);
   if (width === undefined) {
     throw new Error(`Rust generator cannot tell the offset of what follows the ${field.type} length '${field.name}' before that is encoded`);
   }
@@ -1378,7 +1442,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     for (const aspect of reads.fields.get(name) ?? []) {
       if (aspect === "value" && itemReads) continue;
       if ((aspect === "length" || aspect === "size") && isPlaced) {
-        const size = unlessLeftOut(name, [measurePlaced(field, scope, deeper(indent), "&measuring_ctx")], schema, "").join(" ");
+        const size = unlessLeftOut(name, [measurePlaced(field, scope, deeper(indent), "&measuring_ctx", 0)], schema, "").join(" ");
         enter(`("${aspectName(name, aspect)}", { ${size} FieldValue::Size(${sizeVariable(field)}.clone()) })`);
         continue;
       }
@@ -1404,7 +1468,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     : ["vec![", ...entries.map((entry) => `${deeper(indent)}${entry},`), `${indent}]`].join("\n"));
   // These may depend on all fields
   const measureItems = fields.filter((field) => hasPlacedItems(field, scope))
-    .flatMap((field) => unlessLeftOut(field.name, measurePlacedItems(field, scope, indent), schema, indent));
+    .flatMap((field) => unlessLeftOut(field.name, measurePlacedItems(field, scope, indent, 0), schema, indent));
   if (measured.length === 0) return [`${indent}let child_ctx = ctx.extend_with_parent(${list(known)});`, ...measureItems];
   return [
     `${indent}let mut parent_fields: Vec<(&'static str, FieldValue)> = ${list(known)};`,

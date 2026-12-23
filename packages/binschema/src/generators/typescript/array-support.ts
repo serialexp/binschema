@@ -13,7 +13,7 @@ import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { definitionContextNeeds } from "../encode-context.js";
 import { requiredItems, wrongLengthMessage } from "../fixed-length.js";
-import { fixedWidthOf } from "../measurable-size.js";
+import { fixedWidthOf, refusePaddingBehindLength } from "../measurable-size.js";
 import { unionItems } from "./encode-context.js";
 import { measuringContext } from "./size-calculation.js";
 import { itemsMayMeasure, measuresItems } from "../length-target.js";
@@ -125,6 +125,7 @@ export function generateEncodeArray(
     // Without a fixed width, the items only know where they start once their size is
     // known: they are encoded a first time to measure them, and then in place.
     const inPlace = itemNeeds.offsets && prefixWidth === undefined;
+    refusePaddingBehindLength(field, field.items, field.name ?? valuePath, schema);
 
     code += `${indent}// The items, on an encoder of their own${inPlace ? " to measure them" : ""}\n`;
     code += `${indent}const ${itemsVar} = this.newContent();\n`;

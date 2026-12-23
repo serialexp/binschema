@@ -40,7 +40,7 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **Rust `input.into()` leaves computed fields zero in nested values that need the
   message around them** (`length_of ../body`), counts a `position_of` in one from the
   start of its own struct instead of the message, and measures back references as if
-  nothing were written before them. A sibling varlength size that
+  nothing were written before them, and padding as if they came first. A sibling varlength size that
   depends on them can be off by a byte. A value that its condition leaves out stays
   in a nested type that is the same type in the output (no computed or const fields). `encode()` computes all of them. The
   harness compares such cases by re-encoding and lists them. Belongs with the API
@@ -78,9 +78,10 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   Zig refuses it (see above). The other four languages passed one while it was there.
   When Zig can: `nested({ ...varlength, place: "head" })`, also with `extra: region`.
 
-- **Padding in a nested struct** is written relative to that struct by the TypeScript,
-  Go and Python encoders, but every decoder reads it relative to the message, so such a
-  value does not round-trip. Rust and Zig write what is read.
+- **A varlength length in front of content with padding** is a generation error, since
+  how much padding there is depends on the width of that length. So are
+  `sum_of_sizes` of inline content with padding, and the length of a padded field
+  inside another struct (`../head.body`).
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 

@@ -1028,7 +1028,8 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
 /// Whether a value inside one of this type has a computed field that only the message around
 /// it can tell, like a `length_of ../body`. `From<Input> for Output` has no message, so it
 /// leaves those fields zero, and `encode` computes them. The same goes for a back reference:
-/// whether it is a pointer, and with that its size, depends on what is written before it.
+/// whether it is a pointer, and with that its size, depends on what is written before it. And
+/// how much padding a value has depends on where in the message it starts.
 fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
     fn needs_message(computed: &serde_json::Value) -> bool {
         // A position counts from the start of the message, wherever the value with it is
@@ -1052,7 +1053,7 @@ fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
             return true;
         }
         if let TypeDef::Sequence { sequence, .. } = type_def {
-            if sequence.iter().filter_map(|field| field.computed.as_ref()).any(needs_message) {
+            if sequence.iter().any(|field| field.field_type == "padding" || field.computed.as_ref().is_some_and(needs_message)) {
                 return true;
             }
         }

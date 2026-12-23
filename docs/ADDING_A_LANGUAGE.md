@@ -738,6 +738,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     width as 0 without measuring anything. Suites `nested_lengths_*`,
     `nested_positions_behind`.
 
+39. **Padding counts from the start of the message, so a struct with padding has no size of
+    its own.** Three encoders aligned to the start of the nested encoder, which is what an
+    encoder's own offset gives, while every decoder counted from the message. The bytes are
+    the easy half. Whatever measures such a value (a length, an item size, a position behind
+    it, `calculateSize`) has to know where it will start, so measure it behind the fields
+    that come before it, with lengths among those written as zeros of their width. A length
+    of variable width in front has no such answer: refuse it. Suites `nested_padding*`,
+    `runPaddingBehindVarlengthTests`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

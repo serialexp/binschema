@@ -6,7 +6,7 @@
 
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
 
-import { bitWidthOf, dependsOnSurroundings, fixedWidthOf, hasVarlengthPosition, isMeasuredByEncoding, mayStartMidByte } from "./measurable-size.js";
+import { bitWidthOf, dependsOnPlace, fixedWidthOf, hasPadding, hasVarlengthPosition, isMeasuredByEncoding, mayStartMidByte } from "./measurable-size.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
 import { definitionContextNeeds, hasBackReferences, hasRequiredPointers, needsEncodeContext } from "./encode-context.js";
 import { referencedTypes } from "./recursion.js";
@@ -146,7 +146,7 @@ export function summedContent(field: any, schema: BinarySchema): Pick<MeasuredPa
   const content = value.type === "string" || value.type === "bytes" ? { ...rest, kind: "field_referenced" }
     : value.type === "array" ? { ...rest, kind: "eof_terminated" }
     : value;
-  if (dependsOnSurroundings(content, schema)) {
+  if (dependsOnPlace(content, schema)) {
     throw new Error(`Cannot tell another struct how many bytes the content of '${field.name}' takes: that depends on where it is`);
   }
   return { field: content, isOptional };
@@ -181,7 +181,7 @@ export function measuredParentFields(fields: readonly any[], schema: BinarySchem
   });
   const measured = [...measuredParentPaths(schema)].flatMap((path) => {
     const field = measuredField(path, fields, schema);
-    if (field && path.includes(".") && dependsOnSurroundings(field, schema)) {
+    if (field && path.includes(".") && dependsOnPlace(field, schema)) {
       throw new Error(`Cannot tell the length of '${path}' from another struct: the size of a '${field.type}' depends on where it is`);
     }
     return field ? [{ key: path, path, field }] : [];
@@ -192,11 +192,11 @@ export function measuredParentFields(fields: readonly any[], schema: BinarySchem
 /**
  * The fields of a struct that a `length_of` or `sum_of_sizes` measures, in the struct or in the types inside
  * it, and whose size depends on where they are: with a back reference in it, on the names
- * written before. A length behind such a field holds the size that it turned out to have.
+ * written before, and with padding on where it starts. A length behind such a field holds the size that it turned out to have.
  */
 export function placedSizeFields(fields: readonly any[], schema: BinarySchema): Field[] {
-  if (!hasBackReferences(schema) && !hasVarlengthPosition(schema.types, schema)) return [];
-  return measuredFields(fields, schema).filter((field) => dependsOnSurroundings(field, schema));
+  if (!hasBackReferences(schema) && !hasVarlengthPosition(schema.types, schema) && !hasPadding(schema.types, schema)) return [];
+  return measuredFields(fields, schema).filter((field) => dependsOnPlace(field, schema));
 }
 
 /** The fields of a struct of which a `length_of` or `sum_of_sizes`, in the struct or in the types inside it, takes the encoded size. */
@@ -238,6 +238,15 @@ export function mayMeasureItself(field: any, schema: BinarySchema): boolean {
       .some((target: unknown) => typeof target === "string" && target.startsWith("../") && target.replace(/^(\.\.\/)+/, "") === field.name));
 }
 
+/** Whether a length asks for the size of this field, or of an item in it, before all of the field is written. */
+export function isMeasuredBeforeWritten(field: any, fields: readonly any[], schema: BinarySchema): boolean {
+  const asks = ({ computed }: any): boolean => ["length_of", "sum_of_sizes", "sum_of_type_sizes"].includes(computed?.type)
+    && [computed.target, ...(computed.targets ?? [])].some((target: unknown) =>
+      typeof target === "string" && target.match(/^(?:\.\.\/)*(\w+)/)?.[1] === field.name);
+  return fields.slice(0, fields.indexOf(field) + 1)
+    .some((before) => asks(before) || someFieldInside(referencedTypes(before, schema), schema, asks));
+}
+
 /** Whether this holds for a field of one of these types, or of a type inside them. */
 function someFieldInside(types: Iterable<string>, schema: BinarySchema, holds: (field: any) => boolean): boolean {
   // A set is iterated over in order, including what is added meanwhile
@@ -273,7 +282,7 @@ function placedItemTypes(schema: BinarySchema): ReadonlyMap<string, ReadonlySet<
   for (const { computed } of Object.keys(schema.types).flatMap((name) => fieldsOf(name, schema))) {
     refusePlacedFieldOfItem(computed, schema);
     const measured = measuredItemsOf(computed);
-    if (!measured || !dependsOnSurroundings({ type: measured.itemType }, schema)) continue;
+    if (!measured || !dependsOnPlace({ type: measured.itemType }, schema)) continue;
     placed.set(measured.array, (placed.get(measured.array) ?? new Set()).add(measured.itemType));
   }
   measuredItems.set(schema, placed);
@@ -285,7 +294,7 @@ function refusePlacedFieldOfItem(computed: any, schema: BinarySchema): void {
   if (computed?.type !== "length_of" || computed.encoding || typeof computed.target !== "string") return;
   const [, itemType, path] = computed.target.match(/\[\w+<(\w+)>\]\.(.+)$/) ?? [];
   const field = itemType && fieldOfType(itemType, path, schema);
-  if (field && hasEncodedLength(field, schema) && dependsOnSurroundings(field, schema)) {
+  if (field && hasEncodedLength(field, schema) && dependsOnPlace(field, schema)) {
     throw new Error(`Cannot tell the length of '${computed.target}': the size of a '${field.type}' depends on where it is`);
   }
 }

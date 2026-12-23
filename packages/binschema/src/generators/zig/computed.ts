@@ -24,6 +24,7 @@ import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
+import { hasPadding } from "../measurable-size.js";
 import { referencedTypes } from "../recursion.js";
 import { hasEncodedLength, isNumberField, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, selectedItemPaths, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
@@ -444,11 +445,12 @@ export function insertLengthCall(start: string, field: any, length: string): str
   return `try ${CTX}.insertLength(${ENC}, ${start}, ${RT}.BitStreamEncoder.${varlengthWriteMethod(field)}, ${length})`;
 }
 
-/** Refuses content with back references behind a varlength: the pointers in it would have to change with its width. */
+/** Refuses content with back references or padding behind a varlength: the pointers in it, or how much padding there is, would have to change with its width. */
 export function checkMovable(content: unknown, lengthName: string, schema: any): void {
   if (hasBackReferences(schema) && definitionContextNeeds(content, schema).offsets) {
     throw new ZigNotImplemented(`back references in what '${lengthName}' measures, behind a length of variable width,`);
   }
+  if (hasPadding(content, schema)) throw new ZigNotImplemented(`padding in what '${lengthName}' measures, behind a length of variable width,`);
 }
 
 /** Local var holding the end byte offset of a field that a length measures. */
@@ -661,6 +663,8 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       // Measuring a struct/DU/choice byte span needs a back-patchable fixed slot;
       // a varlength prefix has no fixed width, so this shape isn't expressible.
       if (isVarlen) {
+        const indexOf = (name: string) => ctx.fields?.findIndex((f) => f.name === name) ?? -1;
+        if (indexOf(target) < indexOf(field.name)) return writeValue(`(${fieldEndVar(target)} - ${fieldOffVar(target)})`);
         throw new ZigNotImplemented("varlength length_of a struct/union (measure-then-patch needs a fixed width)");
       }
       return [`${indent}const ${placeholderVar(field.name)} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`];

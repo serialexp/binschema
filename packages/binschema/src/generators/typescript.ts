@@ -1176,12 +1176,12 @@ function generateEncodeFieldCoreImpl(
       return generateEncodeCompressed(field, schema, globalEndianness, valuePath, indent);
 
     case "padding": {
-      // Alignment padding: write zero bytes to align to the specified boundary
+      // Alignment padding: write zero bytes up to a multiple of the boundary in the message
       const alignTo = (field as any).align_to;
       let code = "";
       code += `${indent}// Alignment padding to ${alignTo}-byte boundary\n`;
       code += `${indent}{\n`;
-      code += `${indent}  const currentPos = this.getBytePosition();\n`;
+      code += `${indent}  const currentPos = ${contextVar}.byteOffset + this.byteOffset;\n`;
       code += `${indent}  const paddingBytes = (${alignTo} - (currentPos % ${alignTo})) % ${alignTo};\n`;
       code += `${indent}  for (let i = 0; i < paddingBytes; i++) {\n`;
       code += `${indent}    this.writeUint8(0);\n`;

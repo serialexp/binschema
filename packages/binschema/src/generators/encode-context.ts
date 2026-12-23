@@ -232,7 +232,7 @@ function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<Co
     // The struct with the array records where its items are
     if (paths.length > 0 || (analysis.selectedArrays.has(node.name) && arrayDefinition(node, types))) references = true;
     if (paths.some((path) => path.includes("[corresponding<"))) correlates = true;
-    if (node.type === "back_reference") offsets = true;
+    if (node.type === "back_reference" || node.type === "padding") offsets = true;
     // Positions count from the start of the message
     if (node.computed?.type === "position_of" || analysis.positionedArrays.has(node.name) || analysis.positionedNames.has(node.name)) offsets = true;
     if (namedTypes(node).some((type) => canBePointedTo(type, analysis))) offsets = true;

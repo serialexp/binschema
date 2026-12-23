@@ -410,7 +410,7 @@ function measuredLengths(fields: any[], schema: any): MeasuredLength[] {
     // The content of a string, bytes or array has a length that is known up front
     if (!c.target || isParentRef(c.target) || isSelector(c.target) || !lengthOfNeedsMeasure(c, schema, fields)) return [];
     const target = fields.findIndex((f: any) => f.name === c.target);
-    if (target < index) throw new ZigNotImplemented(`varlength length_of target '${c.target}' in front of its length`);
+    if (target < index) return []; // its size is known by then
     return [{ index, first: target, last: target }];
   });
 }

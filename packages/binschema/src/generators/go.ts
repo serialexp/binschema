@@ -19,8 +19,8 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, heldFields, isLeftOutOfTrials, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition } from "./length-target.js";
-import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, isMeasuredByEncoding, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure } from "./measurable-size.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, heldFields, isLeftOutOfTrials, isMeasuredBeforeWritten, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition } from "./length-target.js";
+import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, hasPadding, isMeasuredByEncoding, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure, refusePaddingBehindLength } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -586,7 +586,8 @@ function goEncodedSizeLines(
       const call = `${value}${isInterface ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}.EncodeWithContext(${measuringCtx})`;
       return measure(call, "uint64(len(measured))", at);
     }
-    return [`${at}${assign}uint64(${value}${isInterface ? ".(interface{ CalculateSize() int })" : ""}.CalculateSize())${withError}`];
+    const sizable = `${value}${isInterface ? ".(interface{ CalculateSize() int })" : ""}`;
+    return [`${at}${assign}uint64(${goSizeExpr(field, sizable, "childCtx.ByteOffset", schema)})${withError}`];
   };
 
   const condition = isHeld ? goHoldCondition(field, schema) : undefined;
@@ -599,6 +600,35 @@ function goEncodedSizeLines(
   const lines = body(indent);
   // A variable of its own for the error
   return isReturn || !lines[0].includes(":=") ? lines : [`${indent}{`, ...body(`${indent}\t`), `${indent}}`];
+}
+
+/**
+ * Go expression for the encoded size of a value that can calculate that. Only a size with
+ * padding in it depends on `start`, the expression for where the value starts in the message.
+ */
+function goSizeExpr(definition: any, value: string, start: string, schema: BinarySchema): string {
+  if (!hasPadding(definition, schema)) return `${value}.CalculateSize()`;
+  const { type, variants } = isBuiltinFieldType(definition.type) ? definition : schema.types[definition.type] as any;
+  // Not every type that a union can hold needs to have padding
+  return type === "choice" || type === "discriminated_union" || variants
+    ? `runtime.SizeAt(${value}, ${start})`
+    : `${value}.CalculateSizeAt(${start})`;
+}
+
+/**
+ * Lines that make `childCtx` the context for encoding or measuring a field from an encoder that
+ * has nothing in front of it: with padding in the field it matters where that starts.
+ */
+function goStartContext(field: Field, fields: readonly Field[], typeName: string, schema: BinarySchema, indent: string): string[] {
+  const index = fields.findIndex(({ name }) => name === field.name);
+  if (index < 0 || !hasPadding(field, schema)) return [];
+  if ("unmeasurable" in measurableFields([...fields], 0, index, schema) && !isMeasuredBeforeWritten(fields[index], fields, schema)) {
+    return []; // nothing asks for its size until that is known
+  }
+  return [
+    ...goFieldsSize("start", [...fields], 0, index, typeName, schema, indent),
+    `${indent}childCtx := childCtx.WithByteOffset(childCtx.ByteOffset + start)`,
+  ];
 }
 
 /** Whether only encoding a value of this definition with what is around it tells its size. */
@@ -626,6 +656,7 @@ function goHeldVar(field: Field): string {
 function goHeldContents(fields: Field[], defaultEndianness: string, schema: BinarySchema, typeName: string): string[] {
   return heldFields(fields, schema).flatMap((field) => [
     `\t${goHeldVar(field)} := runtime.NewHeldContent(func() (*runtime.BitStreamEncoder, error) {`,
+    ...goStartContext(field, fields, typeName, schema, "\t\t"),
     `\t\tencoder := encoder.NewContent()`,
     ...generateEncodeField(field, defaultEndianness, "\t\t", fields, schema, typeName),
     `\t\treturn encoder, nil`,
@@ -669,6 +700,7 @@ function goFieldSizes(fields: readonly Field[], typeName: string, schema: Binary
   const held = heldFields(fields, schema);
   const measure = (field: Field, value: string, written: string | undefined) => [
     `func() (uint64, error) {`,
+    ...(fields.includes(field) ? goStartContext(field, fields, typeName, schema, "\t\t") : []),
     ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema, held.includes(field)),
     ...(written ? [`\t\treturn 0, nil`] : []),
     `\t})`,
@@ -710,7 +742,7 @@ function goSummedSize({ key, path, field, width, isOptional }: MeasuredParentFie
     return [
       open, ...absent,
       `\t\tsize := 0`,
-      ...generateValueSize(content, contentValue, toGoFieldName(field.name), schema, "\t\t", "size"),
+      ...generateValueSize(content, contentValue, toGoFieldName(field.name), schema, "\t\t", "size", "childCtx.ByteOffset"),
       `\t\treturn uint64(size), nil`,
       `\t}))`,
     ];
@@ -1770,6 +1802,7 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
   const body = indent + "\t";
   const hasPositions = positionedArrays(schema).has(array.name);
   const position = hasPositions ? "childCtx.ByteOffset + offset" : "0";
+  if (hasPositions) refusePaddingBehindLength(array, items, array.name, schema);
   const itemPrefix = array.kind === "length_prefixed_items" ? fixedWidthOf(array.item_length_type || "uint32")! : 0;
 
   const before: string[] = [];
@@ -1786,7 +1819,7 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
     if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type || "uint8") === undefined) {
       header.push(
         `${body}itemsSize := 0`,
-        ...generateItemsSize(array, items, valueExpr, array.name, schema, body, "itemsSize"),
+        ...generateItemsSize(array, items, valueExpr, array.name, schema, body, "itemsSize", position),
         `${body}offset += ${goLengthPrefixSizeExpr(array, "itemsSize")} // Size prefix`,
       );
     } else {
@@ -1811,11 +1844,12 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
           `${loop}}`,
         ]
       : [`${loop}tracked.Add("${items.type}", ${position}, item)`]),
-    ...(hasPositions ? [`${loop}offset += item.CalculateSize()`] : []),
+    ...(hasPositions ? [`${loop}offset += ${goSizeExpr(items, "item", position, schema)}`] : []),
     `${body}}`,
     ...(written ? [`${body}}`] : []),
     ...(measuresItems(array.name, items, schema) ? [
       `${body}tracked.MeasureItems(func() (*runtime.BitStreamEncoder, error) {`,
+      ...goStartContext(field, fields, containingTypeName, schema, loop),
       `${loop}childCtx, encoder := childCtx.Measuring(), encoder.NewContent()`,
       ...generateEncodeField(fields[index], defaultEndianness, loop, fields, schema, containingTypeName),
       `${loop}return encoder, nil`,
@@ -2029,14 +2063,26 @@ function foldConstantSizeLinesGo(
   return { lines: out, sole };
 }
 
-/** The CalculateSize() method of a struct, or of the struct that wraps an alias. */
+/**
+ * The CalculateSize() method of a struct, or of the struct that wraps an alias. With padding
+ * in it that is of a value at the start of a message, and CalculateSizeAt() of any other.
+ */
 function generateCalculateSizeMethod(name: string, fields: Field[], schema: BinarySchema): string[] {
   const joined = joinBitRuns(fields, schema);
+  const isPadded = hasPadding(fields, schema);
+  const method = isPadded ? "CalculateSizeAt(start int)" : "CalculateSize()";
+  const atStart = isPadded ? [
+    `func (m *${name}) CalculateSize() int {`,
+    `\treturn m.CalculateSizeAt(0)`,
+    `}`,
+    ``,
+    `// CalculateSizeAt gives the encoded size of a value that starts at this byte of a message, on which its padding depends.`,
+  ] : [];
   if (mustEncodeToMeasure(joined, schema, fields)) {
     return [
-      `// CalculateSize encodes the value, since its size does not follow from the fields alone.`,
-      `func (m *${name}) CalculateSize() int {`,
-      `\tbytes, _ := m.Encode()`,
+      ...(isPadded ? atStart : [`// CalculateSize encodes the value, since its size does not follow from the fields alone.`]),
+      `func (m *${name}) ${method} int {`,
+      isPadded ? `\tbytes, _ := m.EncodeWithContext(runtime.NewEncodingContext().WithByteOffset(start))` : `\tbytes, _ := m.Encode()`,
       `\treturn len(bytes)`,
       `}`,
       ``,
@@ -2045,17 +2091,18 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
 
   // Fold constant runs so an all-fixed struct collapses to a bare `return N`.
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    generateFieldSizeCalculations(joined, fields, name, schema, "\t"),
+    generateFieldSizeCalculations(joined, fields, name, schema, "\t", "start"),
   );
   const body = sole !== null
     ? [`\treturn ${sole.value}${sole.comment ? ` // ${sole.comment}` : ""}`]
     : [`\tsize := 0`, ``, ...folded, ``, `\treturn size`];
-  return [`func (m *${name}) CalculateSize() int {`, ...body, `}`, ``];
+  return [...atStart, `func (m *${name}) ${method} int {`, ...body, `}`, ``];
 }
 
 /**
  * Code that declares `variable` as the bytes that the fields from `from` up to,
  * not including, `to` take, counted from the start of the byte that the first one starts in.
+ * That is at `start` in the message.
  */
 function goFieldsSize(
   variable: string,
@@ -2065,6 +2112,7 @@ function goFieldsSize(
   containingTypeName: string,
   schema: BinarySchema,
   indent: string,
+  start = "childCtx.ByteOffset",
 ): string[] {
   const measured = measurableFields(fields, from, to, schema);
   if ("unmeasurable" in measured) {
@@ -2074,7 +2122,7 @@ function goFieldsSize(
     );
   }
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    generateFieldSizeCalculations(measured, fields, containingTypeName, schema, indent + "\t"),
+    generateFieldSizeCalculations(measured, fields, containingTypeName, schema, indent + "\t", start),
   );
   if (folded.length === 0 || sole) {
     return [`${indent}${variable} := ${sole?.value ?? 0}${sole?.comment ? ` // ${sole.comment}` : ""}`];
@@ -2093,10 +2141,10 @@ function goFieldsSize(
  * Lines that declare `variable` as how far the field at a path like `head.body` is from the
  * start of the struct `m`. In a struct that is absent, that is where the struct would be.
  */
-function goPathOffset(variable: string, path: string, fields: Field[], typeName: string, schema: BinarySchema, indent: string): string[] {
+function goPathOffset(variable: string, path: string, fields: Field[], typeName: string, schema: BinarySchema, indent: string, start = "childCtx.ByteOffset"): string[] {
   const [name, ...inside] = path.split(".");
   const index = fields.findIndex((field) => field.name === name);
-  const lines = goFieldsSize(variable, fields, 0, index, typeName, schema, indent);
+  const lines = goFieldsSize(variable, fields, 0, index, typeName, schema, indent, start);
   if (inside.length === 0) return lines;
 
   if (mayStartMidByte(fields, index, schema)) {
@@ -2111,7 +2159,7 @@ function goPathOffset(variable: string, path: string, fields: Field[], typeName:
     `${indent}${written ? `if ${written} ` : ""}{`,
     `${indent}\tm := ${isPointer ? "" : "&"}m.${toGoFieldName(name)}`,
     `${indent}\t_ = m`,
-    ...goPathOffset(within, inside.join("."), structFields(field.type, schema), field.type, schema, indent + "\t"),
+    ...goPathOffset(within, inside.join("."), structFields(field.type, schema), field.type, schema, indent + "\t", `${start} + ${variable}`),
     `${indent}\t${variable} += ${within}`,
     `${indent}}`,
   ];
@@ -2123,7 +2171,8 @@ type KnownSizes = ReadonlyMap<string, string>;
 /**
  * Code that adds the encoded sizes of `fields`, some of the `containingFields` of `m`, to
  * `size`. What a length measures is measured once, for the width of the length and for
- * itself: twice would double the work at every level of nesting.
+ * itself: twice would double the work at every level of nesting. The expression `start` is
+ * for the place in the message where `size` is 0, on which the size of padding depends.
  */
 function generateFieldSizeCalculations(
   fields: Field[],
@@ -2131,18 +2180,31 @@ function generateFieldSizeCalculations(
   containingTypeName: string,
   schema: BinarySchema,
   indent: string,
+  start: string,
 ): string[] {
   const known = new Map<string, string>();
   const lines: string[] = [];
   for (const field of fields as any[]) {
     if (field.computed?.type !== "length_of" || field.computed.encoding || fixedWidthOf(field.type) !== undefined) continue;
     const sibling = measuredSibling(field, containingFields);
-    if (!sibling || known.has(sibling.name) || !hasEncodedLength(sibling, schema) || isStringTypeAlias(sibling.type, schema) || !fields.includes(sibling)) continue;
+    if (!sibling || known.has(sibling.name) || !hasEncodedLength(sibling, schema) || isStringTypeAlias(sibling.type, schema)) continue;
     const variable = `size_${toGoFieldName(sibling.name)}`;
+    if (hasPadding(sibling, schema)) {
+      if (!fields.slice(0, fields.indexOf(field)).includes(sibling)) {
+        throw new Error(
+          `Go generator: cannot tell the width of '${field.name}', because that depends on the size of '${sibling.name}', `
+          + `which has padding in it and so depends on where it starts`
+        );
+      }
+      known.set(sibling.name, variable);
+      lines.push(`${indent}${variable} := 0`);
+      continue;
+    }
+    if (!fields.includes(sibling)) continue;
     known.set(sibling.name, variable);
     lines.push(`${indent}${variable} := 0`, ...goEncodedSizeOf(sibling, variable, containingTypeName, schema, indent));
   }
-  return [...lines, ...fields.flatMap((field) => generateFieldSizeCalculation(field, containingFields, containingTypeName, schema, indent, known))];
+  return [...lines, ...fields.flatMap((field) => generateFieldSizeCalculation(field, containingFields, containingTypeName, schema, indent, known, start))];
 }
 
 /** Lines that set `variable` to what CalculateSize gives for a field, if that is written. */
@@ -2162,17 +2224,18 @@ function generateFieldSizeCalculation(
   schema: BinarySchema,
   indent: string,
   known: KnownSizes,
+  start: string,
 ): string[] {
   const knownSize = known.get(field.name);
-  if (knownSize) return [`${indent}size += ${knownSize} // ${toGoFieldName(field.name)}`];
+  if (knownSize && !hasPadding(field, schema)) return [`${indent}size += ${knownSize} // ${toGoFieldName(field.name)}`];
   // The encoder refuses a required pointer that is nil; there is nothing to measure.
   const written = goWrittenCondition(field, containingTypeName, schema);
   if (!written) {
-    return generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent, known);
+    return generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent, known, start);
   }
   return [
     `${indent}if ${written} {`,
-    ...generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent + "\t", known),
+    ...generateUnconditionalFieldSize(field, containingFields, containingTypeName, schema, indent + "\t", known, start),
     `${indent}}`,
   ];
 }
@@ -2183,7 +2246,8 @@ function generateUnconditionalFieldSize(
   containingTypeName: string | undefined,
   schema: BinarySchema,
   indent: string,
-  known: KnownSizes
+  known: KnownSizes,
+  start: string
 ): string[] {
   const name = toGoFieldName(field.name);
 
@@ -2220,7 +2284,10 @@ function generateUnconditionalFieldSize(
     throw new Error(`Go generator: unsupported const for field '${field.name}' of type '${field.type}'`);
   }
 
-  return generateValueSize(field, `m.${name}`, name, schema, indent, "size");
+  const lines = generateValueSize(field, `m.${name}`, name, schema, indent, "size", start);
+  // The length that holds this size comes after it
+  const ownSize = known.get(field.name);
+  return ownSize ? [`${indent}${ownSize} -= size`, ...lines, `${indent}${ownSize} += size`] : lines;
 }
 
 /** Encoded bytes of a value that takes the same whole number of them whatever it holds, or undefined. */
@@ -2238,7 +2305,8 @@ function constantWidthOf(definition: any, schema: BinarySchema): number | undefi
 /**
  * Code that adds the encoded size of the value at `valueExpr` to `total`.
  * `definition` is a field, or the definition of an array item or optional
- * value. `name` is for comments and local variables.
+ * value. `name` is for comments and local variables. The parts of a value are added in the
+ * order in which they are written, as the size of one may depend on where it is.
  */
 function generateValueSize(
   definition: any,
@@ -2247,6 +2315,7 @@ function generateValueSize(
   schema: BinarySchema,
   indent: string,
   total: string,
+  start: string,
 ): string[] {
   const type: string = definition.type;
   const width = constantWidthOf(definition, schema);
@@ -2254,10 +2323,10 @@ function generateValueSize(
 
   if (!isBuiltinFieldType(type)) {
     if (isStringTypeAlias(type, schema)) {
-      return generateValueSize(schema.types[type], valueExpr, name, schema, indent, total);
+      return generateValueSize(schema.types[type], valueExpr, name, schema, indent, total, start);
     }
     const typeDef = schema.types[type] as any;
-    const add = `${total} += ${valueExpr}.CalculateSize() // ${name}`;
+    const add = `${total} += ${goSizeExpr(definition, valueExpr, `${start}+${total}`, schema)} // ${name}`;
     // A union is an interface, which has no method to call when it is nil.
     return typeDef.type === "discriminated_union" || typeDef.variants
       ? [`${indent}if ${valueExpr} != nil {`, `${indent}\t${add}`, `${indent}}`]
@@ -2272,23 +2341,22 @@ function generateValueSize(
       return [`${indent}${total} += ${goStringSizeExpr(definition, valueExpr)} // ${name} (${definition.kind} string)`];
 
     case "array":
-      return generateArraySize(definition, definition.items, valueExpr, name, schema, indent, total);
+      return generateArraySize(definition, definition.items, valueExpr, name, schema, indent, total, start);
 
     case "bytes":
       // Sugar for array<uint8>
-      return generateArraySize(definition, { type: "uint8" }, valueExpr, name, schema, indent, total);
+      return generateArraySize(definition, { type: "uint8" }, valueExpr, name, schema, indent, total, start);
 
     case "choice":
     case "discriminated_union":
       return [
         `${indent}if sizable, ok := ${valueExpr}.(interface{ CalculateSize() int }); ok {`,
-        `${indent}\t${total} += sizable.CalculateSize() // ${name}`,
+        `${indent}\t${total} += ${goSizeExpr(definition, "sizable", `${start}+${total}`, schema)} // ${name}`,
         `${indent}}`,
       ];
 
     case "padding":
-      // Relative to the start of the struct, which has an encoder of its own.
-      return [`${indent}${total} += (${definition.align_to} - (${total} % ${definition.align_to})) % ${definition.align_to} // ${name} (alignment padding)`];
+      return [`${indent}${total} += (${definition.align_to} - ((${start} + ${total}) % ${definition.align_to})) % ${definition.align_to} // ${name} (alignment padding)`];
 
     case "optional": {
       // The presence indicator is written for an absent value too.
@@ -2298,7 +2366,7 @@ function generateValueSize(
       return [
         `${indent}${total} += ${presence} // ${name} presence indicator`,
         `${indent}if ${valueExpr} != nil {`,
-        ...generateValueSize(value, `(*${valueExpr})`, name, schema, indent + "\t", total),
+        ...generateValueSize(value, `(*${valueExpr})`, name, schema, indent + "\t", total, start),
         `${indent}}`,
       ];
     }
@@ -2368,22 +2436,24 @@ function generateArraySize(
   schema: BinarySchema,
   indent: string,
   total: string,
+  start: string,
 ): string[] {
   const count = `len(${valueExpr})`;
+  refusePaddingBehindLength(array, items, name, schema);
 
   if (array.kind === "byte_length_prefixed" && fixedWidthOf(array.length_type) === undefined) {
     // The width of the prefix depends on the byte length of the items.
     const itemsVar = `${localNameOf(name)}_itemsSize`;
     return [
       `${indent}${itemsVar} := 0`,
-      ...generateItemsSize(array, items, valueExpr, name, schema, indent, itemsVar),
+      ...generateItemsSize(array, items, valueExpr, name, schema, indent, itemsVar, start),
       `${indent}${total} += ${itemsVar} + ${goLengthPrefixSizeExpr(array, itemsVar)} // ${name}`,
     ];
   }
 
   return [
-    ...generateItemsSize(array, items, valueExpr, name, schema, indent, total),
     ...generateArrayHeaderSize(array, count, name, indent, total),
+    ...generateItemsSize(array, items, valueExpr, name, schema, indent, total, start),
     ...(array.kind === "null_terminated" ? [`${indent}${total} += 1 // ${name} terminator`] : []),
   ];
 }
@@ -2423,6 +2493,7 @@ function generateItemsSize(
   schema: BinarySchema,
   indent: string,
   total: string,
+  start: string,
 ): string[] {
   const prefixWidth = array.kind === "length_prefixed_items" ? fixedWidthOf(array.item_length_type || "uint32")! : 0;
   const itemWidth = constantWidthOf(items, schema);
@@ -2433,7 +2504,14 @@ function generateItemsSize(
 
   const localName = localNameOf(name);
   const itemVar = `${localName}_item`;
-  const loop = (body: string[]) => [`${indent}for _, ${itemVar} := range ${valueExpr} {`, ...body, `${indent}}`];
+  // Where an item starts matters if there is padding in it
+  const prefixEach = prefixWidth > 0 && hasPadding(items, schema);
+  const loop = (body: string[]) => [
+    `${indent}for _, ${itemVar} := range ${valueExpr} {`,
+    ...(prefixEach ? [`${indent}\t${total} += ${prefixWidth} // its length prefix`] : []),
+    ...body,
+    `${indent}}`,
+  ];
   const lines: string[] = [];
   if (array.transform === "delta") {
     // The wire carries the differences, and those are what has a size.
@@ -2441,16 +2519,16 @@ function generateItemsSize(
     const goType = mapFieldToGoType(items, undefined, schema);
     lines.push(`${indent}var ${previousVar} int64`);
     lines.push(...loop([
-      ...generateValueSize(items, `${goType}(int64(${itemVar}) - ${previousVar})`, itemVar, schema, indent + "\t", total),
+      ...generateValueSize(items, `${goType}(int64(${itemVar}) - ${previousVar})`, itemVar, schema, indent + "\t", total, start),
       `${indent}\t${previousVar} = int64(${itemVar})`,
     ]));
   } else if (items.type === "choice") {
     // The items are of an interface that has the method.
-    lines.push(...loop([`${indent}\t${total} += ${itemVar}.CalculateSize()`]));
+    lines.push(...loop([`${indent}\t${total} += ${goSizeExpr(items, itemVar, `${start}+${total}`, schema)}`]));
   } else {
-    lines.push(...loop(generateValueSize(items, itemVar, itemVar, schema, indent + "\t", total)));
+    lines.push(...loop(generateValueSize(items, itemVar, itemVar, schema, indent + "\t", total, start)));
   }
-  if (prefixWidth) {
+  if (prefixWidth && !prefixEach) {
     lines.push(`${indent}${total} += len(${valueExpr})${prefixWidth === 1 ? "" : ` * ${prefixWidth}`} // ${name} item length prefixes`);
   }
   return lines;
@@ -2713,7 +2791,7 @@ function generateEncodeField(
     const alignTo = fieldAny.align_to || 4;
     lines.push(`${indent}// Alignment padding to ${alignTo}-byte boundary`);
     lines.push(`${indent}{`);
-    lines.push(`${indent}\tcurrentPos := encoder.Position()`);
+    lines.push(`${indent}\tcurrentPos := childCtx.ByteOffset + encoder.CompletedBytes()`);
     lines.push(`${indent}\tpaddingBytes := (${alignTo} - (currentPos % ${alignTo})) % ${alignTo}`);
     lines.push(`${indent}\tfor i := 0; i < paddingBytes; i++ {`);
     lines.push(`${indent}\t\tencoder.WriteUint8(0)`);

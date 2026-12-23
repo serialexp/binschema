@@ -15,7 +15,7 @@ import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
-import { fixedWidthOf } from "./measurable-size.js";
+import { fixedWidthOf, hasPadding } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
 import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, heldFields, holdsEncodedSize, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 
@@ -393,7 +393,7 @@ function generatePaddingEncode(field: any, indent: string): string {
   const alignTo = field.align_to ?? field.pad_to;
   let code = '';
   if (alignTo) {
-    code += `${indent}padding_needed = (${alignTo} - (encoder.byte_offset % ${alignTo})) % ${alignTo}\n`;
+    code += `${indent}padding_needed = (${alignTo} - ((_ctx.absolute_byte_offset + encoder.byte_offset) % ${alignTo})) % ${alignTo}\n`;
     code += `${indent}for _ in range(padding_needed):\n`;
     code += `${indent}    encoder.write_uint8(0)\n`;
   } else {
@@ -553,19 +553,23 @@ function arrayTracking(
  * its fields and its arrays.
  */
 function structScope(name: string, fields: any[], valueVar: string, schema: BinarySchema, endianness: string, bitOrder: string): { enter: string; leave: string } {
+  const startVar = `_start_of_${name}`;
+  const start = hasPadding(fields, schema) ? `${startVar} = _ctx.absolute_byte_offset + encoder.byte_offset\n` : "";
   const placed = placedSizeFields(fields, schema);
   const placedSizes = placed.map((field) => {
     const measure = `_measure${placedSizeVar(field, schema)}`;
-    return generateMeasureFunction(measure, field.name, field, fields, valueVar, endianness, schema, bitOrder)
+    return generateMeasureFunction(measure, field.name, field, fields, valueVar, endianness, schema, bitOrder, { startVar })
       + `${placedSizeVar(field, schema)} = _FieldSize(${measure}, placed=True)\n`;
   }).join("");
   const held = heldFields(fields, schema, true).map((field) => {
     const encode = `_encode${heldVar(field, schema)}`;
+    const before = generateFieldsBefore(field, fields, valueVar, startVar, "_before", endianness, schema, bitOrder);
     return `def ${encode}(encoder, _ctx):\n`
+      + (before ? `${before}    _ctx.absolute_byte_offset += _before.byte_offset\n` : "")
       + generateFieldEncode(field, valueVar, "    ", endianness, schema, bitOrder, fields)
       + `${heldVar(field, schema)} = _HeldField(${encode})\n`;
   }).join("");
-  if (!encodeContextNeeds(name, schema).references) return { enter: held + placedSizes, leave: "" };
+  if (!encodeContextNeeds(name, schema).references) return { enter: start + held + placedSizes, leave: "" };
   const arrays = arraysNamed(selectedArrays(schema), fields, schema);
   const uid = _varCounter++;
   let measureItems = "";
@@ -581,7 +585,7 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
     let measure = "";
     if (measuresItems(array, items, schema)) {
       const name = `_measure_items_${uid}_${array}`;
-      measureItems += generateMeasureFunction(name, array, field, fields, valueVar, endianness, schema, bitOrder);
+      measureItems += generateMeasureFunction(name, array, field, fields, valueVar, endianness, schema, bitOrder, { startVar });
       measure = `, ${name}`;
     }
     return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${values}]${written}${measure})\n`;
@@ -594,7 +598,7 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
   });
   const sizes = measured.map(({ key, size }) => `"${key}": ${size}`).join(", ");
   return {
-    enter: held + placedSizes + measured.map(({ code }) => code).join("") + measureItems
+    enter: start + held + placedSizes + measured.map(({ code }) => code).join("") + measureItems
       + `_ctx.enter_struct(${offeredValue(valueVar, fields, [...parentTargetPaths(schema)], schema)}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
     leave: `_ctx.leave_struct()\n`,
   };
@@ -650,14 +654,44 @@ function generateStructFieldEncode(field: any, valuePath: string, indent: string
 }
 
 /**
+ * For a field with padding in it, the code that writes what comes before it in its struct to
+ * a new encoder, with `_ctx` set to where that starts. How much padding there is depends on
+ * how much that is. Empty for other fields. A length before the field that measures it counts
+ * with its own width only, whatever it holds.
+ */
+function generateFieldsBefore(field: any, fields: any[] | undefined, valueVar: string, startVar: string, encoder: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
+  const index = fields?.findIndex(({ name }) => name === field.name) ?? -1;
+  if (index < 0 || !hasPadding(field, schema)) return "";
+  const before = fields!.slice(0, index);
+  const placed = placedSizeFields(fields!, schema);
+  let code = `    _ctx.absolute_byte_offset = ${startVar}\n    ${encoder} = BitStreamEncoder("${bitOrder}")\n`;
+  if (before.some(({ computed }) => computed?.type === "field_id_delta")) code += `    __field_id_acc = 0\n`;
+  for (const other of before) {
+    if (other.computed?.type === "length_of" && other.computed.target === field.name && fixedWidthOf(other.type) === undefined) {
+      throw new Error(`Python generator: cannot tell the length of '${field.name}': it has padding, and where it starts depends on how many bytes '${other.name}' takes`);
+    }
+    if (other.computed?.from_after_field) {
+      const written = other.conditional ? convertConditionalToPython(other.conditional, valueVar, { fields: fields!, schema }) : undefined;
+      if (written) code += `    if ${written}:\n`;
+      code += generateComputedWrite(other, "0", written ? "        " : "    ", other.endianness || endianness);
+    } else {
+      // What is kept of a placed field is for where the message has it
+      const encode = placed.includes(other) ? generateFieldEncode : generateStructFieldEncode;
+      code += encode(other, valueVar, "    ", endianness, schema, bitOrder, fields!);
+    }
+  }
+  return code.replace(/\bencoder\b/g, encoder);
+}
+
+/**
  * A Python function that gives the number of bytes that a field takes, when it is
  * encoded in the context that the function is called with. `path` leads to the field
- * from the struct with `fields`. A field that is not written takes none, and one with a
- * `width` always that.
+ * from the struct with `fields`, which starts at `startVar`. A field that is not written
+ * takes none, and one with a `width` always that.
  */
 function generateMeasureFunction(
   name: string, path: string, field: any, fields: any[] | undefined, valueVar: string, endianness: string, schema: BinarySchema, bitOrder: string,
-  { width, isOptional }: Pick<MeasuredParentField, "width" | "isOptional"> = {},
+  { width, isOptional, startVar }: Partial<Pick<MeasuredParentField, "width" | "isOptional">> & { startVar?: string } = {},
 ): string {
   const isHeld = !path.includes(".") && fields !== undefined && heldFields(fields, schema, true).includes(field);
   const condition = isHeld ? holdCondition(field, schema, "_asking") : undefined;
@@ -683,9 +717,12 @@ function generateMeasureFunction(
   }
   if (isOptional) code += `    if ${struct}.get("${field.name}") is None:\n        return 0\n`;
   // The names of the code around this one stay as they are
-  code += `    _measured = BitStreamEncoder("${bitOrder}")\n`;
-  code += generateFieldEncode(field, struct, "    ", endianness, schema, bitOrder, structFields).replace(/\bencoder\b/g, "_measured");
-  return code + `    return len(_measured.finish())\n`;
+  const encode = generateFieldEncode(field, struct, "    ", endianness, schema, bitOrder, structFields).replace(/\bencoder\b/g, "_measured");
+  const before = startVar ? generateFieldsBefore(field, structFields, struct, startVar, "_measured", endianness, schema, bitOrder) : "";
+  if (before) {
+    return code + `${before}    _before = _measured.bit_position\n${encode}    return (_measured.bit_position - _before + 7) // 8\n`;
+  }
+  return code + `    _measured = BitStreamEncoder("${bitOrder}")\n${encode}    return len(_measured.finish())\n`;
 }
 
 /**

@@ -19,11 +19,33 @@ import { convertConditionalToTypeScript, generatePresenceCheck, isFieldCondition
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
 import { fieldsOf, lengthTargetEncoding, measuresInContext } from "../length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
+import { bitWidthOf, fixedWidthOf, hasPadding, joinBitRuns, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure, refusePaddingBehindLength } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
 /** The locals with the size of a field, by its name, for the fields that a length counted before them measures. */
 type KnownSizes = ReadonlyMap<string, string>;
+
+/**
+ * Where a size is added up, for values with padding: the expression for the place in the
+ * message that the total counts from, or nothing if the total is a place in the message
+ * itself, and the context for values that take one.
+ */
+export interface Place {
+  start?: string;
+  context: string;
+}
+
+/** That of a calculateSize() method. */
+const OWN_PLACE: Place = { start: "context.byteOffset", context: "context" };
+
+function positionIn(place: Place, total: string): string {
+  return place.start === undefined ? total : `${place.start} + ${total}`;
+}
+
+/** The context argument for the size of a value that starts where `total` got to. Only one with padding takes that. */
+export function sizeArgument(typeName: string, total: string, place: Place, schema: BinarySchema): string {
+  return hasPadding({ type: typeName }, schema) ? `, { ...${place.context}, byteOffset: ${positionIn(place, total)} }` : "";
+}
 
 /** Expression for the encoded size of a field of a named type, 0 if it is not written. */
 function siblingSize(sibling: any, schema: BinarySchema, objectPath: string, containingFields: Field[]): string {
@@ -47,18 +69,31 @@ function generateFieldSizeCalculations(
   schema: BinarySchema,
   indent: string,
   objectPath: string,
-  containingFields: Field[]
+  containingFields: Field[],
+  place: Place
 ): string {
   const known = new Map<string, string>();
   let code = "";
   for (const field of fields as any[]) {
     if (field.computed?.type !== "length_of" || field.computed.encoding || fixedWidthOf(field.type) !== undefined) continue;
     const sibling = measuredSibling(field, containingFields);
-    if (!sibling || known.has(sibling.name) || !schema.types[sibling.type] || !fields.includes(sibling)) continue;
+    if (!sibling || known.has(sibling.name) || !schema.types[sibling.type]) continue;
+    if (hasPadding(sibling, schema)) {
+      if (!fields.slice(0, fields.indexOf(field)).includes(sibling)) {
+        throw new Error(
+          `TypeScript generator: cannot tell the width of '${field.name}', because that depends on the size of '${sibling.name}', `
+          + `which has padding in it and so depends on where it starts`
+        );
+      }
+      known.set(sibling.name, localName(sibling.name, "encodedSize"));
+      code += `${indent}let ${known.get(sibling.name)} = 0;\n`;
+      continue;
+    }
+    if (!fields.includes(sibling)) continue;
     known.set(sibling.name, localName(sibling.name, "encodedSize"));
     code += `${indent}const ${known.get(sibling.name)} = ${siblingSize(sibling, schema, objectPath, containingFields)};\n`;
   }
-  return code + fields.map((field) => generateFieldSizeCalculation(field, schema, indent, objectPath, containingFields, known)).join("");
+  return code + fields.map((field) => generateFieldSizeCalculation(field, schema, indent, objectPath, containingFields, known, place)).join("");
 }
 
 function generateFieldSizeCalculation(
@@ -67,18 +102,19 @@ function generateFieldSizeCalculation(
   indent: string,
   objectPath: string,
   containingFields: Field[],
-  known: KnownSizes
+  known: KnownSizes,
+  place: Place
 ): string {
   const fieldAny = field as any;
   const valueExpr = `${objectPath}.${fieldAny.name}`;
   if (!isFieldConditional(field)) {
-    return generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent, objectPath, containingFields, known);
+    return generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent, objectPath, containingFields, known, place);
   }
   const condition = convertConditionalToTypeScript(fieldAny.conditional, objectPath, { fields: containingFields, schema });
   return `${indent}if (${condition}) {\n`
     // The encoder refuses the same values
     + generatePresenceCheck(field, valueExpr, `${indent}  `)
-    + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields, known)
+    + generateUnconditionalFieldSize(fieldAny, valueExpr, schema, indent + "  ", objectPath, containingFields, known, place)
     + `${indent}}\n`;
 }
 
@@ -89,7 +125,8 @@ function generateUnconditionalFieldSize(
   indent: string,
   objectPath: string,
   containingFields: Field[],
-  known: KnownSizes
+  known: KnownSizes,
+  place: Place
 ): string {
   const name = field.name;
   if (field.computed) {
@@ -123,14 +160,18 @@ function generateUnconditionalFieldSize(
   }
 
   const knownSize = known.get(name);
-  if (knownSize) return `${indent}size += ${knownSize}; // ${name}\n`;
-  return generateValueSize(field, valueExpr, name, schema, indent, "size");
+  if (knownSize && !hasPadding(field, schema)) return `${indent}size += ${knownSize}; // ${name}\n`;
+  const code = generateValueSize(field, valueExpr, name, schema, indent, "size", place);
+  // The length that holds this size comes after it
+  return knownSize ? `${indent}${knownSize} -= size;\n${code}${indent}${knownSize} += size;\n` : code;
 }
 
 /**
  * Generate code that adds the encoded size of the value at `valueExpr` to
  * `total`. `definition` is a field, or the definition of an array item, an
- * optional value or an alias. `name` is for comments and local variables.
+ * optional value or an alias. `name` is for comments and local variables. The parts of a
+ * value are added in the order in which they are written, as the size of one may depend on
+ * where it is.
  */
 export function generateValueSize(
   definition: any,
@@ -138,14 +179,15 @@ export function generateValueSize(
   name: string,
   schema: BinarySchema,
   indent: string,
-  total: string
+  total: string,
+  place: Place
 ): string {
   const type: string = definition.type;
   const width = fixedWidthOf(type, schema);
   if (width !== undefined) return `${indent}${total} += ${width}; // ${name}\n`;
 
   if (!isBuiltinFieldType(type)) {
-    return `${indent}${total} += new ${encoderClassName(type)}().calculateSize(${valueExpr}); // ${name}\n`;
+    return `${indent}${total} += new ${encoderClassName(type)}().calculateSize(${valueExpr}${sizeArgument(type, total, place, schema)}); // ${name}\n`;
   }
 
   switch (type) {
@@ -158,23 +200,21 @@ export function generateValueSize(
       return generateStringSize(definition, valueExpr, name, indent, total);
 
     case "array":
-      return generateArraySize(definition, definition.items, valueExpr, name, schema, indent, total);
+      return generateArraySize(definition, definition.items, valueExpr, name, schema, indent, total, place);
 
     case "bytes":
       // Sugar for array<uint8>, as in generateEncodeFieldCoreImpl.
-      return generateArraySize(definition, { type: "uint8" }, valueExpr, name, schema, indent, total);
+      return generateArraySize(definition, { type: "uint8" }, valueExpr, name, schema, indent, total, place);
 
     case "discriminated_union":
-      return generateVariantSizes(definition.variants, valueExpr, `${valueExpr}.value`, name, indent, total);
+      return generateVariantSizes(definition.variants, valueExpr, `${valueExpr}.value`, name, schema, indent, total, place);
 
     case "choice":
       // A flat union: the value carries the tag itself, without a wrapper.
-      return generateVariantSizes(definition.choices, valueExpr, undefined, name, indent, total);
+      return generateVariantSizes(definition.choices, valueExpr, undefined, name, schema, indent, total, place);
 
     case "padding":
-      // Relative to the start of the struct, as in the encoder, which writes
-      // every struct with an encoder of its own.
-      return `${indent}${total} += (${definition.align_to} - (${total} % ${definition.align_to})) % ${definition.align_to}; // ${name} (alignment padding)\n`;
+      return `${indent}${total} += (${definition.align_to} - ((${positionIn(place, total)}) % ${definition.align_to})) % ${definition.align_to}; // ${name} (alignment padding)\n`;
 
     case "bit":
     case "int":
@@ -188,7 +228,7 @@ export function generateValueSize(
       const value = typeof valueType === "object" ? valueType : { type: valueType };
       return `${indent}${total} += 1; // ${name} presence indicator\n`
         + `${indent}if (${valueExpr} !== undefined && ${valueExpr} !== null) {\n`
-        + generateValueSize(value, valueExpr, name, schema, indent + "  ", total)
+        + generateValueSize(value, valueExpr, name, schema, indent + "  ", total, place)
         + `${indent}}\n`;
     }
 
@@ -259,14 +299,16 @@ function generateVariantSizes(
   taggedExpr: string,
   payloadExpr: string | undefined,
   name: string,
+  schema: BinarySchema,
   indent: string,
-  total: string
+  total: string,
+  place: Place
 ): string {
   let code = "";
   for (const type of new Set(variants.map((variant) => variant.type))) {
     const payload = payloadExpr ?? `${taggedExpr} as ${valueTypeName(type, true)}`;
     code += `${code === "" ? indent : " else "}if (${taggedExpr}.type === '${type}') {\n`;
-    code += `${indent}  ${total} += new ${encoderClassName(type)}().calculateSize(${payload});\n`;
+    code += `${indent}  ${total} += new ${encoderClassName(type)}().calculateSize(${payload}${sizeArgument(type, total, place, schema)});\n`;
     code += `${indent}}`;
   }
   // `as any`: the tags are exhaustive, so the value is `never` here.
@@ -288,23 +330,24 @@ function generateArraySize(
   name: string,
   schema: BinarySchema,
   indent: string,
-  total: string
+  total: string,
+  place: Place
 ): string {
   const kind = array.kind;
-  const count = `${valueExpr}.length`;
+  refusePaddingBehindLength(array, items, name, schema);
 
   if (kind === "byte_length_prefixed" && fixedWidthOf(array.length_type) === undefined) {
     // The width of the prefix depends on the byte length of the items.
     const itemsVar = localName(name, "itemsSize");
     return `${indent}{\n`
       + `${indent}  let ${itemsVar} = 0;\n`
-      + generateItemsSize(array, items, valueExpr, name, schema, indent + "  ", itemsVar)
+      + generateItemsSize(array, items, valueExpr, name, schema, indent + "  ", itemsVar, place)
       + `${indent}  ${total} += ${itemsVar} + ${lengthPrefixSize(array.length_type, array.length_encoding, itemsVar)}; // ${name}\n`
       + `${indent}}\n`;
   }
 
-  let code = generateItemsSize(array, items, valueExpr, name, schema, indent, total)
-    + generateArrayHeaderSize(array, items, valueExpr, name, schema, indent, total);
+  let code = generateArrayHeaderSize(array, items, valueExpr, name, schema, indent, total, place)
+    + generateItemsSize(array, items, valueExpr, name, schema, indent, total, place);
   if (kind === "null_terminated") code += `${indent}${total} += 1; // ${name} terminator\n`;
   return code;
 }
@@ -317,9 +360,11 @@ export function generateArrayHeaderSize(
   name: string,
   schema: BinarySchema,
   indent: string,
-  total: string
+  total: string,
+  place: Place
 ): string {
   const count = `${valueExpr}.length`;
+  refusePaddingBehindLength(array, items, name, schema);
   switch (array.kind) {
     case "byte_length_prefixed":
       if (fixedWidthOf(array.length_type) === undefined) {
@@ -327,7 +372,7 @@ export function generateArrayHeaderSize(
         const itemsVar = localName(name, "itemsSize");
         return `${indent}{\n`
           + `${indent}  let ${itemsVar} = 0;\n`
-          + generateItemsSize(array, items, valueExpr, name, schema, indent + "  ", itemsVar)
+          + generateItemsSize(array, items, valueExpr, name, schema, indent + "  ", itemsVar, place)
           + `${indent}  ${total} += ${lengthPrefixSize(array.length_type, array.length_encoding, itemsVar)}; // ${name} length prefix\n`
           + `${indent}}\n`;
       }
@@ -349,7 +394,8 @@ function generateItemsSize(
   name: string,
   schema: BinarySchema,
   indent: string,
-  total: string
+  total: string,
+  place: Place
 ): string {
   const count = `${valueExpr}.length`;
   const prefixType = array.kind === "length_prefixed_items" ? array.item_length_type : undefined;
@@ -362,29 +408,31 @@ function generateItemsSize(
   }
 
   const itemVar = localName(name, "item");
+  // Where an item starts matters if there is padding in it
+  const prefixEach = prefixWidth > 0 && hasPadding(items, schema);
   let before = "";
-  let loop: string;
+  let loop = prefixEach ? `${indent}    ${total} += ${prefixWidth}; // its length prefix\n` : "";
   if (array.transform === "delta") {
     // The wire carries the differences, and those are what has a size.
     const previousVar = localName(name, "previous");
     const deltaVar = localName(name, "delta");
     before = `${indent}  let ${previousVar} = ${deltaZero(items)};\n`;
-    loop = `${indent}    const ${deltaVar} = ${deltaBetween(items, itemVar, previousVar)};\n`
+    loop += `${indent}    const ${deltaVar} = ${deltaBetween(items, itemVar, previousVar)};\n`
       + `${indent}    ${previousVar} = ${deltaOperand(items, itemVar)};\n`
-      + generateValueSize(items, deltaVar, itemVar, schema, indent + "    ", total);
+      + generateValueSize(items, deltaVar, itemVar, schema, indent + "    ", total, place);
   } else if (!isBuiltinFieldType(items.type)) {
     // Sizing keeps no state in the encoder, so one does for all items.
     const encoderVar = localName(name, "encoder");
     before = `${indent}  const ${encoderVar} = new ${encoderClassName(items.type)}();\n`;
-    loop = `${indent}    ${total} += ${encoderVar}.calculateSize(${itemVar});\n`;
+    loop += `${indent}    ${total} += ${encoderVar}.calculateSize(${itemVar}${sizeArgument(items.type, total, place, schema)});\n`;
   } else {
-    loop = generateValueSize(items, itemVar, itemVar, schema, indent + "    ", total);
+    loop += generateValueSize(items, itemVar, itemVar, schema, indent + "    ", total, place);
   }
 
   return `${indent}{\n${before}`
     + `${indent}  for (const ${itemVar} of ${valueExpr}) {\n${loop}${indent}  }\n`
     + `${indent}}\n`
-    + (prefixWidth ? `${indent}${total} += ${count}${prefixWidth === 1 ? "" : ` * ${prefixWidth}`}; // ${name} item length prefixes\n` : "");
+    + (prefixWidth && !prefixEach ? `${indent}${total} += ${count}${prefixWidth === 1 ? "" : ` * ${prefixWidth}`}; // ${name} item length prefixes\n` : "");
 }
 
 /**
@@ -463,7 +511,7 @@ function foldConstantSizeLines(
 
 /**
  * Code that adds the bytes that the fields from `from` up to, not including, `to`
- * take to `total`, counted from the start of the byte that the first one starts in.
+ * take to `total`, which is where in the message the byte is that the first one starts in.
  */
 export function generateFieldsSize(
   total: string,
@@ -483,7 +531,7 @@ export function generateFieldsSize(
     );
   }
   const { code, sole } = foldConstantSizeLines(
-    generateFieldSizeCalculations(measured, schema, indent + "  ", objectPath, fields)
+    generateFieldSizeCalculations(measured, schema, indent + "  ", objectPath, fields, { start: total, context: "context" })
   );
   if (code === "") return "";
   if (sole) return `${indent}${total} += ${sole.value};${sole.comment ? ` // ${sole.comment}` : ""}\n`;
@@ -491,8 +539,8 @@ export function generateFieldsSize(
 }
 
 /**
- * Code that adds to `total` how far the field at a path like `head.body` is from the start
- * of the struct. In a struct that is absent, that is where the struct would be.
+ * Code that adds to `total`, where the struct starts in the message, how far the field at a
+ * path like `head.body` is from there. In a struct that is absent, that is where the struct would be.
  */
 export function generatePathOffset(
   total: string, path: string, fields: Field[], typeName: string, schema: BinarySchema, indent: string, objectPath = "value"
@@ -534,7 +582,7 @@ export function generateCalculateSizeMethod(
 ): string {
   const joined = joinBitRuns(fields, schema);
   return calculateSizeMethod(typeName, mustEncodeToMeasure(joined, schema, fields), schema, hasContext, () =>
-    generateFieldSizeCalculations(joined, schema, "    ", "value", fields));
+    generateFieldSizeCalculations(joined, schema, "    ", "value", fields, OWN_PLACE));
 }
 
 /** The calculateSize() method of the encoder of an alias, whose value is the aliased type's. */
@@ -545,7 +593,7 @@ export function generateAliasCalculateSizeMethod(
   hasContext: boolean
 ): string {
   return calculateSizeMethod(typeName, mustEncodeToMeasure([aliasedType], schema), schema, hasContext, () =>
-    generateValueSize(aliasedType, "value", "value", schema, "    ", "size"));
+    generateValueSize(aliasedType, "value", "value", schema, "    ", "size", OWN_PLACE));
 }
 
 function calculateSizeMethod(
@@ -572,9 +620,10 @@ function calculateSizeMethod(
   // Fold runs of constant addends so an all-fixed struct collapses to a bare
   // `return N` instead of a per-field ladder.
   const { code: folded, sole } = foldConstantSizeLines(generateBody());
-  const usesValue = /\bvalue\b/.test(folded.replace(/\/\/.*$/gm, ""));
-  const valueParam = usesValue ? "value" : "_value";
-  code += `  calculateSize(${valueParam}: ${typeName}Input${hasContext ? ", _context?: EncodingContext" : ""}): number {\n`;
+  const uses = (name: RegExp) => name.test(folded.replace(/\/\/.*$/gm, ""));
+  const valueParam = uses(/\bvalue\b/) ? "value" : "_value";
+  const contextParam = uses(/\bcontext\b/) ? ", context: EncodingContext = emptyContext()" : hasContext ? ", _context?: EncodingContext" : "";
+  code += `  calculateSize(${valueParam}: ${typeName}Input${contextParam}): number {\n`;
   if (sole !== null) {
     const comment = sole.comment ? ` // ${sole.comment}` : "";
     code += `    return ${sole.value};${comment}\n`;

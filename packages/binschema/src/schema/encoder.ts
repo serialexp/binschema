@@ -30,6 +30,22 @@ export function writeVarlength(out: BitStreamEncoder, value: number | bigint, en
   }
 }
 
+/** The output for a part of a message, which knows where that part starts. */
+class PartEncoder extends BitStreamEncoder {
+  constructor(private readonly schema: BinarySchema, private readonly start = 0) {
+    super(schema.config?.bit_order ?? "msb_first");
+  }
+
+  get position(): number {
+    return this.start + this.byteOffset;
+  }
+
+  /** The output for a part that comes behind `bytes` more bytes. */
+  partBehind(bytes: number): PartEncoder {
+    return new PartEncoder(this.schema, this.position + bytes);
+  }
+}
+
 /**
  * Encode a value according to its type in the schema.
  *
@@ -43,7 +59,7 @@ export function encodeValue(schema: BinarySchema, typeName: string, value: any):
   if (!schema.types[typeName]) {
     throw new Error(`Type "${typeName}" not found in schema`);
   }
-  const out = new BitStreamEncoder(schema.config?.bit_order ?? "msb_first");
+  const out = new PartEncoder(schema);
   encodeField({ type: typeName }, typeName, value, schema, out);
   return Array.from(out.finish());
 }
@@ -72,7 +88,7 @@ export function isLeftOut(field: any, path: string, value: any, schema: BinarySc
   return true;
 }
 
-function encodeStruct(fields: any[], path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+function encodeStruct(fields: any[], path: string, value: any, schema: BinarySchema, out: PartEncoder): void {
   for (const field of fields) {
     if (isLeftOut(field, path, value, schema)) continue;
     const fieldValue = field.const ?? value?.[field.name];
@@ -81,12 +97,12 @@ function encodeStruct(fields: any[], path: string, value: any, schema: BinarySch
 }
 
 /** Encode `value` as `field`, which is a field, an array item or the definition of a type. */
-function encodeField(field: any, path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+function encodeField(field: any, path: string, value: any, schema: BinarySchema, out: PartEncoder): void {
   const type: string = field.type;
   const endianness = fieldEndianness(field, schema);
 
   if (type === "padding") {
-    while (out.byteOffset % field.align_to !== 0) out.writeUint8(0);
+    while (out.position % field.align_to !== 0) out.writeUint8(0);
     return;
   }
   if (type === "optional") {
@@ -156,14 +172,14 @@ function writeLength(field: any, length: number, schema: BinarySchema, out: BitS
   }
 }
 
-function encodeArray(field: any, path: string, value: any, schema: BinarySchema, out: BitStreamEncoder): void {
+function encodeArray(field: any, path: string, value: any, schema: BinarySchema, out: PartEncoder): void {
   // Examples may show bytes that are text as text
   const items: ArrayLike<any> = typeof value === "string" && field.items?.type === "uint8"
     ? new TextEncoder().encode(value)
     : value;
   if (typeof items?.length !== "number") throw new Error(`The value of "${path}" is not an array`);
 
-  const writeItems = (to: BitStreamEncoder) => {
+  const writeItems = (to: PartEncoder) => {
     for (let i = 0; i < items.length; i++) encodeField(field.items, `${path}[${i}]`, items[i], schema, to);
   };
   if (field.transform) throw new Error(`Cannot encode "${path}": array transforms are not supported in examples`);
@@ -173,9 +189,23 @@ function encodeArray(field: any, path: string, value: any, schema: BinarySchema,
       writeLength(field, items.length, schema, out);
       return writeItems(out);
     case "byte_length_prefixed": {
-      const content = new BitStreamEncoder(schema.config?.bit_order ?? "msb_first");
-      writeItems(content);
-      writeLength(field, content.wholeByteLength(), schema, out);
+      const lengthWidth = (length: number) => {
+        const prefix = out.partBehind(0);
+        writeLength(field, length, schema, prefix);
+        return prefix.byteOffset;
+      };
+      // How much padding is in the items depends on where they start, so on the width of the length
+      let content: PartEncoder;
+      let length = 0;
+      let width: number;
+      do {
+        width = lengthWidth(length);
+        content = out.partBehind(width);
+        writeItems(content);
+        length = content.wholeByteLength();
+      } while (lengthWidth(length) > width);
+      if (lengthWidth(length) < width) throw new Error(`Cannot encode "${path}": no width of its length goes with the padding in it`);
+      writeLength(field, length, schema, out);
       return out.writeBytes(content.finish());
     }
     case "null_terminated":

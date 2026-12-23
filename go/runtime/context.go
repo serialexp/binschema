@@ -443,6 +443,15 @@ func (ctx *EncodingContext) WithByteOffset(offset int) *EncodingContext {
 	return &extended
 }
 
+// SizeAt gives the encoded size of a value that starts at this byte of the message. That
+// matters for values with padding in them.
+func SizeAt(value interface{ CalculateSize() int }, start int) int {
+	if padded, ok := value.(interface{ CalculateSizeAt(start int) int }); ok {
+		return padded.CalculateSizeAt(start)
+	}
+	return value.CalculateSize()
+}
+
 // TrackArray adds an array of the struct this context was extended with. The
 // caller lists its items.
 func (ctx *EncodingContext) TrackArray(name string) *TrackedArray {

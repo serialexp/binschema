@@ -11,16 +11,19 @@ import {
   needsEncodeContext, positionedArrays, positionedFields, positionedPaths, selectedArrays,
 } from "../encode-context.js";
 import {
-  type MeasuredParentField, fieldsOf, hasEncodedLength, hasParentSizes, heldFields, mayMeasureItself, measuredParentFields, measuresInContext, measuresItems,
+  type MeasuredParentField, fieldsOf, hasEncodedLength, hasParentSizes, heldFields, isMeasuredBeforeWritten, mayMeasureItself, measuredParentFields, measuresInContext, measuresItems,
   parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition,
 } from "../length-target.js";
-import { fieldsBeforeValue, fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
+import { fieldsBeforeValue, fixedWidthOf, hasPadding, measurableFields, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, generatePresenceCheck, isFieldConditional } from "./conditional.js";
-import { generateArrayHeaderSize, generateFieldsSize, generatePathOffset, generateValueSize, measuringContext } from "./size-calculation.js";
+import { type Place, generateArrayHeaderSize, generateFieldsSize, generatePathOffset, generateValueSize, measuringContext, sizeArgument } from "./size-calculation.js";
 import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
 
 /** The local that holds the context for what is inside a struct. */
 const NESTED_CONTEXT = "nestedContext";
+
+/** For a total that is a place in the message. */
+const MESSAGE_PLACE: Place = { context: "context" };
 
 /** The type of the fields with this name in the values that encoders take. */
 function parentFieldType(name: string, schema: BinarySchema): string {
@@ -126,6 +129,26 @@ function holdCondition(field: Field, schema: BinarySchema): string | undefined {
   return hasBackReferences(schema) ? "context.measuring && context.compressionDict === undefined" : "context.measuring";
 }
 
+/**
+ * The context for encoding or measuring a field from an encoder that has nothing in front of
+ * it, with the code that declares it: with padding in the field it matters where that starts.
+ */
+function startContext(field: Field, fields: Field[], contextVar: string, schema: BinarySchema, indent: string): { code: string; contextVar: string } {
+  const index = fields.findIndex(({ name }) => name === field.name);
+  if (index < 0 || !hasPadding(field, schema)) return { code: "", contextVar };
+  if ("unmeasurable" in measurableFields(fields, 0, index, schema) && !isMeasuredBeforeWritten(fields[index], fields, schema)) {
+    return { code: "", contextVar }; // nothing asks for its size until that is known
+  }
+  const start = `${field.name}_starts`;
+  const context = `${field.name}_context`;
+  return {
+    code: `${indent}let ${start} = context.byteOffset;\n`
+      + generateFieldsSize(start, fields, 0, index, "", schema, indent)
+      + `${indent}const ${context}: EncodingContext = { ...${contextVar}, byteOffset: ${start} };\n`,
+    contextVar: context,
+  };
+}
+
 /** The local with the HeldContent of a field. */
 function heldVar(field: Field): string {
   return `held_${field.name}`;
@@ -135,10 +158,11 @@ function heldVar(field: Field): string {
 export function generateHeldContents(fields: Field[], schema: BinarySchema, contextVar: string, indent: string, encodeField: EncodeField): string {
   return heldFields(fields, schema).map((field) => {
     const inner = `${indent}  `;
+    const start = startContext(field, fields, contextVar, schema, inner);
     return `${indent}const ${heldVar(field)} = new __bs.HeldContent(() => {\n`
       + generatePresenceCheck(field, `value.${field.name}`, inner)
-      + `${inner}const content = this.newContent();\n`
-      + encodeField(withoutCondition(field), contextVar, inner).replace(/\bthis\./g, "content.")
+      + `${start.code}${inner}const content = this.newContent();\n`
+      + encodeField(withoutCondition(field), start.contextVar, inner).replace(/\bthis\./g, "content.")
       + `${inner}return content;\n${indent}});\n`;
   }).join("");
 }
@@ -267,13 +291,14 @@ function generateMeasureFunction(
   code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
   if (hasEncodedLength(field, schema) && !isOptional) {
     const siblings = path.includes(".") ? [] : fields;
-    code += `${inner}let size: number;\n` + generateFieldLength(field, siblings, "target", "size", inner, contextVar, schema);
+    const start = startContext(field, siblings, contextVar, schema, inner);
+    code += `${start.code}${inner}let size: number;\n` + generateFieldLength(field, siblings, "target", "size", inner, start.contextVar, schema);
     return code + `${inner}return size;\n${indent}}`;
   }
 
   const content = { ...field, conditional: undefined } as Field;
   if (!mustEncodeToMeasure([content], schema)) {
-    code += `${inner}let size = 0;\n` + generateValueSize(content, "target", field.name, schema, inner, "size");
+    code += `${inner}let size = 0;\n` + generateValueSize(content, "target", field.name, schema, inner, "size", MESSAGE_PLACE);
     return code + `${inner}return size;\n${indent}}`;
   }
   // The bits of the items add up, whichever bytes they are in
@@ -387,7 +412,7 @@ function generateTrackedArray(typeName: string, fields: Field[], index: number, 
     code += `${inner}if (${written.join(" && ")}) {\n`;
     body += "  ";
   }
-  if (hasPositions) code += generateArrayHeaderSize(array, items, valueExpr, name, schema, body, "position");
+  if (hasPositions) code += generateArrayHeaderSize(array, items, valueExpr, name, schema, body, "position", MESSAGE_PLACE);
   const ownEncoder = hasPositions && !isBuiltinFieldType(items.type);
   if (ownEncoder) code += `${body}const encoder = new ${encoderClassName(items.type)}();\n`;
   code += `${body}for (const item of ${valueExpr}) {\n`;
@@ -396,13 +421,14 @@ function generateTrackedArray(typeName: string, fields: Field[], index: number, 
   }
   const type = union ? "item.type" : `"${items.type}"`;
   code += `${body}  tracked.add(${type}, item${union?.payload ?? ""}${hasPositions ? ", position" : ""});\n`;
-  if (ownEncoder) code += `${body}  position += encoder.calculateSize(item);\n`;
-  else if (hasPositions) code += generateValueSize(items, "item", "item", schema, body + "  ", "position");
+  if (ownEncoder) code += `${body}  position += encoder.calculateSize(item${sizeArgument(items.type, "position", MESSAGE_PLACE, schema)});\n`;
+  else if (hasPositions) code += generateValueSize(items, "item", "item", schema, body + "  ", "position", MESSAGE_PLACE);
   code += `${body}}\n`;
   if (body !== inner) code += `${inner}}\n`;
   if (measuresItems(name, items, schema)) {
-    code += `${inner}tracked.sizes = new __bs.ItemSizes(() => {\n`;
-    code += `${inner}  const measuring: EncodingContext = ${measuringContext(NESTED_CONTEXT, schema)};\n`;
+    const start = startContext(field, fields, NESTED_CONTEXT, schema, `${inner}  `);
+    code += `${inner}tracked.sizes = new __bs.ItemSizes(() => {\n${start.code}`;
+    code += `${inner}  const measuring: EncodingContext = ${measuringContext(start.contextVar, schema)};\n`;
     code += `${inner}  const content = this.newContent();\n`;
     code += encodeField(field, "measuring", `${inner}  `).replace(/\bthis\./g, "content.");
     code += `${inner}});\n`;

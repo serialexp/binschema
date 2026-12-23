@@ -3,7 +3,7 @@
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
 import { isPointedTo } from "./encode-context.js";
-import { heldFields, isPathIntoSibling } from "./length-target.js";
+import { heldFields, isPathIntoSibling, placedSizeFields } from "./length-target.js";
 import { nestingTypes } from "./recursion.js";
 
 // ===== Computed field targets =====
@@ -156,7 +156,7 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   const definition = schema.types[typeName] as any;
   if (definition.sequence) {
     return {
-      own: combineNeeds([ownNeeds(definition.sequence, schema), ...definition.sequence.map((field: Field) => backReferenceNeeds(field, schema))]),
+      own: combineNeeds([ownNeeds(definition.sequence, schema), { ...NO_NEEDS, trials: placedSizeFields(definition.sequence, schema).length > 0 }, ...definition.sequence.map((field: Field) => backReferenceNeeds(field, schema))]),
       references: definition.sequence.flatMap((field: Field) => referencedTypes(field, schema)),
     };
   }

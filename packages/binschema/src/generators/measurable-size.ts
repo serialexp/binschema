@@ -192,6 +192,56 @@ export function hasVarlengthPosition(definition: any, schema: BinarySchema): boo
   return false;
 }
 
+const paddedTypes = new WeakMap<BinarySchema, ReadonlySet<string>>();
+
+/** What of a definition is written in place: not its instances, nor compressed regions, which are messages of their own. */
+function writtenInPlace(node: any): any {
+  if (Array.isArray(node)) return node.map(writtenInPlace);
+  if (!node || typeof node !== "object") return node;
+  if (node.type === "compressed") return undefined;
+  return Object.fromEntries(Object.entries(node).flatMap(([key, value]) => (key === "instances" ? [] : [[key, writtenInPlace(value)]])));
+}
+
+function isPadded(definition: any, schema: BinarySchema, padded: ReadonlySet<string>): boolean {
+  const contains = (node: any): boolean => !!node && typeof node === "object" && (node.type === "padding" || Object.values(node).some(contains));
+  return contains(definition) || [...referencedTypes(definition, schema)].some((name) => padded.has(name));
+}
+
+/**
+ * Whether there is padding in this, or in a type inside it. That counts from the start of the
+ * message, so the size of a value then depends on where it starts. It takes no encoding to
+ * tell, if that place is known.
+ */
+export function hasPadding(definition: any, schema: BinarySchema): boolean {
+  let padded = paddedTypes.get(schema);
+  if (!padded) {
+    const types = Object.entries(schema.types).map(([name, typeDef]) => [name, writtenInPlace(typeDef)] as const);
+    const found = new Set<string>();
+    for (let before = -1; before !== found.size;) {
+      before = found.size;
+      for (const [name, typeDef] of types) {
+        if (isPadded(typeDef, schema, found)) found.add(name);
+      }
+    }
+    paddedTypes.set(schema, padded = found);
+  }
+  return isPadded(writtenInPlace(definition), schema, padded);
+}
+
+/** Whether the size of a value of this type is not the same everywhere in a message. */
+export function dependsOnPlace(definition: any, schema: BinarySchema): boolean {
+  return dependsOnSurroundings(definition, schema) || hasPadding(definition, schema);
+}
+
+/**
+ * Refuse items with padding behind their length in bytes, if that has a variable width: how
+ * much padding there is depends on that width, and the width on how much padding there is.
+ */
+export function refusePaddingBehindLength(array: any, items: any, name: string, schema: BinarySchema): void {
+  if (array.kind !== "byte_length_prefixed" || fixedWidthOf(array.length_type) !== undefined || !hasPadding(items, schema)) return;
+  throw new Error(`Cannot tell the length of '${name}' in bytes: its items have padding, and where they start depends on how many bytes that length takes`);
+}
+
 /**
  * Whether these fields have to be encoded to tell their size. `containingFields` are
  * those of their struct, if they are only some of them.
