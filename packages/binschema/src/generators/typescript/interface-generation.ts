@@ -171,39 +171,13 @@ export function getFieldTypeScriptType(
 }
 
 /**
- * Resolve type reference (handles generics like Optional<T>)
+ * The TypeScript type of a named type or a built-in one that is given by its name
  */
 function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema, useInputTypes: boolean): string {
   // Handle undefined/null type references
   if (!typeRef) {
     throw new Error("resolveTypeReference called with undefined typeRef");
   }
-  // Check for generic syntax: Optional<T>
-  const genericMatch = typeRef.match(/^(\w+)<(.+)>$/);
-  if (genericMatch) {
-    const [, genericType, typeArg] = genericMatch;
-    const templateDef = schema.types[`${genericType}<T>`] as TypeDef | undefined;
-
-    if (templateDef) {
-      // For generic types, expand inline
-      const templateFields = getTypeFields(templateDef);
-      // Generate inline interface structure
-      const fields: string[] = [];
-      for (const field of templateFields) {
-        // Get the TypeScript type for the field, replacing T with typeArg
-        let fieldType: string;
-        if ('type' in field && field.type === 'T') {
-          fieldType = resolveTypeReference(typeArg, schema, useInputTypes);
-        } else {
-          fieldType = getFieldTypeScriptType(field, schema, useInputTypes);
-        }
-        const optional = isFieldConditional(field) ? "?" : "";
-        fields.push(`${field.name}${optional}: ${fieldType}`);
-      }
-      return `{ ${fields.join(", ")} }`;
-    }
-  }
-
   // Built-in primitive type keywords (e.g., optional/compressed/back_reference with value_type: "uint16")
   switch (typeRef) {
     case "bit":

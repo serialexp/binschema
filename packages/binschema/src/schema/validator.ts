@@ -170,6 +170,22 @@ function validateLengthFieldUse(node: unknown, path: string, errors: ValidationE
   }
 }
 
+/** Report every type named `T`, or with `T` as its argument, in a type that is not a template. */
+function validateNoTypeParameter(node: any, path: string, errors: ValidationError[]): void {
+  if (Array.isArray(node)) {
+    node.forEach((item, i) => validateNoTypeParameter(item, `${path}[${i}]`, errors));
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  for (const [key, value] of Object.entries(node)) {
+    if (["type", "value_type", "items", "target_type"].includes(key) && typeof value === "string" && /^T$|<T>/.test(value)) {
+      errors.push({ path: `${path}.${key}`, message: `Type parameter 'T' in '${value}' can only be used inside a template, such as 'Name<T>'` });
+    } else {
+      validateNoTypeParameter(value, `${path}.${key}`, errors);
+    }
+  }
+}
+
 /**
  * Validate a single type definition
  */
@@ -180,6 +196,9 @@ function validateTypeDef(
   errors: ValidationError[]
 ): void {
   validateLengthFieldUse(typeDef, `types.${typeName}`, errors);
+  if (!typeName.endsWith("<T>") && !schema.types["T"]) {
+    validateNoTypeParameter(typeDef, `types.${typeName}`, errors);
+  }
 
   // Check if this is an enum type
   if (isEnumType(typeDef)) {
@@ -1413,13 +1432,7 @@ function validateOptional(
     return;
   }
 
-  // Validate that value_type exists (if not a built-in type)
-  if (!BUILT_IN_TYPES.includes(valueType) && !schema.types[valueType]) {
-    errors.push({
-      path: `${path} (${field.name || "optional"})`,
-      message: `Optional value_type '${valueType}' not found in schema.types`
-    });
-  }
+  validateTypeReference(valueType, "Optional value_type", `${path} (${field.name || "optional"})`, schema, errors);
 
   // Validate presence_type if specified
   if (field.presence_type) {
@@ -1461,11 +1474,8 @@ function validateCompressed(
       path: `${path} (${field.name || "compressed"})`,
       message: "compressed value_type cannot be another 'compressed' (no nested compression)",
     });
-  } else if (!BUILT_IN_TYPES.includes(f.value_type) && !schema.types[f.value_type]) {
-    errors.push({
-      path: `${path} (${field.name || "compressed"})`,
-      message: `compressed value_type '${f.value_type}' not found in schema.types`,
-    });
+  } else {
+    validateTypeReference(f.value_type, "compressed value_type", `${path} (${field.name || "compressed"})`, schema, errors);
   }
 }
 
@@ -1670,45 +1680,7 @@ function validateField(
   }
 
   // Check type references exist
-  // Allow 'T' as a type parameter in generic templates (don't validate it as a type reference)
-  if (fieldType === 'T') {
-    return;
-  }
-
-  if (!BUILT_IN_TYPES.includes(fieldType)) {
-    // This is a type reference - check if it exists
-    const referencedType = extractTypeReference(fieldType);
-
-    if (!schema.types[referencedType]) {
-      // Check if it's a generic instantiation
-      const genericMatch = fieldType.match(/^(\w+)<(.+)>$/);
-      if (genericMatch) {
-        const [, genericType, typeArg] = genericMatch;
-        const templateKey = `${genericType}<T>`;
-
-        if (!schema.types[templateKey]) {
-          errors.push({
-            path: `${path} (${field.name})`,
-            message: `Generic template '${templateKey}' not found in schema.types`,
-          });
-        }
-
-        // Validate the type argument (allow 'T' here too)
-        const argType = extractTypeReference(typeArg);
-        if (argType !== 'T' && !BUILT_IN_TYPES.includes(argType) && !schema.types[argType]) {
-          errors.push({
-            path: `${path} (${field.name})`,
-            message: `Type argument '${typeArg}' in '${fieldType}' not found in schema.types`,
-          });
-        }
-      } else {
-        errors.push({
-          path: `${path} (${field.name})`,
-          message: `Type '${fieldType}' not found in schema.types`,
-        });
-      }
-    }
-  }
+  validateTypeReference(fieldType, "Type", `${path} (${field.name})`, schema, errors);
 }
 
 /**
@@ -1778,59 +1750,41 @@ function validateElementType(
   }
 
   // Check type references exist
-  // Allow 'T' as a type parameter in generic templates
-  if (elementType === 'T') {
-    return;
-  }
-
-  if (!BUILT_IN_TYPES.includes(elementType)) {
-    // This is a type reference - check if it exists
-    const referencedType = extractTypeReference(elementType);
-
-    if (!schema.types[referencedType]) {
-      // Check if it's a generic instantiation
-      const genericMatch = elementType.match(/^(\w+)<(.+)>$/);
-      if (genericMatch) {
-        const [, genericType, typeArg] = genericMatch;
-        const templateKey = `${genericType}<T>`;
-
-        if (!schema.types[templateKey]) {
-          errors.push({
-            path,
-            message: `Generic template '${templateKey}' not found in schema.types`,
-          });
-        }
-
-        // Validate the type argument (allow 'T' here too)
-        const argType = extractTypeReference(typeArg);
-        if (argType !== 'T' && !BUILT_IN_TYPES.includes(argType) && !schema.types[argType]) {
-          errors.push({
-            path,
-            message: `Type argument '${typeArg}' in '${elementType}' not found in schema.types`,
-          });
-        }
-      } else {
-        errors.push({
-          path,
-          message: `Type '${elementType}' not found in schema.types`,
-        });
-      }
-    }
-  }
+  validateTypeReference(elementType, "Type", path, schema, errors);
 }
 
+/** The built-in types that say everything by their name, so that a type argument can be one. */
+const PLAIN_TYPES: readonly string[] = [
+  "bool", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32", "float64",
+];
+
 /**
- * Extract the base type from a type reference (e.g., "Point" from "Optional<Point>")
+ * Check that the type a name stands for exists: a built-in type, a type of the
+ * schema or a generic template with a type argument, which is a type itself.
+ * `what` says what the name is, for the message.
  */
-function extractTypeReference(typeRef: string | undefined): string {
-  if (!typeRef) {
-    throw new Error("extractTypeReference called with undefined typeRef");
+function validateTypeReference(name: string, what: string, path: string, schema: BinarySchema, errors: ValidationError[]): void {
+  // The parameter of a template; validateTypeDef reports one outside a template
+  if (name === "T") return;
+  if (BUILT_IN_TYPES.includes(name) || schema.types[name]) return;
+
+  const generic = name.match(/^(\w+)<(.+)>$/);
+  if (!generic) {
+    errors.push({ path, message: `${what} '${name}' not found in schema.types` });
+    return;
   }
-  const genericMatch = typeRef.match(/^(\w+)<(.+)>$/);
-  if (genericMatch) {
-    return `${genericMatch[1]}<T>`;
+  const [, template, typeArg] = generic;
+  if (!schema.types[`${template}<T>`]) {
+    errors.push({ path, message: `Generic template '${template}<T>' not found in schema.types` });
   }
-  return typeRef;
+  if (BUILT_IN_TYPES.includes(typeArg) && !PLAIN_TYPES.includes(typeArg)) {
+    errors.push({
+      path,
+      message: `Type argument '${typeArg}' in '${name}' has properties of its own: declare a type with them in schema.types and use its name`,
+    });
+    return;
+  }
+  validateTypeReference(typeArg, `Type argument of '${name}'`, path, schema, errors);
 }
 
 /**

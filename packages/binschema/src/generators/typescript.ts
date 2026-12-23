@@ -124,12 +124,7 @@ export function generateTypeScript(schemaInput: BinarySchema, options?: Generate
     body += contextInterface;
   }
 
-  // Generate code for each type (skip generic templates like Optional<T>)
   for (const [typeName, typeDef] of Object.entries(schema.types)) {
-    if (typeName.includes('<')) {
-      continue;
-    }
-
     body += generateTypeCode(typeName, typeDef as TypeDef, schema, globalEndianness, globalBitOrder, addTraceLogs, addEncoderLogs);
     body += "\n\n";
   }
@@ -859,41 +854,13 @@ function isInlineDiscriminatedUnion(instanceType: any): instanceType is { discri
 }
 
 /**
- * Resolve type reference (handles generics like Optional<T>)
+ * The name of a declared type in the generated code
  */
 function resolveTypeReference(typeRef: string | undefined, schema: BinarySchema): string {
   // Handle undefined/null type references
   if (!typeRef) {
     throw new Error("resolveTypeReference called with undefined typeRef");
   }
-  // Check for generic syntax: Optional<T>
-  const genericMatch = typeRef.match(/^(\w+)<(.+)>$/);
-  if (genericMatch) {
-    const [, genericType, typeArg] = genericMatch;
-    const templateDef = schema.types[`${genericType}<T>`] as TypeDef | undefined;
-
-    if (templateDef) {
-      // For generic types, expand inline
-      const templateFields = getTypeFields(templateDef);
-      // Generate inline interface structure
-      const fields: string[] = [];
-      for (const field of templateFields) {
-        // Get the TypeScript type for the field, replacing T with typeArg
-        let fieldType: string;
-        if ('type' in field && field.type === 'T') {
-          // Direct T reference - replace with type argument
-          fieldType = getFieldTypeScriptType({ ...field, type: typeArg } as any, schema);
-        } else {
-          fieldType = getFieldTypeScriptType(field, schema);
-        }
-
-        const optional = isFieldConditional(field) ? "?" : "";
-        fields.push(`${field.name}${optional}: ${fieldType}`);
-      }
-      return `{ ${fields.join(", ")} }`;
-    }
-  }
-
   // Simple type reference - sanitize to avoid TypeScript keyword conflicts
   return sanitizeTypeName(typeRef);
 }
@@ -1505,29 +1472,6 @@ function generateEncodeInFull(
   if (!typeRef) {
     throw new Error(`generateEncodeTypeReference called with undefined typeRef for ${valuePath}`);
   }
-  // Check if this is a generic type instantiation (e.g., Optional<uint64>)
-  const genericMatch = typeRef.match(/^(\w+)<(.+)>$/);
-  if (genericMatch) {
-    const [, genericType, typeArg] = genericMatch;
-    const templateDef = schema.types[`${genericType}<T>`] as TypeDef | undefined;
-
-    if (templateDef) {
-      // For generic types, inline expand by replacing T with the type argument
-      const templateFields = getTypeFields(templateDef);
-      let code = "";
-      for (const field of templateFields) {
-        // Replace T with the actual type
-        const expandedField = JSON.parse(
-          JSON.stringify(field).replace(/"T"/g, `"${typeArg}"`)
-        );
-        const newValuePath = `${valuePath}.${field.name}`;
-        code += generateEncodeFieldCore(expandedField, schema, globalEndianness, newValuePath, indent, undefined, undefined, contextVar);
-      }
-      return code;
-    }
-  }
-
-  // Regular type reference (not generic)
   const typeDef = schema.types[typeRef] as TypeDef | undefined;
   if (!typeDef) {
     throw new Error(`Unknown type '${typeRef}' - not found in schema.types and not a built-in primitive`);
@@ -2095,60 +2039,6 @@ function getOwnerObjectPath(target: string): string {
 }
 
 /**
- * Generate decoding for a value directly to a target path (for Optional<T> value fields)
- * This bypasses getTargetPath to avoid double-prefixing with "value."
- */
-function generateDecodeValueField(
-  field: Field,
-  schema: BinarySchema,
-  globalEndianness: Endianness,
-  targetPath: string,
-  indent: string
-): string {
-  const fieldType = field.type;
-
-  switch (fieldType) {
-    case "uint8":
-      return `${indent}${targetPath} = this.readUint8();\n`;
-    case "bool":
-      return `${indent}${targetPath} = this.readUint8() !== 0;\n`;
-    case "uint16":
-      return `${indent}${targetPath} = this.readUint16("${globalEndianness}");\n`;
-    case "uint32":
-      return `${indent}${targetPath} = this.readUint32("${globalEndianness}");\n`;
-    case "uint64":
-      return `${indent}${targetPath} = this.readUint64("${globalEndianness}");\n`;
-    case "int8":
-      return `${indent}${targetPath} = this.readInt8();\n`;
-    case "int16":
-      return `${indent}${targetPath} = this.readInt16("${globalEndianness}");\n`;
-    case "int32":
-      return `${indent}${targetPath} = this.readInt32("${globalEndianness}");\n`;
-    case "int64":
-      return `${indent}${targetPath} = this.readInt64("${globalEndianness}");\n`;
-    case "float32":
-      return `${indent}${targetPath} = this.readFloat32("${globalEndianness}");\n`;
-    case "float64":
-      return `${indent}${targetPath} = this.readFloat64("${globalEndianness}");\n`;
-    default:
-      // For complex types, we need to decode into the target
-      // Extract just the field name from the target path (e.g., "value.maybe_id" -> "maybe_id")
-      const fieldName = targetPath.replace(/^value\./, '');
-      return generateDecodeFieldCoreImpl(field, schema, globalEndianness, fieldName, indent);
-  }
-}
-
-/**
- * Calculate the size in bytes of an item type
- * Used for length_prefixed_items arrays
- */
-
-
-/**
- * Generate decoding for bitfield
- */
-
-/**
  * Generate decoding for type reference
  */
 function generateDecodeTypeReference(
@@ -2165,35 +2055,6 @@ function generateDecodeTypeReference(
     throw new Error(`generateDecodeTypeReference called with undefined typeRef for ${fieldName}`);
   }
 
-  // Check if this is a generic type instantiation (e.g., Optional<uint64>)
-  const genericMatch = typeRef.match(/^(\w+)<(.+)>$/);
-  if (genericMatch) {
-    const [, genericType, typeArg] = genericMatch;
-    const templateDef = schema.types[`${genericType}<T>`] as TypeDef | undefined;
-
-    if (templateDef) {
-      // For generic types, inline expand by replacing T with the type argument
-      const templateFields = getTypeFields(templateDef);
-      let code = `${indent}${target} = {};\n`;
-      for (const field of templateFields) {
-        // Replace T with the actual type
-        const expandedField = JSON.parse(
-          JSON.stringify(field).replace(/"T"/g, `"${typeArg}"`)
-        );
-        const subFieldCode = generateDecodeFieldCore(
-          expandedField,
-          schema,
-          globalEndianness,
-          `${fieldName}.${expandedField.name}`,
-          indent
-        );
-        code += subFieldCode;
-      }
-      return code;
-    }
-  }
-
-  // Regular type reference (not generic)
   const typeDef = schema.types[typeRef] as TypeDef | undefined;
   if (!typeDef) {
     throw new Error(`Unknown type '${typeRef}' - not found in schema.types and not a built-in primitive`);

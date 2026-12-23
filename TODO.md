@@ -217,8 +217,8 @@ cases). Work through in order; each item is one commit.
     (NLEN); the other runtimes do. Patched, see the header of `fflate.js`.
   - [ ] Rust inline union *instances* with a field discriminator still try each
     variant in turn.
-  - [ ] Go `length_prefixed_items` emits only a comment for an unsupported
-    primitive item type (`go.ts`, "Unsupported primitive type").
+  - [x] Go `length_prefixed_items` emitted only a comment for an unsupported
+    primitive item type. Every item type generates now.
   - [x] Python raised a plain `ValueError`, not `BinSchemaError`, for an unknown
     enum value, and accepted one in an enum inside a struct. TypeScript and Go also
     raise their own error type now.
@@ -312,9 +312,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   inline item types (strings, nested arrays, varlengths, bits) and `delta`
   arrays were mis-measured or did not compile in some targets.
   Follow-ups:
-  - [ ] Nested `byte_length_prefixed` arrays are encoded twice per level (once to
-    measure) in TS, and for struct items in Go, so cost is exponential
-    in nesting depth. Encode once and splice, or reserve and patch as Zig does.
+  - [x] Nested `byte_length_prefixed` arrays were encoded twice per level (once to
+    measure) in TS, and for struct items in Go. Both encode the items once now.
   - [x] TS sub-decoders (`choice`/union arms) dropped the child's bit offset when
     control returned to the parent.
   - [x] Zig and Python fixed-width placeholders assumed a byte-aligned encoder: after

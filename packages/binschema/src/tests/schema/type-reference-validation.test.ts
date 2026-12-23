@@ -22,6 +22,8 @@ const pointer = (target_type: string) => ({
   type: "back_reference", storage: "uint8", offset_mask: "0x3F", offset_from: "message_start", target_type,
 });
 
+const BOX = { "Box<T>": { sequence: [{ name: "value", type: "T" }] } };
+
 /** `error`: part of a message that must be reported. Without it the schema must be valid. */
 const CASES: { description: string; types: Record<string, any>; error?: string }[] = [
   // Aliases
@@ -29,6 +31,16 @@ const CASES: { description: string; types: Record<string, any>; error?: string }
   { description: "Alias of a missing type", types: { A: { type: "Missing" } }, error: "'Missing' not found" },
   { description: "Alias of a generic", types: { A: { type: "Box<uint8>" }, "Box<T>": { sequence: [{ name: "value", type: "T" }] } } },
   { description: "Alias of a missing generic", types: { A: { type: "Box<uint8>" } }, error: "'Box<T>' not found" },
+  { description: "Missing type argument", types: { ...BOX, A: { type: "Box<Missing>" } }, error: "Type argument of 'Box<Missing>' 'Missing' not found" },
+  { description: "Missing type argument of a type argument", types: { ...BOX, A: { type: "Box<Box<Missing>>" } }, error: "'Missing' not found" },
+  { description: "Type argument that needs properties", types: { ...BOX, A: { type: "Box<string>" } }, error: "Type argument 'string' in 'Box<string>' has properties of its own" },
+  { description: "Optional template", types: { "Maybe<T>": { type: "optional", value_type: "T" }, A: { type: "Maybe<uint8>" } } },
+  { description: "Optional of a generic", types: { ...BOX, A: { type: "optional", value_type: "Box<uint8>" } } },
+  { description: "Optional of a missing generic", types: { A: { type: "optional", value_type: "Box<uint8>" } }, error: "'Box<T>' not found" },
+  { description: "Region of a generic with a missing argument", types: { ...BOX, A: { type: "compressed", codec: "store", value_type: "Box<Missing>" } }, error: "'Missing' not found" },
+  { description: "Type parameter outside a template", types: { A: { sequence: [{ name: "value", type: "T" }] } }, error: "'T' can only be used inside a template" },
+  { description: "Type parameter as an argument outside a template", types: { ...BOX, A: { type: "optional", value_type: "Box<T>" } }, error: "'Box<T>' can only be used inside a template" },
+  { description: "A type of the schema named T", types: { T: { sequence: [uint8] }, A: { sequence: [{ name: "value", type: "T" }] } } },
   {
     description: "Array alias with items of a missing type",
     types: { A: { type: "array", kind: "fixed", length: 2, items: { type: "Missing" } } },

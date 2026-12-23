@@ -14,136 +14,81 @@ function capitalizeFirst(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+/** The properties that hold the name of a type. */
+const TYPE_KEYS: ReadonlySet<string> = new Set(["type", "value_type", "target_type", "element_type"]);
+
+/** A selector in the target of a computed field, whose argument is a type: `../items[first<Chunk>]`. */
+const SELECTOR = /\b(first|last|corresponding)<(.+?)>(?=\])/g;
+
+/** Type arguments nested deeper than this come from a template that instantiates itself with ever larger ones. */
+const MAX_ARGUMENT_DEPTH = 16;
+
 /**
  * Pre-pass: monomorphize parameterized templates like `Optional<T>`.
  *
  * The schema author may declare a generic template (e.g. `"Optional<T>"`) and
- * reference it as `Optional<uint64>` in field types. Most generators have no
- * notion of generics; before code generation we rewrite the schema:
- *
- *   1. Synthesize a concrete type per `Foo<X>` instantiation (mangled name
- *      "FooX", e.g. `OptionalUint64`) by deep-cloning the template and
- *      substituting every `T` with `X`.
- *   2. Rewrite all field references `Foo<X>` to point at the synthesized name.
- *   3. Iterate to a fixpoint so nested instantiations like `Optional<List<X>>`
- *      resolve inside-out (`ListX` first, then `OptionalListX`).
- *   4. Drop the `Foo<T>` template entries from `schema.types`.
- *
- * After this pass the rest of the generator sees only ordinary named types.
- *
- * The TypeScript generator handles templates differently — it inline-expands
- * at field-reference sites instead of synthesizing types — so this pass is
- * idempotent and safe to apply ahead of any generator.
+ * refer to it as `Optional<uint64>` wherever a type can be named. The
+ * generators have no notion of generics; before code generation this gives each
+ * instantiation a type of its own (a copy of the template named
+ * `OptionalUint64`, with `uint64` for every `T`) and refers to that instead.
+ * Arguments may be instantiations too: `Optional<List<X>>` becomes
+ * `OptionalListX`. The templates themselves are left out.
  *
  * @param schemaInput  The user-authored schema (NOT mutated).
- * @returns A deep-cloned schema with templates monomorphized.
+ * @returns A schema without templates; `schemaInput` itself when it has none.
  */
 export function monomorphizeTemplates(schemaInput: BinarySchema): BinarySchema {
-  // Detect templates first; if there are none we skip the deep-clone entirely.
-  const templateNames: string[] = [];
-  for (const key of Object.keys(schemaInput.types ?? {})) {
-    const m = key.match(/^(\w+)<T>$/);
-    if (m) templateNames.push(m[1]);
+  const templates = new Map<string, any>();
+  const declared: [string, any][] = [];
+  for (const [name, definition] of Object.entries(schemaInput.types ?? {})) {
+    const template = name.match(/^(\w+)<T>$/);
+    if (template) templates.set(template[1], definition);
+    else declared.push([name, definition]);
   }
-  if (templateNames.length === 0) return schemaInput;
+  if (templates.size === 0) return schemaInput;
 
-  // Deep-clone so we don't mutate the caller's schema.
-  const result: BinarySchema = JSON.parse(JSON.stringify(schemaInput));
+  const types: Record<string, any> = {};
+  /** What each name stands for: itself, or the instantiation it was made for. */
+  const origins = new Map<string, string>(declared.map(([name]) => [name, name]));
 
-  // Index templates by their bare name (e.g. "Optional" → template definition).
-  const templates: Record<string, any> = {};
-  for (const name of templateNames) {
-    templates[name] = result.types[`${name}<T>`];
-  }
-
-  /** Replace every occurrence of the type-parameter `T` in a cloned template. */
-  function substituteT(node: any, typeArg: string): void {
-    if (Array.isArray(node)) {
-      for (const item of node) substituteT(item, typeArg);
-      return;
-    }
-    if (node && typeof node === "object") {
-      for (const [k, v] of Object.entries(node)) {
-        if (typeof v === "string") {
-          if (v === "T") {
-            (node as any)[k] = typeArg;
-          } else if (
-            /\bT\b/.test(v) &&
-            (v.includes("<T>") || v.includes("<T,") || v.includes(",T>") || v.includes(",T,"))
-          ) {
-            // Nested template parameter, e.g. inner field of type "Foo<T>"
-            (node as any)[k] = v.replace(/\bT\b/g, typeArg);
-          }
-        } else {
-          substituteT(v, typeArg);
-        }
-      }
-    }
-  }
-
-  /** Walk arbitrary schema subtree and call `cb` on each string value. */
-  function walkStrings(
-    node: any,
-    cb: (parent: any, key: string, value: string) => void
-  ): void {
-    if (Array.isArray(node)) {
-      for (const item of node) walkStrings(item, cb);
-      return;
-    }
-    if (node && typeof node === "object") {
-      for (const [k, v] of Object.entries(node)) {
-        if (typeof v === "string") cb(node, k, v);
-        else walkStrings(v, cb);
-      }
-    }
-  }
-
-  // Iterate to a fixpoint. Each round resolves the innermost generic layer:
-  // we only treat "Foo<X>" as ready-to-monomorphize when X has no further `<`.
-  let changed = true;
-  while (changed) {
-    changed = false;
-
-    // Collect this round's resolvable instantiations.
-    const instantiations = new Set<string>();
-    walkStrings(result.types, (_parent, _key, value) => {
-      const m = value.match(/^(\w+)<([^<>]+)>$/);
-      if (m && templates[m[1]]) {
-        instantiations.add(value);
-      }
-    });
-
-    // Synthesize a concrete type per fresh instantiation.
-    for (const inst of instantiations) {
-      const m = inst.match(/^(\w+)<([^<>]+)>$/)!;
-      const templateName = m[1];
-      const typeArg = m[2];
-      const mangled = templateName + capitalizeFirst(typeArg);
-      if (result.types[mangled]) continue;
-
-      const cloned = JSON.parse(JSON.stringify(templates[templateName]));
-      substituteT(cloned, typeArg);
-      result.types[mangled] = cloned;
-      changed = true;
+  /** The name of the ordinary type that `name` stands for, which is made if need be. */
+  const resolve = (name: string): string => {
+    const generic = name.match(/^(\w+)<(.+)>$/);
+    const template = generic && templates.get(generic[1]);
+    if (!template) return name;
+    if (name.split("<").length > MAX_ARGUMENT_DEPTH) {
+      throw new Error(`Template '${generic[1]}<T>' is used with ever larger type arguments, such as '${name}'`);
     }
 
-    // Rewrite references "Foo<X>" → mangled name everywhere in the schema.
-    walkStrings(result.types, (parent, key, value) => {
-      const m = value.match(/^(\w+)<([^<>]+)>$/);
-      if (m && templates[m[1]]) {
-        const mangled = m[1] + capitalizeFirst(m[2]);
-        if (result.types[mangled]) {
-          parent[key] = mangled;
-          changed = true;
-        }
-      }
-    });
-  }
+    const typeArg = resolve(generic[2]);
+    const instantiation = `${generic[1]}<${typeArg}>`;
+    const mangled = generic[1] + capitalizeFirst(typeArg);
+    const origin = origins.get(mangled);
+    if (origin !== undefined && origin !== instantiation) {
+      throw new Error(`Type '${name}' needs the name '${mangled}', which '${origin}' already has`);
+    }
+    if (origin === undefined) {
+      // Registered first, as the template may refer to this same instantiation
+      origins.set(mangled, instantiation);
+      types[mangled] = rewrite(template, (type) => resolve(type.replace(/^T$|(?<=<)T(?=>)/g, generic[2])));
+    }
+    return mangled;
+  };
 
-  // Drop the template entries themselves so the emit loop never sees them.
-  for (const name of templateNames) {
-    delete result.types[`${name}<T>`];
-  }
+  /** A copy of part of a definition, with every type name in it replaced by what `typeName` makes of it. */
+  const rewrite = (node: any, typeName: (name: string) => string): any => {
+    if (Array.isArray(node)) return node.map((item) => rewrite(item, typeName));
+    if (!node || typeof node !== "object") return node;
+    return Object.fromEntries(
+      Object.entries(node).map(([key, value]) => {
+        if (typeof value !== "string") return [key, rewrite(value, typeName)];
+        if (TYPE_KEYS.has(key)) return [key, typeName(value)];
+        if (key === "target") return [key, value.replace(SELECTOR, (_, selector, type) => `${selector}<${typeName(type)}>`)];
+        return [key, value];
+      }),
+    );
+  };
 
-  return result;
+  for (const [name, definition] of declared) types[name] = rewrite(definition, resolve);
+  return { ...schemaInput, types };
 }
