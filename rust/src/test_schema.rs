@@ -60,6 +60,13 @@ pub enum TypeDef {
         #[serde(default)]
         description: Option<String>,
     },
+    Choice {
+        #[serde(rename = "type")]
+        type_name: String,  // Should be "choice"
+        choices: Vec<ChoiceVariant>,
+        #[serde(default)]
+        description: Option<String>,
+    },
     BackReference {
         #[serde(rename = "type")]
         type_name: String,  // Should be "back_reference"

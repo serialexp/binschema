@@ -180,12 +180,14 @@ function generateTypeCode(
     return code;
   }
 
-  // Handle standalone array types - generate type alias + encoder/decoder
-  if (typeDefAny.type === 'array') {
-    const itemType = getFieldTypeScriptType(typeDefAny.items, schema);
+  // Handle standalone array and bytes types - generate type alias + encoder/decoder
+  if (typeDefAny.type === 'array' || typeDefAny.type === 'bytes') {
+    const valueType = typeDefAny.type === 'bytes'
+      ? getFieldTypeScriptType(typeDefAny, schema)
+      : arrayTypeOf(getFieldTypeScriptType(typeDefAny.items, schema));
     const docLines = getFieldDocumentation({ ...typeDefAny, name: typeName } as Field, schema);
     let code = generateJSDoc(docLines);
-    code += `export type ${typeName} = ${arrayTypeOf(itemType)};\n`;
+    code += `export type ${typeName} = ${valueType};\n`;
     code += `export type ${typeName}Input = ${typeName};\n`;
     code += `export type ${typeName}Output = ${typeName};\n\n`;
     code += generateTypeAliasEncoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);

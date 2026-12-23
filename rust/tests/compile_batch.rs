@@ -756,6 +756,10 @@ fn generate_value_construction(
         }
     }
 
+    if is_discriminated_union(schema, current_type_name) {
+        return format!("            let {} = {};\n", var_name, format_discriminated_union_value(value, current_type_name, schema, prefix));
+    }
+
     // Handle non-object values (e.g., string for newtype wrappers)
     let value_map = match value {
         serde_json::Value::Object(map) => map,
@@ -785,7 +789,7 @@ fn generate_value_construction(
                 // Check if items are a named type in the schema
                 if let Some(item_type_def) = schema.types.get(item_type) {
                     match item_type_def {
-                        TypeDef::DiscriminatedUnion { .. } => {
+                        TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                             let formatted: Vec<String> = arr.iter()
                                 .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
                                 .collect();
@@ -1005,7 +1009,7 @@ fn format_expected_instances(
                 let formatted = format_nested_struct_with_suffix(value, instance_type, schema, prefix, "Output");
                 fields.push((field_name, formatted));
             }
-            (Some(value), Some(TypeDef::DiscriminatedUnion { .. })) => {
+            (Some(value), Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. })) => {
                 let formatted = format_discriminated_union_value(value, instance_type, schema, prefix);
                 // The formatter's fallback is not valid Rust; treat it as a gap.
                 if formatted.starts_with("/*") {
@@ -1155,6 +1159,7 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
         TypeDef::Sequence { sequence, .. } => sequence.iter().for_each(|field| of_field(field, held)),
         TypeDef::Enum { .. } => {}
         TypeDef::DiscriminatedUnion { variants, .. } => held.extend(variants.iter().map(|v| v.type_name.as_str())),
+        TypeDef::Choice { choices, .. } => held.extend(choices.iter().map(|c| c.type_name.as_str())),
         TypeDef::BackReference { target_type, .. } => held.push(target_type),
         TypeDef::Array { items, .. } => of_field(items, held),
         TypeDef::Direct { type_name, .. } => held.push(type_name),
@@ -1255,18 +1260,11 @@ fn format_unboxed_value(
         if let Some(value_type) = field.value_type_name() {
             // Check if the inner type is a named type in the schema
             if let Some(type_def) = schema.types.get(value_type) {
-                match type_def {
-                    TypeDef::Sequence { .. } => {
-                        let inner = format_nested_struct_with_suffix(value, value_type, schema, prefix, suffix);
-                        return format!("Some({})", inner);
-                    }
-                    TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
-                        // Direct type reference (newtype wrapper)
-                        let inner = format_value_as_newtype(value, value_type, prefix, schema);
-                        return format!("Some({})", inner);
-                    }
-                    _ => {}
-                }
+                let inner = match type_def {
+                    TypeDef::Sequence { .. } => format_nested_struct_with_suffix(value, value_type, schema, prefix, suffix),
+                    _ => format_variant_payload(value, value_type, schema, prefix),
+                };
+                return format!("Some({})", inner);
             }
         }
         // Primitive optional - wrap in Some(...)
@@ -1376,7 +1374,7 @@ fn format_present_value(
             TypeDef::Sequence { .. } => {
                 return format_nested_struct_with_suffix(value, field_type, schema, prefix, suffix);
             }
-            TypeDef::DiscriminatedUnion { .. } => {
+            TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                 return format_discriminated_union_value(value, field_type, schema, prefix);
             }
             TypeDef::BackReference { .. } => {
@@ -1391,19 +1389,7 @@ fn format_present_value(
                 return format_value_as_newtype(value, field_type, prefix, schema);
             }
             TypeDef::Enum { repr, .. } => {
-                // Enum type — construct via from_value
-                let rust_repr = match repr.as_str() {
-                    "uint8" => "u8",
-                    "uint16" => "u16",
-                    "uint32" => "u32",
-                    _ => "u8",
-                };
-                let prefixed_type = format!("{}_{}", prefix, to_pascal_case(field_type));
-                if let serde_json::Value::Number(n) = value {
-                    let val = n.as_u64().unwrap_or(0);
-                    return format!("{}::from_value({} as {}).unwrap()", prefixed_type, val, rust_repr);
-                }
-                return format!("{}::from_value(0).unwrap()", prefixed_type);
+                return format_enum_value(value, field_type, repr, prefix);
             }
         }
     }
@@ -1466,14 +1452,10 @@ fn format_value_as_newtype(
                     }
                 }
 
-                // Primitive wrapper (e.g. `Uint8 = uint8`): the generated struct holds the
-                // primitive itself in `value`
-                if matches!(
-                    wrapped_type.as_str(),
-                    "uint8" | "uint16" | "uint32" | "uint64" | "int8" | "int16" | "int32" | "int64"
-                        | "float32" | "float64" | "bool"
-                ) {
-                    return format!("{} {{ value: {} }}", rust_type, format_value_simple(value));
+                // Wrapper of a builtin type (e.g. `Uint8 = uint8`): the generated struct holds
+                // the number or the bytes in `value`
+                if !schema.types.contains_key(wrapped_type) {
+                    return format!("{} {{ value: {} }}", rust_type, format_value_typed(value, wrapped_type));
                 }
 
                 // Non-composite wrapper - recursively format the inner value
@@ -1505,14 +1487,25 @@ fn format_nested_struct(
     format_nested_struct_with_suffix(value, type_name, schema, prefix, "Input")
 }
 
-/// Format a nested struct value for enum variant payloads (uses Output suffix)
-fn format_nested_struct_for_enum(
+/// Format a value of an enum type
+fn format_enum_value(value: &serde_json::Value, type_name: &str, repr: &str, prefix: &str) -> String {
+    let rust_repr = repr.replace("uint", "u");
+    format!("{}_{}::from_value({} as {}).unwrap()", prefix, to_pascal_case(type_name), value.as_u64().unwrap_or(0), rust_repr)
+}
+
+/// Format the payload of a union's variant, which holds the decoded form of its type
+fn format_variant_payload(
     value: &serde_json::Value,
     type_name: &str,
     schema: &Schema,
     prefix: &str,
 ) -> String {
-    format_nested_struct_with_suffix(value, type_name, schema, prefix, "Output")
+    match schema.types.get(type_name) {
+        Some(TypeDef::Enum { repr, .. }) => format_enum_value(value, type_name, repr, prefix),
+        Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. }) => format_discriminated_union_value(value, type_name, schema, prefix),
+        Some(TypeDef::Direct { .. } | TypeDef::Array { .. }) => format_value_as_newtype(value, type_name, prefix, schema),
+        _ => format_nested_struct_with_suffix(value, type_name, schema, prefix, "Output"),
+    }
 }
 
 /// Format a nested struct value with configurable suffix
@@ -1544,7 +1537,7 @@ fn format_nested_struct_with_suffix(
                     let inner = format_nested_struct_with_suffix(value, wrapped_type, schema, prefix, suffix);
                     return format!("{}({})", rust_type_name, inner);
                 }
-                TypeDef::DiscriminatedUnion { .. } => {
+                TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                     // Wrapped discriminated union - format as union value
                     return format_discriminated_union_value(value, wrapped_type, schema, prefix);
                 }
@@ -1802,7 +1795,7 @@ fn format_array_with_field(
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
-            TypeDef::DiscriminatedUnion { .. } => {
+            TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                 let formatted: Vec<String> = arr.iter()
                     .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
                     .collect();
@@ -1902,7 +1895,7 @@ fn format_array_with_field_and_suffix(
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
-            TypeDef::DiscriminatedUnion { .. } => {
+            TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                 let formatted: Vec<String> = arr.iter()
                     .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
                     .collect();
@@ -2169,7 +2162,7 @@ enum ArrayItemType {
 fn is_discriminated_union(schema: &Schema, type_name: &str) -> bool {
     if let Some(type_def) = schema.types.get(type_name) {
         match type_def {
-            TypeDef::DiscriminatedUnion { .. } => true,
+            TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => true,
             _ => false,
         }
     } else {
@@ -2190,8 +2183,11 @@ fn format_discriminated_union_value(
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        // Get the variant payload from the "value" field
-        let payload = map.get("value");
+        // The payload is under "value", or next to the "type" in a choice
+        let payload = match schema.types.get(enum_type_name) {
+            Some(TypeDef::Choice { .. }) => Some(value),
+            _ => map.get("value"),
+        };
 
         if !variant_type.is_empty() {
             let prefixed_enum = format!("{}_{}", prefix, to_pascal_case(enum_type_name));
@@ -2199,7 +2195,7 @@ fn format_discriminated_union_value(
 
             if let Some(payload_val) = payload {
                 // Enum variants use Output types (with const fields)
-                let payload_str = format_nested_struct_for_enum(payload_val, variant_type, schema, prefix);
+                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix);
                 return format!("{}::{}({})", prefixed_enum, variant_pascal, payload_str);
             } else {
                 // No payload - unit variant (shouldn't happen for discriminated unions but handle it)
@@ -2236,7 +2232,7 @@ fn format_inline_discriminated_union_value(
 
             if let Some(payload_val) = payload {
                 // Format the variant payload - use Output suffix for enum variants
-                let payload_str = format_nested_struct_for_enum(payload_val, variant_type, schema, prefix);
+                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix);
                 return format!("{}::{}({})", enum_name, variant_pascal, payload_str);
             } else {
                 // No payload - unit variant
@@ -2352,7 +2348,7 @@ fn format_choice_value(
     let payload_value = serde_json::Value::Object(payload_map);
 
     // Format the payload struct - enum variants use Output types (with const fields)
-    let payload_str = format_nested_struct_for_enum(&payload_value, variant_type, schema, prefix);
+    let payload_str = format_variant_payload(&payload_value, variant_type, schema, prefix);
 
     format!("{}::{}({})", prefixed_enum, variant_pascal, payload_str)
 }

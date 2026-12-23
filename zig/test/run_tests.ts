@@ -371,14 +371,7 @@ function duValue(field: any, value: any, schema: any, alias: string): string {
     const payload = structValue(variantType, def, value.value ?? {}, schema, alias);
     return `.{ .${zigTypeName(variantType)} = ${payload} }`;
   }
-  // Non-struct variant (DNS compression): a string/bytes label, or a
-  // back_reference pointer whose logical payload is its target label's text.
-  const cls = classifyTypeDef(def);
-  let payload: string;
-  if (cls === "string") payload = stringValue(value.value);
-  else if (cls === "back_reference") payload = valueExpr(classifyVariant(variantType, schema).payload, value.value, schema, alias);
-  else if (cls === "bytes") payload = bytesValue(value.value);
-  else throw new UnsupportedValue(`DU variant '${variantType}' not a struct/string/back_reference`);
+  const payload = valueExpr(classifyVariant(variantType, schema).payload, value.value, schema, alias);
   return `.{ .${zigTypeName(variantType)} = ${payload} }`;
 }
 
@@ -418,7 +411,7 @@ function arrayValue(items: any, value: any, schema: any, alias: string): string 
 }
 
 /**
- * Set only while building an expected decoded literal (see decodedStructValueExpr):
+ * Set only while building an expected decoded literal (see decodedValueExpr):
  * computed fields are then emitted from the value, not omitted as encode input.
  */
 let emitComputedFields = false;
@@ -472,11 +465,17 @@ function structValueExpr(alias: string, suite: Suite, value: any): string {
   return structValue(suite.test_type, suite.schema.types[suite.test_type], value, suite.schema, alias);
 }
 
-/** Expected decoded literal: like structValueExpr, but computed fields are included. */
-function decodedStructValueExpr(alias: string, suite: Suite, value: any): string {
+/** Top-level value for a suite's test_type that is no struct, with its type. */
+function aliasValueExpr(alias: string, suite: Suite, value: any): string {
+  const field = { type: suite.test_type };
+  return `@as(${zigValueType(field, suite.schema, alias)}, ${valueExpr(field, value, suite.schema, alias)})`;
+}
+
+/** Expected decoded literal: like the encode input, but computed fields are included. */
+function decodedValueExpr(alias: string, suite: Suite, value: any, isStruct: boolean): string {
   emitComputedFields = true;
   try {
-    return structValueExpr(alias, suite, value);
+    return (isStruct ? structValueExpr : aliasValueExpr)(alias, suite, value);
   } finally {
     emitComputedFields = false;
   }
@@ -638,7 +637,7 @@ function main() {
           try {
             value = ttIsStruct
               ? structValueExpr(alias, suite, tc.value)
-              : valueExpr({ type: suite.test_type }, tc.value, suite.schema, alias);
+              : aliasValueExpr(alias, suite, tc.value);
           } catch (e: any) {
             if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(error) ${suite.name}#${ci}: ${e?.message}`);
             constructSkips++;
@@ -690,7 +689,7 @@ function main() {
           decodeCall = `${alias}.${tn}.decode(a, bytes)`;
           reencodeCall = `decoded.encode(a)`;
         } else {
-          valueExprStr = valueExpr({ type: suite.test_type }, tc.value, suite.schema, alias);
+          valueExprStr = aliasValueExpr(alias, suite, tc.value);
           encodeCall = `${alias}.encode${tn}(v, a)`;
           decodeCall = `${alias}.decode${tn}(a, bytes)`;
           reencodeCall = `${alias}.encode${tn}(decoded, a)`;
@@ -706,9 +705,7 @@ function main() {
       let expectedDecodedExpr: string | undefined;
       try {
         const dv = tc.decoded_value ?? tc.value;
-        expectedDecodedExpr = ttIsStruct
-          ? decodedStructValueExpr(alias, suite, dv)
-          : valueExpr({ type: suite.test_type }, dv, suite.schema, alias);
+        expectedDecodedExpr = decodedValueExpr(alias, suite, dv, ttIsStruct);
       } catch (e:any) {
         if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(decoded) ${suite.name}#${ci}: ${e?.message}`);
       }

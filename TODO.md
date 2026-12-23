@@ -56,9 +56,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
 
-- **A type alias as a union variant** (`{ "type": "<other type>" }`) has no encoder
-  class in the generated Python, so encoding it fails.
-
 - **`benchmarks/rust-compare/src/dns_message.rs`** uses a runtime API that no longer
   exists. It has to be generated again.
 
@@ -480,9 +477,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     positions in TypeScript and Go. Rust fields after or inside something that ends
     in the middle of a byte were written as if they were aligned.
     Follow-ups, none of which has a suite yet:
-    - [ ] A named type that is a `choice` does not work in Go (pointer mismatch in
-      the field) and Python (the encoder is missing). Go and Python need the case
-      next to the one of a named `discriminated_union`.
+    - [x] A named type that is a `choice` worked only in TypeScript, and then not
+      every named type worked as a variant of a union. Suites in
+      `composite/value-type-variants.test.ts`.
     - [x] Go encoded arrays whose items use a selector separately. (C16)
     - [x] The offset of a back reference in a `length_prefixed_items` array left
       out the item's length prefix in TypeScript, and the positions of the items

@@ -375,6 +375,7 @@ func ptrFloat32(v float32) *float32 { return &v }
 func ptrFloat64(v float64) *float64 { return &v }
 func ptrString(v string) *string { return &v }
 func ptrBool(v bool) *bool { return &v }
+func ptrTo[T any](v T) *T { return &v }
 
 // sameValue is reflect.DeepEqual, except that NaN equals NaN and the two zeros
 // differ.
@@ -710,6 +711,11 @@ func generateValueConstructionWithSchema(typeName string, value interface{}, var
 		return fmt.Sprintf("\t\t\t%s := %s{}\n", varName, typeName)
 	}
 
+	// A union decodes to a pointer to the variant, which is what the test takes of this
+	if kind, _ := typeDef["type"].(string); isUnion(kind) {
+		return fmt.Sprintf("\t\t\t%s := *%s\n", varName, formatDiscriminatedUnionValue(valueMap, typeDef, types, typePrefix))
+	}
+
 	// Build field definitions map from schema (sequence fields)
 	fieldDefs := make(map[string]map[string]interface{})
 	if sequence, ok := typeDef["sequence"].([]interface{}); ok {
@@ -861,7 +867,7 @@ func formatInstanceFieldValue(val interface{}, instanceDef map[string]interface{
 
 		// Handle type aliases (e.g., Uint8: { type: 'uint8' })
 		// Go generator wraps these in a struct with a Value field
-		if typeDefType != "" && typeDefType != "discriminated_union" && typeDefType != "array" {
+		if typeDefType != "" && !isUnion(typeDefType) && typeDefType != "array" {
 			// Check if it's a primitive type alias
 			goTypeName := typePrefix + "_" + capitalizeFirst(instanceTypeName)
 			formattedVal := formatValueWithType(val, typeDefType)
@@ -869,7 +875,7 @@ func formatInstanceFieldValue(val interface{}, instanceDef map[string]interface{
 		}
 
 		// Check for discriminated union type
-		if typeDefType == "discriminated_union" {
+		if isUnion(typeDefType) {
 			// Discriminated union value - formatted as wrapped value
 			valMap, ok := val.(map[string]interface{})
 			if !ok {
@@ -1006,6 +1012,11 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 					return "&" + formatPointerValue(val, valueType, typeDef, types, typePrefix)
 				}
 
+				// An optional union points to the interface value
+				if valMap, ok := val.(map[string]interface{}); ok && isUnion(typeDefType) {
+					return fmt.Sprintf("ptrTo[%s](%s)", goTypeName, formatDiscriminatedUnionValue(valMap, typeDef, types, typePrefix))
+				}
+
 				// Type reference to string type
 				if typeDefType == "string" {
 					if strVal, ok := val.(string); ok {
@@ -1081,7 +1092,7 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 		}
 
 		// Handle type reference to discriminated_union type
-		if typeDefType == "discriminated_union" {
+		if isUnion(typeDefType) {
 			if valMap, ok := val.(map[string]interface{}); ok {
 				return formatDiscriminatedUnionValue(valMap, typeDef, types, typePrefix)
 			}
@@ -1089,15 +1100,9 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 
 		// Handle type alias to another user-defined type (e.g., Realm -> KerberosString)
 		// Go generator wraps these in a struct with a Value field
-		if aliasedTypeDef, hasAliasedType := types[typeDefType].(map[string]interface{}); hasAliasedType {
+		if _, hasAliasedType := types[typeDefType].(map[string]interface{}); hasAliasedType {
 			goTypeName := typePrefix + "_" + fieldType
-			if valMap, ok := val.(map[string]interface{}); ok {
-				innerValue := formatStructValue(valMap, aliasedTypeDef, types, typePrefix, typeDefType)
-				return fmt.Sprintf("%s{Value: %s}", goTypeName, innerValue)
-			}
-			if aliased, _ := aliasedTypeDef["type"].(string); aliased == "array" {
-				return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithSchema(val, map[string]interface{}{"type": typeDefType}, types, typePrefix, fieldType, fieldName))
-			}
+			return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithSchema(val, map[string]interface{}{"type": typeDefType}, types, typePrefix, fieldType, fieldName))
 		}
 
 		// Handle type reference to struct type
@@ -1108,7 +1113,7 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 		// An alias of a primitive is a struct with a Value field, too
 		if val != nil {
 			goTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
-			return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithType(val, typeDefType))
+			return fmt.Sprintf("%s{Value: %s}", goTypeName, formatValueWithSchema(val, typeDef, types, typePrefix, fieldType, "value"))
 		}
 	}
 
@@ -1148,71 +1153,39 @@ func isStringTypeAliasSuite(suite *TestSuite) bool {
 	return !isStringUsedAsVariant(suite.TestType, types)
 }
 
+// isUnion reports whether a type or field of this kind holds one of several types.
+func isUnion(kind string) bool {
+	return kind == "discriminated_union" || kind == "choice"
+}
+
+// hasVariant reports whether a definition is a union with typeName as a variant, or an array of one.
+func hasVariant(definition map[string]interface{}, typeName string) bool {
+	variants, _ := definition["variants"].([]interface{})
+	for _, variant := range variants {
+		if variant, ok := variant.(map[string]interface{}); ok && variant["type"] == typeName {
+			return true
+		}
+	}
+	items, ok := definition["items"].(map[string]interface{})
+	return ok && hasVariant(items, typeName)
+}
+
 // isStringUsedAsVariant checks if a string type is used as a discriminated union variant
 // in any type within the schema. Types used as variants need struct wrappers, not type aliases.
+// The members of a choice are structs.
 func isStringUsedAsVariant(typeName string, types map[string]interface{}) bool {
 	for _, typeDef := range types {
 		tdef, ok := typeDef.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		// Check top-level variants (discriminated union type)
-		if variants, ok := tdef["variants"].([]interface{}); ok {
-			for _, v := range variants {
-				if vm, ok := v.(map[string]interface{}); ok {
-					if vt, _ := vm["type"].(string); vt == typeName {
-						return true
-					}
-				}
-			}
+		if hasVariant(tdef, typeName) {
+			return true
 		}
-		// Check sequence fields for inline discriminated unions and choice arrays
-		if seq, ok := tdef["sequence"].([]interface{}); ok {
-			for _, fieldRaw := range seq {
-				field, ok := fieldRaw.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				// Inline discriminated union field
-				if ft, _ := field["type"].(string); ft == "discriminated_union" {
-					if variants, ok := field["variants"].([]interface{}); ok {
-						for _, v := range variants {
-							if vm, ok := v.(map[string]interface{}); ok {
-								if vt, _ := vm["type"].(string); vt == typeName {
-									return true
-								}
-							}
-						}
-					}
-				}
-				// Array with choice items
-				if ft, _ := field["type"].(string); ft == "array" {
-					if items, ok := field["items"].(map[string]interface{}); ok {
-						if it, _ := items["type"].(string); it == "choice" {
-							if choices, ok := items["choices"].([]interface{}); ok {
-								for _, c := range choices {
-									if cm, ok := c.(map[string]interface{}); ok {
-										if ct, _ := cm["type"].(string); ct == typeName {
-											return true
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-				// Inline choice field
-				if ft, _ := field["type"].(string); ft == "choice" {
-					if choices, ok := field["choices"].([]interface{}); ok {
-						for _, c := range choices {
-							if cm, ok := c.(map[string]interface{}); ok {
-								if ct, _ := cm["type"].(string); ct == typeName {
-									return true
-								}
-							}
-						}
-					}
-				}
+		sequence, _ := tdef["sequence"].([]interface{})
+		for _, field := range sequence {
+			if field, ok := field.(map[string]interface{}); ok && hasVariant(field, typeName) {
+				return true
 			}
 		}
 	}
@@ -1295,7 +1268,7 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 		typeDefType, _ := typeDef["type"].(string)
 
 		// Handle reference to discriminated_union type (e.g., CompressedLabel)
-		if typeDefType == "discriminated_union" {
+		if isUnion(typeDefType) {
 			// Use the typed version with the type name
 			return formatDiscriminatedUnionArrayTyped(arr, typeDef, types, typePrefix, itemType)
 		}
@@ -1422,7 +1395,7 @@ func formatArrayTypeAliasValue(arr []interface{}, typeDef map[string]interface{}
 	// Handle reference to discriminated_union type (e.g., CompressedLabel)
 	if itemTypeDef, hasTypeDef := types[itemType].(map[string]interface{}); hasTypeDef {
 		typeDefType, _ := itemTypeDef["type"].(string)
-		if typeDefType == "discriminated_union" {
+		if isUnion(typeDefType) {
 			return formatDiscriminatedUnionArrayTyped(arr, itemTypeDef, types, typePrefix, itemType)
 		}
 	}
@@ -1521,41 +1494,15 @@ func formatInlineChoiceValue(val map[string]interface{}, choiceDef map[string]in
 }
 
 func formatDiscriminatedUnionValue(val map[string]interface{}, unionDef map[string]interface{}, types map[string]interface{}, typePrefix string) string {
+	if unionDef["type"] == "choice" {
+		return formatInlineChoiceValue(val, unionDef, types, typePrefix)
+	}
 	variantType, _ := val["type"].(string)
-	variantValue := val["value"]
-
 	if variantType == "" {
 		return formatValue(val)
 	}
-
-	// Look up the variant type definition
-	variantTypeDef, _ := types[variantType].(map[string]interface{})
-	goTypeName := typePrefix + "_" + capitalizeFirst(variantType)
-
-	// If variant value is a map (struct), format it as struct literal. A pointer holds
-	// that struct; see below
-	if valMap, ok := variantValue.(map[string]interface{}); ok && variantTypeDef != nil && variantTypeDef["type"] != "back_reference" {
-		return "&" + formatStructValue(valMap, variantTypeDef, types, typePrefix, variantType)
-	}
-
-	// If variant value is a simple type (like string for Label)
-	if variantTypeDef != nil {
-		typeDefType, _ := variantTypeDef["type"].(string)
-
-		if typeDefType == "string" {
-			if strVal, ok := variantValue.(string); ok {
-				return fmt.Sprintf("&%s{Value: %q}", goTypeName, strVal)
-			}
-		}
-
-		// Handle back_reference types - wrap value in target type struct
-		if typeDefType == "back_reference" {
-			return "&" + formatPointerValue(variantValue, variantType, variantTypeDef, types, typePrefix)
-		}
-	}
-
-	// Fallback
-	return fmt.Sprintf("&%s{}", goTypeName)
+	formatted := formatValueWithSchema(val["value"], map[string]interface{}{"type": variantType}, types, typePrefix, "", "")
+	return fmt.Sprintf("ptrTo(%s)", formatted)
 }
 
 // formatChoiceArray formats an array of choice type items
@@ -1573,110 +1520,7 @@ func formatChoiceArray(arr []interface{}, items map[string]interface{}, types ma
 	result := fmt.Sprintf("[]%s{\n", choiceInterfaceName)
 	for _, elem := range arr {
 		if elemMap, ok := elem.(map[string]interface{}); ok {
-			// Get the "type" field from element to determine which variant
-			variantType, _ := elemMap["type"].(string)
-			if variantType != "" {
-				if typeDef, ok := types[variantType].(map[string]interface{}); ok {
-					// Use the variant type name directly (preserve underscores)
-					goTypeName := typePrefix + "_" + variantType
-					// Format as pointer to satisfy interface
-					result += "\t\t\t\t\t&" + goTypeName + "{\n"
-					if sequence, ok := typeDef["sequence"].([]interface{}); ok {
-						for _, fieldRaw := range sequence {
-							if field, ok := fieldRaw.(map[string]interface{}); ok {
-								fieldName, _ := field["name"].(string)
-								if fieldVal, hasVal := elemMap[fieldName]; hasVal {
-									goFieldName := capitalizeFirst(fieldName)
-									fieldType, _ := field["type"].(string)
-
-									// Handle array fields with schema context
-									if fieldType == "array" {
-										if arrVal, ok := fieldVal.([]interface{}); ok {
-											result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatArrayWithSchema(arrVal, field, types, typePrefix, variantType, fieldName))
-											continue
-										}
-									}
-
-									// Handle inline bitfield fields
-									if fieldType == "bitfield" {
-										if bitfieldVal, ok := fieldVal.(map[string]interface{}); ok {
-											result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatBitfieldValue(bitfieldVal, typePrefix, capitalizeFirst(variantType), fieldName))
-											continue
-										}
-									}
-
-									// Handle inline discriminated_union fields
-									if fieldType == "discriminated_union" {
-										if unionVal, ok := fieldVal.(map[string]interface{}); ok {
-											result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatDiscriminatedUnionValue(unionVal, field, types, typePrefix))
-											continue
-										}
-									}
-
-									// Handle type references (field type is a name in types map)
-									if referencedTypeDef, hasTypeDef := types[fieldType].(map[string]interface{}); hasTypeDef {
-										refTypeType, _ := referencedTypeDef["type"].(string)
-
-										// Type reference to string type
-										if refTypeType == "string" {
-											if strVal, ok := fieldVal.(string); ok {
-												if isStringUsedAsVariant(fieldType, types) {
-													refGoTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
-													result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %q},\n", goFieldName, refGoTypeName, strVal)
-												} else {
-													result += fmt.Sprintf("\t\t\t\t\t\t%s: %q,\n", goFieldName, strVal)
-												}
-												continue
-											}
-										}
-
-										// Type reference to array type (e.g., CompressedDomain)
-										if refTypeType == "array" {
-											if arrVal, ok := fieldVal.([]interface{}); ok {
-												refGoTypeName := typePrefix + "_" + capitalizeFirst(fieldType)
-												arrayVal := formatArrayTypeAliasValue(arrVal, referencedTypeDef, types, typePrefix, fieldType)
-												result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %s},\n", goFieldName, refGoTypeName, arrayVal)
-												continue
-											}
-										}
-
-										// Type reference to discriminated_union type
-										if refTypeType == "discriminated_union" {
-											if unionVal, ok := fieldVal.(map[string]interface{}); ok {
-												result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatDiscriminatedUnionValue(unionVal, referencedTypeDef, types, typePrefix))
-												continue
-											}
-										}
-
-										// Type alias to another user-defined type (e.g., Realm -> KerberosString)
-										// Go generator wraps these in a struct with a Value field
-										if aliasedTypeDef, hasAliasedType := types[refTypeType].(map[string]interface{}); hasAliasedType {
-											refGoTypeName := typePrefix + "_" + fieldType
-											if nestedMap, ok := fieldVal.(map[string]interface{}); ok {
-												innerValue := formatStructValue(nestedMap, aliasedTypeDef, types, typePrefix, refTypeType)
-												result += fmt.Sprintf("\t\t\t\t\t\t%s: %s{Value: %s},\n", goFieldName, refGoTypeName, innerValue)
-												continue
-											}
-										}
-
-										// Type reference to struct type (has sequence)
-										if nestedMap, ok := fieldVal.(map[string]interface{}); ok {
-											result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatStructValue(nestedMap, referencedTypeDef, types, typePrefix, fieldType))
-											continue
-										}
-									}
-
-									result += fmt.Sprintf("\t\t\t\t\t\t%s: %s,\n", goFieldName, formatValueWithType(fieldVal, fieldType))
-								}
-							}
-						}
-					}
-					result += "\t\t\t\t\t},\n"
-					continue
-				}
-			}
-			// Fallback
-			result += fmt.Sprintf("\t\t\t\t\t%v,\n", formatValue(elem))
+			result += "\t\t\t\t\t" + formatInlineChoiceValue(elemMap, items, types, typePrefix) + ",\n"
 		}
 	}
 	result += "\t\t\t\t}"

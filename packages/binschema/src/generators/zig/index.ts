@@ -146,12 +146,13 @@ export function generateZig(
     } else if ((typeDef as any).type === "discriminated_union" || (typeDef as any).type === "choice") {
       // Named DU/choice types map to a shared named union (emitted above by
       // collectUnionTypes) and have encode/decode inlined into each referencing
-      // parent, which would never end for one that contains itself.
-      if (recursiveAlias(name, schema)) {
-        if ((typeDef as any).discriminator?.field || (typeDef as any).byte_budget) {
-          throw new ZigNotImplemented(`'${name}' contains itself and depends on a field of its parent`);
-        }
+      // parent, which would never end for one that contains itself. The functions
+      // are for that, and for one that is the message. One that goes by a field of
+      // its parent is never a message.
+      if (!(typeDef as any).discriminator?.field && !(typeDef as any).byte_budget) {
         lines.push(...generateAliasFunctions(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
+      } else if (recursiveAlias(name, schema)) {
+        throw new ZigNotImplemented(`'${name}' contains itself and depends on a field of its parent`);
       }
     } else if (
       (typeDef as any).type === "string" ||

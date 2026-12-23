@@ -5,6 +5,7 @@ import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVar
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { fieldIdBits } from "../schema/field-id.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
+import { namedChoicesAsUnions } from "../schema/named-choices.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { aliasDepth, arrayAliasDepth } from "../schema/type-alias.js";
@@ -81,7 +82,7 @@ function goValueTarget(field: any, schema: BinarySchema): string | undefined {
   if (typeof target !== "string" || isBuiltinFieldType(target)) return undefined;
   const typeDef = schema.types[target] as any;
   if (!typeDef || isEnumType(typeDef) || isStringTypeAlias(target, schema)) return undefined;
-  return typeDef.type === "discriminated_union" || typeDef.type === "choice" ? undefined : target;
+  return typeDef.type === "discriminated_union" ? undefined : target;
 }
 
 /**
@@ -1010,7 +1011,7 @@ export function generateGo(
   typeName: string,
   options?: GoGeneratorOptions
 ): GeneratedGoCode {
-  const schema = inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
+  const schema = namedChoicesAsUnions(inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput))));
   const pkg = options?.packageName || "main";
   const runtimePkg = options?.runtimeImport || "github.com/serialexp/binschema/runtime";
 
@@ -3563,9 +3564,8 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       }
     }
     // Type reference - nested struct. A named discriminated_union (peek
-    // discriminator) or choice decodes to its interface value, not a pointer.
-    const refKind = schema ? (schema.types[fieldType] as any)?.type : undefined;
-    const returnsInterface = refKind === "discriminated_union" || refKind === "choice";
+    // discriminator) decodes to its interface value, not a pointer.
+    const returnsInterface = (schema?.types[fieldType] as any)?.type === "discriminated_union";
     const keepsPointer = returnsInterface || goFieldIsPointer(parentTypeName, field, schema);
     lines.push(...generateDecodeNestedStruct(field, fieldName, varName, indent, keepsPointer));
     return lines; // Early return - nested struct handling includes assignment
@@ -3841,16 +3841,16 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
 
     // Assign to result - type references return pointers, primitives need address-of
     // Inline objects and string aliases are never type refs — they decode to primitives
-    const primitiveTypes = ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float32", "float64", "string", "array", "bit", "int", "varlength", "bool", "bytes"];
-    const resolvedType = typeof valueType === "object" ? valueType.type : valueType;
     const isTypeRef = typeof valueType === "string"
-      && !primitiveTypes.includes(valueType)
+      && !isBuiltinFieldType(valueType)
       && !(schema && isStringTypeAlias(valueType, schema));
-    if (isTypeRef) {
+    // A union decodes to its interface value
+    const isUnion = isTypeRef && (schema?.types[valueType] as any)?.type === "discriminated_union";
+    if (isTypeRef && !isUnion) {
       // Type reference decode returns pointer, assign directly
       lines.push(`${indent}\tresult.${fieldName} = ${valueVar}`);
     } else {
-      // Primitive value, take address
+      // Primitive or interface value, take address
       lines.push(`${indent}\tresult.${fieldName} = &${valueVar}`);
     }
   }
@@ -4585,6 +4585,7 @@ export function isStringTypeAlias(typeName: string, schema: BinarySchema): boole
         if (variant.type === typeName) return false;
       }
     }
+    if (otherAny.items?.variants?.some((variant: any) => variant.type === typeName)) return false;
     // Check inline discriminated unions in sequence fields
     if (otherAny.sequence) {
       for (const field of otherAny.sequence) {
@@ -4593,10 +4594,10 @@ export function isStringTypeAlias(typeName: string, schema: BinarySchema): boole
             if (variant.type === typeName) return false;
           }
         }
-        // Check choice fields in arrays
-        if (field.type === 'array' && field.items?.type === 'choice') {
-          for (const choice of (field.items.choices || [])) {
-            if (choice.type === typeName) return false;
+        // Check the unions in arrays
+        if (field.type === 'array' && field.items?.type === 'discriminated_union') {
+          for (const variant of field.items.variants) {
+            if (variant.type === typeName) return false;
           }
         }
       }

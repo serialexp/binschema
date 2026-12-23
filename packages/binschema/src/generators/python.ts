@@ -2374,15 +2374,11 @@ export function generatePython(
       // Composite type
       lines.push(...generateStructCode(name, typeDef, schema, defaultEndianness, defaultBitOrder));
     } else if (isEnumType(typeDef)) {
-      lines.push(...generateEnumCode(name, typeDef as any, defaultEndianness));
-    } else if ((typeDef as any).type === 'discriminated_union') {
-      lines.push(...generateDiscriminatedUnionCode(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
-    } else if ((typeDef as any).type === 'string') {
-      lines.push(...generateStringTypeCode(name, typeDef as any, defaultEndianness));
-    } else if ((typeDef as any).type === 'array') {
-      lines.push(...generateArrayTypeCode(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
+      lines.push(...generateEnumCode(name, typeDef as any, schema, defaultEndianness));
     } else if ((typeDef as any).type === 'back_reference') {
       lines.push(...generateBackReferenceTypeCode(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
+    } else {
+      lines.push(...generateValueTypeCode(name, typeDef, schema, defaultEndianness, defaultBitOrder));
     }
     lines.push(``);
     lines.push(``);
@@ -2687,7 +2683,7 @@ function pyPositionPath(path: string): string {
   return root + rest.map(p => `[${JSON.stringify(p)}]`).join('');
 }
 
-function generateEnumCode(name: string, typeDef: any, endianness: string): string[] {
+function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endianness: string): string[] {
   const lines: string[] = [];
   const className = toPascalCase(name);
   const variants = typeDef.variants as Record<string, number>;
@@ -2728,6 +2724,12 @@ function generateEnumCode(name: string, typeDef: any, endianness: string): strin
   }
   lines.push(``);
 
+  // Used where a union holds the enum
+  lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> int:`);
+  lines.push(generateTypeRefDecode({ type: name }, "result", "    ", endianness, schema, bitOrder));
+  lines.push(`    return result`);
+  lines.push(``);
+
   // Decoder class
   lines.push(`class ${className}Decoder(SeekableBitStreamDecoder):`);
   lines.push(`    def __init__(self, data: bytes | bytearray | list[int]):`);
@@ -2752,40 +2754,44 @@ function generateEnumCode(name: string, typeDef: any, endianness: string): strin
   return lines;
 }
 
-function generateDiscriminatedUnionCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
-  const lines: string[] = [];
+/** The encoder class, decode function and decoder class of a type that is no struct, by which a union can hold it too. */
+function generateValueTypeCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
   const className = toPascalCase(name);
-
-  // Encoder
-  lines.push(`class ${className}Encoder(BitStreamEncoder):`);
-  lines.push(`    def __init__(self):`);
-  lines.push(`        super().__init__("${bitOrder}")`);
-  lines.push(``);
-  lines.push(...encodeEntryPoint("dict[str, Any]", bitOrder, needsEncodeContext(name, schema)));
+  // Named types are no Python types that an annotation could refer to
+  const valueType = typeDef.type === "array" ? "list" : isBuiltinFieldType(typeDef.type) ? mapFieldToPythonType(typeDef, { ...schema, types: {} }) : "Any";
+  const definition = { ...typeDef, name: undefined };
   // No frame of its own: `../` in a variant starts from the struct the union is in
-  lines.push(generateDiscriminatedUnionEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
-  lines.push(``);
+  const { references } = encodeContextNeeds(name, schema);
+  const resolves = references && typeDef.type === "array";
 
-  // Standalone decode function (so instance/nested call sites can use
-  // `decode_<name>(decoder, _root)` uniformly, matching the convention for
-  // struct types). The DU decode helper assigns its `{type, value}` dict
-  // to the LHS we pass — here `result`, which we then return.
-  lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> dict[str, Any]:`);
+  const lines = [
+    `class ${className}Encoder(BitStreamEncoder):`,
+    `    def __init__(self):`,
+    `        super().__init__("${bitOrder}")`,
+    ``,
+    ...encodeEntryPoint(valueType, bitOrder, needsEncodeContext(name, schema)),
+    ...(resolves ? [`        _first_patch = len(_ctx.deferred_patches)`] : []),
+    generateFieldEncode(definition, "value", "        ", endianness, schema, bitOrder),
+    ...(resolves ? [`        _ctx.resolve_patches(encoder, _first_patch)`] : []),
+    ``,
+    `def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> ${valueType}:`,
+  ];
   const bodyStart = lines.length;
-  lines.push(`    result: dict[str, Any] = {}`);
-  lines.push(generateDiscriminatedUnionDecode(typeDef, 'result', '    ', endianness, schema, bitOrder));
-  lines.push(`    return result`);
+  lines.push(
+    `    result: Any = None`,
+    generateFieldDecode(definition, "result", "    ", endianness, schema, bitOrder),
+    `    return result`,
+  );
   guardNesting(lines, bodyStart, name, schema);
-  lines.push(``);
-
-  // Decoder
-  lines.push(`class ${className}Decoder(SeekableBitStreamDecoder):`);
-  lines.push(`    def __init__(self, data: bytes | bytearray | list[int]):`);
-  lines.push(`        super().__init__(data, "${bitOrder}")`);
-  lines.push(``);
-  lines.push(`    def decode(self) -> dict[str, Any]:`);
-  lines.push(`        return decode_${toSnakeCase(name)}(self)`);
-
+  lines.push(
+    ``,
+    `class ${className}Decoder(SeekableBitStreamDecoder):`,
+    `    def __init__(self, data: bytes | bytearray | list[int]):`,
+    `        super().__init__(data, "${bitOrder}")`,
+    ``,
+    `    def decode(self) -> ${valueType}:`,
+    `        return decode_${toSnakeCase(name)}(self)`,
+  );
   return lines;
 }
 
@@ -2801,36 +2807,6 @@ function guardNesting(lines: string[], bodyStart: number, name: string, schema: 
   for (const line of body) lines.push(line ? `    ${line}` : line);
   lines.push(`    finally:`);
   lines.push(`        decoder.leave_nested()`);
-}
-
-function generateStringTypeCode(name: string, typeDef: any, endianness: string): string[] {
-  const lines: string[] = [];
-  const className = toPascalCase(name);
-
-  lines.push(`class ${className}Encoder(BitStreamEncoder):`);
-  lines.push(`    def __init__(self):`);
-  lines.push(`        super().__init__("msb_first")`);
-  lines.push(``);
-  lines.push(...encodeEntryPoint("str", "msb_first", false));
-  lines.push(generateStringEncode(typeDef, 'value', '        ', endianness));
-  lines.push(``);
-
-  // Standalone decode function so DU/choice/instance call sites can use the
-  // uniform `decode_<name>(decoder, _root)` convention.
-  lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> str:`);
-  lines.push(`    result = ""`);
-  lines.push(generateStringDecode(typeDef, 'result', '', '    ', endianness));
-  lines.push(`    return result`);
-  lines.push(``);
-
-  lines.push(`class ${className}Decoder(SeekableBitStreamDecoder):`);
-  lines.push(`    def __init__(self, data: bytes | bytearray | list[int]):`);
-  lines.push(`        super().__init__(data, "msb_first")`);
-  lines.push(``);
-  lines.push(`    def decode(self) -> str:`);
-  lines.push(`        return decode_${toSnakeCase(name)}(self)`);
-
-  return lines;
 }
 
 /**
@@ -2868,41 +2844,6 @@ function generateNestedEncode(typeName: string, valueExpr: string, schema: Binar
     lines.push(`_ctx.move_patches(_sub_dp_before, encoder, _sub_pos_before)`);
   }
   return lines.map((line) => `${indent}${line}\n`).join("");
-}
-
-function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema, endianness: string, bitOrder: string): string[] {
-  const lines: string[] = [];
-  const className = toPascalCase(name);
-
-  lines.push(`class ${className}Encoder(BitStreamEncoder):`);
-  lines.push(`    def __init__(self):`);
-  lines.push(`        super().__init__("${bitOrder}")`);
-  lines.push(``);
-  const { references } = encodeContextNeeds(name, schema);
-  lines.push(...encodeEntryPoint("list", bitOrder, needsEncodeContext(name, schema)));
-  if (references) lines.push(`        _first_patch = len(_ctx.deferred_patches)`);
-  lines.push(generateArrayEncode(typeDef, 'value', '        ', endianness, schema, bitOrder));
-  if (references) lines.push(`        _ctx.resolve_patches(encoder, _first_patch)`);
-  lines.push(``);
-
-  // Standalone decode function so DU/choice/instance call sites can use the
-  // uniform `decode_<name>(decoder, _root)` convention.
-  lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> list:`);
-  const bodyStart = lines.length;
-  lines.push(`    result: list = []`);
-  lines.push(generateArrayDecode(typeDef, 'result', '', '    ', endianness, schema, bitOrder));
-  lines.push(`    return result`);
-  guardNesting(lines, bodyStart, name, schema);
-  lines.push(``);
-
-  lines.push(`class ${className}Decoder(SeekableBitStreamDecoder):`);
-  lines.push(`    def __init__(self, data: bytes | bytearray | list[int]):`);
-  lines.push(`        super().__init__(data, "${bitOrder}")`);
-  lines.push(``);
-  lines.push(`    def decode(self) -> list:`);
-  lines.push(`        return decode_${toSnakeCase(name)}(self)`);
-
-  return lines;
 }
 
 /** Remember where a value of a named type starts, if a later back_reference may point to it. */
