@@ -9,10 +9,11 @@ import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
+import { pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, placedSizeFields } from "./length-target.js";
@@ -871,7 +872,7 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
       // record where this one starts
       if (definitionContextNeeds(field, schema).offsets && (schema.types[variant.type] as any).type === "string") {
         code += `${indent}    _cd_key = __import__("json").dumps(_variant_data, sort_keys=True, default=str)\n`;
-        code += `${indent}    _ctx.compression_dict.setdefault(_cd_key, _ctx.absolute_byte_offset + encoder.byte_offset)\n`;
+        code += `${indent}    _ctx.record_value(_cd_key, encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
       }
       code += generateNestedEncode(variant.type, "_variant_data", schema, indent + "    ");
     }
@@ -2918,11 +2919,10 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
  * Generate encoder/decoder for a back_reference type (DNS-style label compression).
  *
  * Encode semantics:
- *   - If the value has been seen before (JSON-keyed in _ctx.compression_dict),
- *     emit a pointer: storage | (offset & offset_mask) with the top bits set
- *     (0xC0 / 0xC000 / 0xC0000000 depending on storage width).
- *   - Otherwise record the current absolute offset and encode the target_type
- *     value inline (via the target_type's encoder).
+ *   - If the value was written before (JSON-keyed in _ctx.compression_dict), at an
+ *     offset that fits, emit a pointer to it.
+ *   - Otherwise record where this one is and encode the target_type value inline
+ *     (via the target_type's encoder).
  *
  * Decode semantics:
  *   - Read the storage word, mask to get the offset, push position, seek to
@@ -2938,18 +2938,9 @@ function generateBackReferenceTypeCode(
 ): string[] {
   const lines: string[] = [];
   const className = toPascalCase(name);
-  const storage: string = typeDef.storage || "uint16";
-  const offsetMask: string = typeDef.offset_mask || "0x3FFF";
+  const { storage, size, mask, marker, relative } = pointerLayout(typeDef);
   const targetType: string = typeDef.target_type;
   const fieldEndianness: string = typeDef.endianness || endianness;
-  const offsetFrom: string = typeDef.offset_from || "message_start";
-
-  // Top-bit pattern matches storage width: 0xC0 / 0xC000 / 0xC0000000.
-  const topBits: string = storage === "uint8"
-    ? "0xC0"
-    : storage === "uint16"
-      ? "0xC000"
-      : "0xC0000000";
 
   // ---- Encoder ----
   lines.push(`class ${className}Encoder(BitStreamEncoder):`);
@@ -2957,20 +2948,17 @@ function generateBackReferenceTypeCode(
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   lines.push(...encodeEntryPoint("Any", bitOrder, true));
-  lines.push(`        _compression_dict = _ctx.compression_dict`);
   lines.push(`        _key = __import__("json").dumps(value, sort_keys=True, default=str)`);
-  lines.push(`        _existing_off = _compression_dict.get(_key)`);
-  lines.push(`        if _existing_off is not None:`);
-  lines.push(`            _ref_val = ${topBits} | (_existing_off & ${offsetMask})`);
-  if (storage === "uint8") {
-    lines.push(`            encoder.write_uint8(_ref_val)`);
-  } else {
-    lines.push(`            encoder.write_${storage}(_ref_val, "${fieldEndianness}")`);
+  lines.push(`        _offset = _ctx.compression_dict.get(_key)`);
+  if (relative) {
+    lines.push(`        if _offset is not None:`);
+    lines.push(`            # Not negative: a value that is only measured may seem to come before its target`);
+    lines.push(`            _offset = max(0, _ctx.absolute_byte_offset + encoder.byte_offset + ${size} - _offset)`);
   }
+  lines.push(`        if _offset is not None and _offset & ${mask} == _offset:`);
+  lines.push(`            encoder.write_${storage}(${marker} | _offset${storage === "uint8" ? "" : `, "${fieldEndianness}"`})`);
   lines.push(`        else:`);
-  lines.push(`            _base_off = _ctx.absolute_byte_offset`);
-  lines.push(`            _current_off = _base_off + encoder.byte_offset`);
-  lines.push(`            _compression_dict[_key] = _current_off`);
+  lines.push(`            _ctx.record_value(_key, encoder${pointsToLatest(schema) ? ", latest=True" : ""})`);
   lines.push(generateNestedEncode(targetType, "value", schema, "            ").trimEnd());
   lines.push(``);
 
@@ -2982,7 +2970,7 @@ function generateBackReferenceTypeCode(
   } else {
     lines.push(`    _ref_val = decoder.read_${storage}("${fieldEndianness}")`);
   }
-  lines.push(`    _offset = _ref_val & ${offsetMask}`);
+  lines.push(`    _offset = ${relative ? "decoder.position - " : ""}(_ref_val & ${mask})`);
   lines.push(`    if not hasattr(decoder, "_visited_offsets"):`);
   lines.push(`        decoder._visited_offsets = set()`);
   lines.push(`    if _offset in decoder._visited_offsets:`);
@@ -2990,11 +2978,7 @@ function generateBackReferenceTypeCode(
   lines.push(`    decoder._visited_offsets.add(_offset)`);
   lines.push(`    _saved_pos = decoder.position`);
   lines.push(`    _saved_view = decoder.view_input()`);
-  if (offsetFrom === "current_position") {
-    lines.push(`    decoder.seek(_saved_pos + _offset)`);
-  } else {
-    lines.push(`    decoder.seek(_offset)`);
-  }
+  lines.push(`    decoder.seek(_offset)`);
   lines.push(`    _result = decode_${toSnakeCase(targetType)}(decoder, _root)`);
   lines.push(`    decoder.seek(_saved_pos)`);
   lines.push(`    decoder.restore_view(_saved_view)`);

@@ -10,10 +10,11 @@ import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
+import { pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
@@ -3264,14 +3265,14 @@ function goNestedContext(definition: unknown, offset: string, schema?: BinarySch
 }
 
 /** Tells where the string that comes next is, for the back references after it. */
-function goRecordText(value: string, indent: string, errorExpr: string): string[] {
+function goRecordText(value: string, schema: BinarySchema, indent: string, errorExpr: string): string[] {
   return [
     `${indent}// A later back reference may point here`,
     `${indent}encoded, err := ${value}.Encode()`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${errorExpr}`,
     `${indent}}`,
-    `${indent}childCtx.RecordValue(encoded, childCtx.ByteOffset+encoder.CompletedBytes())`,
+    `${indent}childCtx.${pointsToLatest(schema) ? "RecordLatestValue" : "RecordValue"}(encoded, encoder)`,
   ];
 }
 
@@ -3292,7 +3293,7 @@ function generateNestedEncode(
   return [
     ...texts.flatMap((type) => [
       `${indent}if text, ok := ${valueExpr}.(*${toGoTypeName(type)}); ok {`,
-      ...goRecordText("text", `${indent}\t`, errorExpr),
+      ...goRecordText("text", schema!, `${indent}\t`, errorExpr),
       `${indent}}`,
     ]),
     `${indent}${nestedVar}, err := ${valueExpr}.encodeContent(encoder.BeginNested(), ${context})`,
@@ -5157,10 +5158,8 @@ function generateDecodeBackReference(
   parentTypeName?: string
 ): string[] {
   const lines: string[] = [];
-  const storage = field.storage || "uint16";
-  const offsetMask = field.offset_mask || "0x3FFF";
+  const { storage, mask, relative } = pointerLayout(field);
   const targetType = field.target_type;
-  const offsetFrom = field.offset_from || "message_start";
   const storageEndianness = field.endianness || endianness || "big_endian";
   const storageRuntimeEndianness = mapEndianness(storageEndianness);
 
@@ -5185,7 +5184,7 @@ function generateDecodeBackReference(
   lines.push(``);
 
   // Extract offset from reference value
-  lines.push(`${indent}offset := referenceValue & ${offsetMask}`);
+  lines.push(`${indent}offset := referenceValue & ${mask}`);
   lines.push(``);
 
   // Save current position and seek to offset
@@ -5193,16 +5192,9 @@ function generateDecodeBackReference(
   lines.push(`${indent}savedPos := decoder.Position()`);
   lines.push(`${indent}savedView := decoder.ViewInput()`);
 
-  if (offsetFrom === "current_position") {
-    lines.push(`${indent}if err := decoder.Seek(savedPos + int(offset)); err != nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to seek back_reference: %w", err)`);
-    lines.push(`${indent}}`);
-  } else {
-    // message_start
-    lines.push(`${indent}if err := decoder.Seek(int(offset)); err != nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to seek back_reference: %w", err)`);
-    lines.push(`${indent}}`);
-  }
+  lines.push(`${indent}if err := decoder.Seek(${relative ? "savedPos - int(offset)" : "int(offset)"}); err != nil {`);
+  lines.push(`${indent}\treturn nil, fmt.Errorf("failed to seek back_reference: %w", err)`);
+  lines.push(`${indent}}`);
   lines.push(``);
 
   // Decode target type at the referenced position
@@ -5253,7 +5245,7 @@ function generateEncodeInlineDiscriminatedUnion(
     const error = `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`;
     lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
     if (schema && definitionContextNeeds(field, schema).offsets && hasBackReferences(schema) && (schema.types[variantType] as any)?.type === "string") {
-      lines.push(...goRecordText("v", `${indent}\t`, error), `${indent}\tencoder.WriteBytes(encoded)`);
+      lines.push(...goRecordText("v", schema, `${indent}\t`, error), `${indent}\tencoder.WriteBytes(encoded)`);
     } else {
       lines.push(...generateNestedEncode(variantType, schema, "v", "variantNested", `${indent}\t`, error));
     }
@@ -5306,15 +5298,10 @@ function generateEncodeBackReferenceImpl(
   indent: string,
   schema?: BinarySchema
 ): string[] {
-  const { target_type: targetType, storage = "uint16", offset_mask: offsetMask = "0x3FFF" } = field;
+  const { target_type: targetType } = field;
+  const { storage, size, mask, marker, relative } = pointerLayout(field);
   const error = `fmt.Errorf("failed to encode back_reference target: %w", err)`;
-  // The two highest bits tell a pointer from what may stand there instead
-  const writePointer = {
-    uint8: `encoder.WriteUint8(0xC0 | uint8(offset&${offsetMask}))`,
-    uint16: `encoder.WriteUint16(0xC000|uint16(offset&${offsetMask}), runtime.${runtimeEndianness})`,
-    uint32: `encoder.WriteUint32(0xC0000000|uint32(offset&${offsetMask}), runtime.${runtimeEndianness})`,
-  }[storage as string];
-  if (!writePointer) throw new Error(`Go generator: unsupported back_reference storage '${storage}'`);
+  const writePointer = `encoder.Write${storage.replace("u", "U")}(${marker}|${storage}(offset)${storage === "uint8" ? "" : `, runtime.${runtimeEndianness}`})`;
 
   const isText = (schema?.types[targetType] as any)?.type === "string";
   const encodeText = schema && isStringTypeAlias(targetType, schema) ? `Encode${toGoTypeName(targetType)}(${fieldName})` : `${fieldName}.Encode()`;
@@ -5324,10 +5311,10 @@ function generateEncodeBackReferenceImpl(
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${error}`,
     `${indent}}`,
-    `${indent}if offset, ok := childCtx.RecordedOffset(target); ok {`,
+    `${indent}if offset, ok := childCtx.${relative ? `RecordedDistance(target, encoder, ${size})` : "RecordedOffset(target)"}; ok && offset&${mask} == offset {`,
     `${indent}\t${writePointer}`,
     `${indent}} else {`,
-    `${indent}\tchildCtx.RecordValue(target, childCtx.ByteOffset+encoder.CompletedBytes())`,
+    `${indent}\tchildCtx.${schema && pointsToLatest(schema) ? "RecordLatestValue" : "RecordValue"}(target, encoder)`,
     ...(isText
       ? [`${indent}\tencoder.WriteBytes(target)`]
       : generateNestedEncode(targetType, schema, fieldName, "targetNested", `${indent}\t`, error)),

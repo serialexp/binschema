@@ -1450,6 +1450,14 @@ impl<'a> BitStreamDecoder<'a> {
         Ok(())
     }
 
+    /// Seeks to `distance` bytes before the current byte, and resets the bit offset to 0
+    pub fn seek_back(&mut self, distance: usize) -> Result<()> {
+        let pos = self.byte_offset.checked_sub(distance).ok_or_else(|| {
+            BinSchemaError::OutOfBounds(format!("Cannot go back {} bytes from position {}", distance, self.byte_offset))
+        })?;
+        self.seek(pos)
+    }
+
     /// Peeks at the next byte without consuming it
     #[inline]
     pub fn peek_uint8(&self) -> Result<u8> {

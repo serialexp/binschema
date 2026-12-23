@@ -1346,7 +1346,7 @@ const BackReferenceElementSchema = z.strictObject({
     description: "Hex bitmask to extract offset bits from the storage integer (e.g., '0x3FFF' extracts lower 14 bits). Allows packing flags or type tags in unused bits."
   }),
   offset_from: z.enum(["message_start", "current_position"]).meta({
-    description: "Reference point for offset calculation. 'message_start' = offset from beginning of message (byte 0), 'current_position' = relative offset from current read position"
+    description: "What the offset counts from. 'message_start' = position of the target in the message (from byte 0), 'current_position' = distance back from the end of the reference to the target"
   }),
   target_type: z.string().meta({
     description: "Name of the type to parse at the referenced offset location. When decoder jumps to the offset, it will decode this type."
@@ -1371,9 +1371,9 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
   conditional: ConditionSchema,
 }).meta({
   title: "Back Reference",
-  description: "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression). Offset is always from message start.",
+  description: "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression).",
   use_for: "Message compression, duplicate data elimination, backwards references, deduplication",
-  wire_format: "Storage integer with offset bits (extracted via mask). Offset points backwards to earlier data in message (measured from message start).",
+  wire_format: "Storage integer with offset bits (extracted via mask). The offset is where the earlier data is in the message, or how far back it is (see offset_from).",
 
   code_generation: {
     typescript: {
@@ -1391,7 +1391,8 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
   },
   notes: [
     "offset_mask extracts offset bits (allows packing flags in unused bits)",
-    "Offset is always measured from message start (backwards only)",
+    "The encoder sets the two highest bits of the storage integer, except those in offset_mask, to mark a reference",
+    "The encoder writes a value in full if it was not written before, or at an offset that does not fit offset_mask",
     "Cannot reference data that comes later (no forward references)",
     "Common in DNS (name compression) and other protocols with repeated data"
   ],
@@ -1401,6 +1402,7 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
       type: "back_reference",
       storage: "uint16",
       offset_mask: "0x3FFF",
+      offset_from: "message_start",
       target_type: "DomainName",
       endianness: "big_endian",
       description: "Compressed domain name (DNS-style)"

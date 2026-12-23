@@ -22,15 +22,21 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 - **A `length_of` in front of a field with back references, with other names written
   in between**, is an encode error in Go, Python, Rust and TypeScript if those names
-  change the size. Zig writes the right length. In Rust the error also comes when a
+  change the size. So it is if the length in between puts an `offset_from:
+  current_position` pointer just out of reach. Zig writes the right length. In Rust the error also comes when a
   nested struct first writes such a name and then the length.
 
 - **The dictionary for back references goes by the JSON of the value** in Python and
   TypeScript, and by its text in Zig. Two string types with another encoding or
   prefix would share an offset. Go and Rust go by the encoded bytes.
 
-- **A back reference beyond its `offset_mask`** wraps silently instead of writing
-  the value in full.
+- **A `back_reference` outside a union** is written in full if there is nothing to
+  point to, or nothing its offset can reach, but its decoder always reads a pointer.
+  The validator could require a union, or encoding could fail.
+
+- **Encoders write strings and byte arrays that start in the middle of a byte, but
+  no decoder reads them**: a read of a run of bytes fails there with
+  `ALIGNMENT_REQUIRED` in every language. Null-terminated strings do work.
 
 - **Rust `input.into()` leaves computed fields zero in nested values that need the
   message around them** (`length_of ../body`), and measures back references as if
@@ -498,8 +504,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
       a target counts 0 in TypeScript and Go.
     - [ ] The length of a struct field (`length_of`) is measured by encoding it, at
       every level: 2^depth for nested ones, in TypeScript and Rust.
-    - [ ] Back references: an offset that does not fit `offset_mask` is cut off
-      silently, and the encoders ignore `offset_from: current_position`.
+    - [x] Back references: an offset that does not fit `offset_mask` was cut off
+      silently, and the encoders ignored `offset_from: current_position`. Suites
+      `back_reference_*`.
     - [x] `position_of` in a nested struct counted from the start of the message in
       Rust, and from the start of the struct in TypeScript. (C16)
     - [x] A Rust alias of an array of an inline `choice` got no enum for it. (C16)

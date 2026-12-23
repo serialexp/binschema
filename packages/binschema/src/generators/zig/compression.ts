@@ -3,6 +3,8 @@
 
 import type { BinarySchema } from "../../schema/binary-schema.js";
 import { RT, ENC, CTX, DEC, ALLOC, ROOT } from "./context.js";
+import { pointsToLatest } from "../encode-context.js";
+import { type PointerLayout, pointerLayout } from "../back-reference.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
@@ -120,51 +122,29 @@ export function emitCompressedDecode(field: any, ctx: EmitCtx, lhs: string, inde
 // Back-references (DNS-style label compression pointers)
 // ---------------------------------------------------------------------------
 
-interface BackRef {
-  storage: string; // "uint16"
-  endianness?: string;
-  mask: number; // low bits that hold the offset, e.g. 0x3FFF
-  topBits: number; // the marker bits the offset is OR'd under, e.g. 0xC000
-  offsetFrom: string; // "message_start"
+/** The method that remembers where a value is written in full. */
+export function compressionInsert(schema: BinarySchema): string {
+  return pointsToLatest(schema) ? "compressionInsertLatest" : "compressionInsert";
 }
 
-/**
- * Parse a `back_reference` typeDef into the concrete framing a DNS-style pointer
- * needs. Scope: a fixed-width unsigned `storage` int, an `offset_mask` (the low
- * bits that carry the offset, the complement being the marker bits), an absolute
- * `message_start` offset, and a named `target_type`. Anything outside that
- * throws a clean `ZigNotImplemented` so the gap stays visible.
- */
-function parseBackRef(def: any): BackRef {
-  const storage = def.storage || "uint16";
-  const storageBits: Record<string, number> = { uint8: 8, uint16: 16, uint32: 32 };
-  const bits = storageBits[storage];
-  if (!bits) throw new ZigNotImplemented(`back_reference storage '${storage}'`);
-  const full = bits === 32 ? 0xffffffff : (1 << bits) - 1;
-  const mask = typeof def.offset_mask === "string"
-    ? parseInt(def.offset_mask, 16)
-    : (def.offset_mask ?? full);
-  const topBits = full & ~mask;
-  const offsetFrom = def.offset_from || "message_start";
-  if (offsetFrom !== "message_start") {
-    throw new ZigNotImplemented(`back_reference offset_from '${offsetFrom}' (message_start only)`);
-  }
+/** The layout of a pointer to a named `target_type`, the only kind of target there is here. */
+function parseBackRef(def: any): PointerLayout {
   if (typeof def.target_type !== "string") {
     throw new ZigNotImplemented("back_reference inline target_type (named type only)");
   }
-  return { storage, endianness: def.endianness, mask, topBits, offsetFrom };
+  return pointerLayout(def);
 }
 
 /**
  * Encode a back_reference value (the target's logical value, e.g. a label's
- * text), given as the field `payload`. If that value was already encoded somewhere earlier in this message,
- * emit a pointer (`topBits | (offset & mask)`) to its recorded offset. Otherwise
- * register the current offset under it and encode the target inline as a literal
- * — the standard DNS "first occurrence is literal, later ones compress" rule.
+ * text), given as the field `payload`. If that value was already encoded earlier in this message, at an
+ * offset that fits, emit a pointer to it. Otherwise register the current offset
+ * under it and encode the target inline as a literal — the standard DNS "first
+ * occurrence is literal, later ones compress" rule.
  */
 export function emitBackReferenceEncode(def: any, payload: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const br = parseBackRef(def);
-  const e = zigEndianness(br.endianness, ctx.endianness);
+  const e = zigEndianness(def.endianness, ctx.endianness);
   const off = uniqueVar("_bref_off");
   const lines: string[] = [];
   let key = value;
@@ -174,10 +154,10 @@ export function emitBackReferenceEncode(def: any, payload: any, value: string, c
   }
   return [
     ...lines,
-    `${indent}if (${CTX}.compressionLookup(${key})) |${off}| {`,
-    ...emitIntWrite(br.storage, `(${br.topBits} | (${off} & ${br.mask}))`, e, indent + "    "),
+    `${indent}if (${CTX}.${br.relative ? `compressionDistance(${key}, ${ENC}, ${br.size}, ${br.mask})` : `compressionOffset(${key}, ${br.mask})`}) |${off}| {`,
+    ...emitIntWrite(br.storage, `(${br.marker} | ${off})`, e, indent + "    "),
     `${indent}} else {`,
-    `${indent}    try ${CTX}.compressionInsert(${key}, ${CTX}.absolute_byte_offset + ${ENC}.byteOffset());`,
+    `${indent}    try ${CTX}.${compressionInsert(ctx.schema)}(${key}, ${ENC});`,
     ...emitEncodeValue(payload, value, ctx, indent + "    "),
     `${indent}}`,
   ];
@@ -192,12 +172,12 @@ export function emitBackReferenceDecode(
   def: any, payload: any, ctx: EmitCtx, lhs: string, structVar: string, indent: string,
 ): string[] {
   const br = parseBackRef(def);
-  const e = zigEndianness(br.endianness, ctx.endianness);
+  const e = zigEndianness(def.endianness, ctx.endianness);
   const raw = uniqueVar("_bref_raw");
   const off = uniqueVar("_bref_off");
   return [
     sizeRead(br.storage, raw, e, indent),
-    `${indent}const ${off}: usize = @as(usize, ${raw}) & ${br.mask};`,
+    `${indent}const ${off}: usize = ${br.relative ? `try ${DEC}.positionBefore(@as(usize, ${raw}) & ${br.mask})` : `@as(usize, ${raw}) & ${br.mask}`};`,
     `${indent}try ${DEC}.pushPosition();`,
     `${indent}${DEC}.viewInput();`,
     `${indent}try ${DEC}.seek(${off});`,

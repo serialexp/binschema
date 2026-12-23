@@ -9,11 +9,12 @@ import { translateWhen } from "./expression.js";
 import { RT, ENC, DEC, CTX, ALLOC, ROOT } from "./context.js";
 import { zigTypeName, zigFieldName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, zigEndianness, resolveAlias, resolveAliasName, classifyTypeDef } from "./types.js";
+import { hasBackReferences } from "../encode-context.js";
 import { nestingTypes } from "../recursion.js";
 import { emitNestingGuard } from "./recursion.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
-import { emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.js";
+import { compressionInsert, emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.js";
 
 // ---------------------------------------------------------------------------
 // Shared: union type + variant resolution
@@ -60,11 +61,6 @@ export function classifyVariant(variantType: string, schema: any): VariantInfo {
 /** The Zig payload type for a union variant. */
 function variantArmType(variantType: string, schema: any): string {
   return zigDeclaredType(classifyVariant(variantType, schema).payload, schema);
-}
-
-/** True if any variant of this union is a back_reference (enables label dict). */
-function hasBackRefVariant(field: any, schema: any): boolean {
-  return variantTypeNames(field).some((n) => classifyVariant(n, schema).kind === "back_reference");
 }
 
 /**
@@ -253,7 +249,6 @@ export function emitDuEncode(field: any, value: string, ctx: EmitCtx, indent: st
   // discriminator is either a sibling field written by the parent, or part of
   // the variant's own bytes for peek-based). Encode = encode the active variant.
   const names = variantTypeNames(field);
-  const hasBackRef = hasBackRefVariant(field, ctx.schema);
   const lines: string[] = [];
   lines.push(`${indent}switch (${value}) {`);
   for (const n of names) {
@@ -262,12 +257,12 @@ export function emitDuEncode(field: any, value: string, ctx: EmitCtx, indent: st
     if (info.kind === "struct") {
       lines.push(`${indent}    .${zigTypeName(n)} => |${v}| try ${v}.encodeInto(${ENC}, ${CTX}),`);
     } else if (info.kind === "string") {
-      // A literal label. When this union also has a pointer variant, register the
+      // A literal label. When the schema has back references, register the
       // label's offset (the byte where its length prefix lands) so a later pointer
       // can compress to it, then encode the string with its normal framing.
       lines.push(`${indent}    .${zigTypeName(n)} => |${v}| {`);
-      if (hasBackRef) {
-        lines.push(`${indent}        try ${CTX}.compressionInsert(${v}, ${CTX}.absolute_byte_offset + ${ENC}.byteOffset());`);
+      if (hasBackReferences(ctx.schema)) {
+        lines.push(`${indent}        try ${CTX}.${compressionInsert(ctx.schema)}(${v}, ${ENC});`);
       }
       lines.push(...emitEncodeValue(info.def, v, ctx, indent + "        "));
       lines.push(`${indent}    },`);

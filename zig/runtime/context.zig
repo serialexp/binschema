@@ -494,16 +494,43 @@ pub const EncodeContext = struct {
         return std.fmt.allocPrint(self.alloc(), "\xff{f}", .{std.json.fmt(value, .{})});
     }
 
-    pub fn compressionLookup(self: *EncodeContext, key: []const u8) ?usize {
-        return self.compression_dict.get(key);
+    /// Where a value was written before, if `mask` has room for that offset.
+    pub fn compressionOffset(self: *const EncodeContext, key: []const u8, mask: usize) ?usize {
+        const offset = self.compression_dict.get(key) orelse return null;
+        return if (offset & mask == offset) offset else null;
     }
 
-    /// Remember where a value is written, unless it was before.
-    pub fn compressionInsert(self: *EncodeContext, key: []const u8, offset: usize) Error!void {
-        if (self.compression_dict.contains(key)) return;
+    /// How far before the end of a pointer of `size` bytes, written next with `encoder`,
+    /// a value was written before, if `mask` has room for that. A value that is only
+    /// measured may seem to come before its target, which then counts as no distance.
+    pub fn compressionDistance(
+        self: *const EncodeContext,
+        key: []const u8,
+        encoder: *const BitStreamEncoder,
+        size: usize,
+        mask: usize,
+    ) ?usize {
+        const offset = self.compression_dict.get(key) orelse return null;
+        const distance = (self.absolute_byte_offset + encoder.byteOffset() + size) -| offset;
+        return if (distance & mask == distance) distance else null;
+    }
+
+    /// Remember that a value is written next with `encoder`, unless it was before.
+    pub fn compressionInsert(self: *EncodeContext, key: []const u8, encoder: *const BitStreamEncoder) Error!void {
+        if (!self.compression_dict.contains(key)) try self.compressionInsertLatest(key, encoder);
+    }
+
+    /// Remember that a value is written next with `encoder`, for pointers to the latest
+    /// place. One that starts in the middle of a byte has no offset to point to.
+    pub fn compressionInsertLatest(self: *EncodeContext, key: []const u8, encoder: *const BitStreamEncoder) Error!void {
+        if (encoder.bit_offset % 8 != 0) return;
         const a = self.alloc();
-        const owned = try a.dupe(u8, key);
-        try self.compression_dict.put(a, owned, offset);
+        const entry = try self.compression_dict.getOrPut(a, key);
+        if (!entry.found_existing) {
+            errdefer self.compression_dict.removeByPtr(entry.key_ptr);
+            entry.key_ptr.* = try a.dupe(u8, key);
+        }
+        entry.value_ptr.* = self.absolute_byte_offset + encoder.byteOffset();
     }
 
     // ---- Deferred patches ----

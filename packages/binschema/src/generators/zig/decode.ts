@@ -276,7 +276,7 @@ function emitStringDecode(field: any, ctx: EmitCtx, lhs: string, structVar: stri
   }
   if (kind === "null_terminated" || field.terminator !== undefined) {
     const term = field.terminator !== undefined ? field.terminator : 0;
-    lines.push(`${indent}${lhs} = try ${DEC}.readUntilByte(${term});`);
+    lines.push(`${indent}${lhs} = try ${DEC}.readUntilByte(${ALLOC}, ${term});`);
     return lines;
   }
   if (kind === "length_prefixed") {
@@ -352,7 +352,7 @@ function emitTranscodedStringDecode(
     const term = field.terminator !== undefined ? field.terminator : 0;
     if (isLatin1) {
       const raw = uniqueVar("_raw");
-      lines.push(`${indent}const ${raw} = try ${DEC}.readUntilByte(${term});`);
+      lines.push(`${indent}const ${raw} = try ${DEC}.readUntilByte(${ALLOC}, ${term});`);
       lines.push(transcode(raw));
     } else {
       // Collect 2-byte code units until a 0x0000 unit (consumed), then transcode.

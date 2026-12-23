@@ -4,7 +4,8 @@
  */
 
 import { BinarySchema, Endianness } from "../../schema/binary-schema.js";
-import { generateJSDoc } from "./documentation.js";
+import { pointerLayout } from "../back-reference.js";
+import { pointsToLatest } from "../encode-context.js";
 
 /**
  * Capitalize first letter of a string
@@ -37,8 +38,7 @@ export function generateEncodeBackReference(
   generateEncodeTypeReference: (typeRef: string, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVar: string) => string,
   contextVar: string
 ): string {
-  const storage = field.storage || "uint16"; // uint8, uint16, uint32
-  const offsetMask = field.offset_mask || "0x3FFF"; // Default mask for 14-bit offset
+  const { storage, size, mask, marker, relative } = pointerLayout(field);
   const targetType = field.target_type;
   const endianness = field.endianness || globalEndianness;
 
@@ -60,28 +60,23 @@ export function generateEncodeBackReference(
 
   // Serialize value for dictionary key (use JSON.stringify for structural equality)
   code += `${indent}const valueKey = JSON.stringify(${valuePath});\n`;
-  code += `${indent}const existingOffset = ${contextVar}.compressionDict.get(valueKey);\n\n`;
-
-  // If found in dictionary, encode as compression pointer bytes
-  code += `${indent}if (existingOffset !== undefined) {\n`;
-  code += `${indent}  // Encode compression pointer: set top bits (0xC0 for uint16) and mask offset\n`;
-
-  if (storage === "uint8") {
-    code += `${indent}  const referenceValue = 0xC0 | (existingOffset & ${offsetMask});\n`;
-    code += `${indent}  this.writeUint8(referenceValue);\n`;
-  } else if (storage === "uint16") {
-    code += `${indent}  const referenceValue = 0xC000 | (existingOffset & ${offsetMask});\n`;
-    code += `${indent}  this.writeUint16(referenceValue, "${endianness}");\n`;
-  } else if (storage === "uint32") {
-    code += `${indent}  const referenceValue = 0xC0000000 | (existingOffset & ${offsetMask});\n`;
-    code += `${indent}  this.writeUint32(referenceValue, "${endianness}");\n`;
+  code += `${indent}const start = ${contextVar}.byteOffset + this.byteOffset;\n`;
+  code += `${indent}const recorded = ${contextVar}.compressionDict.get(valueKey);\n`;
+  if (relative) {
+    code += `${indent}// Not negative: a value that is only measured may seem to come before its target\n`;
+    code += `${indent}const offset = recorded === undefined ? undefined : Math.max(0, start + ${size} - recorded);\n\n`;
+  } else {
+    code += `${indent}const offset = recorded;\n\n`;
   }
 
+  code += `${indent}if (offset !== undefined && ((offset & ${mask}) >>> 0) === offset) {\n`;
+  const endiannessArg = storage === "uint8" ? "" : `, "${endianness}"`;
+  code += `${indent}  this.write${capitalize(storage)}(${marker} + offset${endiannessArg});\n`;
   code += `${indent}} else {\n`;
 
-  // Otherwise, record offset and encode target value
-  code += `${indent}  // First occurrence - record absolute offset and encode target value\n`;
-  code += `${indent}  ${contextVar}.compressionDict.set(valueKey, ${contextVar}.byteOffset + this.byteOffset);\n`;
+  // A later value may be near enough to this one to point to, though this one is too far from its target
+  code += `${indent}  // Written in full: later ones can point here, if this is at the start of a byte\n`;
+  code += `${indent}  if (${pointsToLatest(schema) ? "" : "recorded === undefined && "}this.bitPosition % 8 === 0) ${contextVar}.compressionDict.set(valueKey, start);\n`;
   code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
   code += `${indent}}\n`;
   code += `${outerIndent}}\n`;
@@ -103,9 +98,7 @@ export function generateDecodeBackReference(
   generateDecodeTypeReference: (typeRef: string, schema: BinarySchema, endianness: Endianness, fieldName: string, indent: string) => string
 ): string {
   const target = getTargetPath(fieldName);
-  const storage = field.storage; // uint8, uint16, uint32
-  const offsetMask = field.offset_mask; // e.g., "0x3FFF"
-  const offsetFrom = field.offset_from; // "message_start" or "current_position"
+  const { storage, mask, relative } = pointerLayout(field);
   const targetType = field.target_type;
   const endianness = field.endianness || globalEndianness;
   const endiannessArg = storage !== "uint8" ? `'${endianness}'` : "";
@@ -126,8 +119,8 @@ export function generateDecodeBackReference(
     code += `${indent}const referenceValue = this.read${capitalize(storage)}(${endiannessArg});\n`;
   }
 
-  // Extract offset using mask
-  code += `${indent}const offset = referenceValue & ${offsetMask};\n\n`;
+  const stored = `((referenceValue & ${mask}) >>> 0)`;
+  code += `${indent}const offset = ${relative ? `this.position - ${stored}` : stored};\n\n`;
 
   // Check for circular reference
   code += `${indent}if (this.visitedOffsets.has(offset)) {\n`;
@@ -135,18 +128,9 @@ export function generateDecodeBackReference(
   code += `${indent}}\n`;
   code += `${indent}this.visitedOffsets.add(offset);\n\n`;
 
-  // Calculate actual seek position
-  if (offsetFrom === "current_position") {
-    code += `${indent}const currentPos = this.position;\n`;
-    code += `${indent}this.pushPosition();\n`;
-    code += `${indent}const outerView = this.viewInput();\n`;
-    code += `${indent}this.seek(currentPos + offset);\n`;
-  } else {
-    // message_start
-    code += `${indent}this.pushPosition();\n`;
-    code += `${indent}const outerView = this.viewInput();\n`;
-    code += `${indent}this.seek(offset);\n`;
-  }
+  code += `${indent}this.pushPosition();\n`;
+  code += `${indent}const outerView = this.viewInput();\n`;
+  code += `${indent}this.seek(offset);\n`;
 
   // Decode target type inline (we're already positioned at the target)
   // Pass fieldName (not target path) since generateDecodeTypeReference will add "value." prefix
@@ -159,71 +143,6 @@ export function generateDecodeBackReference(
   // Remove from visited set (allow same offset from different paths)
   code += `${indent}this.visitedOffsets.delete(offset);\n`;
   code += `${outerIndent}}\n`;
-
-  return code;
-}
-
-/**
- * Generate inlined back reference decoder (functional style).
- * Used by the experimental functional generator.
- */
-export function generateInlinedBackReferenceDecoder(
-  typeName: string,
-  fieldName: string,
-  backRefDef: any,
-  schema: BinarySchema,
-  globalEndianness: Endianness
-): string {
-  const storage = backRefDef.storage;
-  const offsetMask = backRefDef.offset_mask;
-  const offsetFrom = backRefDef.offset_from;
-  const targetType = backRefDef.target_type;
-  const endianness = backRefDef.endianness || globalEndianness;
-
-  let code = `function decode${typeName}(stream: BitStreamDecoder): ${typeName} {\n`;
-
-  // Initialize visitedOffsets if needed
-  code += `  if (!visitedOffsets) visitedOffsets = new Set<number>();\n\n`;
-
-  // Read back_reference storage value
-  const storageMethodName = `read${capitalize(storage)}`;
-  if (storage === "uint8") {
-    code += `  const referenceValue = stream.${storageMethodName}();\n`;
-  } else {
-    code += `  const referenceValue = stream.${storageMethodName}('${endianness}');\n`;
-  }
-
-  // Extract offset using mask
-  code += `  const offset = referenceValue & ${offsetMask};\n\n`;
-
-  // Check for circular reference
-  code += `  if (visitedOffsets.has(offset)) {\n`;
-  code += `    throw new Error(\`Circular back_reference detected at offset \${offset}\`);\n`;
-  code += `  }\n`;
-  code += `  visitedOffsets.add(offset);\n\n`;
-
-  // Calculate actual seek position
-  if (offsetFrom === "current_position") {
-    code += `  const currentPos = stream.position;\n`;
-    code += `  stream.pushPosition();\n`;
-    code += `  stream.seek(currentPos + offset);\n`;
-  } else {
-    // message_start
-    code += `  stream.pushPosition();\n`;
-    code += `  stream.seek(offset);\n`;
-  }
-
-  // Decode target type
-  code += `  const ${fieldName} = decode${targetType}(stream);\n\n`;
-
-  // Restore position
-  code += `  stream.popPosition();\n\n`;
-
-  // Remove from visited set
-  code += `  visitedOffsets.delete(offset);\n\n`;
-
-  code += `  return { ${fieldName} };\n`;
-  code += `}`;
 
   return code;
 }

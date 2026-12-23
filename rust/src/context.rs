@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::{BinSchemaError, Result};
+use crate::{BinSchemaError, BitStreamEncoder, Result};
 
 /// What an enclosing struct tells the types nested in it about one of its fields.
 #[derive(Debug, Clone)]
@@ -231,7 +231,7 @@ struct TrackedOffsets {
     outer: Option<Rc<TrackedOffsets>>,
 }
 
-/// Encoded values and the offsets they were first written at.
+/// Encoded values and the offsets they were written at.
 #[derive(Debug, Default)]
 struct CompressionDictionary {
     offsets: RefCell<HashMap<Vec<u8>, usize>>,
@@ -452,12 +452,26 @@ impl EncodeContext {
         self.dictionary.as_ref()?.get(encoded)
     }
 
-    /// Remember that these bytes are written at `offset`, unless they were before.
-    pub fn record_compression(&self, encoded: &[u8], offset: usize) {
-        if let Some(dictionary) = &self.dictionary {
-            if dictionary.get(encoded).is_none() {
-                dictionary.offsets.borrow_mut().insert(encoded.to_vec(), offset);
-            }
+    /// How far before the end of a pointer of `size` bytes, written next with `encoder`,
+    /// the same bytes were written before. A value that is only measured may seem to come
+    /// before its target, which then counts as no distance.
+    pub fn compression_distance(&self, encoded: &[u8], encoder: &BitStreamEncoder, size: usize) -> Option<usize> {
+        Some((encoder.byte_offset() + size).saturating_sub(self.compression_offset(encoded)?))
+    }
+
+    /// Remember that these bytes are written next with `encoder`, for the back references
+    /// that follow. If they were written before, those keep pointing there.
+    pub fn record_compression(&self, encoded: &[u8], encoder: &BitStreamEncoder) {
+        if self.compression_offset(encoded).is_none() {
+            self.record_latest_compression(encoded, encoder);
+        }
+    }
+
+    /// `record_compression` for back references that point to the latest place. A value
+    /// that starts in the middle of a byte has no offset to point to.
+    pub fn record_latest_compression(&self, encoded: &[u8], encoder: &BitStreamEncoder) {
+        if let Some(dictionary) = self.dictionary.as_ref().filter(|_| encoder.bit_offset() % 8 == 0) {
+            dictionary.offsets.borrow_mut().insert(encoded.to_vec(), encoder.byte_offset());
         }
     }
 }
@@ -624,17 +638,42 @@ mod tests {
         assert_eq!(tracked.as_measuring().corresponding_position("blocks", "Data").unwrap(), 7);
     }
 
+    fn encoder_at(offset: usize) -> BitStreamEncoder {
+        let mut encoder = BitStreamEncoder::new(crate::BitOrder::MsbFirst);
+        encoder.write_slice(&vec![0; offset]);
+        encoder
+    }
+
     #[test]
     fn compression_keeps_the_first_offset() {
         let ctx = EncodeContext::new().with_compression();
-        ctx.record_compression(b"name", 12);
-        ctx.record_compression(b"name", 40);
+        ctx.record_compression(b"name", &encoder_at(12));
+        ctx.record_compression(b"name", &encoder_at(40));
         assert_eq!(ctx.compression_offset(b"name"), Some(12));
         assert_eq!(ctx.compression_offset(b"other"), None);
 
         let without = EncodeContext::new();
-        without.record_compression(b"name", 12);
+        without.record_compression(b"name", &encoder_at(12));
         assert_eq!(without.compression_offset(b"name"), None);
+    }
+
+    #[test]
+    fn compression_distance_is_to_the_latest_offset() {
+        let ctx = EncodeContext::new().with_compression();
+        ctx.record_latest_compression(b"name", &encoder_at(12));
+        ctx.record_latest_compression(b"name", &encoder_at(40));
+        assert_eq!(ctx.compression_distance(b"name", &encoder_at(45), 2), Some(7));
+        assert_eq!(ctx.compression_distance(b"name", &encoder_at(0), 2), Some(0));
+        assert_eq!(ctx.compression_distance(b"other", &encoder_at(45), 2), None);
+    }
+
+    #[test]
+    fn compression_skips_what_starts_mid_byte() {
+        let ctx = EncodeContext::new().with_compression();
+        let mut encoder = encoder_at(12);
+        encoder.write_bits(1, 4).unwrap();
+        ctx.record_compression(b"name", &encoder);
+        assert_eq!(ctx.compression_offset(b"name"), None);
     }
 
     #[test]
@@ -671,9 +710,9 @@ mod tests {
     #[test]
     fn measuring_reads_the_dictionary_but_does_not_add_to_it() {
         let ctx = EncodeContext::new().with_compression();
-        ctx.record_compression(b"name", 12);
+        ctx.record_compression(b"name", &encoder_at(12));
         let measuring = ctx.as_measuring();
-        measuring.record_compression(b"other", 3);
+        measuring.record_compression(b"other", &encoder_at(3));
         assert_eq!(measuring.compression_offset(b"name"), Some(12));
         assert_eq!(measuring.compression_offset(b"other"), Some(3));
         assert_eq!(ctx.compression_offset(b"other"), None);

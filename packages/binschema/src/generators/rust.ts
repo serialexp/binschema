@@ -24,6 +24,7 @@ import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName,
   toRustLocalName, toRustTypeName,
 } from "./rust-names.js";
+import { pointerLayout } from "./back-reference.js";
 import { joinBitRuns } from "./measurable-size.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
@@ -640,9 +641,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
   // Special handling for back_reference type aliases
   if (typeDef.type === "back_reference") {
     const targetType = typeDef.target_type;
-    const storage = typeDef.storage || "uint16";
-    const offsetMask = typeDef.offset_mask || "0x3FFF";
-    const offsetFrom = typeDef.offset_from || "message_start";
+    const { storage, mask, relative } = pointerLayout(typeDef);
     const backRefEndianness = typeDef.endianness || defaultEndianness;
     const rustEndianness = mapEndianness(backRefEndianness);
 
@@ -691,17 +690,12 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
         lines.push(`        let reference_value = decoder.read_uint16(Endianness::${rustEndianness})?;`);
     }
 
-    lines.push(`        let offset = (reference_value & ${offsetMask}) as usize;`);
+    lines.push(`        let offset = (reference_value & ${mask}) as usize;`);
     lines.push(``);
     lines.push(`        // Save current position and seek to the referenced offset`);
     lines.push(`        let outer_view = decoder.view_input();`);
 
-    if (offsetFrom === "current_position") {
-      lines.push(`        decoder.seek(decoder.position() + offset)?;`);
-    } else {
-      // message_start
-      lines.push(`        decoder.seek(offset)?;`);
-    }
+    lines.push(`        decoder.${relative ? "seek_back" : "seek"}(offset)?;`);
 
     lines.push(``);
     lines.push(`        // Decode the target type at the referenced position`);
@@ -3052,9 +3046,7 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
  */
 function generateDecodeBackReference(field: any, varName: string, endianness: string, indent: string, schema: BinarySchema): string[] {
   const lines: string[] = [];
-  const storage = field.storage || "uint16";
-  const offsetMask = field.offset_mask || "0x3FFF";
-  const offsetFrom = field.offset_from || "message_start";
+  const { storage, mask, relative } = pointerLayout(field);
   const targetType = field.target_type;
   const storageEndianness = field.endianness || endianness;
   const rustEndianness = mapEndianness(storageEndianness);
@@ -3082,17 +3074,12 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
       lines.push(`${indent}let reference_value = decoder.read_uint16(Endianness::${rustEndianness})?;`);
   }
 
-  lines.push(`${indent}let offset = (reference_value & ${offsetMask}) as usize;`);
+  lines.push(`${indent}let offset = (reference_value & ${mask}) as usize;`);
   lines.push(``);
   lines.push(`${indent}// Save current position and seek to the referenced offset`);
   lines.push(`${indent}let outer_view = decoder.view_input();`);
 
-  if (offsetFrom === "current_position") {
-    lines.push(`${indent}decoder.seek(decoder.position() + offset)?;`);
-  } else {
-    // message_start
-    lines.push(`${indent}decoder.seek(offset)?;`);
-  }
+  lines.push(`${indent}decoder.${relative ? "seek_back" : "seek"}(offset)?;`);
 
   lines.push(``);
   lines.push(`${indent}// Decode the target type at the referenced position`);

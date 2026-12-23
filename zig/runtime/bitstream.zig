@@ -741,12 +741,20 @@ pub const BitStreamDecoder = struct {
         return result;
     }
 
-    /// Zero-copy read of the byte run up to (and consuming) the next
-    /// `terminator` byte. The returned slice excludes the terminator and
-    /// aliases the input buffer. Errors with IncompleteData if no terminator
-    /// is found before end of input.
-    pub fn readUntilByte(self: *BitStreamDecoder, terminator: u8) Error![]const u8 {
-        if (self.bit_offset != 0) return error.AlignmentRequired;
+    /// Read the byte run up to (and consuming) the next `terminator` byte. The
+    /// returned slice excludes the terminator. It aliases the input buffer, unless
+    /// the run starts in the middle of a byte: then it is a copy from `allocator`.
+    /// Errors with IncompleteData if no terminator is found before end of input.
+    pub fn readUntilByte(self: *BitStreamDecoder, allocator: std.mem.Allocator, terminator: u8) Error![]const u8 {
+        if (self.bit_offset != 0) {
+            var copy: std.ArrayList(u8) = .empty;
+            errdefer copy.deinit(allocator);
+            while (true) {
+                const byte = try self.readUint8();
+                if (byte == terminator) return copy.toOwnedSlice(allocator);
+                try copy.append(allocator, byte);
+            }
+        }
         const start = self.byte_offset;
         var i = start;
         while (i < self.bytes.len) : (i += 1) {
@@ -954,6 +962,11 @@ pub const BitStreamDecoder = struct {
         if (offset > self.bytes.len) return error.OutOfBounds;
         self.byte_offset = offset;
         self.bit_offset = 0;
+    }
+
+    /// The position `distance` bytes before the current byte.
+    pub fn positionBefore(self: *const BitStreamDecoder, distance: usize) Error!usize {
+        return std.math.sub(usize, self.byte_offset, distance) catch error.OutOfBounds;
     }
 
     /// Make the whole input readable for a read at an absolute position, which

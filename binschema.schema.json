@@ -1294,7 +1294,7 @@
                           "additionalProperties": false
                         },
                         {
-                          "description": "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression). Offset is always from message start.",
+                          "description": "Backward reference to data at an earlier position in the message. Used for compression via backwards references (like DNS name compression).",
                           "type": "object",
                           "properties": {
                             "type": {
@@ -2928,7 +2928,7 @@
       "pattern": "^0x[0-9A-Fa-f]+$"
     },
     "__schema17": {
-      "description": "Reference point for offset calculation. 'message_start' = offset from beginning of message (byte 0), 'current_position' = relative offset from current read position",
+      "description": "What the offset counts from. 'message_start' = position of the target in the message (from byte 0), 'current_position' = distance back from the end of the reference to the target",
       "type": "string",
       "enum": [
         "message_start",

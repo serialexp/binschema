@@ -5,6 +5,7 @@
  */
 
 import type { BinarySchema } from "../schema/binary-schema.js";
+import { pointerLayout } from "./back-reference.js";
 import { nestingTypes, referencedTypes } from "./recursion.js";
 
 /** What encoding a type takes from the context, for itself or for a type inside it. */
@@ -26,6 +27,7 @@ interface ContextAnalysis {
   referencedNames: ReadonlySet<string>;
   selectedFields: ReadonlySet<string>;
   hasBackReferences: boolean;
+  hasRelativeBackReferences: boolean;
 }
 
 const NONE: EncodeContextNeeds = { references: false, correlates: false, offsets: false };
@@ -89,8 +91,12 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   const referencedNames = new Set<string>();
   const selectedFields = new Set<string>();
   let hasBackReferences = false;
+  let hasRelativeBackReferences = false;
   visitNodes(types, (node) => {
-    if (node.type === "back_reference") hasBackReferences = true;
+    if (node.type === "back_reference") {
+      hasBackReferences = true;
+      if (pointerLayout(node).relative) hasRelativeBackReferences = true;
+    }
     for (const path of contextPaths(node)) {
       const [, array, itemField] = isSumOfItems(node) ? [path, bareName(path)] : path.match(SELECTOR) ?? [];
       if (array) selectedArrays.add(array);
@@ -105,7 +111,7 @@ function analyze(schema: BinarySchema): ContextAnalysis {
     }
   });
 
-  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences };
+  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences };
   const own = new Map<string, EncodeContextNeeds>();
   const users = new Map<string, string[]>(Object.keys(types).map((name) => [name, []]));
   for (const [name, typeDef] of Object.entries(types)) {
@@ -199,6 +205,15 @@ export function arraysNamed(names: ReadonlySet<string>, fields: readonly any[], 
 /** Whether the schema has a back_reference anywhere, and encoders have to remember what they wrote. */
 export function hasBackReferences(schema: BinarySchema): boolean {
   return analyze(schema).hasBackReferences;
+}
+
+/**
+ * Whether encoders remember the latest place where a value was written in full, and not
+ * the first one. The first is within reach of the most positions in a message, but the
+ * latest is the closest to a pointer that holds a distance.
+ */
+export function pointsToLatest(schema: BinarySchema): boolean {
+  return analyze(schema).hasRelativeBackReferences;
 }
 
 /** Every name in a path to a value further out: what a struct has to offer the types inside it. */

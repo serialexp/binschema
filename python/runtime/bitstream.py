@@ -288,6 +288,13 @@ class EncodeContext:
             del stack[-levels:]
         return context
 
+    def record_value(self, key: str, encoder: "BitStreamEncoder", latest: bool = False) -> None:
+        """A value is about to be written with `encoder`, and a back_reference can point
+        to it. It points to the first place where a value was written, or to the `latest`.
+        One that starts in the middle of a byte has no offset to point to."""
+        if encoder.bit_position % 8 == 0 and (latest or key not in self.compression_dict):
+            self.compression_dict[key] = self.absolute_byte_offset + encoder.byte_offset
+
     def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
         """Before a struct with an array that selectors look into, given the type and
         value of its items: whatever comes before the array can refer to it already."""

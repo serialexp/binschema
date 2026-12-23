@@ -378,7 +378,7 @@ func LengthOf(value interface{}, encoding string) (uint64, error) {
 	return 0, fmt.Errorf("a %T has no length", value)
 }
 
-// RecordedOffset tells where these bytes, an encoded value, were first written.
+// RecordedOffset tells where these bytes, an encoded value, were written before.
 func (ctx *EncodingContext) RecordedOffset(encoded []byte) (int, bool) {
 	if ctx == nil {
 		return 0, false
@@ -387,17 +387,35 @@ func (ctx *EncodingContext) RecordedOffset(encoded []byte) (int, bool) {
 	return offset, ok
 }
 
-// RecordValue tells that these bytes are written at offset, unless they were before.
-func (ctx *EncodingContext) RecordValue(encoded []byte, offset int) {
-	if ctx == nil {
+// RecordedDistance tells how far before the end of a pointer of size bytes, written
+// next with encoder, these bytes were written. It is not negative: a value that is
+// only measured may seem to come before its target.
+func (ctx *EncodingContext) RecordedDistance(encoded []byte, encoder *BitStreamEncoder, size int) (int, bool) {
+	offset, ok := ctx.RecordedOffset(encoded)
+	if !ok {
+		return 0, false
+	}
+	return max(0, ctx.ByteOffset+encoder.CompletedBytes()+size-offset), true
+}
+
+// RecordValue tells that these bytes are written next with encoder, for the
+// back_references that follow. If they were written before, those keep pointing there.
+func (ctx *EncodingContext) RecordValue(encoded []byte, encoder *BitStreamEncoder) {
+	if _, ok := ctx.RecordedOffset(encoded); !ok {
+		ctx.RecordLatestValue(encoded, encoder)
+	}
+}
+
+// RecordLatestValue is RecordValue for back_references that point to the latest place.
+// A value that starts in the middle of a byte has no offset to point to.
+func (ctx *EncodingContext) RecordLatestValue(encoded []byte, encoder *BitStreamEncoder) {
+	if ctx == nil || encoder.bitOffset != 0 {
 		return
 	}
 	if ctx.CompressionDict == nil {
 		ctx.CompressionDict = make(map[string]int)
 	}
-	if _, ok := ctx.CompressionDict[string(encoded)]; !ok {
-		ctx.CompressionDict[string(encoded)] = offset
-	}
+	ctx.CompressionDict[string(encoded)] = ctx.ByteOffset + encoder.CompletedBytes()
 }
 
 // OnItsOwn creates the context for encoding a value as if nothing were written yet.

@@ -12,6 +12,8 @@ import {
   combineNeeds, contextNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, unionMembers,
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
+import { pointerLayout } from "./back-reference.js";
+import { pointsToLatest } from "./encode-context.js";
 import { measuredParentPaths, placedSizeFields } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
@@ -237,9 +239,14 @@ export function generateNumberEnumEncoder(repr: string, rustRepr: string, schema
   return encodeFunctions(ownNeeds([], schema), schema, [`        ${emitEncoderWrite(repr, `*self as ${rustRepr}`, endianness, false)}`]);
 }
 
+/** The method that remembers where a value is written in full. */
+function recordCompression(schema: BinarySchema): string {
+  return pointsToLatest(schema) ? "record_latest_compression" : "record_compression";
+}
+
 /** The encoding functions of the enum `enumName` of a union, plus the name of the type it holds. */
 export function generateUnionEncoder(enumName: string, memberTypes: string[], schema: BinarySchema): string[] {
-  const needs = combineNeeds(memberTypes.map((type) => contextNeeds(type, schema)));
+  const needs = contextNeeds({ type: "choice", choices: memberTypes.map((type) => ({ type })) }, schema);
   const arms = memberTypes.flatMap((type) => {
     const arm = `            ${enumName}::${toRustTypeName(type)}(v) =>`;
     if (needs.dictionary && (schema.types[type] as any)?.type === "string") {
@@ -247,7 +254,7 @@ export function generateUnionEncoder(enumName: string, memberTypes: string[], sc
         `${arm} {`,
         `                // A later back reference may point here`,
         `                let bytes = v.encode()?;`,
-        `                ctx.record_compression(&bytes, encoder.byte_offset());`,
+        `                ctx.${recordCompression(schema)}(&bytes, encoder);`,
         `                encoder.write_slice(&bytes);`,
         `            }`,
       ];
@@ -268,18 +275,17 @@ export function generateUnionEncoder(enumName: string, memberTypes: string[], sc
 
 /** The encoding functions of a tuple struct around the target of a back reference. */
 export function generateBackReferenceEncoder(definition: any, typeName: string, schema: BinarySchema): string[] {
-  const { storage = "uint16", offset_mask: offsetMask = "0x3FFF" } = definition;
+  const { storage, size, mask, marker, relative } = pointerLayout(definition);
   const rustEndianness = mapEndianness(definition.endianness || schema.config?.endianness || "big_endian");
-  // The two highest bits tell a pointer from what may stand there instead
-  const marker = ({ uint8: "0xC0", uint16: "0xC000", uint32: "0xC0000000" } as Record<string, string>)[storage];
   const type = mapPrimitiveToRustType(storage);
+  const offset = relative ? `ctx.compression_distance(&target_bytes, encoder, ${size})` : `ctx.compression_offset(&target_bytes)`;
   return encodeFunctions(contextNeeds(typeName, schema), schema, [
     `        let target_bytes = self.0.encode()?;`,
-    `        if let Some(offset) = ctx.compression_offset(&target_bytes) {`,
-    `            ${emitEncoderWrite(storage, `${marker} | (offset as ${type} & ${offsetMask})`, rustEndianness, false)}`,
+    `        if let Some(offset) = ${offset}.filter(|offset| offset & ${mask} == *offset) {`,
+    `            ${emitEncoderWrite(storage, `${marker} | offset as ${type}`, rustEndianness, false)}`,
     `            return Ok(());`,
     `        }`,
-    `        ctx.record_compression(&target_bytes, encoder.byte_offset());`,
+    `        ctx.${recordCompression(schema)}(&target_bytes, encoder);`,
     `        encoder.write_slice(&target_bytes);`,
   ]);
 }

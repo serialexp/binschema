@@ -650,6 +650,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     Measure it by encoding it with a context marked as measuring, and let the error
     through. (`length-in-context.test.ts`)
 
+28. **A back reference is only as good as its reach.** The encoder may write a pointer
+    if the offset fits `offset_mask` (`offset & mask == offset`), else the value in
+    full; no generator checked, so far names decoded as something else. An offset
+    counts from the start of the message or, with `offset_from: current_position`,
+    back from the end of the pointer. In the second case remember the latest place of
+    a value and not the first, also for a plain text in a union. A value that starts
+    inside a byte has no offset at all. `generators/back-reference.ts` has the
+    layout; suites `back_reference_*`.
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

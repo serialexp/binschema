@@ -2,6 +2,7 @@
 // ABOUTME: and what an enclosing struct has to put in it for the types nested in it
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
+import { hasBackReferences } from "./encode-context.js";
 
 // ===== Computed field targets =====
 
@@ -116,6 +117,15 @@ export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
   };
 }
 
+/** What the unions in this shape need themselves: a back reference can point to a text in one. */
+function unionNeeds(shape: any, schema: BinarySchema): ContextNeeds {
+  if (shape?.type === "array") return unionNeeds(shape.items, schema);
+  if (shape?.type === "optional") return unionNeeds(shape.value_type, schema);
+  if (!Array.isArray(shape?.variants ?? shape?.choices) || !hasBackReferences(schema)) return NO_NEEDS;
+  const holdsText = unionMembers(shape).some((member) => (schema.types[member] as any)?.type === "string");
+  return holdsText ? { ...NO_NEEDS, dictionary: true, offset: true } : NO_NEEDS;
+}
+
 interface TypeNode {
   own: ContextNeeds;
   references: string[];
@@ -125,7 +135,7 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   const definition = schema.types[typeName] as any;
   if (definition.sequence) {
     return {
-      own: ownNeeds(definition.sequence, schema),
+      own: combineNeeds([ownNeeds(definition.sequence, schema), ...definition.sequence.map((field: Field) => unionNeeds(field, schema))]),
       references: definition.sequence.flatMap((field: Field) => referencedTypes(field, schema)),
     };
   }
@@ -134,8 +144,8 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   }
   // The variants of an enum are numbers by name
   if (definition.variants && !Array.isArray(definition.variants)) return { own: NO_NEEDS, references: [] };
-  if (definition.variants) return { own: NO_NEEDS, references: unionMembers(definition) };
-  return { own: NO_NEEDS, references: referencedTypes(definition, schema) };
+  if (definition.variants) return { own: unionNeeds(definition, schema), references: unionMembers(definition) };
+  return { own: unionNeeds(definition, schema), references: referencedTypes(definition, schema) };
 }
 
 const needsCache = new WeakMap<BinarySchema, Map<string, ContextNeeds>>();
@@ -166,7 +176,7 @@ export function typeContextNeeds(typeName: string, schema: BinarySchema): Contex
 
 /** What encoding a value of this shape (a field, array items, or a type name) needs. */
 export function contextNeeds(shape: any, schema: BinarySchema): ContextNeeds {
-  return combineNeeds(referencedTypes(shape, schema).map((name) => typeContextNeeds(name, schema)));
+  return combineNeeds([unionNeeds(shape, schema), ...referencedTypes(shape, schema).map((name) => typeContextNeeds(name, schema))]);
 }
 
 /** Whether the encoder of something with these needs takes a context. */
