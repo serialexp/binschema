@@ -28,6 +28,7 @@ import {
   valueLength,
 } from "./computed.js";
 import { needsConditionalValue } from "../conditional-value.js";
+import { requiredItems, wrongLengthMessage } from "../fixed-length.js";
 import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
 import { emitOptionalEncode } from "./optional.js";
@@ -338,34 +339,22 @@ function emitStringEncode(field: any, value: string, ctx: EmitCtx, indent: strin
 
 function emitBytesEncode(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const kind = field.kind;
-  const lines: string[] = [];
+  const lines: string[] = emitLengthCheck(field, value, indent);
 
-  if (kind === "fixed" && field.length !== undefined) {
-    return emitFixedBlobEncode(value, field.length, indent);
-  }
   if (kind === "length_prefixed") {
     lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
     lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
     return lines;
   }
-  if (field.length !== undefined) {
-    return emitFixedBlobEncode(value, field.length, indent);
-  }
-  // field_referenced / raw: write the slice as-is.
+  // Of a fixed length, or with its length elsewhere: write the slice as-is.
   lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
   return lines;
 }
 
-/** Write up to `len` bytes of a slice, zero-padding the remainder. */
-function emitFixedBlobEncode(value: string, len: number, indent: string): string[] {
-  const n = uniqueVar("_n");
-  const pad = uniqueVar("_pad");
-  return [
-    `${indent}const ${n} = @min(${value}.len, @as(usize, ${len}));`,
-    `${indent}try ${ENC}.writeBytes(${value}[0..${n}]);`,
-    `${indent}var ${pad}: usize = @as(usize, ${len}) - ${n};`,
-    `${indent}while (${pad} > 0) : (${pad} -= 1) try ${ENC}.writeUint8(0);`,
-  ];
+/** Fail unless a fixed-length value has as many items as it should. */
+function emitLengthCheck(field: any, value: string, indent: string): string[] {
+  if (requiredItems(field) === undefined) return [];
+  return [`${indent}if (${value}.len != ${field.length}) return error.InvalidValue; // ${wrongLengthMessage(field)}another number`];
 }
 
 // ---------------------------------------------------------------------------
@@ -378,7 +367,7 @@ function emitArrayEncode(field: any, value: string, ctx: EmitCtx, indent: string
   }
   const kind = field.kind;
   const items = field.items;
-  const lines: string[] = [];
+  const lines: string[] = emitLengthCheck(field, value, indent);
 
   // length_prefixed_items: an outer count prefix, then EACH element is framed by
   // its own byte-length prefix. We reserve a placeholder for the per-item length,

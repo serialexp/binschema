@@ -9,6 +9,7 @@ import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
+import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
@@ -392,19 +393,22 @@ function generatePaddingEncode(field: any, indent: string): string {
   return code;
 }
 
+/** Fail unless a fixed-length value has as many items as it should. */
+function generateLengthCheck(field: any, value: string, indent: string): string {
+  if (requiredItems(field) === undefined) return '';
+  return (
+    `${indent}if len(${value}) != ${field.length}:\n` +
+    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(wrongLengthMessage(field))} + str(len(${value})))\n`
+  );
+}
+
 function generateBytesEncode(field: any, fieldAccess: string, indent: string, endianness: string): string {
-  let code = '';
+  let code = generateLengthCheck(field, fieldAccess, indent);
   const kind = field.kind;
 
   if (kind === "length_prefixed") {
     const lengthType = pyLengthPrefixType(field);
     code += generateLengthPrefixEncode(lengthType, `len(${fieldAccess})`, indent, endianness);
-  } else if (kind === "fixed" && field.length !== undefined) {
-    // Fixed length - pad or truncate
-    code += `${indent}encoder.write_bytes(${fieldAccess}[:${field.length}])\n`;
-    code += `${indent}for _ in range(${field.length} - len(${fieldAccess})):\n`;
-    code += `${indent}    encoder.write_uint8(0)\n`;
-    return code;
   }
   code += `${indent}encoder.write_bytes(${fieldAccess})\n`;
   return code;
@@ -656,7 +660,7 @@ function framedContent(field: any, prefixType: string, uid: number, schema: Bina
 }
 
 function generateArrayEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
-  let code = '';
+  let code = generateLengthCheck(field, fieldAccess, indent);
   const items = field.items;
   const kind = field.kind;
 

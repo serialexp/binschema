@@ -155,3 +155,36 @@ export const bytesWithOtherFieldsTestSuite = defineTestSuite({
     },
   ]
 });
+
+export const bytesNamedFieldTestSuite = defineTestSuite({
+  name: "bytes_named_field",
+  description: "Bytes with a type name, wherever a type can be used",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Digest": { type: "bytes", kind: "fixed", length: 2 },
+      "Blob": { type: "bytes", kind: "length_prefixed", length_type: "uint8" },
+      "Alias": { type: "Blob" },
+      "Part": { sequence: [{ name: "digest", type: "Digest" }] },
+      "Message": {
+        sequence: [
+          { name: "digest", type: "Digest" },
+          { name: "blob", type: "Blob" },
+          { name: "alias", type: "Alias" },
+          { name: "part", type: "Part" },
+          { name: "blobs", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Blob" } },
+          { name: "maybe", type: "optional", value_type: "Blob" },
+          { name: "end", type: "uint8" },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "one of each",
+      value: { digest: [1, 2], blob: [3], alias: [4, 5], part: { digest: [6, 7] }, blobs: [[], [8]], maybe: [9], end: 10 },
+      bytes: [1, 2, 1, 3, 2, 4, 5, 6, 7, 2, 0, 1, 8, 1, 1, 9, 10],
+    },
+  ],
+});

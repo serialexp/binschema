@@ -1344,6 +1344,9 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 				result += "\t\t\t\t\t{Value: " + formatArrayTypeAliasValue(elemArr, typeDef, types, typePrefix, itemType) + "},\n"
 			} else if typeDefType == "enum" {
 				result += "\t\t\t\t\t" + formatValueWithType(elem, "uint32") + ",\n"
+			} else if elem != nil {
+				// Bytes, or an alias
+				result += "\t\t\t\t\t" + formatValueWithSchema(elem, map[string]interface{}{"type": itemType}, types, typePrefix, "", "") + ",\n"
 			} else {
 				panic(fmt.Sprintf("cannot state an item of type %s in Go: %v", itemType, elem))
 			}

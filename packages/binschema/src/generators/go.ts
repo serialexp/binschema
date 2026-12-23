@@ -11,6 +11,7 @@ import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { aliasDepth, arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
+import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
@@ -2928,28 +2929,9 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
   // Use field-level endianness from inline object if available
   const valueEndianness = (valueField as any).endianness || endianness;
   const valueRuntimeEndianness = mapEndianness(valueEndianness);
-  // Special-case bytes: the array-encoder path used by `bytes` writes
-  // `result.{fieldName}`/`for _, *x := range` patterns that break when
-  // fieldName is empty (optional). Inline the byte encoding instead.
-  if ((valueField as any).type === "bytes") {
-    const kind = (valueField as any).kind || "fixed";
-    const inner = indent + "\t";
-    const ref = `(*${fieldName})`;
-    if (kind === "length_prefixed") {
-      lines.push(goLengthPrefixWrite(valueField, `len(${ref})`, valueRuntimeEndianness, inner));
-    }
-    lines.push(`${inner}for _, b := range ${ref} {`);
-    lines.push(`${inner}\tencoder.WriteUint8(b)`);
-    lines.push(`${inner}}`);
-    if (kind === "null_terminated") {
-      lines.push(`${inner}encoder.WriteUint8(0)`);
-    }
-  } else {
-    // The type switch on a union needs the parentheses
-    const value = ["choice", "discriminated_union"].includes(valueField.type) ? `(*${fieldName})` : `*${fieldName}`;
-    const innerLines = generateEncodeFieldImpl(valueField, value, valueEndianness, valueRuntimeEndianness, indent + "\t", schema);
-    lines.push(...innerLines);
-  }
+  // Indexing, ranging and a type switch need the parentheses
+  const value = ["bytes", "array", "choice", "discriminated_union"].includes(valueField.type) ? `(*${fieldName})` : `*${fieldName}`;
+  lines.push(...generateEncodeFieldImpl(valueField, value, valueEndianness, valueRuntimeEndianness, indent + "\t", schema));
 
   lines.push(`${indent}} else {`);
 
@@ -3070,6 +3052,14 @@ function generateEncodeArrayItems(
   const lines: string[] = [];
   const kind = field.kind;
   const items = field.items;
+
+  if (requiredItems(field) !== undefined) {
+    lines.push(
+      `${indent}if len(${fieldName}) != ${field.length} {`,
+      `${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "%s%d", ${JSON.stringify(wrongLengthMessage(field))}, len(${fieldName}))`,
+      `${indent}}`,
+    );
+  }
 
   // Write length prefix for length_prefixed arrays
   if (kind === "length_prefixed" || kind === "length_prefixed_items") {

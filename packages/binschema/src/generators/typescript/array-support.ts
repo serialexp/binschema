@@ -12,6 +12,7 @@ import { convertCountToTypeScript } from "./conditional.js";
 import { deltaBetween, deltaOperand, deltaZero, wrapToItem } from "./delta.js";
 import { minArrayItemBits } from "../min-encoded-bits.js";
 import { definitionContextNeeds } from "../encode-context.js";
+import { requiredItems, wrongLengthMessage } from "../fixed-length.js";
 import { fixedWidthOf } from "../measurable-size.js";
 import { unionItems } from "./encode-context.js";
 import { measuringContext } from "./size-calculation.js";
@@ -149,15 +150,13 @@ export function generateEncodeArray(
   // Note: field_referenced arrays don't write their own length -
   // the length field was already written earlier in the sequence
 
-  const fieldName = field.name || valuePath.split('.').pop() || 'array';
-
-  // Validate fixed-length arrays have correct length
-  if (field.kind === "fixed" && field.length !== undefined) {
-    code += `${indent}// Validate fixed-length array\n`;
+  if (requiredItems(field) !== undefined) {
     code += `${indent}if (${valuePath}.length !== ${field.length}) {\n`;
-    code += `${indent}  throw new Error(\`Array '${fieldName}' must have exactly ${field.length} elements, got \${${valuePath}.length}\`);\n`;
+    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(wrongLengthMessage(field))} + ${valuePath}.length);\n`;
     code += `${indent}}\n`;
   }
+
+  const fieldName = field.name || valuePath.split('.').pop() || 'array';
 
   // Write array elements
   // Use unique variable name to avoid shadowing in nested arrays

@@ -516,7 +516,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     - [x] `position_of` in a nested struct counted from the start of the message in
       Rust, and from the start of the struct in TypeScript. (C16)
     - [x] A Rust alias of an array of an inline `choice` got no enum for it. (C16)
-    - [ ] Rust does not check the length of a fixed array on encode.
+    - [x] Only TypeScript checked the length of a `fixed` array or `bytes` on encode;
+      Python and Zig padded or cut off `bytes`. All targets refuse it now. A field of
+      a named `bytes` type was skipped by the TypeScript decoder. Suites
+      `fixed_length_mismatch`, `bytes_named_field`.
   - [x] A `../` target that is conditional: a nested `count_of`/`length_of`
     did not know whether the parent writes it. (C9, `unwritten_field_*`)
   - [x] The generated TypeScript of `count_of` with `../` does not pass strict

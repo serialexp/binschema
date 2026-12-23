@@ -4,6 +4,7 @@
 import { type BinarySchema, type Field, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { missingConditionalMessage } from "./conditional-value.js";
+import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { arrayAliasDepth, resolveAlias } from "../schema/type-alias.js";
 import {
   itemField, optionalValue, textPath,
@@ -815,7 +816,7 @@ function encodeArray(field: any, place: string, scope: EncodeScope, indent: stri
   return scoped(arrayStatements(field, place, scope, indent, aligned), indent);
 }
 
-/** What precedes the items of an array that says how many there are. */
+/** What precedes the items of an array that says how many there are, or checks it. */
 function encodeItemCount(field: any, place: string, scope: EncodeScope, indent: string): string[] {
   const rustEndianness = mapEndianness(field.endianness || scope.endianness);
   const count = `${receiver(place)}.len()`;
@@ -835,6 +836,12 @@ function encodeItemCount(field: any, place: string, scope: EncodeScope, indent: 
         `${indent}}`,
       ];
     }
+    case "fixed":
+      return requiredItems(field) === undefined ? [] : [
+        `${indent}if ${count} != ${field.length} {`,
+        `${indent}    return Err(BinSchemaError::InvalidValue(format!("{}{}", ${JSON.stringify(wrongLengthMessage(field))}, ${count})));`,
+        `${indent}}`,
+      ];
     default:
       return [];
   }

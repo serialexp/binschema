@@ -207,11 +207,9 @@ fn prefix_type_names(code: &str, prefix: &str) -> String {
             &format!("pub type {}", prefixed),
         );
 
-        // Replace impl block
-        result = result.replace(
-            &format!("impl {}", type_name),
-            &format!("impl {}", prefixed),
-        );
+        // Replace impl block; a type called `Part` is no `PartialEq`
+        let re_impl = regex::Regex::new(&format!(r"\bimpl {}\b", regex::escape(type_name))).unwrap();
+        result = re_impl.replace_all(&result, format!("impl {}", prefixed)).to_string();
 
         // Replace type references in various contexts:
         // 1. Enum variant with tuple: `Variant(TypeName)` or `Variant(TypeName,`

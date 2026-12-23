@@ -1550,8 +1550,8 @@ function generateEncodeInFull(
     return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
 
-  // Handle standalone array types - encode using the aliased array type
-  if (typeDefAny.type === 'array') {
+  // Handle standalone array and bytes types - encode using the aliased type
+  if (typeDefAny.type === 'array' || typeDefAny.type === 'bytes') {
     const pseudoField = { ...typeDefAny, name: valuePath.split('.').pop() };
     return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
@@ -2244,8 +2244,8 @@ function generateDecodeTypeReference(
     return generateDecodeFieldCoreImpl(pseudoField, schema, globalEndianness, fieldName, indent);
   }
 
-  // Handle standalone array types - decode using the aliased array type
-  if (typeDefAny.type === 'array') {
+  // Handle standalone array and bytes types - decode using the aliased type
+  if (typeDefAny.type === 'array' || typeDefAny.type === 'bytes') {
     const pseudoField = { ...typeDefAny, name: fieldName.split('.').pop() };
     return generateDecodeFieldCoreImpl(pseudoField, schema, globalEndianness, fieldName, indent);
   }
