@@ -186,8 +186,8 @@ function analyze(schema: BinarySchema): ContextAnalysis {
         if (array) positionedArrays.add(array);
         else positionedFields.add(bareName(path));
       }
-      // Selectors and positions are looked up on their own, not in the fields around
-      if (array || node.computed?.type === "position_of") continue;
+      // Selectors, positions and sizes to add up are looked up on their own, not in the fields around
+      if (array || ["position_of", "sum_of_sizes"].includes(node.computed?.type)) continue;
       for (const name of path.match(/[A-Za-z_]\w*/g) ?? []) referencedNames.add(name);
     }
   });

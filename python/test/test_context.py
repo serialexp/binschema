@@ -46,6 +46,20 @@ class ParentLengthTest(unittest.TestCase):
         self.assertEqual(context.arrays, [])
 
 
+class SummedSizeTest(unittest.TestCase):
+    def test_content_counts_if_that_is_known_and_else_the_encoded_size(self):
+        context = EncodeContext()
+        context.enter_struct({}, {"text": _FieldSize(lambda _: 9)})
+        context.enter_struct({}, {
+            "text": _FieldSize(lambda _: 4), "text:content": _FieldSize(lambda _: 3), "pair": _FieldSize(lambda _: 2),
+        })
+        context.enter_struct({})
+        self.assertEqual([context.summed_size(1, "text"), context.summed_size(1, "pair"), context.summed_size(2, "text")], [3, 2, 9])
+        for levels, path in (2, "pair"), (3, "text"):
+            with self.assertRaises(BinSchemaError):
+                context.summed_size(levels, path)
+
+
 class PlacedFieldSizeTest(unittest.TestCase):
     def setUp(self):
         self.next = 4

@@ -1910,7 +1910,7 @@
           "type": "string"
         },
         "targets": {
-          "description": "Array of field paths to sum sizes of. Used by sum_of_sizes",
+          "description": "Paths to fields of the structs around this one, like '../payload', to add up the sizes of. Used by sum_of_sizes. An inline string, bytes or array counts as what it holds, without prefix or terminator, an inline number as the bytes it takes, and a field of a named type or a union as all its bytes. A field that is not there counts as 0",
           "type": "array",
           "items": {
             "type": "string"

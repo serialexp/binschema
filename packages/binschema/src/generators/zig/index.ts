@@ -60,6 +60,7 @@ import {
   frameStartVar,
   trackedArrayFields,
   trackedArrayVar,
+  countsContent,
   frameFields,
   schemaHasAncestorFieldRefs,
   emitFrameLengthRegistration,
@@ -291,7 +292,9 @@ function generateStructCode(
         encBody.push(`        const ${frameStartVar(field.name)} = ${ENC}.byteOffset();`);
         if (isOnParentPath(field.name, schema)) encBody.push(`        const ${frameMarkVar(field.name)} = ${CTX}.frameMark();`);
       }
-      const code = generateFieldEncode(field, emit);
+      const contentVar = countsContent(field, schema) ? uniqueVar("_content") : undefined;
+      if (contentVar) encBody.push(`        var ${contentVar}: u64 = 0;`);
+      const code = generateFieldEncode(contentVar ? { ...field, contentVar } : field, emit);
       const placeholder = `const ${placeholderVar(field.name)} =`;
       encBody.push(...(declare === "var" && isBackpatched(field, emit) ? code.map((line) => line.replace(placeholder, placeholder.replace("const", "var"))) : code));
       if (field.name && (crcTargets.has(field.name) || lenTargets.has(field.name))) {
@@ -303,6 +306,7 @@ function generateStructCode(
         encBody.push(
           `        try ${CTX}.setRange(_frame, "${field.name}", ${frameStartVar(field.name)}, ${ENC}.byteOffset());`,
         );
+        if (contentVar) encBody.push(`        try ${CTX}.setContentSize(_frame, "${field.name}", (${contentVar} + 7) / 8);`);
         if (isOnParentPath(field.name, schema)) encBody.push(`        try ${CTX}.setFrame(_frame, "${field.name}", ${frameMarkVar(field.name)});`);
       }
     }

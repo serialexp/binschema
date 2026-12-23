@@ -381,6 +381,15 @@ class EncodeContext:
             return _logical_length(value, encoding)
         return size.get(self.trial_mode, lambda: self._measuring_parent(levels), while_measuring)
 
+    def summed_size(self, levels: int, path: str) -> int:
+        """What a sum_of_sizes counts of a field of the struct `levels` levels up: the bytes
+        of what it holds, or its encoded size if it has a type of its own or is a union."""
+        sizes = self.frames[-(levels + 1)].sizes if levels < len(self.frames) else {}
+        size = sizes.get(f"{path}:content") or sizes.get(path)
+        if size is None:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"The struct {levels} levels up has no field '{path}'")
+        return size.get(self.trial_mode, lambda: self._measuring_parent(levels))
+
     def _measuring_parent(self, levels: int) -> "EncodeContext":
         """The context for measuring a field of the struct `levels` levels up: where that
         is, with only the structs around it."""
@@ -519,19 +528,12 @@ class EncodeContext:
           local_position: the bit_position of the field in that encoder
           patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
           endianness:    "big_endian" | "little_endian"
-          operation:     "position" | "crc32" | "sum_of_sizes" | "selector_position"
+          operation:     "position" | "crc32" | "selector_position"
         """
         if p["owner_encoder"] is not encoder:
             return False
         operation = p["operation"]
-        if operation == "sum_of_sizes":
-            value = 0
-            for offsets, name in p["parent_field_targets"]:
-                extent = offsets.get(name)
-                if extent is None or "end" not in extent:  # not written yet, or not all of it
-                    return False
-                value += extent["end"] - extent["start"]
-        elif operation == "selector_position":
+        if operation == "selector_position":
             selected = p["selected"]
             if selected is None:
                 value = _not_found_position(p["patch_type"])

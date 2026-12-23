@@ -25,7 +25,7 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
-import { hasEncodedLength, measuredParentPaths, parentTargetPaths } from "../length-target.js";
+import { hasEncodedLength, measuredParentPaths, parentPath, parentTargetPaths, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
 import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
@@ -157,7 +157,8 @@ export function emitArrayLoop(
   ctx: EmitCtx,
   indent: string,
 ): string[] {
-  const { before = [], encode, after = [] } = item;
+  const { before = [], after = [] } = item;
+  const encode = field.contentVar ? countBits(item.encode, field.contentVar, indent + "    ") : item.encode;
   const tracked = ctx.trackedArrays?.has(field.name) ? trackedArrayVar(field.name) : null;
   const loop = (body: string[]) => [`${indent}for (${value}) |${itemVar}| {`, ...body, `${indent}}`];
   if (!tracked && !definitionContextNeeds(field.items, ctx.schema).correlates) return loop([...before, ...encode, ...after]);
@@ -190,6 +191,26 @@ export function emitArrayLoop(
   ];
 }
 
+/** Add the bits that this code writes to a variable. */
+export function countBits(encode: string[], variable: string, indent: string): string[] {
+  const start = uniqueVar("_counted_from");
+  return [
+    `${indent}const ${start} = ${ENC}.bitPosition();`,
+    ...encode,
+    `${indent}${variable} += ${ENC}.bitPosition() - ${start};`,
+  ];
+}
+
+/**
+ * Whether a `sum_of_sizes` in another struct counts less of this field than all it takes in
+ * the message. The code that encodes it then adds up the bits of its content in the variable
+ * that is named in its `contentVar`.
+ */
+export function countsContent(field: any, schema: any): boolean {
+  if (!["string", "bytes", "array", "optional"].includes(field.type) || field.const !== undefined) return false;
+  return [...summedPaths(schema)].some((path) => path.split(".").pop() === field.name);
+}
+
 /** Local var holding a position/crc placeholder handle for field `name`. */
 export function placeholderVar(name: string): string {
   return zigFieldLocal("_ph_", name);
@@ -211,7 +232,8 @@ export function frameStartVar(name: string): string {
  * item that a selector picks.
  */
 export function frameFields(fields: any[], schema: any): any[] {
-  const names = [contextReferencedNames(schema), positionedFields(schema), selectedFields(schema)];
+  const summed = new Set([...summedPaths(schema)].flatMap((path) => path.split(".")));
+  const names = [contextReferencedNames(schema), positionedFields(schema), selectedFields(schema), summed];
   return fields.filter((field) => names.some((set) => set.has(field.name)));
 }
 
@@ -310,7 +332,7 @@ function textEncodings(schema: any): ReadonlyMap<string, ReadonlySet<string>> {
  * The number of items of an array or bytes value, or of bytes that a string takes in
  * `textEncoding`, which is its own if not given.
  */
-function valueLength(field: any, access: string, schema: any, textEncoding?: string): string {
+export function valueLength(field: any, access: string, schema: any, textEncoding?: string): string {
   const definition = field?.type in schema.types ? resolveAlias(schema, field.type) : field;
   const encoding = definition?.type === "string" ? textEncoding ?? definition.encoding ?? "utf8" : "utf8";
   if (encoding === "latin1") return `(try ${RT}.latin1Length(${access}))`;
@@ -660,30 +682,11 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
   }
 
   if (t === "sum_of_sizes") {
-    // Sum the encoded byte spans of an explicit set of `../field` ancestor
-    // fields. Each target's range is recorded in the parent frame as it encodes;
-    // reserve a slot now and defer a parent_sum patch that reads those ranges
-    // once the whole tree is encoded.
-    const targets: string[] | undefined = computed.targets;
-    if (!Array.isArray(targets) || targets.length === 0) {
-      throw new ZigNotImplemented("sum_of_sizes without targets");
-    }
-    const parsed = targets.map((tg) => parsePlainParentRef(tg));
-    if (parsed.some((p) => p === null)) {
-      throw new ZigNotImplemented("sum_of_sizes with non-plain-parent targets");
-    }
-    const levels = parsed[0]!.levels;
-    if (parsed.some((p) => p!.levels !== levels)) {
-      throw new ZigNotImplemented("sum_of_sizes targets at differing parent depths");
-    }
-    const ph = placeholderVar(field.name);
-    const frame = `(${CTX}.frameAtLevel(${levels}) orelse return ${ERR}.SchemaMismatch)`;
-    const names = parsed.map((p) => `"${p!.name}"`).join(", ");
+    // A target may be written later: reserve a slot, and fill it in once the whole
+    // tree is encoded.
+    const targets = (computed.targets as string[]).map(parentPath).map(({ levelsUp, path }) => `.{ .levels = ${levelsUp}, .path = "${path}" }`);
     return [
-      `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
-      `${indent}try ${CTX}.addDeferredPatch(.{ .parent_sum = .{ ` +
-        `.slot = ${ph}, .endianness = ${e}, ` +
-        `.frame = ${frame}, .field_names = &[_][]const u8{ ${names} } } });`,
+      `${indent}try ${CTX}.sumLater(try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}(), ${e}, &.{ ${targets.join(", ")} });`,
     ];
   }
 

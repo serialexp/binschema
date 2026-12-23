@@ -10,7 +10,7 @@ import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-con
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, placedSizeFields } from "../length-target.js";
+import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -237,59 +237,6 @@ function generateRequiredItem(itemVar: string, selector: Selector, contextVar: s
 }
 
 /**
- * Helper function to generate runtime size computation code.
- * Generates code that computes the encoded byte size of a field at runtime by encoding to a temporary buffer.
- */
-function generateRuntimeSizeComputation(
-  targetPath: string,
-  globalEndianness: Endianness,
-  indent: string
-): { code: string; sizeVar: string } {
-  const sizeVar = `${targetPath.replace(/[^a-zA-Z0-9_]/g, "_")}_size`;
-  let code = "";
-
-  // For simplicity, we'll encode the value to a temporary encoder and measure the size
-  // This handles all types correctly (arrays, structs, strings, etc.)
-  code += `${indent}// Compute encoded size of ${targetPath}\n`;
-  code += `${indent}const ${sizeVar}_temp = new (this.constructor as any)() as BitStreamEncoder;\n`;
-  code += `${indent}const ${sizeVar}_val = ${targetPath};\n`;
-  code += `${indent}if (Array.isArray(${sizeVar}_val)) {\n`;
-  code += `${indent}  // Encode array elements\n`;
-  code += `${indent}  for (const item of ${sizeVar}_val) {\n`;
-  code += `${indent}    if (typeof item === 'number') {\n`;
-  code += `${indent}      if (Number.isInteger(item)) {\n`;
-  code += `${indent}        if (item >= 0 && item <= 255) {\n`;
-  code += `${indent}          ${sizeVar}_temp.writeUint8(item);\n`;
-  code += `${indent}        } else if (item >= 0 && item <= 65535) {\n`;
-  code += `${indent}          ${sizeVar}_temp.writeUint16(item, "${globalEndianness}");\n`;
-  code += `${indent}        } else {\n`;
-  code += `${indent}          ${sizeVar}_temp.writeUint32(item, "${globalEndianness}");\n`;
-  code += `${indent}        }\n`;
-  code += `${indent}      } else {\n`;
-  code += `${indent}        ${sizeVar}_temp.writeFloat64(item, "${globalEndianness}");\n`;
-  code += `${indent}      }\n`;
-  code += `${indent}    } else if (typeof item === 'bigint') {\n`;
-  code += `${indent}      ${sizeVar}_temp.writeUint64(item, "${globalEndianness}");\n`;
-  code += `${indent}    } else if (typeof item === 'object') {\n`;
-  code += `${indent}      throw new Error("sum_of_sizes does not support object array elements at runtime; use sum_of_type_sizes instead");\n`;
-  code += `${indent}    }\n`;
-  code += `${indent}  }\n`;
-  code += `${indent}} else if (typeof ${sizeVar}_val === 'string') {\n`;
-  code += `${indent}  // Encode string\n`;
-  code += `${indent}  const encoder = new globalThis.TextEncoder();\n`;
-  code += `${indent}  const bytes = encoder.encode(${sizeVar}_val);\n`;
-  code += `${indent}  for (const byte of bytes) {\n`;
-  code += `${indent}    ${sizeVar}_temp.writeUint8(byte);\n`;
-  code += `${indent}  }\n`;
-  code += `${indent}} else if (typeof ${sizeVar}_val === 'object' && ${sizeVar}_val !== null) {\n`;
-  code += `${indent}  throw new Error("sum_of_sizes does not support struct targets at runtime; use sum_of_type_sizes or length_of instead");\n`;
-  code += `${indent}}\n`;
-  code += `${indent}const ${sizeVar} = ${sizeVar}_temp.byteOffset;\n`;
-
-  return { code, sizeVar };
-}
-
-/**
  * Generate encoding code for computed field
  * Computes the value and writes it instead of reading from input
  */
@@ -366,18 +313,10 @@ export function generateEncodeComputedField(
     code += `${indent}// Computed field '${fieldName}': auto-compute sum of sizes for ${targets.length} target(s)\n`;
     code += `${indent}let ${computedVar} = 0;\n`;
 
-    // For each target, compute its size and add to sum
     for (const target of targets) {
-      const targetPath = resolveComputedFieldPath(target, baseObjectPath);
-
-      const { code: sizeCode, sizeVar } = generateRuntimeSizeComputation(
-        targetPath,
-        globalEndianness,
-        indent
-      );
-
-      code += sizeCode;
-      code += `${indent}${computedVar} += ${sizeVar};\n`;
+      const { levelsUp, path } = parentPath(target);
+      const whileMeasuring = hasPlacedSizes(schema) ? "context.measuring" : "false";
+      code += `${indent}${computedVar} += __bs.summedSize(context.parentSizes, ${levelsUp}, "${path}").get(${whileMeasuring}, 0);\n`;
     }
 
     // Write the computed sum

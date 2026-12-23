@@ -25,6 +25,8 @@ import {
   emitIntWrite,
   checkMovable,
   insertLengthCall,
+  countBits,
+  valueLength,
 } from "./computed.js";
 import { needsConditionalValue } from "../conditional-value.js";
 import { emitEnumEncode } from "./enum.js";
@@ -203,6 +205,13 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
 /** Encode a value without remembering where, although a back reference may point to its type. */
 export function emitUnrecordedValue(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
   if (isPointer(field)) return emitUnrecordedValue(withoutBox(field), `${value}.*`, ctx, indent);
+  if (field.contentVar && field.type !== "array" && field.type !== "optional") {
+    const { contentVar, ...plain } = field;
+    const encode = emitUnrecordedValue(plain, value, ctx, indent);
+    return field.type === "string" || field.type === "bytes"
+      ? [...encode, `${indent}${contentVar} += @as(u64, ${valueLength(plain, value, ctx.schema)}) * 8;`]
+      : countBits(encode, contentVar, indent);
+  }
   const e = zigEndianness(field.endianness, ctx.endianness);
 
   const prim = zigPrimitiveType(field);

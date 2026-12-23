@@ -677,6 +677,19 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     `back_reference_always_pointer`, `_chosen_pointer`, `_to_plain_field`,
     `_measured_pointer`.
 
+31. **`sum_of_sizes` counts content, `length_of` a named type counts all.** An inline
+    string, array or bytes counts without its prefix, terminator or per-item prefixes;
+    a number its width, also a constant; an optional only its value; an absent field
+    nothing; a named type or union every byte. `summedContent()` in
+    `generators/length-target.ts` says what to encode for that, so do not take the
+    range of the field in the output, or guess from the value. Suites `sum_of_sizes_*`.
+
+32. **An optional can hold a type that is defined in place**, such as an array whose
+    `length_field` is in the struct around it, or a choice. Code its value like any
+    other field, under the name of the optional and with the containing type passed
+    along: that names the enum and finds the length. Mapping only `value_type.type`
+    gave types that do not exist in Go and Rust. Suites `optional_inline_*`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

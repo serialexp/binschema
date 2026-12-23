@@ -12,7 +12,7 @@
 import { BinarySchema, Field, TypeDef, isEnumType, isSignedVarlengthEncoding } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { pointerUses } from "../generators/encode-context.js";
-import { targetFields } from "../generators/length-target.js";
+import { isSummable, targetFields } from "../generators/length-target.js";
 import { rootFields, rootPath } from "../generators/root-values.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
@@ -330,6 +330,15 @@ function validateCountOf(field: any, path: string, schema: BinarySchema, errors:
   }
 }
 
+/** Why a sum_of_sizes cannot have this target, or undefined if it can. */
+function sumTargetProblem(target: string, schema: BinarySchema): string | undefined {
+  if (!/^(\.\.\/)+\w+(\.\w+)*$/.test(target)) return "it is no path to a field of a struct around this one, like '../field'";
+  const fields = targetFields(target, undefined, schema);
+  if (fields.length === 0) return "no type has such a field";
+  if (!fields.some(isSummable)) return `a '${fields[0].type}' field has no content of whole bytes to count`;
+  return undefined;
+}
+
 /**
  * Validate a computed field
  */
@@ -417,7 +426,11 @@ function validateComputedField(
         message: `Computed field with type 'sum_of_sizes' must have 'targets' array with at least one element`
       });
     }
-    // Skip further validation for sum_of_sizes (parent references are validated at runtime)
+    // Which struct a path starts from depends on where this one is used: that shows when encoding
+    for (const target of computed.targets ?? []) {
+      const problem = sumTargetProblem(target, schema);
+      if (problem) errors.push({ path: `${path} (${field.name})`, message: `Computed field '${field.name}' cannot add up '${target}': ${problem}` });
+    }
     return;
   } else if (computed.type === "sum_of_type_sizes") {
     // sum_of_type_sizes requires unsigned integer type

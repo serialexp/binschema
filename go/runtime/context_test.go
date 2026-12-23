@@ -41,6 +41,34 @@ func TestParentLength(t *testing.T) {
 	}
 }
 
+func TestSummedSize(t *testing.T) {
+	sizeOf := func(size uint64) *FieldSize {
+		return NewFieldSize(func() (uint64, error) { return size, nil })
+	}
+	outer := NewEncodingContext().ExtendWithParent(nil)
+	outer.SetFieldSize("text", sizeOf(9))
+	inner := outer.ExtendWithParent(nil)
+	inner.SetFieldSize("text", sizeOf(4))
+	inner.SetFieldSize("text:content", sizeOf(3))
+	inner.SetFieldSize("pair", sizeOf(2))
+
+	for _, test := range []struct {
+		levelsUp int
+		path     string
+		size     uint64
+	}{{1, "text", 3}, {1, "pair", 2}, {2, "text", 9}} {
+		if size, err := inner.SummedSize(test.levelsUp, test.path); err != nil || size != test.size {
+			t.Errorf("%s %d levels up: %d, %v", test.path, test.levelsUp, size, err)
+		}
+	}
+	if _, err := inner.SummedSize(2, "pair"); err == nil {
+		t.Error("no such field")
+	}
+	if _, err := inner.SummedSize(3, "text"); err == nil {
+		t.Error("no such struct")
+	}
+}
+
 func TestPlacedFieldSize(t *testing.T) {
 	ctx := NewEncodingContext()
 	next := uint64(0)

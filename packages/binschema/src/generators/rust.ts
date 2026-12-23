@@ -272,11 +272,7 @@ function collectRigidFieldTargets(field: Field, schema: BinarySchema): Set<strin
 
   // Inline optional (`type: "optional"` shape): Option<T> is rigid.
   if (fieldType === "optional") {
-    const innerType = typeof fieldAny.value_type === "string" ? fieldAny.value_type : fieldAny.value_type?.type;
-    if (typeof innerType === "string" && schema.types?.[innerType]) {
-      targets.add(innerType);
-    }
-    return targets;
+    return collectRigidFieldTargets(optionalValue(field), schema);
   }
 
   // A decompressed region and the target of a back reference are held as they are.
@@ -1100,6 +1096,7 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
       const items = { ...field.items, name: field.name };
       visitField(items, parentTypeName);
     }
+    if (field.type === "optional") visitField(optionalValue(field), parentTypeName);
   }
 
   for (const [typeName, typeDef] of Object.entries(schema.types)) {
@@ -1606,9 +1603,8 @@ function generateFromFieldConversion(fieldName: string, containingType: string, 
       case "array":
         return arrayItemNeedsConversion((field as any).items);
       case "optional": {
-        const valueTypeName = (field as any).value_type;
-        if (!valueTypeName || typeof valueTypeName === "object") return false;
-        return typeNeedsInputOutputSuffix(valueTypeName, schema);
+        const value = optionalValue(field);
+        return value.type === "array" ? arrayItemNeedsConversion(value.items) : typeNeedsInputOutputSuffix(value.type, schema);
       }
       case "back_reference": {
         const targetType = (field as any).target_type;
@@ -1634,11 +1630,10 @@ function generateFromFieldConversion(fieldName: string, containingType: string, 
         return accessor;
       }
       case "optional": {
-        const valueTypeName = (field as any).value_type;
-        if (valueTypeName && typeof valueTypeName === "string" && isCompositeType(valueTypeName, schema)) {
-          return `${accessor}.map(|x| x.into())`;
-        }
-        return accessor;
+        if (!baseFieldNeedsConversion()) return accessor;
+        return optionalValue(field).type === "array"
+          ? `${accessor}.map(|items| items.into_iter().map(|x| x.into()).collect())`
+          : `${accessor}.map(|x| x.into())`;
       }
       case "back_reference":
       default: {
@@ -2682,7 +2677,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       break;
 
     case "optional":
-      lines.push(...generateDecodeOptional(field as any, varName, endianness, indent, schema));
+      lines.push(...generateDecodeOptional(field as any, varName, endianness, indent, containingTypeName, schema));
       break;
 
     case "compressed":
@@ -2948,7 +2943,7 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
       lines.push(...generateDecodeArray(field as any, varName, endianness, rustEndianness, indent, schema, containingTypeName, false, aligned));
       break;
     case "optional":
-      lines.push(...generateDecodeOptional(field as any, varName, endianness, indent, schema));
+      lines.push(...generateDecodeOptional(field as any, varName, endianness, indent, containingTypeName, schema));
       break;
     case "padding": {
       const alignTo2 = (field as any).align_to || 4;
@@ -3047,13 +3042,13 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
 }
 
 /** Decodes an optional: its presence, and then the value as the field that `optionalValue` gives. */
-function generateDecodeOptional(field: any, varName: string, endianness: string, indent: string, schema: BinarySchema): string[] {
+function generateDecodeOptional(field: any, varName: string, endianness: string, indent: string, containingTypeName: string, schema: BinarySchema): string[] {
   const value = optionalValue({ ...field, endianness });
   return [
     `${indent}let has_value = ${field.presence_type === "bit" ? "decoder.read_bits(1)?" : "decoder.read_uint8()?"} != 0;`,
     `${indent}let ${varName} = if has_value {`,
     // The value is bound to a local named after the field, which is gone after this branch
-    ...generateDecodeField(value, endianness, `${indent}    `, "", schema),
+    ...generateDecodeField(value, endianness, `${indent}    `, containingTypeName, schema),
     `${indent}    Some(${toRustLocalName(field.name)})`,
     `${indent}} else {`,
     `${indent}    None`,
@@ -3545,7 +3540,7 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       return generateDecodeArrayItem({ ...items, type: "array", items: { type: "uint8" } }, endianness, indent, schema, containingTypeName, aligned);
     case "optional":
       lines.push(`${indent}let item = {`);
-      lines.push(...generateDecodeOptional({ ...items, name: "inner" }, "inner", endianness, `${indent}    `, schema));
+      lines.push(...generateDecodeOptional({ ...items, name: items.name ?? "inner" }, "inner", endianness, `${indent}    `, containingTypeName ?? "", schema));
       lines.push(`${indent}    inner`);
       lines.push(`${indent}};`);
       break;
@@ -3637,24 +3632,8 @@ function mapFieldToRustTypeForInput(field: Field, schema: BinarySchema, containi
       }
       return inlineEnumName(containingTypeName || "", field.name || "");
     }
-    case "optional": {
-      const rawVt = (field as any).value_type;
-      if (!rawVt) {
-        throw new Error(`Optional field ${field.name} missing value_type`);
-      }
-      if (typeof rawVt === "object") {
-        // Inline type object — map directly to Rust type
-        const innerType = mapPrimitiveToRustType(rawVt.type);
-        return `Option<${innerType}>`;
-      }
-      // Check if the value type is composite (including through type aliases)
-      const optIsComposite = isCompositeType(rawVt, schema);
-      const rustTypeName = toRustTypeName(rawVt);
-      // Only use Input suffix if the type actually needs the Input/Output split
-      const optNeedsSplit = optIsComposite && typeNeedsInputOutputSplit(rawVt, schema);
-      const valueType = optNeedsSplit ? `${rustTypeName}Input` : (optIsComposite ? rustTypeName : mapPrimitiveToRustType(rawVt));
-      return `Option<${valueType}>`;
-    }
+    case "optional":
+      return `Option<${mapFieldToRustTypeForInput(optionalValue(field), schema, containingTypeName)}>`;
     case "back_reference": {
       // Back reference - use the target type (with Input suffix only if it needs the split)
       const targetType = (field as any).target_type;
@@ -3865,15 +3844,8 @@ function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeN
       }
       return inlineEnumName(containingTypeName || "", field.name || "");
     }
-    case "optional": {
-      const rawVt = (field as any).value_type;
-      if (!rawVt) {
-        throw new Error(`Optional field ${field.name} missing value_type`);
-      }
-      const vtName = typeof rawVt === "object" ? rawVt.type : rawVt;
-      const valueType = mapPrimitiveToRustType(vtName);
-      return `Option<${valueType}>`;
-    }
+    case "optional":
+      return `Option<${mapFieldToRustType(optionalValue(field), schema, containingTypeName)}>`;
     case "back_reference": {
       // Back reference - use the target type (with Output suffix only if it needs the split)
       const targetType = (field as any).target_type;

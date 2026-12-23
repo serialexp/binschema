@@ -2,7 +2,8 @@
 
 Bart asked to work through the open items of `TODO.md`, one commit per item. C1–C17
 and T7–T19 are done except T8 and T15, which need a decision by Bart, and T4/T5, which
-are for Bart to close. The follow-ups below the items are next. Nothing is pushed.
+are for Bart to close. The follow-ups below the items are next. Pushed up to `b9db73e`;
+later commits wait until Bart asks.
 
 **Next:** the known bugs at the top of `TODO.md`, then the follow-ups below its items.
 

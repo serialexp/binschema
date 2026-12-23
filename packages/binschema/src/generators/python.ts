@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, parentPath, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -595,12 +595,13 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
     }
     return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written}${measure})\n`;
   });
-  const measured = measuredParentFields(fields, schema).map(({ path, field }, index) => {
-    if (placed.includes(field)) return { path, size: placedSizeVar(field, schema), code: "" };
+  const measured = measuredParentFields(fields, schema).map((parentField, index) => {
+    const { key, path, field } = parentField;
+    if (placed.includes(field)) return { key, size: placedSizeVar(field, schema), code: "" };
     const name = `_size_${uid}_${index}`;
-    return { path, size: `_FieldSize(${name})`, code: generateMeasureFunction(name, path, field, fields, valueVar, endianness, schema, bitOrder) };
+    return { key, size: `_FieldSize(${name})`, code: generateMeasureFunction(name, path, field, fields, valueVar, endianness, schema, bitOrder, parentField) };
   });
-  const sizes = measured.map(({ path, size }) => `"${path}": ${size}`).join(", ");
+  const sizes = measured.map(({ key, size }) => `"${key}": ${size}`).join(", ");
   return {
     enter: placedSizes + measured.map(({ code }) => code).join("") + measureItems
       + `_ctx.enter_struct(${valueVar}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
@@ -629,9 +630,13 @@ function generateStructFieldEncode(field: any, valuePath: string, indent: string
 /**
  * A Python function that gives the number of bytes that a field takes, when it is
  * encoded in the context that the function is called with. `path` leads to the field
- * from the struct with `fields`. A field that is not written takes none.
+ * from the struct with `fields`. A field that is not written takes none, and one with a
+ * `width` always that.
  */
-function generateMeasureFunction(name: string, path: string, field: any, fields: any[] | undefined, valueVar: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
+function generateMeasureFunction(
+  name: string, path: string, field: any, fields: any[] | undefined, valueVar: string, endianness: string, schema: BinarySchema, bitOrder: string,
+  { width, isOptional }: Pick<MeasuredParentField, "width" | "isOptional"> = {},
+): string {
   let code = `def ${name}(_ctx):\n`;
   let struct = valueVar;
   let structFields = fields;
@@ -641,6 +646,11 @@ function generateMeasureFunction(name: string, path: string, field: any, fields:
     const type = structFields?.find((candidate) => candidate.name === segment)?.type;
     structFields = (schema.types[type] as any)?.sequence;
   }
+  if (width !== undefined) {
+    const written = field.conditional ? convertConditionalToPython(field.conditional, struct, { fields: structFields!, schema }) : undefined;
+    return code + `    return ${written ? `${width} if ${written} else 0` : width}\n`;
+  }
+  if (isOptional) code += `    if ${struct}.get("${field.name}") is None:\n        return 0\n`;
   // The names of the code around this one stay as they are
   code += `    _measured = BitStreamEncoder("${bitOrder}")\n`;
   code += generateFieldEncode(field, struct, "    ", endianness, schema, bitOrder, structFields).replace(/\bencoder\b/g, "_measured");
@@ -1186,43 +1196,13 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         `"parent_field_name": ${JSON.stringify(fieldName)}` +
         `})\n`;
     }
-  } else if (computed.type === "sum_of_field_sizes" || computed.type === "sum_of_sizes") {
-    const targets = computed.targets || [];
-    const parentRefTargets = targets.filter((t: string) => typeof t === 'string' && t.startsWith('../'));
-    const isAllParentRef = parentRefTargets.length === targets.length && targets.length > 0;
-    if (isAllParentRef) {
-      // Defer until the parent has recorded all field extents. Resolver sums
-      // (end - start) across the captured parent dicts.
-      code += `${indent}# Computed: ${computed.type} (deferred parent-ref sum)\n`;
-      code += `${indent}_sum_pos_${field.name} = encoder.bit_position\n`;
-      code += generatePlaceholderWrite(field.type, indent, e);
-      const tuples: string[] = [];
-      for (const t of parentRefTargets) {
-        let rem = t;
-        let levels = 0;
-        while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
-        tuples.push(`(_ctx.field_offset_stacks[${-(levels + 1)}], ${JSON.stringify(rem)})`);
-      }
-      code += `${indent}_ctx.deferred_patches.append({` +
-        `"local_position": _sum_pos_${field.name}, ` +
-        `"patch_type": "${field.type}", ` +
-        `"endianness": "${e}", ` +
-        `"operation": "sum_of_sizes", ` +
-        `"owner_encoder": encoder, ` +
-        `"parent_field_targets": [${tuples.join(', ')}]` +
-        `})\n`;
-    } else {
-      code += `${indent}# Computed: sum_of_field_sizes\n`;
-      const terms = targets.map((t: string) => {
-        const tAccess = resolveComputedTarget(t, valuePath);
-        return `len(${toPascalCase(getTargetFieldType(t, schema, valuePath))}Encoder().encode(${tAccess}, EncodeContext(trial_mode=True)))`;
-      });
-      if (terms.length > 0) {
-        code += generateComputedWrite(field, terms.join(' + '), indent, e);
-      } else {
-        code += generateComputedWrite(field, '0', indent, e);
-      }
-    }
+  } else if (computed.type === "sum_of_sizes") {
+    const terms = computed.targets.map((summed: string) => {
+      const { levelsUp, path } = parentPath(summed);
+      return `_ctx.summed_size(${levelsUp}, "${path}")`;
+    });
+    code += `${indent}# Computed: sum_of_sizes\n`;
+    code += generateComputedWrite(field, terms.join(" + "), indent, e);
   } else if (computed.type === "sum_of_type_sizes") {
     // Sum encoded sizes of array items matching element_type
     const target = computed.target;
@@ -1270,11 +1250,6 @@ function resolveComputedTarget(target: string, valuePath: string): string {
     return access;
   }
   return `${valuePath}["${target}"]`;
-}
-
-function getTargetFieldType(target: string, schema: BinarySchema, valuePath: string): string {
-  // Best-effort field type lookup - returns the type name
-  return target;
 }
 
 /** What the code for the fields of a struct has to know about that struct. */

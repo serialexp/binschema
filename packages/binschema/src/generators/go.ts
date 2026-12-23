@@ -18,7 +18,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, parentPath, parentTargetPaths, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -614,14 +614,57 @@ function goFieldSizes(fields: readonly Field[], typeName: string, schema: Binary
     return [`\t${goSizeVar(field)} := runtime.NewPlacedFieldSize(${first}`, ...rest];
   });
   if (!extended) return lines;
-  return [...lines, ...measuredParentFields(fields, schema).flatMap(({ path, field }) => {
+  return [...lines, ...measuredParentFields(fields, schema).flatMap((measured) => {
+    const { key, path, field } = measured;
     if (placed.includes(field)) return [`\tchildCtx.SetFieldSize("${path}", ${goSizeVar(field)})`];
+    if (key !== path) return goSummedSize(measured, fields, typeName, schema);
     const nested = path.includes(".") ? goNestedPath(path, fields, typeName, schema) : undefined;
     if (path.includes(".") && !nested) return [];
     const [first, ...rest] = measure(
       field, nested?.value ?? `m.${toGoFieldName(field.name)}`, nested ? nested.written : goWrittenCondition(field, typeName, schema));
     return [`\tchildCtx.SetFieldSize("${path}", runtime.NewFieldSize(${first}`, ...rest.slice(0, -1), `\t}))`];
   })];
+}
+
+/** Lines that tell `childCtx` what a `sum_of_sizes` counts of an inline field. */
+function goSummedSize({ key, path, field, width, isOptional }: MeasuredParentField, fields: readonly Field[], typeName: string, schema: BinarySchema): string[] {
+  const outer = path.split(".").slice(0, -1).join(".");
+  const holder = outer ? goNestedPath(outer, fields, typeName, schema) : { value: "m", field: { type: typeName }, written: undefined };
+  if (!holder) return [];
+  const value = `${holder.value}.${toGoFieldName(field.name)}`;
+  const conditions = [holder.written, goWrittenCondition(field, holder.field.type, schema, holder.value), isOptional ? `${value} != nil` : undefined]
+    .filter((condition) => condition !== undefined);
+  const open = `\tchildCtx.SetFieldSize("${key}", runtime.NewFieldSize(func() (uint64, error) {`;
+  const absent = conditions.length > 0 ? [`\t\tif !(${conditions.map((condition) => `(${condition})`).join(" && ")}) {`, `\t\t\treturn 0, nil`, `\t\t}`] : [];
+  if (width !== undefined) return [open, ...absent, `\t\treturn ${width}, nil`, `\t}))`];
+
+  const isPointer = isOptional || goFieldIsPointer(holder.field.type, field, schema);
+  const content = { ...field, conditional: undefined } as Field;
+  const contentValue = isPointer ? `(*${value})` : value;
+  if (!mustEncodeToMeasure([content], schema)) {
+    return [
+      open, ...absent,
+      `\t\tsize := 0`,
+      ...generateValueSize(content, contentValue, toGoFieldName(field.name), schema, "\t\t", "size"),
+      `\t\treturn uint64(size), nil`,
+      `\t}))`,
+    ];
+  }
+  // The bits of the items add up, whichever bytes they are in
+  const endianness = (field as any).endianness ?? schema.config?.endianness ?? "big_endian";
+  return [
+    open, ...absent,
+    `\t\tcontent, err := func() (*runtime.BitStreamEncoder, error) {`,
+    `\t\t\tencoder := encoder.NewContent()`,
+    ...generateEncodeFieldImpl(content, contentValue, endianness, mapEndianness(endianness), "\t\t\t", schema),
+    `\t\t\treturn encoder, nil`,
+    `\t\t}()`,
+    `\t\tif err != nil {`,
+    `\t\t\treturn 0, err`,
+    `\t\t}`,
+    `\t\treturn uint64(content.BitPosition()-encoder.BitPosition()%8+7) / 8, nil`,
+    `\t}))`,
+  ];
 }
 
 /** Lines that encode a field of a struct, and that keep its size if a length needs that. */
@@ -698,55 +741,15 @@ function generateComputedFieldEncoding(
     lines.push(`${indent}// sum_of_sizes: Sum encoded sizes of ${targets.length} target field(s)`);
     lines.push(`${indent}var ${computedVarName} ${goType}`);
 
-    for (const targetPath of targets) {
-      const pathParentRef = parseParentPath(targetPath);
-      if (!pathParentRef) {
-        throw new Error(`sum_of_sizes target '${targetPath}' is not a parent reference`);
-      }
-
-      const { levelsUp, fieldName: targetFieldName } = pathParentRef;
-      const targetVar = `${toGoFieldName(field.name)}_${toGoFieldName(targetFieldName)}_raw`;
-      const sizeVar = `${toGoFieldName(field.name)}_${toGoFieldName(targetFieldName)}_size`;
-
-      lines.push(`${indent}// Get size of ${targetPath}`);
-      lines.push(`${indent}${targetVar}, ${targetVar}Ok := ctx.GetParentField(${levelsUp}, "${targetFieldName}")`);
-      lines.push(`${indent}if !${targetVar}Ok {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("parent field '${targetFieldName}' not found for sum_of_sizes")`);
-      lines.push(`${indent}}`);
-
-      // Compute size based on type
-      lines.push(`${indent}var ${sizeVar} int`);
-      lines.push(`${indent}switch v := ${targetVar}.(type) {`);
-      lines.push(`${indent}case []byte:  // []byte and []uint8 are the same type in Go`);
-      lines.push(`${indent}\t${sizeVar} = len(v)`);
-      lines.push(`${indent}case string:`);
-      lines.push(`${indent}\t${sizeVar} = len([]byte(v))`);
-      const rvVar = `${sizeVar}_rv`;
-      lines.push(`${indent}default:`);
-      lines.push(`${indent}\t// For slices and arrays, use reflection`);
-      lines.push(`${indent}\t${rvVar} := reflect.ValueOf(v)`);
-      lines.push(`${indent}\tif ${rvVar}.Kind() == reflect.Slice || ${rvVar}.Kind() == reflect.Array {`);
-      lines.push(`${indent}\t\t// Sum the size of each element`);
-      lines.push(`${indent}\t\tfor ${sizeVar}_i := 0; ${sizeVar}_i < ${rvVar}.Len(); ${sizeVar}_i++ {`);
-      lines.push(`${indent}\t\t\t${sizeVar}_elem := ${rvVar}.Index(${sizeVar}_i).Interface()`);
-      lines.push(`${indent}\t\t\tif sizable, ok := ${sizeVar}_elem.(interface{ CalculateSize() int }); ok {`);
-      lines.push(`${indent}\t\t\t\t${sizeVar} += sizable.CalculateSize()`);
-      lines.push(`${indent}\t\t\t} else {`);
-      lines.push(`${indent}\t\t\t\t// Primitive types - estimate based on type`);
-      lines.push(`${indent}\t\t\t\tswitch ${rvVar}.Index(${sizeVar}_i).Kind() {`);
-      lines.push(`${indent}\t\t\t\tcase reflect.Uint8: ${sizeVar} += 1`);
-      lines.push(`${indent}\t\t\t\tcase reflect.Uint16: ${sizeVar} += 2`);
-      lines.push(`${indent}\t\t\t\tcase reflect.Uint32: ${sizeVar} += 4`);
-      lines.push(`${indent}\t\t\t\tcase reflect.Uint64: ${sizeVar} += 8`);
-      lines.push(`${indent}\t\t\t\tdefault: ${sizeVar} += 1`);
-      lines.push(`${indent}\t\t\t\t}`);
-      lines.push(`${indent}\t\t\t}`);
-      lines.push(`${indent}\t\t}`);
-      lines.push(`${indent}\t} else if sizable, ok := v.(interface{ CalculateSize() int }); ok {`);
-      lines.push(`${indent}\t\t${sizeVar} = sizable.CalculateSize()`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}${computedVarName} += ${goType}(${sizeVar})`);
+    for (const summed of targets) {
+      const { levelsUp, path } = parentPath(summed);
+      lines.push(
+        `${indent}if size, err := ctx.SummedSize(${levelsUp}, "${path}"); err != nil {`,
+        `${indent}\treturn nil, fmt.Errorf("sum_of_sizes ${summed}: %w", err)`,
+        `${indent}} else {`,
+        `${indent}\t${computedVarName} += size`,
+        `${indent}}`,
+      );
     }
 
     // Generate the write code and return early
@@ -2877,7 +2880,9 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
       lines.push(`${inner}encoder.WriteUint8(0)`);
     }
   } else {
-    const innerLines = generateEncodeFieldImpl(valueField, `*${fieldName}`, valueEndianness, valueRuntimeEndianness, indent + "\t", schema);
+    // The type switch on a union needs the parentheses
+    const value = ["choice", "discriminated_union"].includes(valueField.type) ? `(*${fieldName})` : `*${fieldName}`;
+    const innerLines = generateEncodeFieldImpl(valueField, value, valueEndianness, valueRuntimeEndianness, indent + "\t", schema);
     lines.push(...innerLines);
   }
 
@@ -3498,7 +3503,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
 
   // Handle optional fields
   if (field.type === "optional") {
-    return generateDecodeOptional(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema);
+    return generateDecodeOptional(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName);
   }
 
   return [
@@ -3808,7 +3813,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
 /**
  * Generates decoding code for optional field
  */
-function generateDecodeOptional(field: any, fieldName: string, varName: string, endianness: string, runtimeEndianness: string, indent: string, schema?: BinarySchema): string[] {
+function generateDecodeOptional(field: any, fieldName: string, varName: string, endianness: string, runtimeEndianness: string, indent: string, schema?: BinarySchema, parentTypeName?: string): string[] {
   const lines: string[] = [];
   const presenceType = field.presence_type || "uint8";
   const presenceVar = `${varName}Present`;
@@ -3843,42 +3848,24 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
   // Use field-level endianness from inline object if available
   const valueEndianness = (valueField as any).endianness || endianness;
   const valueRuntimeEndianness = mapEndianness(valueEndianness);
-  // Special-case bytes: the array-decoder path used by `bytes` writes
-  // `result.{fieldName}` directly, which breaks when fieldName is empty
-  // (optional). Inline the byte decoding into a local var.
-  const valueIsBytes = (valueField as any).type === "bytes";
-  if (valueIsBytes) {
-    const kind = (valueField as any).kind || "fixed";
+  // These are decoded into a field of `result`, so give them one that is the value itself. The
+  // fields of the containing struct stay there next to it, for a length that is one of them.
+  if (["array", "bytes", "choice"].includes(valueField.type)) {
     const inner = indent + "\t";
-    if (kind === "fixed") {
-      const length = (valueField as any).length || 0;
-      lines.push(`${inner}${valueVar} := make([]byte, ${length})`);
-      lines.push(`${inner}for i := 0; i < ${length}; i++ {`);
-      lines.push(`${inner}\tb, err := decoder.ReadUint8()`);
-      lines.push(`${inner}\tif err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
-      lines.push(`${inner}\t${valueVar}[i] = b`);
-      lines.push(`${inner}}`);
-    } else if (kind === "length_prefixed") {
-      const readLen = goLengthPrefixReadCall(valueField, valueRuntimeEndianness);
-      lines.push(`${inner}${valueVar}Len, err := ${readLen}`);
-      lines.push(`${inner}if err != nil { return nil, fmt.Errorf("failed to decode ${field.name} length: %w", err) }`);
-      lines.push(`${inner}${valueVar}N, err := decoder.CheckItemCount(uint64(${valueVar}Len), 8)`);
-      lines.push(`${inner}if err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
-      lines.push(`${inner}${valueVar} := make([]byte, ${valueVar}N)`);
-      lines.push(`${inner}for i := 0; i < ${valueVar}N; i++ {`);
-      lines.push(`${inner}\tb, err := decoder.ReadUint8()`);
-      lines.push(`${inner}\tif err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
-      lines.push(`${inner}\t${valueVar}[i] = b`);
-      lines.push(`${inner}}`);
-    } else if (kind === "null_terminated") {
-      lines.push(`${inner}${valueVar} := []byte{}`);
-      lines.push(`${inner}for {`);
-      lines.push(`${inner}\tb, err := decoder.ReadUint8()`);
-      lines.push(`${inner}\tif err != nil { return nil, fmt.Errorf("failed to decode ${field.name}: %w", err) }`);
-      lines.push(`${inner}\tif b == 0 { break }`);
-      lines.push(`${inner}\t${valueVar} = append(${valueVar}, b)`);
-      lines.push(`${inner}}`);
-    }
+    const goType = mapFieldToGoType(valueField, undefined, schema);
+    const container = parentTypeName ? toGoTypeName(parentTypeName) : undefined;
+    lines.push(
+      `${inner}${valueVar}, err := func() (${goType}, error) {`,
+      ...(container
+        ? [`${inner}\tresult := struct {`, `${inner}\t\t*${container}`, `${inner}\t\tValue_ ${goType}`, `${inner}\t}{result, nil}`]
+        : [`${inner}\tvar result struct{ Value_ ${goType} }`]),
+      ...generateDecodeFieldImpl({ ...valueField, name: field.name }, "Value_", valueVar, valueEndianness, valueRuntimeEndianness, inner + "\t", schema, parentTypeName),
+      `${inner}\treturn result.Value_, nil`,
+      `${inner}}()`,
+      `${inner}if err != nil {`,
+      `${inner}\treturn nil, err`,
+      `${inner}}`,
+    );
     lines.push(`${indent}\tresult.${fieldName} = &${valueVar}`);
   } else {
     const innerLines = generateDecodeFieldImpl(valueField, "", valueVar, valueEndianness, valueRuntimeEndianness, indent + "\t", schema);

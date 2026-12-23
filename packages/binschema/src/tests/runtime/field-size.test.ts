@@ -1,7 +1,7 @@
 // ABOUTME: Tests for the size that length_of fields get of a field or an item that depends on what is written before it
 // ABOUTME: A length must never say something else than the size that it turns out to have
 
-import { FieldSize, ItemSizes } from "../../runtime/encode-context.js";
+import { FieldSize, ItemSizes, summedSize } from "../../runtime/encode-context.js";
 import { runChecks, type TestResult } from "../../test-runner/checks.js";
 
 /** What `use` makes of a field size whose measured value it can change with `set`. */
@@ -138,6 +138,15 @@ const tests: Array<{ name: string; actual: () => unknown; expected: unknown }> =
       return [sizes.get(0, false), sizes.get(1, false)];
     },
     expected: [8, 9],
+  },
+  {
+    name: "a sum counts the content of a field if that is known, and else its encoded size",
+    actual: () => {
+      const sizes = [{ text: new FieldSize(() => 9) }, { text: new FieldSize(() => 4), "text:content": new FieldSize(() => 3), pair: new FieldSize(() => 2) }];
+      const size = (levelsUp: number, path: string) => outcome(() => summedSize(sizes, levelsUp, path).get());
+      return [size(1, "text"), size(1, "pair"), size(2, "text"), size(2, "pair"), size(3, "text")];
+    },
+    expected: [3, 2, 9, "error", "error"],
   },
 ];
 

@@ -958,6 +958,13 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 			// Inline type object — extract the inner type
 			if vtMap, ok := fieldDef["value_type"].(map[string]interface{}); ok {
 				valueType, _ = vtMap["type"].(string)
+				if valueType == "array" || isUnion(valueType) {
+					helper := "ptrTo"
+					if isUnion(valueType) {
+						helper = "ptrTo[interface{}]"
+					}
+					return fmt.Sprintf("%s(%s)", helper, formatValueWithSchema(val, vtMap, types, typePrefix, parentTypeName, fieldName))
+				}
 			}
 		}
 		formattedVal := formatValueWithType(val, valueType)

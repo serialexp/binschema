@@ -61,6 +61,9 @@ pub const FieldInfo = struct {
     /// Whether a `length_of` this field is its encoded size: it has a type of its own,
     /// or is a union.
     measured: bool = false,
+    /// The bytes of what the field holds, for a `sum_of_sizes`, if those are not all of its
+    /// range: a prefix, a terminator or a mark of presence is not part of it.
+    content: ?u64 = null,
     /// The frame of the struct in this field, once that is encoded and if a path like
     /// `../head.name` leads through it.
     frame: ?*Frame = null,
@@ -69,8 +72,17 @@ pub const FieldInfo = struct {
     /// `content` it is the items or the text of the field in any case.
     fn lengthOf(self: FieldInfo, content: bool) ?u64 {
         if (!self.measured or content) return self.length;
+        return self.encodedSize();
+    }
+
+    fn encodedSize(self: FieldInfo) ?u64 {
         const range = self.range orelse return null;
         return range.end - range.start;
+    }
+
+    /// What a `sum_of_sizes` counts of this field, or null if that is not known yet.
+    fn summedSize(self: FieldInfo) ?u64 {
+        return self.content orelse self.encodedSize();
     }
 };
 
@@ -84,6 +96,12 @@ pub const Frame = struct {
 
     /// What a `length_of` the field at `path`, like `head.name`, gives.
     fn lengthOf(self: *const Frame, path: []const u8) ?u64 {
+        const info = self.find(path) orelse return null;
+        return info.lengthOf(false);
+    }
+
+    /// What is known of the field at `path`, or null if it is not reached yet.
+    fn find(self: *const Frame, path: []const u8) ?FieldInfo {
         var frame = self;
         var rest = path;
         while (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
@@ -91,12 +109,11 @@ pub const Frame = struct {
             frame = outer.frame orelse {
                 // Nothing is written for a struct whose condition fails
                 const range = outer.range orelse return null;
-                return if (range.start == range.end) 0 else null;
+                return if (range.start == range.end) .{ .length = 0, .range = range } else null;
             };
             rest = rest[dot + 1 ..];
         }
-        const info = frame.fields.get(rest) orelse return null;
-        return info.lengthOf(false);
+        return frame.fields.get(rest);
     }
 };
 
@@ -233,15 +250,19 @@ pub const Patch = union(enum) {
         array: *const TrackedArray,
         element_type: []const u8,
     },
-    /// `sum_of_sizes(targets)` — sum of the encoded byte spans of an explicit set
-    /// of ancestor fields (`../a`, `../b`, …), read from a captured parent frame.
+    /// `sum_of_sizes(targets)` — sum of the sizes of ancestor fields (`../a`, `../../b.c`, …).
     parent_sum: struct {
         slot: Placeholder,
         endianness: Endianness,
-        frame: *Frame,
-        field_names: []const []const u8,
+        targets: []const SummedField,
     },
 };
+
+/// A field that a `sum_of_sizes` counts, from the struct on that its path starts in.
+const SummedField = struct { frame: *Frame, path: []const u8 };
+
+/// Where such a path starts: `levels` structs up.
+pub const SumTarget = struct { levels: usize, path: []const u8 };
 
 pub const EncodeContext = struct {
     arena: std.heap.ArenaAllocator,
@@ -347,6 +368,23 @@ pub const EncodeContext = struct {
         const gop = try frame.fields.getOrPut(self.alloc(), name);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         gop.value_ptr.frame = self.frameAt(mark);
+    }
+
+    /// The bytes of what a field holds, where that is not all it takes in the message.
+    pub fn setContentSize(self: *EncodeContext, frame: *Frame, name: []const u8, size: u64) Error!void {
+        const gop = try frame.fields.getOrPut(self.alloc(), name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.content = size;
+    }
+
+    /// Fill `slot` with the sizes of these fields together, once all are written. Fails if
+    /// there are not as many structs around the current one.
+    pub fn sumLater(self: *EncodeContext, slot: Placeholder, endianness: Endianness, targets: []const SumTarget) Error!void {
+        const fields = try self.alloc().alloc(SummedField, targets.len);
+        for (fields, targets) |*field, target| {
+            field.* = .{ .frame = self.frameAtLevel(target.levels) orelse return error.SchemaMismatch, .path = target.path };
+        }
+        try self.addDeferredPatch(.{ .parent_sum = .{ .slot = slot, .endianness = endianness, .targets = fields } });
     }
 
     /// What `length_of ../path` gives, `levels_up` frames up. Fails without such a frame.
@@ -639,10 +677,9 @@ pub const EncodeContext = struct {
                 },
                 .parent_sum => |ps| blk: {
                     var total: u64 = 0;
-                    for (ps.field_names) |fname| {
-                        const info = ps.frame.fields.get(fname) orelse break :blk null;
-                        const r = info.range orelse break :blk null;
-                        total += @as(u64, r.end - r.start);
+                    for (ps.targets) |target| {
+                        const info = target.frame.find(target.path) orelse break :blk null;
+                        total += info.summedSize() orelse break :blk null;
                     }
                     break :blk total;
                 },
@@ -959,25 +996,30 @@ test "corresponding goes by occurrence within an array and by index between arra
     try testing.expectError(error.InvalidValue, ctx.selectItem("sections", .corresponding, "Data"));
 }
 
-test "parent_sum sums the byte spans of an explicit set of parent fields" {
+test "parent_sum sums what a set of parent fields hold" {
     var ctx = EncodeContext.init(testing.allocator);
     defer ctx.deinit();
     var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
     defer enc.deinit();
 
-    // A child writes a u32 placeholder for sum_of_sizes(../a, ../b, ../c).
+    // A child writes a u32 placeholder for sum_of_sizes(../a, ../b, ../c, ../absent.d).
     const ph = try enc.placeholderU32();
     const parent = try ctx.pushParent();
-    // Parent later records three fields' ranges: 3, 5, 2 bytes.
+    _ = try ctx.pushParent();
+    try ctx.sumLater(ph, .little_endian, &.{
+        .{ .levels = 1, .path = "a" },
+        .{ .levels = 1, .path = "b" },
+        .{ .levels = 1, .path = "c" },
+        .{ .levels = 1, .path = "absent.d" },
+    });
+    try testing.expectError(error.SchemaMismatch, ctx.sumLater(ph, .little_endian, &.{.{ .levels = 2, .path = "a" }}));
+    ctx.popParent();
+    // Parent later records its fields: 3 bytes, 5 with a prefix of one, 2, and none.
     try ctx.setRange(parent, "a", 4, 7);
-    try ctx.setRange(parent, "b", 7, 12);
-    try ctx.setRange(parent, "c", 12, 14);
-    try ctx.addDeferredPatch(.{ .parent_sum = .{
-        .slot = ph,
-        .endianness = .little_endian,
-        .frame = parent,
-        .field_names = &[_][]const u8{ "a", "b", "c" },
-    } });
+    try ctx.setRange(parent, "b", 7, 13);
+    try ctx.setContentSize(parent, "b", 5);
+    try ctx.setRange(parent, "c", 13, 15);
+    try ctx.setRange(parent, "absent", 15, 15);
     ctx.popParent();
     try ctx.resolveDeferredPatches(&enc);
 

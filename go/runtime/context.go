@@ -355,6 +355,21 @@ func (ctx *EncodingContext) ParentLength(levelsUp int, path, encoding string, wh
 	return ctx.ParentText(levelsUp, path, encoding)
 }
 
+// SummedSize tells what a sum_of_sizes field counts of a field of the struct N levels up:
+// the bytes of what it holds, or its encoded size if it has a type of its own or is a union.
+func (ctx *EncodingContext) SummedSize(levelsUp int, path string) (uint64, error) {
+	if ctx != nil && levelsUp >= 1 && levelsUp <= len(ctx.sizes) {
+		sizes := ctx.sizes[len(ctx.sizes)-levelsUp]
+		if field := sizes[path+":content"]; field != nil {
+			return field.Get(ctx, 0)
+		}
+		if field := sizes[path]; field != nil {
+			return field.Get(ctx, 0)
+		}
+	}
+	return 0, NewErrorf(ErrorInvalidValue, "no struct %d levels up has a field '%s'", levelsUp, path)
+}
+
 // ParentText is LengthOf a field of the struct N levels up, also if it has a type of its own.
 func (ctx *EncodingContext) ParentText(levelsUp int, path, encoding string) (uint64, error) {
 	value, ok := ctx.GetParentField(levelsUp, path)

@@ -220,7 +220,7 @@ function aspectOf({ type, encoding }: any): Aspect {
 
 /** The name in the context of an aspect of the field `name`. */
 export function aspectName(name: string, aspect: Aspect): string {
-  return aspect === "value" ? name : `${name}.${aspect}`;
+  return aspect === "value" ? name : `${name}:${aspect}`;
 }
 
 /** The name in the context of what a computed field reads of the field `name`. */

@@ -10,7 +10,10 @@ import {
   arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences, hasRequiredPointers,
   needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
 } from "../encode-context.js";
-import { hasPlacedSizes, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields } from "../length-target.js";
+import {
+  type MeasuredParentField, hasEncodedLength, hasParentSizes, hasPlacedSizes, holderOf, measuredParentFields, measuresItems,
+  placedSizeFields,
+} from "../length-target.js";
 import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { generateArrayHeaderSize, generateFieldsSize, generateValueSize, measuringContext } from "./size-calculation.js";
@@ -68,7 +71,7 @@ export function generateContextInterface(schema: BinarySchema): string {
     );
     empty.push("parents: []");
   }
-  if (measuredParentPaths(schema).size > 0) {
+  if (hasParentSizes(schema)) {
     members.push("/** The encoded sizes of fields of those structs */", "parentSizes: ReadonlyArray<{ [path: string]: __bs.FieldSize | undefined }>;");
     empty.push("parentSizes: []");
   }
@@ -179,23 +182,50 @@ export function fieldSizeVar(field: Field): string {
   return `size_${field.name}`;
 }
 
-/** A function that gives the encoded size of the field that `path` leads to from the struct. A field that is not written has none. */
-function generateMeasureFunction(path: string, field: Field, fields: Field[], contextVar: string, schema: BinarySchema, indent: string): string {
-  const written = !path.includes(".") && isFieldConditional(field)
-    ? `!(${convertConditionalToTypeScript((field as any).conditional, "value", { fields, schema })}) || ` : "";
-  return `() => {\n`
-    + `${indent}  const target = value.${path.split(".").join("?.")};\n`
-    + `${indent}  if (${written}target === undefined) return 0;\n`
-    + `${indent}  let size: number;\n`
-    + generateEncodedSize(field, "target", "size", `${indent}  `, contextVar, schema)
-    + `${indent}  return size;\n`
-    + `${indent}}`;
+/** A function that gives the size of a field from the struct on. A field that is not written has none. */
+function generateMeasureFunction(
+  { path, field, width, isOptional }: Omit<MeasuredParentField, "key">,
+  fields: Field[], contextVar: string, schema: BinarySchema, indent: string, encodeField?: EncodeField,
+): string {
+  const holder = holderOf(path, fields, schema);
+  const struct = holder.path === "" ? "value" : "struct";
+  const inner = `${indent}  `;
+  const absent = holder.path === "" ? [] : ["struct === undefined"];
+  if (isFieldConditional(field)) {
+    absent.push(`!(${convertConditionalToTypeScript((field as any).conditional, struct, { fields: [...holder.fields], schema })})`);
+  }
+  let code = `() => {\n`;
+  if (holder.path !== "") code += `${inner}const struct = value.${holder.path.split(".").join("?.")};\n`;
+  if (width !== undefined) {
+    if (absent.length > 0) code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
+    return code + `${inner}return ${width};\n${indent}}`;
+  }
+
+  if (holder.path !== "") code += `${inner}if (${absent.shift()}) return 0;\n`;
+  code += `${inner}const target = ${struct}.${field.name};\n`;
+  absent.push("target === undefined", ...(isOptional ? ["target === null"] : []));
+  code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
+  if (hasEncodedLength(field, schema) && !isOptional) {
+    code += `${inner}let size: number;\n` + generateEncodedSize(field, "target", "size", inner, contextVar, schema);
+    return code + `${inner}return size;\n${indent}}`;
+  }
+
+  const content = { ...field, conditional: undefined } as Field;
+  if (!mustEncodeToMeasure([content], schema)) {
+    code += `${inner}let size = 0;\n` + generateValueSize(content, "target", field.name, schema, inner, "size");
+    return code + `${inner}return size;\n${indent}}`;
+  }
+  // The bits of the items add up, whichever bytes they are in
+  code += `${inner}const content = this.newContent();\n`;
+  code += `${inner}{\n${inner}  const value = { ${field.name}: target };\n`;
+  code += encodeField!(content, contextVar, `${inner}  `).replace(/\bthis\./g, "content.");
+  return code + `${inner}}\n${inner}return content.finish().length;\n${indent}}`;
 }
 
 /** Code that declares the FieldSize of each field that has one of its own. It goes in front of the nested context. */
 export function generateFieldSizes(fields: Field[], contextVar: string, schema: BinarySchema, indent: string): string {
   return placedSizeFields(fields, schema).map((field) =>
-    `${indent}const ${fieldSizeVar(field)} = new __bs.FieldSize(${generateMeasureFunction(field.name, field, fields, contextVar, schema, indent)}, true);\n`
+    `${indent}const ${fieldSizeVar(field)} = new __bs.FieldSize(${generateMeasureFunction({ path: field.name, field }, fields, contextVar, schema, indent)}, true);\n`
   ).join("");
 }
 
@@ -216,10 +246,11 @@ export function generateNestedContext(typeName: string, fields: Field[], schema:
     const offers = fields.some((field) => parents.has(field.name) && !(field as any).computed);
     members.push(`parents: [...context.parents, ${offers ? "value" : "{}"}]`);
   }
-  if (measuredParentPaths(schema).size > 0) {
+  if (hasParentSizes(schema)) {
     const placed = placedSizeFields(fields, schema);
-    const sizes = measuredParentFields(fields, schema).map(({ path, field }) => `${indent}    "${path}": ${
-      placed.includes(field) ? fieldSizeVar(field) : `new __bs.FieldSize(${generateMeasureFunction(path, field, fields, NESTED_CONTEXT, schema, `${indent}    `)})`
+    const sizes = measuredParentFields(fields, schema).map((measured) => `${indent}    "${measured.key}": ${
+      placed.includes(measured.field) ? fieldSizeVar(measured.field)
+        : `new __bs.FieldSize(${generateMeasureFunction(measured, fields, NESTED_CONTEXT, schema, `${indent}    `, encodeField)})`
     },\n`);
     members.push(sizes.length > 0 ? `parentSizes: [...context.parentSizes, {\n${sizes.join("")}${indent}  }]` : "parentSizes: [...context.parentSizes, {}]");
   }

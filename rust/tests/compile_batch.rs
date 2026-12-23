@@ -1145,9 +1145,25 @@ fn format_value_with_field_and_context(
 
 /// Names of the types a type holds, directly or in its fields' items and variants.
 fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
+    /// The names in a type that is defined in place
+    fn of_inline<'a>(definition: &'a serde_json::Value, held: &mut Vec<&'a str>) {
+        match definition {
+            serde_json::Value::Object(properties) => {
+                for (key, value) in properties {
+                    match value.as_str() {
+                        Some(name) if key == "type" || key == "target_type" || key == "value_type" => held.push(name),
+                        _ => of_inline(value, held),
+                    }
+                }
+            }
+            serde_json::Value::Array(definitions) => definitions.iter().for_each(|inside| of_inline(inside, held)),
+            _ => {}
+        }
+    }
     fn of_field<'a>(field: &'a Field, held: &mut Vec<&'a str>) {
         held.push(&field.field_type);
         held.extend(field.value_type_name());
+        field.value_type.iter().for_each(|definition| of_inline(definition, held));
         held.extend(field.target_type.as_deref());
         if let Some(items) = &field.items {
             of_field(items, held);
@@ -1267,10 +1283,10 @@ fn format_unboxed_value(
                 return format!("Some({})", inner);
             }
         }
-        // Primitive optional - wrap in Some(...)
+        // An optional of a primitive, or of a type defined in place
         let inner = match field.value_type_name() {
             Some(value_type) => format_value_typed(value, value_type),
-            None => format_value_simple(value),
+            None => format_inline_optional(value, field, schema, prefix, containing_type_name, suffix),
         };
         return format!("Some({})", inner);
     }
@@ -1280,6 +1296,22 @@ fn format_unboxed_value(
         format!("Some({})", present)
     } else {
         present
+    }
+}
+
+/// Format the value of an optional whose type is defined in place. This is not part of
+/// `format_unboxed_value`, whose stack frame would hold the field at every level of a value.
+fn format_inline_optional(
+    value: &serde_json::Value,
+    optional: &Field,
+    schema: &Schema,
+    prefix: &str,
+    containing_type_name: &str,
+    suffix: &str,
+) -> String {
+    match optional.inline_value() {
+        Some(field) => format_present_value(value, &field, schema, prefix, containing_type_name, suffix),
+        None => format_value_simple(value),
     }
 }
 

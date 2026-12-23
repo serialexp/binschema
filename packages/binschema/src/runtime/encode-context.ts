@@ -281,6 +281,23 @@ export class FieldSize {
   }
 }
 
+/**
+ * The size of a field of the struct `levelsUp` levels up that a `sum_of_sizes` counts: that
+ * of what the field holds, or its encoded size if it has a type of its own or is a union.
+ */
+export function summedSize(
+  sizes: ReadonlyArray<Readonly<Record<string, FieldSize | undefined>>>,
+  levelsUp: number,
+  path: string,
+): FieldSize {
+  const struct = sizes[sizes.length - levelsUp];
+  const size = struct?.[`${path}:content`] ?? struct?.[path];
+  if (size === undefined) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `The struct ${levelsUp} levels up has no field '${path}'`);
+  }
+  return size;
+}
+
 const utf8 = new TextEncoder();
 
 /**

@@ -279,6 +279,11 @@ pub const BitStreamEncoder = struct {
         return self.bytes.items.len;
     }
 
+    /// Where the next bit goes, counted in bits.
+    pub fn bitPosition(self: *const BitStreamEncoder) u64 {
+        return @as(u64, self.bytes.items.len) * 8 + self.bit_offset;
+    }
+
     /// Length in bytes of what was written since (`start_byte`, `start_bit`).
     /// Fails if that is not a whole number of bytes: such content has no byte
     /// length to put in a length prefix.

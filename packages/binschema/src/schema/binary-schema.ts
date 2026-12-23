@@ -92,7 +92,7 @@ export type StringEncoding = z.infer<typeof StringEncodingSchema>;
  *          count_of - count the elements of a target array
  * Phase 2: crc32_of - compute CRC32 checksum of target field
  * Phase 3: position_of - compute byte position of target type
- * Phase 4: sum_of_sizes - sum the encoded sizes of multiple fields
+ * Phase 4: sum_of_sizes - sum the sizes of what multiple fields hold
  * Phase 5: sum_of_type_sizes - sum the encoded sizes of array elements of a specific type
  */
 const ComputedFieldSchema = z.strictObject({
@@ -109,7 +109,7 @@ const ComputedFieldSchema = z.strictObject({
     description: "For length_of: compute byte length of all fields after the specified field. Used in ASN.1/DER for SEQUENCE/APPLICATION tag lengths. Mutually exclusive with 'target'."
   }),
   targets: z.array(z.string()).optional().meta({
-    description: "Array of field paths to sum sizes of. Used by sum_of_sizes"
+    description: "Paths to fields of the structs around this one, like '../payload', to add up the sizes of. Used by sum_of_sizes. An inline string, bytes or array counts as what it holds, without prefix or terminator, an inline number as the bytes it takes, and a field of a named type or a union as all its bytes. A field that is not there counts as 0"
   }),
   element_type: z.string().optional().meta({
     description: "Type name of array elements to sum sizes of. Used by sum_of_type_sizes"

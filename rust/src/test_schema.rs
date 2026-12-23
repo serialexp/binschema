@@ -112,6 +112,13 @@ impl Field {
     pub fn value_type_name(&self) -> Option<&str> {
         self.value_type.as_ref().and_then(|v| v.as_str())
     }
+
+    /// The value of an optional whose type is defined in place, as a field with its name.
+    pub fn inline_value(&self) -> Option<Field> {
+        let definition = self.value_type.as_ref().filter(|v| v.is_object())?;
+        let value: Field = serde_json::from_value(definition.clone()).expect("a valid value_type");
+        Some(Field { name: self.name.clone(), ..value })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

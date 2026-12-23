@@ -9,9 +9,12 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
 
-- **Go `CalculateSize()` swallows encode errors** and returns 0. Of the computed
-  fields only `sum_of_sizes` still uses it for values whose size depends on their
-  surroundings.
+- **Go `CalculateSize()` swallows encode errors** and returns 0. No generated encoder
+  uses it for a computed field.
+
+- **`sum_of_sizes` of an inline array or optional whose items depend on their place**
+  (a back reference, or a varlength computed from `../`) is a generation error in
+  every language but Zig. A field of a named type can be summed wherever it is.
 
 - **Zig varlength `length_of` a selected item** works only for a whole item of an
   array that comes earlier. Varlength `sum_of_sizes` and `position_of`, and a
@@ -490,10 +493,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     - [ ] Selectors look for the closest array of that name and ignore the number of
       `../`s before it: `../../items` works where only `../items` exists. Only
       Rust's `length_of` counts them. The validator should check the path.
-    - [ ] `sum_of_sizes` of an array: TypeScript guesses the width of each item from
-      its value (1 and 2 count as one byte each in a `uint16` array), Go and Rust
-      add the items, and Python and Zig also count the length prefix. A number as
-      a target counts 0 in TypeScript and Go.
+    - [x] `sum_of_sizes` counts the content of its targets in every language: strings,
+      bytes and arrays without prefix or terminator, numbers their width, a named
+      type all its bytes, and what is absent nothing.
     - [ ] The length of a struct field (`length_of`) is measured by encoding it, at
       every level: 2^depth for nested ones, in TypeScript and Rust.
     - [x] Back references: an offset that does not fit `offset_mask` was cut off

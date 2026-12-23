@@ -6,7 +6,7 @@
 
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
 
-import { dependsOnSurroundings } from "./measurable-size.js";
+import { bitWidthOf, dependsOnSurroundings, fixedWidthOf } from "./measurable-size.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
 import { referencedTypes } from "./recursion.js";
 
@@ -19,17 +19,24 @@ export function hasEncodedLength(field: any, schema: BinarySchema): boolean {
   return typeDef !== undefined && !isEnumType(typeDef);
 }
 
-/** A field that nested types refer to with a `../` path. */
+/** A field whose size nested types ask for with a `../` path. */
 export interface MeasuredParentField {
+  /** The name of the size in the context */
+  key: string;
   /** From the struct on, like `body` or `head.body` */
   path: string;
+  /** What to measure: the field itself or, for a sum_of_sizes, what counts of it, see summedContent() */
   field: Field;
+  /** The size, if it is the same for all values. The field may then be one that no value has. */
+  width?: number;
+  /** Whether the value may be absent, and `field` describes one that is there. */
+  isOptional?: boolean;
 }
 
 const targetPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
 const measuredPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
 
-/** The paths, without the `../`, of what computed fields take the length, count or checksum of. */
+/** The paths, without the `../`, of what computed fields take the length, size, count or checksum of. */
 export function parentTargetPaths(schema: BinarySchema): ReadonlySet<string> {
   const known = targetPaths.get(schema);
   if (known) return known;
@@ -44,8 +51,80 @@ export function parentTargetPaths(schema: BinarySchema): ReadonlySet<string> {
     Object.values(node).forEach(visit);
   };
   visit(schema.types);
+  for (const path of summedPaths(schema)) paths.add(path);
   targetPaths.set(schema, paths);
   return paths;
+}
+
+const sumPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
+
+/** The paths, without the `../`, of what sum_of_sizes fields add up. */
+export function summedPaths(schema: BinarySchema): ReadonlySet<string> {
+  const known = sumPaths.get(schema);
+  if (known) return known;
+  const paths = new Set<string>();
+  for (const { computed } of Object.keys(schema.types).flatMap((name) => fieldsOf(name, schema))) {
+    if (computed?.type !== "sum_of_sizes") continue;
+    for (const target of computed.targets as string[]) paths.add(parentPath(target).path);
+  }
+  sumPaths.set(schema, paths);
+  return paths;
+}
+
+/** The path of a target like `../../head.body`, and how many structs further out it starts. */
+export function parentPath(target: string): { levelsUp: number; path: string } {
+  const [, up, path] = target.match(/^((?:\.\.\/)+)(\w+(?:\.\w+)*)$/) ?? [];
+  if (!path) throw new Error(`'${target}' is no path to a field of a struct around this one, like '../field'`);
+  return { levelsUp: up.length / 3, path };
+}
+
+/** The name in the context of the size that a sum_of_sizes counts of a field, if that is not its encoded size. */
+export function contentKey(path: string): string {
+  return `${path}:content`;
+}
+
+/** Whether a sum_of_sizes can count this field: it holds a value, of whole bytes that belong to the message. */
+export function isSummable(field: any): boolean {
+  if (["padding", "compressed", "back_reference"].includes(field.type)) return false;
+  return !["bit", "int", "bitfield"].includes(field.type) || bitWidthOf(field) % 8 === 0;
+}
+
+/** The type that an optional has a value of, as the definition of a field. */
+export function optionalValue(field: any): any {
+  const { value_type: type } = field;
+  return { name: field.name, ...(typeof type === "object" ? type : { type }) };
+}
+
+/**
+ * What a sum_of_sizes counts of an inline field: the text of a string, the items of an array
+ * and the bytes of a number, without what is around them on the wire. It is given as the
+ * definition of a field that is encoded as just that.
+ */
+export function summedContent(field: any, schema: BinarySchema): Pick<MeasuredParentField, "field" | "width" | "isOptional"> | undefined {
+  if (!isSummable(field)) return undefined;
+  const width = fixedWidthOf(field.type, schema);
+  if (width !== undefined) return { field, width };
+  if (field.const !== undefined && field.type === "string") return { field, width: field.length };
+  if (field.const !== undefined && field.type === "array") return { field, width: field.const.length * fixedWidthOf(field.items.type)! };
+  if (field.const !== undefined || field.computed) {
+    throw new Error(`Cannot tell another struct how many bytes '${field.name}' takes: that depends on its computed value`);
+  }
+
+  const isOptional = field.type === "optional";
+  const value = isOptional ? optionalValue(field) : field;
+  const { length, length_field, terminator, terminal_variants, ...rest } = value;
+  const content = value.type === "string" || value.type === "bytes" ? { ...rest, kind: "field_referenced" }
+    : value.type === "array" ? { ...rest, kind: "eof_terminated" }
+    : value;
+  if (dependsOnSurroundings(content, schema)) {
+    throw new Error(`Cannot tell another struct how many bytes the content of '${field.name}' takes: that depends on where it is`);
+  }
+  return { field: content, isOptional };
+}
+
+/** Whether a struct has to tell the types inside it the size of any of its fields. */
+export function hasParentSizes(schema: BinarySchema): boolean {
+  return measuredParentPaths(schema).size > 0 || summedPaths(schema).size > 0;
 }
 
 /** Those of the paths that may lead to a field with an encoded length. */
@@ -63,19 +142,33 @@ function measuredField(path: string, fields: readonly any[], schema: BinarySchem
   return fieldAt(path.split("."), fields, schema).find((field) => hasEncodedLength(field, schema));
 }
 
-/** What a struct with these fields has to tell the encoded size of, for a `length_of` in the types inside it. */
+/** What a struct with these fields has to tell the size of, for a `length_of` or `sum_of_sizes` in the types inside it. */
 export function measuredParentFields(fields: readonly any[], schema: BinarySchema): MeasuredParentField[] {
-  return [...measuredParentPaths(schema)].flatMap((path) => {
+  const summed = [...summedPaths(schema)].flatMap((path) => {
+    const [field] = fieldAt(path.split("."), fields, schema);
+    const content = field && !hasEncodedLength(field, schema) ? summedContent(field, schema) : undefined;
+    return content ? [{ key: contentKey(path), path, ...content }] : [];
+  });
+  const measured = [...measuredParentPaths(schema)].flatMap((path) => {
     const field = measuredField(path, fields, schema);
     if (field && path.includes(".") && dependsOnSurroundings(field, schema)) {
       throw new Error(`Cannot tell the length of '${path}' from another struct: the size of a '${field.type}' depends on where it is`);
     }
-    return field ? [{ path, field }] : [];
+    return field ? [{ key: path, path, field }] : [];
   });
+  return [...measured, ...summed];
+}
+
+/** The fields of the struct that holds what a path leads to, and the path to that struct: "" for the first one. */
+export function holderOf(path: string, fields: readonly Field[], schema: BinarySchema): { fields: readonly Field[]; path: string } {
+  const outer = path.split(".").slice(0, -1);
+  if (outer.length === 0) return { fields, path: "" };
+  const [struct] = fieldAt(outer, fields, schema);
+  return { fields: fieldsOf(struct.type, schema), path: outer.join(".") };
 }
 
 /**
- * The fields of a struct that a `length_of` measures, in the struct or in the types inside
+ * The fields of a struct that a `length_of` or `sum_of_sizes` measures, in the struct or in the types inside
  * it, and whose size depends on where they are: with a back reference in it, on the names
  * written before. A length behind such a field holds the size that it turned out to have.
  */
@@ -94,8 +187,8 @@ export function placedSizeFields(fields: readonly any[], schema: BinarySchema): 
  */
 export function mayMeasureItself(field: any, schema: BinarySchema): boolean {
   return someFieldInside(referencedTypes(field, schema), schema, ({ computed }) =>
-    computed?.type === "length_of" && typeof computed.target === "string"
-      && computed.target.startsWith("../") && computed.target.replace(/^(\.\.\/)+/, "") === field.name);
+    (computed?.type === "sum_of_sizes" ? computed.targets : computed?.type === "length_of" ? [computed.target] : [])
+      .some((target: unknown) => typeof target === "string" && target.startsWith("../") && target.replace(/^(\.\.\/)+/, "") === field.name));
 }
 
 /** Whether this holds for a field of one of these types, or of a type inside them. */

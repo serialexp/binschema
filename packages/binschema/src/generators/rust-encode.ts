@@ -14,7 +14,7 @@ import {
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields } from "./length-target.js";
+import { isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -1216,7 +1216,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     }
     for (const aspect of reads.fields.get(name) ?? []) {
       if (aspect === "value" && itemReads) continue;
-      if (aspect === "length" && isPlaced) {
+      if ((aspect === "length" || aspect === "size") && isPlaced) {
         const size = measurePlaced(field, scope, deeper(indent), "&measuring_ctx");
         enter(`("${aspectName(name, aspect)}", { ${size} FieldValue::Size(${sizeVariable(field)}.clone()) })`);
         continue;
@@ -1226,6 +1226,10 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
   }
   // Fails for a path to a field that `measuring_ctx` would give the wrong size of
   measuredParentFields(fields, schema);
+  for (const field of fields.filter((candidate) => candidate.name && !isInput(candidate))) {
+    const size = reads.fields.get(field.name!)?.has("size") ? nestedField([field.name!], scope, deeper(indent), "size") : null;
+    if (size !== null) known.push(`("${aspectName(field.name!, "size")}", ${size})`);
+  }
   for (const [path, aspects] of reads.fields) {
     if (!path.includes(".")) continue;
     for (const aspect of aspects) {
@@ -1255,8 +1259,15 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
 /** The `FieldValue` for a field inside a field of this struct, like `head.name`, or null if there is none. */
 function nestedField(path: string[], scope: EncodeScope, indent: string, aspect: Aspect): string | null {
   const { schema } = scope;
-  const field = scope.fields.find((candidate) => candidate.name === path[0] && isInput(candidate));
+  const field = scope.fields.find((candidate) => candidate.name === path[0]);
   if (!field) return null;
+  if (!isInput(field)) {
+    // No value has it, but it may take as many bytes in any case
+    const width = path.length === 1 && aspect === "size" ? summedContent(field, schema)?.width : undefined;
+    if (width === undefined) return null;
+    const size = `FieldValue::Count(${width})`;
+    return isFieldConditional(field) ? `if ${conditionOf(field, scope)} { ${size} } else { ${noValue(aspect)} }` : size;
+  }
   if (path.length === 1) {
     return parentField(field, scope, indent, aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
   }
