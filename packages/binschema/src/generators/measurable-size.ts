@@ -36,19 +36,28 @@ export function bitWidthOf(field: any): number {
     : field.size;
 }
 
-/** The fields with each run of adjacent bit fields as one, so runs of whole bytes have a size. */
-export function joinBitRuns(fields: Field[]): Field[] {
+/**
+ * The fields with each run of adjacent bit fields as one, so runs of whole bytes have a
+ * size. Fields of a fixed width inside a run, which start in the middle of a byte, are
+ * part of it.
+ */
+export function joinBitRuns(fields: Field[], schema: BinarySchema): Field[] {
   const joined: any[] = [];
-  let previousIsRun = false;
+  let run: { name: string; type: "bit"; size: number } | undefined;
   for (const field of fields as any[]) {
     const isBits = !field.conditional && ["bit", "int", "bitfield"].includes(field.type);
-    if (isBits && previousIsRun) {
-      const run = joined[joined.length - 1];
-      joined[joined.length - 1] = { name: `${run.name}_${field.name}`, type: "bit", size: run.size + bitWidthOf(field) };
+    const bytes = run && run.size % 8 !== 0 && !field.conditional ? fixedWidthOf(field.type, schema) : undefined;
+    const size = isBits ? bitWidthOf(field) : bytes && bytes * 8;
+    if (size === undefined) {
+      run = undefined;
+      joined.push(field);
+    } else if (run) {
+      run.name += `_${field.name}`;
+      run.size += size;
     } else {
-      joined.push(isBits ? { name: field.name, type: "bit", size: bitWidthOf(field) } : field);
+      run = { name: field.name, type: "bit", size };
+      joined.push(run);
     }
-    previousIsRun = isBits;
   }
   return joined;
 }
@@ -79,7 +88,7 @@ function mayEndMidByte(definition: any, schema: BinarySchema, seen: ReadonlySet<
   if (!typeDef || isEnumType(typeDef) || seen.has(definition.type)) return false;
   const within = new Set([...seen, definition.type]);
   return typeDef.sequence
-    ? joinBitRuns(typeDef.sequence).some((field) => mayEndMidByte(field, schema, within))
+    ? joinBitRuns(typeDef.sequence, schema).some((field) => mayEndMidByte(field, schema, within))
     : mayEndMidByte(typeDef, schema, within);
 }
 
@@ -147,8 +156,32 @@ function dependsOnSurroundings(definition: any, schema: BinarySchema, visited: S
   return false;
 }
 
-/** Whether calculateSize() of a type with these fields has to encode the value. */
-export function mustEncodeToMeasure(fields: Field[], schema: BinarySchema): boolean {
-  return fields.some((field) => needsEncodingItself(field, schema, fields))
+/**
+ * Whether these fields have to be encoded to tell their size. `containingFields` are
+ * those of their struct, if they are only some of them.
+ */
+export function mustEncodeToMeasure(fields: Field[], schema: BinarySchema, containingFields: Field[] = fields): boolean {
+  return fields.some((field) => needsEncodingItself(field, schema, containingFields))
     || dependsOnSurroundings(fields, schema, new Set());
+}
+
+/**
+ * The fields from `from` up to, not including, `to`, with runs of bits joined, to add up
+ * their sizes. When the first starts inside a byte, the bits before it in that byte are
+ * included: the sum then counts from where that byte starts, which is what the byte offset
+ * of an encoder says there. Returns the name of the field that has to be encoded instead
+ * if there is one.
+ */
+export function measurableFields(fields: Field[], from: number, to: number, schema: BinarySchema): Field[] | { unmeasurable: string } {
+  const before = joinBitRuns(fields.slice(0, from), schema) as any[];
+  const last = before.at(-1);
+  const bitsBefore = last?.type === "bit" && !last.conditional ? last.size % 8 : 0;
+  if (bitsBefore > 0) before.pop();
+  const inexact = before.find((field) => mayEndMidByte(field, schema));
+  if (inexact) return { unmeasurable: inexact.name };
+
+  const start: any[] = bitsBefore > 0 ? [{ name: last.name, type: "bit", size: bitsBefore }] : [];
+  const measured = joinBitRuns([...start, ...fields.slice(from, to)], schema);
+  const encoded = measured.find((field) => mustEncodeToMeasure([field], schema, fields)) as any;
+  return encoded ? { unmeasurable: encoded.name } : measured;
 }

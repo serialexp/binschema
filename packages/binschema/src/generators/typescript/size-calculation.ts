@@ -19,7 +19,7 @@ import { convertConditionalToTypeScript, isFieldConditional } from "./conditiona
 import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
 /**
@@ -457,7 +457,7 @@ function foldConstantSizeLines(
 
 /**
  * Code that adds the bytes that the fields from `from` up to, not including, `to`
- * take to `total`. They have to start on a byte boundary.
+ * take to `total`, counted from the start of the byte that the first one starts in.
  */
 export function generateFieldsSize(
   total: string,
@@ -468,16 +468,15 @@ export function generateFieldsSize(
   schema: BinarySchema,
   indent: string
 ): string {
+  const measured = measurableFields(fields, from, to, schema);
+  if ("unmeasurable" in measured) {
+    throw new Error(
+      `TypeScript generator: cannot tell the position of '${fields[to].name}' in '${typeName}', `
+      + `because the size of '${measured.unmeasurable}' before it is only known once it is encoded`
+    );
+  }
   const { code, sole } = foldConstantSizeLines(
-    joinBitRuns(fields.slice(from, to)).map((field) => {
-      if (mustEncodeToMeasure([field], schema)) {
-        throw new Error(
-          `TypeScript generator: cannot tell the position of '${fields[to].name}' in '${typeName}', `
-          + `because the size of '${field.name}' before it is only known once it is encoded`
-        );
-      }
-      return generateFieldSizeCalculation(field, schema, indent + "  ", "value", fields);
-    }).join("")
+    measured.map((field) => generateFieldSizeCalculation(field, schema, indent + "  ", "value", fields)).join("")
   );
   if (code === "") return "";
   if (sole) return `${indent}${total} += ${sole.value};${sole.comment ? ` // ${sole.comment}` : ""}\n`;
@@ -501,8 +500,9 @@ export function generateCalculateSizeMethod(
   schema: BinarySchema,
   hasContext: boolean
 ): string {
-  return calculateSizeMethod(typeName, fields, schema, hasContext, () =>
-    fields.map((field) => generateFieldSizeCalculation(field, schema, "    ", "value", fields)).join(""));
+  const joined = joinBitRuns(fields, schema);
+  return calculateSizeMethod(typeName, mustEncodeToMeasure(joined, schema, fields), schema, hasContext, () =>
+    joined.map((field) => generateFieldSizeCalculation(field, schema, "    ", "value", fields)).join(""));
 }
 
 /** The calculateSize() method of the encoder of an alias, whose value is the aliased type's. */
@@ -512,18 +512,17 @@ export function generateAliasCalculateSizeMethod(
   schema: BinarySchema,
   hasContext: boolean
 ): string {
-  return calculateSizeMethod(typeName, [aliasedType], schema, hasContext, () =>
+  return calculateSizeMethod(typeName, mustEncodeToMeasure([aliasedType], schema), schema, hasContext, () =>
     generateValueSize(aliasedType, "value", "value", schema, "    ", "size"));
 }
 
 function calculateSizeMethod(
   typeName: string,
-  fields: Field[],
+  encodes: boolean,
   schema: BinarySchema,
   hasContext: boolean,
   generateBody: () => string
 ): string {
-  const encodes = mustEncodeToMeasure(fields, schema);
   let code = `\n  /**\n`;
   code += `   * Calculate the encoded size of a ${typeName} value.\n`;
   if (encodes) {

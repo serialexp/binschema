@@ -573,3 +573,67 @@ export const recursivePointerTestSuite = defineTestSuite({
     },
   ],
 });
+
+// Generated TypeScript calls these types `Error_` and `Map_`
+
+export const recursiveReservedNameTestSuite = defineTestSuite({
+  name: "recursive_reserved_name",
+  description: "The limit also holds for a struct that is renamed because its name is taken",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Error": {
+        sequence: [
+          { name: "code", type: "uint8" },
+          { name: "has_cause", type: "uint8" },
+          { name: "cause", type: "Error", conditional: "has_cause == 1" },
+        ],
+      },
+    },
+  },
+  test_type: "Error",
+  test_cases: [
+    {
+      description: "Error with a cause",
+      value: { code: 1, has_cause: 1, cause: { code: 2, has_cause: 0 } },
+      bytes: [1, 1, 2, 0],
+    },
+    {
+      description: "One level too deep",
+      value: { code: 5, has_cause: 0 },
+      bytes: [...repeat(LIMIT, [5, 1]), 5, 0],
+      should_error: true,
+    },
+  ],
+});
+
+export const recursiveReservedAliasTestSuite = defineTestSuite({
+  name: "recursive_reserved_alias",
+  description: "The limit also holds for an array type that is renamed because its name is taken",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Map": { type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Map" } },
+      "Holder": {
+        sequence: [
+          { name: "id", type: "uint8" },
+          { name: "root", type: "Map" },
+        ],
+      },
+    },
+  },
+  test_type: "Holder",
+  test_cases: [
+    {
+      description: "Arrays of arrays",
+      value: { id: 7, root: [[], [[]]] },
+      bytes: [7, 2, 0, 1, 0],
+    },
+    {
+      description: "One level too deep",
+      value: { id: 7, root: [] },
+      bytes: [7, ...repeat(LIMIT, [1]), 0],
+      should_error: true,
+    },
+  ],
+});

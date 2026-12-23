@@ -78,6 +78,7 @@ export class BitStreamEncoder {
   private currentByte: number = 0;
   private bitOffset: number = 0; // Bits used in currentByte (0-7)
   private paddingBits: number = 0; // Bits that finish() added to fill the last byte
+  private startBit: number = 0; // Bits of the first byte that come before this encoder's output (0-7)
   private bitOrder: BitOrder;
 
   constructor(bitOrder: BitOrder = "msb_first") {
@@ -461,10 +462,10 @@ export class BitStreamEncoder {
    * byte is only partly written: no byte count describes that length.
    */
   wholeByteLength(): number {
-    if (this.bitOffset > 0) {
+    if (this.bitOffset !== this.startBit) {
       throw new BinSchemaError(
         ErrorCode.ALIGNMENT_REQUIRED,
-        `Content of a byte-length-prefixed field must be a whole number of bytes, but it ends ${this.bitOffset} bits into byte ${this.bytes.length}`
+        `Content of a byte-length-prefixed field must be a whole number of bytes, but it ends ${(this.bitOffset - this.startBit + 8) % 8} bits into a byte`
       );
     }
     return this.bytes.length;
@@ -528,6 +529,33 @@ export class BitStreamEncoder {
     }
     this.currentByte = nested.currentByte;
     this.bitOffset = nested.bitOffset;
+  }
+
+  /**
+   * An encoder for content that goes behind its own length. It starts at the bit this
+   * encoder is at, which is also where the content will start: the length in between
+   * is a whole number of bytes. `appendContent` adds what it wrote.
+   */
+  newContent(): BitStreamEncoder {
+    const content: BitStreamEncoder = new (this.constructor as any)();
+    content.bitOffset = content.startBit = this.bitOffset;
+    return content;
+  }
+
+  /**
+   * Add what `content` wrote, behind the length that was written since `newContent`.
+   */
+  appendContent(content: BitStreamEncoder): void {
+    // The byte that the length ends in is the one that the content starts in
+    this.currentByte |= content.bytes[0] ?? content.currentByte;
+    if (content.bytes.length > 0) {
+      this.bytes.push(this.currentByte);
+      for (let i = 1; i < content.bytes.length; i++) {
+        this.bytes.push(content.bytes[i]);
+      }
+      this.currentByte = content.currentByte;
+    }
+    this.bitOffset = content.bitOffset;
   }
 
   /**

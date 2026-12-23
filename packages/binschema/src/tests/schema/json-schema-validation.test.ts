@@ -45,6 +45,7 @@ const accepted: Record<string, unknown> = {
   "choice": withField({ type: "choice", choices: [{ type: "A" }, { type: "B" }], conditional: "flags == 1" }),
   "count_of": withField({ type: "uint8", computed: { type: "count_of", target: "items" } }),
   "field_id_delta": withField({ type: "uint8", computed: { type: "field_id_delta", id: 3 } }),
+  "count_of with a named type": withField({ type: "Count", computed: { type: "count_of", target: "items" } }),
   "type reference with documentation": withField({ type: "Other", variants: ["A", "B"], notes: ["One of two"], description: "x" }),
   "generic type": withTypes({ "Optional<T>": { sequence: [{ name: "value", type: "T" }] } }),
   "notes on every kind of type": withTypes({

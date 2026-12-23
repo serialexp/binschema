@@ -47,6 +47,7 @@ const err = @import("errors.zig");
 const Error = err.Error;
 const Endianness = bitstream.Endianness;
 const BitStreamEncoder = bitstream.BitStreamEncoder;
+const Placeholder = bitstream.Placeholder;
 
 pub const ByteRange = struct { start: usize, end: usize };
 
@@ -126,8 +127,6 @@ pub const SelectedItem = struct {
     }
 };
 
-pub const PatchWidth = enum(u8) { u8 = 1, u16 = 2, u32 = 4, u64 = 8 };
-
 pub const SelectorKind = enum { first, last, corresponding };
 
 /// A patch whose target value isn't known when the slot is written, resolved
@@ -135,8 +134,7 @@ pub const SelectorKind = enum { first, last, corresponding };
 pub const Patch = union(enum) {
     /// `position_of(../field)` — byte offset where an ancestor field starts.
     parent_position: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         frame: *Frame,
         field_name: []const u8,
@@ -144,16 +142,14 @@ pub const Patch = union(enum) {
     },
     /// `crc32_of(../field)` — CRC32 over an ancestor field's byte span.
     parent_crc32: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         frame: *Frame,
         field_name: []const u8,
     },
     /// `position_of(array[first<T>|last<T>|corresponding<T>])`.
     selector_position: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         item: SelectedItem,
         alignment: usize = 1,
@@ -161,8 +157,7 @@ pub const Patch = union(enum) {
     /// `length_of(array[first<T>|last<T>|corresponding<T>].subfield)` — logical
     /// length of a sub-field on the selected element (read from its frame).
     selector_length: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         item: SelectedItem,
         /// Null for the element as a whole.
@@ -173,8 +168,7 @@ pub const Patch = union(enum) {
     /// `crc32_of(array[first<T>|last<T>|corresponding<T>].subfield)` — CRC32 over
     /// the encoded byte range of a sub-field on the selected element.
     selector_crc32: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         item: SelectedItem,
         sub_field: []const u8,
@@ -182,8 +176,7 @@ pub const Patch = union(enum) {
     /// `sum_of_type_sizes(array, element_type)` — sum of encoded byte sizes of
     /// every array element of type `element_type`.
     selector_sum: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         array: *const TrackedArray,
         element_type: []const u8,
@@ -191,8 +184,7 @@ pub const Patch = union(enum) {
     /// `sum_of_sizes(targets)` — sum of the encoded byte spans of an explicit set
     /// of ancestor fields (`../a`, `../b`, …), read from a captured parent frame.
     parent_sum: struct {
-        local_offset: usize,
-        width: PatchWidth,
+        slot: Placeholder,
         endianness: Endianness,
         frame: *Frame,
         field_names: []const []const u8,
@@ -399,7 +391,7 @@ pub const EncodeContext = struct {
         }
         for (self.deferred_patches.items[start.patches..]) |*patch| {
             switch (patch.*) {
-                inline else => |*p| p.local_offset += width,
+                inline else => |*p| p.slot.offset += width,
             }
         }
         return width;
@@ -452,11 +444,11 @@ pub const EncodeContext = struct {
 
     /// What `position_of arr[first<T>|last<T>]` holds when no element matches:
     /// all ones in the field's own width, up to 32 bits.
-    fn notFoundPosition(width: PatchWidth) u64 {
-        return switch (width) {
-            .u8 => 0xFF,
-            .u16 => 0xFFFF,
-            .u32, .u64 => 0xFFFFFFFF,
+    fn notFoundPosition(slot: Placeholder) u64 {
+        return switch (slot.width) {
+            1 => 0xFF,
+            2 => 0xFFFF,
+            else => 0xFFFFFFFF,
         };
     }
 
@@ -484,7 +476,7 @@ pub const EncodeContext = struct {
                         // For first/last, "no such item" has a value of its own; a
                         // correlation without a partner is an error.
                         if (sp.item.which == .nth) break :blk null;
-                        break :blk notFoundPosition(sp.width);
+                        break :blk notFoundPosition(sp.slot);
                     };
                     break :blk applyAlignment(item.offset, sp.alignment);
                 },
@@ -520,22 +512,11 @@ pub const EncodeContext = struct {
             };
 
             const value = resolved orelse return error.InvalidValue;
-            const off, const width, const e = patchTarget(p);
-            try enc.patch(.{ .offset = off, .width = @intFromEnum(width) }, value, e);
+            switch (p) {
+                inline else => |waiting| try enc.patch(waiting.slot, value, waiting.endianness),
+            }
         }
         self.deferred_patches = .empty;
-    }
-
-    fn patchTarget(p: Patch) struct { usize, PatchWidth, Endianness } {
-        return switch (p) {
-            .parent_position => |x| .{ x.local_offset, x.width, x.endianness },
-            .parent_crc32 => |x| .{ x.local_offset, x.width, x.endianness },
-            .selector_position => |x| .{ x.local_offset, x.width, x.endianness },
-            .selector_length => |x| .{ x.local_offset, x.width, x.endianness },
-            .selector_crc32 => |x| .{ x.local_offset, x.width, x.endianness },
-            .selector_sum => |x| .{ x.local_offset, x.width, x.endianness },
-            .parent_sum => |x| .{ x.local_offset, x.width, x.endianness },
-        };
     }
 };
 
@@ -580,8 +561,7 @@ test "deferred parent_position patch resolves against captured frame after pop" 
     try ctx.setRange(parent, "data", start, enc.byteOffset());
 
     try ctx.addDeferredPatch(.{ .parent_position = .{
-        .local_offset = ph.offset,
-        .width = .u32,
+        .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
         .field_name = "data",
@@ -609,8 +589,7 @@ test "deferred parent_crc32 patch resolves over field range" {
     try enc.writeBytes("123456789");
     try ctx.setRange(parent, "data", start, enc.byteOffset());
     try ctx.addDeferredPatch(.{ .parent_crc32 = .{
-        .local_offset = ph.offset,
-        .width = .u32,
+        .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
         .field_name = "data",
@@ -636,8 +615,7 @@ test "a deferred patch refuses a value wider than its slot" {
     const ph = try enc.placeholderU8();
     try ctx.setRange(parent, "data", 256, 300);
     try ctx.addDeferredPatch(.{ .parent_position = .{
-        .local_offset = ph.offset,
-        .width = .u8,
+        .slot = ph,
         .endianness = .big_endian,
         .frame = parent,
         .field_name = "data",
@@ -723,15 +701,13 @@ test "selector_length / selector_crc32 resolve a sub-field on the selected eleme
     try ctx.trackItem(chunks, "Chunk", p1_start, enc.byteOffset(), f1);
 
     try ctx.addDeferredPatch(.{ .selector_length = .{
-        .local_offset = ph_len.offset,
-        .width = .u16,
+        .slot = ph_len,
         .endianness = .big_endian,
         .item = try ctx.selectItem("chunks", .last, "Chunk"),
         .sub_field = "payload",
     } });
     try ctx.addDeferredPatch(.{ .selector_crc32 = .{
-        .local_offset = ph_crc.offset,
-        .width = .u32,
+        .slot = ph_crc,
         .endianness = .big_endian,
         .item = try ctx.selectItem("chunks", .last, "Chunk"),
         .sub_field = "payload",
@@ -764,8 +740,7 @@ test "selector_sum sums encoded byte sizes of matching array elements" {
     try ctx.trackItem(blocks, "Index", 5, 8, null);
     try ctx.trackItem(blocks, "Data", 8, 13, null);
     try ctx.addDeferredPatch(.{ .selector_sum = .{
-        .local_offset = ph.offset,
-        .width = .u32,
+        .slot = ph,
         .endianness = .little_endian,
         .array = blocks,
         .element_type = "Data",
@@ -828,8 +803,7 @@ test "parent_sum sums the byte spans of an explicit set of parent fields" {
     try ctx.setRange(parent, "b", 7, 12);
     try ctx.setRange(parent, "c", 12, 14);
     try ctx.addDeferredPatch(.{ .parent_sum = .{
-        .local_offset = ph.offset,
-        .width = .u32,
+        .slot = ph,
         .endianness = .little_endian,
         .frame = parent,
         .field_names = &[_][]const u8{ "a", "b", "c" },
@@ -859,8 +833,7 @@ test "insertLength moves what was noted about the content behind it" {
     const inner = try ctx.pushParent();
     const slot = try enc.placeholderU8();
     try ctx.addDeferredPatch(.{ .parent_position = .{
-        .local_offset = slot.offset,
-        .width = .u8,
+        .slot = slot,
         .endianness = .big_endian,
         .frame = inner,
         .field_name = "data",

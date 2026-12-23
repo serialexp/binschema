@@ -1,5 +1,6 @@
 import { BinarySchema, TypeDef, Field, Endianness, isEnumType } from "../schema/binary-schema.js";
 import { fieldIdBits } from "../schema/field-id.js";
+import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
@@ -77,7 +78,7 @@ export interface GenerateTypeScriptOptions {
 }
 
 export function generateTypeScript(schemaInput: BinarySchema, options?: GenerateTypeScriptOptions): string {
-  const schema = inlineOptionals(monomorphizeTemplates(schemaInput));
+  const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
   const globalEndianness = schema.config?.endianness || "big_endian";
   const globalBitOrder = schema.config?.bit_order || "msb_first";
   const addTraceLogs = options?.debug || options?.addTraceLogs || false;
@@ -175,7 +176,7 @@ function generateTypeCode(
     code += `export type ${typeName}Output = ${typeName};\n\n`;
     code += generateTypeAliasEncoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
-    code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
+    code += generateTypeAliasDecoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     return code;
   }
 
@@ -189,7 +190,7 @@ function generateTypeCode(
     code += `export type ${typeName}Output = ${typeName};\n\n`;
     code += generateTypeAliasEncoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     code += '\n\n';
-    code += generateTypeAliasDecoder(typeName, typeDefAny, schema, globalEndianness, globalBitOrder);
+    code += generateTypeAliasDecoder(schemaName, typeDefAny, schema, globalEndianness, globalBitOrder);
     return code;
   }
 
@@ -207,7 +208,7 @@ function generateTypeCode(
   // Composite type - generate interfaces (Input/Output), encoder, and decoder
   const interfaceCode = generateInterfaces(typeName, typeDef, schema);
   const encoderCode = generateEncoder(schemaName, typeDef, schema, globalEndianness, globalBitOrder, addEncoderLogs);
-  const decoderCode = generateDecoder(typeName, typeDef, schema, globalEndianness, globalBitOrder, addTraceLogs);
+  const decoderCode = generateDecoder(schemaName, typeDef, schema, globalEndianness, globalBitOrder, addTraceLogs);
 
   const sections = [interfaceCode];
   const enumCode = generateDiscriminatedUnionEnumsForFields(typeName, fields);
@@ -522,7 +523,7 @@ function generateTypeAliasCode(
   }
 
   sections.push(generateTypeAliasEncoder(schemaName, aliasedType, schema, globalEndianness, globalBitOrder));
-  sections.push(generateTypeAliasDecoder(typeName, aliasedType, schema, globalEndianness, globalBitOrder));
+  sections.push(generateTypeAliasDecoder(schemaName, aliasedType, schema, globalEndianness, globalBitOrder));
 
   return sections.filter(Boolean).join("\n\n");
 }
@@ -636,12 +637,13 @@ function generateTypeAliasEncoder(
  * Generate decoder for a type alias
  */
 function generateTypeAliasDecoder(
-  typeName: string,
+  schemaName: string,
   aliasedType: any,
   schema: BinarySchema,
   globalEndianness: Endianness,
   globalBitOrder: string
 ): string {
+  const typeName = sanitizeTypeName(schemaName);
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
   code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
   code += `    const reader = createReader(input);\n`;
@@ -650,7 +652,7 @@ function generateTypeAliasDecoder(
   code += `  decode(): ${typeName}Output {\n`;
 
   if ('type' in aliasedType) {
-    const nested = nestingTypes(schema).has(typeName);
+    const nested = nestingTypes(schema).has(schemaName);
     code += `    let value: any = {};\n`;
     if (nested) code += `    this.enterNested();\n`;
     code += generateDecodeFieldCoreImpl(
@@ -1548,7 +1550,7 @@ function generateEncodeTypeReference(
  * Generate decoder class
  */
 function generateDecoder(
-  typeName: string,
+  schemaName: string,
   typeDef: TypeDef,
   schema: BinarySchema,
   globalEndianness: Endianness,
@@ -1558,7 +1560,8 @@ function generateDecoder(
   const fields = getTypeFields(typeDef);
   const typeDefAny = typeDef as any;
   const hasInstances = typeDefAny.instances && Array.isArray(typeDefAny.instances) && typeDefAny.instances.length > 0;
-  const nested = nestingTypes(schema).has(typeName);
+  const nested = nestingTypes(schema).has(schemaName);
+  const typeName = sanitizeTypeName(schemaName);
 
   let code = `export class ${decoderClassName(typeName)} extends SeekableBitStreamDecoder {\n`;
   code += `  constructor(input: Uint8Array | number[] | string, protected context?: any) {\n`;
@@ -1588,7 +1591,7 @@ function generateDecoder(
     code += `    return value;\n`;
   } else {
     // Has instance fields - return class instance with lazy getters
-    code += generateDecoderWithLazyFields(typeName, fields, typeDefAny.instances, schema, globalEndianness, "    ", addTraceLogs);
+    code += generateDecoderWithLazyFields(schemaName, fields, typeDefAny.instances, schema, globalEndianness, "    ", addTraceLogs);
   }
 
   code += `  }\n`;
@@ -1601,7 +1604,7 @@ function generateDecoder(
  * Generate decoder body with lazy getters for position fields
  */
 function generateDecoderWithLazyFields(
-  typeName: string,
+  schemaName: string,
   fields: Field[],
   instances: any[],
   schema: BinarySchema,
@@ -1619,7 +1622,8 @@ function generateDecoderWithLazyFields(
     code += `${indent}let __field_id_acc: number | bigint = 0;\n`;
   }
 
-  const nested = nestingTypes(schema).has(typeName);
+  const nested = nestingTypes(schema).has(schemaName);
+  const typeName = sanitizeTypeName(schemaName);
   if (nested) code += `${indent}this.enterNested();\n`;
   for (const field of fields) {
     code += generateDecodeField(field, schema, globalEndianness, indent, addTraceLogs);

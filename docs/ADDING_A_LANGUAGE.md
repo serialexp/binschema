@@ -635,6 +635,12 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     it covers in a frame of that length, and fail unless the content fills it exactly.
     On encode, content that ends in the middle of a byte has no byte length: an error,
     never padding.
+25. **A placeholder can start inside a byte**, and so can content that is encoded apart
+    to measure it. A byte offset is not enough for either. Keep the bit position with a
+    placeholder and patch only its own bits. Let the encoder for the content start at
+    the bit the outer one is at, because the bits of a byte that is not on a boundary
+    land elsewhere (`computed_inside_byte`, `from_after_field_inside_byte`). A size
+    calculation joins the fields of such a run before it rounds to bytes.
 
 ### Zig-specific
 

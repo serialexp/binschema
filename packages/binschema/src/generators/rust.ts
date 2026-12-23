@@ -24,6 +24,7 @@ import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName,
   toRustLocalName, toRustTypeName,
 } from "./rust-names.js";
+import { joinBitRuns } from "./measurable-size.js";
 import { minArrayItemBits, minEncodedBits } from "./min-encoded-bits.js";
 import { nestingTypes } from "./recursion.js";
 
@@ -1582,7 +1583,7 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
     // Generate From<Input> for Output conversion (fills in const, placeholder
     // for computed). Lets callers construct discriminated_union / choice
     // variants directly from Input structs via `MyVariant(input.into())`.
-    lines.push(...generateFromInputToOutput(name, schemaTypeName, fields, schema, defaultEndianness, defaultBitOrder));
+    lines.push(...generateFromInputToOutput(name, schemaTypeName, fields, schema, defaultEndianness));
   } else {
     // Unified mode: single impl with both encode and decode
     lines.push(`impl ${name} {`);
@@ -1804,8 +1805,6 @@ function generateConstFieldExpression(field: Field, defaultEndianness: string): 
 function generateComputeComputedValue(
   field: Field,
   allFields: Field[],
-  defaultEndianness: string,
-  defaultBitOrder: string,
   indent: string,
   selfRef: string,
   schema: BinarySchema,
@@ -1922,7 +1921,7 @@ function generateComputeComputedValue(
 
     // Sum byte sizes of fields preceding the target. Each piece must produce
     // a Rust usize expression we can add up.
-    const fieldsBefore = allFields.slice(0, targetIdx);
+    const fieldsBefore = joinBitRuns(allFields.slice(0, targetIdx), schema);
     const sizePieces: string[] = [];
     for (const f of fieldsBefore) {
       if (!f.name) continue;
@@ -1971,6 +1970,9 @@ function generateFieldByteSizeExpr(
     return null;
   };
 
+  const varlengthSize = (number: string): string =>
+    rustLengthPrefixSizeExpr({ length_type: "varlength", length_encoding: fa.encoding }, number);
+
   // A conditional field may not be on the wire at all.
   if (isFieldConditional(field)) {
     const { conditional, ...unconditional } = fa;
@@ -1990,11 +1992,13 @@ function generateFieldByteSizeExpr(
   }
 
   // Computed fields encode at their declared primitive size (uint*, int*,
-  // float*). varlength is value-dependent — bail.
+  // float*). The size of a varlength depends on the number it gets.
   if (fa.computed != null) {
     const s = primSize(t);
     if (s != null) return `${s}usize`;
-    return null;
+    const number = t === "varlength" ? generateComputeComputedValue(field, allFields, "", selfRef, schema) : null;
+    if (number === null) return null;
+    return `{ ${number.lines.map((line) => line.trim()).join(" ")} ${varlengthSize(number.valueExpr)} }`;
   }
 
   // Plain primitive value.
@@ -2004,6 +2008,8 @@ function generateFieldByteSizeExpr(
   if (!accessor) return null;
 
   switch (t) {
+    case "bit": // whole bytes of them, see joinBitRuns
+      return fa.size % 8 === 0 ? `${fa.size / 8}usize` : null;
     case "string": {
       const content = `${accessor}.${stringLengthCall(fa.encoding)}`;
       switch (fa.kind) {
@@ -2027,7 +2033,7 @@ function generateFieldByteSizeExpr(
       }
     }
     case "varlength":
-      return null;
+      return isSignedVarlengthEncoding(fa.encoding) ? null : varlengthSize(accessor === "value" ? "*value" : accessor);
     default: {
       if (schema.types && schema.types[t]) {
         // Composite — call .encode() on Input field.
@@ -2075,7 +2081,7 @@ function generateComputedFieldPlaceholder(field: Field, schema: BinarySchema): s
  * The point is to make `Some(my_input.into())` work when assembling
  * discriminated_union / choice variants that hold Output structs.
  */
-function generateFromInputToOutput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, defaultEndianness: string, defaultBitOrder: string): string[] {
+function generateFromInputToOutput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, defaultEndianness: string): string[] {
   const lines: string[] = [];
   const outputFields = fields.filter(f => f.name && f.type && f.type !== "padding");
 
@@ -2087,7 +2093,7 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
   for (const field of outputFields) {
     const fa = field as any;
     if (fa.computed == null) continue;
-    const plan = generateComputeComputedValue(field, fields, defaultEndianness, defaultBitOrder, "        ", "i", schema);
+    const plan = generateComputeComputedValue(field, fields, "        ", "i", schema);
     if (plan) {
       computedPlans.set(field.name!, { varName: plan.valueExpr, lines: plan.lines });
     }

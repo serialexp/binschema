@@ -20,6 +20,12 @@ function numberBehind(name: unknown, types: Record<string, any>): any | undefine
   return undefined;
 }
 
+/** `element`, of a named number type, with that number as its type. */
+function withNumber(element: any, number: any): any {
+  const { description: _, ...shape } = number;
+  return { ...shape, ...element, type: number.type };
+}
+
 /**
  * Give every field, array item and optional value of a named number type the type
  * itself, so that lengths, conditions and union tags can use its value directly.
@@ -33,10 +39,7 @@ export function inlineNumbers(schema: BinarySchema): BinarySchema {
 
   const inline = (element: any): any => {
     const number = numberBehind(element.type, types);
-    if (number) {
-      const { description: _, ...shape } = number;
-      return { ...shape, ...element, type: number.type };
-    }
+    if (number) return withNumber(element, number);
     const result = { ...element };
     if (typeof element.items === "string") {
       const item = numberBehind(element.items, types);
@@ -63,4 +66,19 @@ export function inlineNumbers(schema: BinarySchema): BinarySchema {
     else inlined[name] = inline(definition);
   }
   return { ...schema, types: inlined };
+}
+
+/**
+ * Give every computed field of a named number type the type itself, for generators
+ * that otherwise use the named type. The schema passed in is not changed.
+ */
+export function inlineComputedNumbers(schema: BinarySchema): BinarySchema {
+  const types = schema.types as Record<string, any>;
+  const inline = (field: any): any => {
+    const number = field.computed && numberBehind(field.type, types);
+    return number ? withNumber(field, number) : field;
+  };
+  const inlined = Object.entries(types).map(([name, definition]) =>
+    [name, definition.sequence ? { ...definition, sequence: definition.sequence.map(inline) } : definition]);
+  return { ...schema, types: Object.fromEntries(inlined) };
 }

@@ -339,7 +339,7 @@ function fromAfterIndexOf(field: Field, fields: Field[]): number | undefined {
 function encodeFields(indices: number[], scope: EncodeScope, indent: string): string[] {
   const { fields } = scope;
   const alignments = fieldAlignments(fields, scope.typeName, scope.schema);
-  // Content that is encoded apart starts at a byte boundary there, wherever it goes after
+  // `_post_<field>_bytes` starts content at a byte boundary, wherever it goes in the output
   const aligned = (index: number) => alignments[index] && alignments[indices[0]];
   // A from_after_field length writes everything it covers itself.
   const covered = new Set(indices.flatMap((index) => {
@@ -450,9 +450,9 @@ function encodeFramed(framed: Framed, scope: EncodeScope, indent: string): strin
     return [`${indent}{`, `${inner}let framed_length: usize = 0;`, ...framed.writeLength(inner), `${indent}}`];
   }
   const width = LENGTH_WIDTHS[framed.lengthType];
-  const apart = (at: string, startsAt: string | null, lines: string[]) => [
+  const apart = (at: string, startsAt: string, lines: string[]) => [
     `${at}let mut framed = ${newEncoder(scope)};`,
-    ...(startsAt === null ? [] : [`${at}framed.restart_at(${startsAt});`]),
+    `${at}encoder.begin_content(&mut framed, ${startsAt});`,
     `${at}{`,
     `${at}    let encoder = &mut framed;`,
     ...lines,
@@ -461,10 +461,10 @@ function encodeFramed(framed: Framed, scope: EncodeScope, indent: string): strin
   if (!framed.dependsOnOffset || width !== undefined) {
     return [
       `${indent}{`,
-      ...apart(inner, framed.dependsOnOffset ? `encoder.byte_offset() + ${framed.writtenWhen ? `if ${framed.writtenWhen} { ${width} } else { 0 }` : width}` : null, content),
+      ...apart(inner, framed.dependsOnOffset ? `encoder.byte_offset() + ${framed.writtenWhen ? `if ${framed.writtenWhen} { ${width} } else { 0 }` : width}` : "0", content),
       `${inner}let framed_length = framed.whole_byte_length()?;`,
       ...framed.writeLength(inner),
-      `${inner}encoder.write_slice(framed.buffer());`,
+      `${inner}encoder.append_content(&framed);`,
       `${indent}}`,
     ];
   }
@@ -772,14 +772,14 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
       ...before,
       `${indent}for item in ${receiver(place)}.iter() {`,
       ...perItem,
-      `${inner}item_encoder.restart_at(${start});`,
+      `${inner}encoder.begin_content(&mut item_encoder, ${start});`,
       `${inner}{`,
       `${inner}    let encoder = &mut item_encoder;`,
-      ...encodeValue(items, itemPlace, itemScope, deeper(inner), true),
+      ...encodeValue(items, itemPlace, itemScope, deeper(inner), aligned),
       `${inner}}`,
       `${inner}let item_length = item_encoder.whole_byte_length()?;`,
       `${inner}${emitLengthWrite(itemLengthType, undefined, "item_length", rustEndianness)}`,
-      `${inner}encoder.write_slice(item_encoder.buffer());`,
+      `${inner}encoder.append_content(&item_encoder);`,
       `${indent}}`,
     ];
   }

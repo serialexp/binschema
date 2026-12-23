@@ -8,6 +8,7 @@
 // clean per-suite gap instead of emitting broken Zig. Later phases fill these in.
 
 import { type BinarySchema, isEnumType } from "../../schema/binary-schema.js";
+import { inlineComputedNumbers } from "../../schema/inline-numbers.js";
 import { inlineOptionals } from "../../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../../schema/monomorphize.js";
 import {
@@ -86,7 +87,7 @@ export function generateZig(
   typeName: string,
   options?: ZigGeneratorOptions,
 ): GeneratedZigCode {
-  const schema = inlineOptionals(monomorphizeTemplates(schemaInput));
+  const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
   const runtimeModule = options?.runtimeModule || RT;
 
   if (!schema.types[typeName]) {

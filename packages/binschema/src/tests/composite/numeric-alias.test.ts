@@ -117,3 +117,71 @@ export const numericAliasItemsTestSuite = defineTestSuite({
     },
   ],
 });
+
+export const numericAliasComputedTestSuite = defineTestSuite({
+  name: "numeric_alias_computed",
+  description: "Computed length, count and position with a named numeric type",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Count: { type: "uint8" },
+      Offset: { type: "Size" },
+      Size: { type: "uint16" },
+      Vlq: { type: "varlength", encoding: "vlq" },
+      Message: {
+        sequence: [
+          { name: "length", type: "Vlq", computed: { type: "length_of", target: "text" } },
+          { name: "count", type: "Count", computed: { type: "count_of", target: "items" } },
+          { name: "at", type: "Offset", computed: { type: "position_of", target: "items" } },
+          { name: "text", type: "string", kind: "field_referenced", length_field: "length", encoding: "ascii" },
+          { name: "items", type: "array", kind: "field_referenced", length_field: "count", items: { type: "uint8" } },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Length of one byte",
+      value: { text: "abc", items: [7, 8] },
+      decoded_value: { length: 3, count: 2, at: 7, text: "abc", items: [7, 8] },
+      bytes: [3, 2, 0, 7, 0x61, 0x62, 0x63, 7, 8],
+    },
+    {
+      description: "Length of two bytes",
+      value: { text: "a".repeat(200), items: [9] },
+      decoded_value: { length: 200, count: 1, at: 205, text: "a".repeat(200), items: [9] },
+      bytes: [0x81, 0x48, 1, 0, 205, ...Array(200).fill(0x61), 9],
+    },
+  ],
+});
+
+export const numericAliasChecksumTestSuite = defineTestSuite({
+  name: "numeric_alias_checksum",
+  description: "Computed checksum and field ids with a named numeric type",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Crc: { type: "uint32" },
+      FieldId: { type: "varlength", encoding: "vlq" },
+      Message: {
+        sequence: [
+          { name: "first", type: "FieldId", computed: { type: "field_id_delta", id: 5 } },
+          { name: "data", type: "array", kind: "fixed", length: 9, items: { type: "uint8" } },
+          { name: "second", type: "FieldId", computed: { type: "field_id_delta", id: 300 } },
+          { name: "crc", type: "Crc", computed: { type: "crc32_of", target: "data" } },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      // The CRC-32 of "123456789" is its published check value; 300 - 5 = 2 * 128 + 39
+      description: "Check value",
+      value: { data: [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39] },
+      decoded_value: { first: 5, data: [0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39], second: 300, crc: 0xcbf43926 },
+      bytes: [5, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x82, 0x27, 0xcb, 0xf4, 0x39, 0x26],
+    },
+  ],
+});

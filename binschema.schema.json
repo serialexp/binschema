@@ -1451,6 +1451,14 @@
                         "type": {
                           "$ref": "#/definitions/__schema21"
                         },
+                        "computed": {
+                          "description": "Marks this field as automatically computed. The type must be a named number, like `Length: { type: \"uint16\" }`",
+                          "allOf": [
+                            {
+                              "$ref": "#/definitions/__schema3"
+                            }
+                          ]
+                        },
                         "variants": {
                           "description": "For the documentation: names of the types that can be found here",
                           "type": "array",

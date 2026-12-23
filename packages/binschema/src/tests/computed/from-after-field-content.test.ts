@@ -437,3 +437,90 @@ export const lengthPrefixedItemsLsbBitsTestSuite = defineTestSuite({
     },
   ],
 });
+
+/**
+ * A length that starts inside a byte, and bit fields in what it covers. The bits of
+ * one byte: 101 for `mode`, then the length or a byte value from its lowest bit on, so
+ * that bits run on from where the length ends.
+ */
+const lengthInsideByte = (bit_order: "msb_first" | "lsb_first", length: { type: "varlength", encoding: "der" } | { type: "uint8" }) => ({
+  config: { endianness: "big_endian" as const, bit_order },
+  types: {
+    Message: {
+      sequence: [
+        { name: "mode", type: "bit" as const, size: 3 },
+        { name: "size", ...length, computed: { type: "length_of" as const, from_after_field: "size" } },
+        { name: "kind", type: "bit" as const, size: 3 },
+        { name: "level", type: "bit" as const, size: 5 },
+        { name: "id", type: "uint8" as const },
+        { name: "rest", type: "bit" as const, size: 5 },
+        { name: "last", type: "bit" as const, size: 3 },
+      ],
+    },
+  },
+});
+const insideByteValue = { mode: 5, kind: 6, level: 9, id: 0x0b, rest: 17, last: 3 };
+const insideByteOutput = { ...insideByteValue, size: 3 };
+
+/** 101 11000000 110 01001 11010000 10001 011, then five bits of padding */
+const INSIDE_BYTE_MSB = [0b10111000, 0b00011001, 0b00111010, 0b00010001, 0b01100000];
+
+/** The bits in the order they are written, each byte from its lowest bit on: 101 11000000 011 10010 11010000 10001 110 */
+const INSIDE_BYTE_LSB = [0b00011101, 0b01110000, 0b01011010, 0b10001000, 0b00000011];
+
+export const fromAfterFieldInsideByteTestSuite = defineTestSuite({
+  name: "from_after_field_inside_byte",
+  description: "A varlength length that starts inside a byte, and the bit fields it covers",
+  schema: lengthInsideByte("msb_first", { type: "varlength", encoding: "der" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Three bytes", value: insideByteValue, decoded_value: insideByteOutput, bytes: INSIDE_BYTE_MSB },
+  ],
+});
+
+export const fromAfterFieldInsideByteFixedTestSuite = defineTestSuite({
+  name: "from_after_field_inside_byte_fixed_width",
+  description: "A uint8 length that starts inside a byte, and the bit fields it covers",
+  schema: lengthInsideByte("msb_first", { type: "uint8" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Three bytes", value: insideByteValue, decoded_value: insideByteOutput, bytes: INSIDE_BYTE_MSB },
+  ],
+});
+
+export const fromAfterFieldInsideByteLsbTestSuite = defineTestSuite({
+  name: "from_after_field_inside_byte_lsb_first",
+  description: "A varlength length that starts inside a byte, least significant bit first",
+  schema: lengthInsideByte("lsb_first", { type: "varlength", encoding: "der" }),
+  test_type: "Message",
+  test_cases: [
+    { description: "Three bytes", value: insideByteValue, decoded_value: insideByteOutput, bytes: INSIDE_BYTE_LSB },
+  ],
+});
+
+export const byteLengthPrefixedInsideByteTestSuite = defineTestSuite({
+  name: "byte_length_prefixed_inside_byte",
+  description: "Byte lengths that start inside a byte, of an array and of its items, with bit fields in the items",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Item: { sequence: [{ name: "a", type: "bit", size: 3 }, { name: "b", type: "bit", size: 5 }] },
+      Message: {
+        sequence: [
+          { name: "mode", type: "bit", size: 4 },
+          { name: "whole", type: "array", kind: "byte_length_prefixed", length_type: "varlength", length_encoding: "der", items: { type: "Item" } },
+          { name: "each", type: "array", kind: "length_prefixed_items", length_type: "uint8", item_length_type: "uint8", items: { type: "Item" } },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      // 1001 | 10000000 | 101 00011 | 10000000 | 10000000 | 001 11111, then four bits of padding
+      description: "One item in each",
+      value: { mode: 9, whole: [{ a: 5, b: 3 }], each: [{ a: 1, b: 31 }] },
+      bytes: [0b10011000, 0b00001010, 0b00111000, 0b00001000, 0b00000011, 0b11110000],
+    },
+  ],
+});

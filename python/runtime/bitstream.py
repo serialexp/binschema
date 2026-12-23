@@ -209,9 +209,9 @@ class EncodeContext:
 
     def move_patches(self, first: int, encoder: "BitStreamEncoder", offset: int) -> None:
         """The bytes with the patches from index `first` on go into `encoder`,
-        where they start at `offset`."""
+        where the one they start in is at `offset`."""
         for patch in self.deferred_patches[first:]:
-            patch["local_offset"] += offset
+            patch["local_position"] += offset * 8
             patch["owner_encoder"] = encoder
 
     def move_fields(self, names: Iterable[str], encoder: "BitStreamEncoder", offset: int) -> None:
@@ -237,7 +237,7 @@ class EncodeContext:
         """Each patch is a dict with:
           owner_encoder: the encoder that holds the field; re-pointed when its bytes
                          are added to those of the encoder around it
-          local_offset:  byte position of the field in that encoder
+          local_position: the bit_position of the field in that encoder
           patch_type:    "uint8" | "uint16" | "uint32" | "uint64"
           endianness:    "big_endian" | "little_endian"
           operation:     "position" | "crc32" | "sum_of_sizes" | "selector_position"
@@ -271,7 +271,7 @@ class EncodeContext:
                 value = zlib.crc32(bytes(extent["encoder"]._bytes[extent["start"]:extent["end"]])) & 0xFFFFFFFF
             else:
                 value = extent["position"]
-        encoder.patch_length(p["local_offset"], value, p["patch_type"], p["endianness"])
+        encoder.patch_length(p["local_position"], value, p["patch_type"], p["endianness"])
         return True
 
 
@@ -285,6 +285,7 @@ class BitStreamEncoder:
         self._bytes: list[int] = []
         self._current_byte: int = 0
         self._bit_offset: int = 0  # Bits used in current_byte (0-7)
+        self._start_bit: int = 0  # Bits of the first byte that come before this encoder's output (0-7)
         self._padding_bits: int = 0  # Bits that finish added to fill the last byte
         self._bit_order: BitOrder = bit_order
 
@@ -487,6 +488,11 @@ class BitStreamEncoder:
     def byte_offset(self) -> int:
         return len(self._bytes)
 
+    @property
+    def bit_position(self) -> int:
+        """Where the next bit goes, counted in bits."""
+        return len(self._bytes) * 8 + self._bit_offset
+
     def get_byte_position(self) -> int:
         return len(self._bytes)
 
@@ -510,11 +516,14 @@ class BitStreamEncoder:
         else:
             self.write_uint64(value, endianness)
 
-    def patch_length(self, offset: int, value: int, length_type: str, endianness: Endianness) -> None:
+    def patch_length(self, position: int, value: int, length_type: str, endianness: Endianness) -> None:
         """write_length for a value that was not known yet when its field was
-        written: overwrites the placeholder at `offset`."""
+        written: fills in the zero that was written at that bit_position."""
         _check_length(value, length_type)
-        if length_type == "uint8":
+        offset, bit = divmod(position, 8)
+        if bit > 0:
+            self._patch_inside_byte(offset, bit, value, length_type, endianness)
+        elif length_type == "uint8":
             self.patch_uint8(offset, value)
         elif length_type == "uint16":
             self.patch_uint16(offset, value, endianness)
@@ -522,6 +531,19 @@ class BitStreamEncoder:
             self.patch_uint32(offset, value, endianness)
         else:
             self.patch_uint64(offset, value, endianness)
+
+    def _patch_inside_byte(self, offset: int, bit: int, value: int, length_type: str, endianness: Endianness) -> None:
+        """Its first and last byte have bits of other fields, which stay."""
+        patch = BitStreamEncoder(self._bit_order)
+        patch._bit_offset = bit
+        patch.write_length(value, length_type, endianness)
+        for i, byte in enumerate(patch._bytes):
+            self._bytes[offset + i] |= byte
+        last = offset + len(patch._bytes)
+        if last < len(self._bytes):
+            self._bytes[last] |= patch._current_byte
+        else:
+            self._current_byte |= patch._current_byte
 
     def patch_uint8(self, offset: int, value: int) -> None:
         self._bytes[offset] = value & 0xFF
@@ -557,12 +579,32 @@ class BitStreamEncoder:
     def whole_byte_length(self) -> int:
         """The encoded length in bytes. Fails if the last byte is only partly
         written: such content has no byte length to put in a length prefix."""
-        if self._bit_offset > 0:
+        if self._bit_offset != self._start_bit:
             raise BinSchemaError(
                 ErrorCode.ALIGNMENT_REQUIRED,
-                f"Length-prefixed content ends {self._bit_offset} bits into a byte",
+                f"Length-prefixed content ends {(self._bit_offset - self._start_bit) % 8} bits into a byte",
             )
         return len(self._bytes)
+
+    def begin_content(self) -> "BitStreamEncoder":
+        """An encoder for what goes behind a length that is not known yet. It
+        starts at the same bit of a byte as this encoder is at, since the length
+        is a whole number of bytes. `append_content` adds what it wrote."""
+        content = BitStreamEncoder(self._bit_order)
+        content._bit_offset = content._start_bit = self._bit_offset
+        return content
+
+    def append_content(self, content: "BitStreamEncoder") -> None:
+        """Add what `content` wrote, behind the length that was written since
+        `begin_content`."""
+        # The byte that the length ends in is the one that the content starts in
+        if content._bytes:
+            self._bytes.append(self._current_byte | content._bytes[0])
+            self._bytes.extend(content._bytes[1:])
+            self._current_byte = content._current_byte
+        else:
+            self._current_byte |= content._current_byte
+        self._bit_offset = content._bit_offset
 
     def begin_nested(self) -> "BitStreamEncoder":
         """An encoder for a value that comes next in this stream. It goes on from

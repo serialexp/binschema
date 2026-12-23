@@ -17,9 +17,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   counts a dotted path like `header.count` as one. A `position` of an instance
   cannot use `_root.` at all in a nested type (rejected by the validator).
 
-- **Computed fields of a named number type** (`{ type: "VLQ", computed: … }`) are
-  rejected by the TypeScript generator ("unsupported type").
-
 - **The Parquet example cannot be decoded as a whole**: the footer of
   `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.
 
@@ -32,10 +29,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   it is a generation error or refused at run time. Zig moves the positions after
   inserting the length, but refuses back references there.
 
-- **A `varlength` length that starts in the middle of a byte** (after a bit field)
-  is spliced byte by byte in TypeScript, Go, Python and Rust, which can differ from
-  the bit order that the decoder reads. Zig handles it. Needs a suite.
-
 - **Go writes the strings of back-reference unions in a `length_prefixed_items`
   array uncompressed.** The bytes are valid, but longer than those of the others.
 
@@ -45,9 +38,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   array inside an `optional`.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
-
-- **The TypeScript decoders look up `nestingTypes(schema)` by the sanitized type
-  name**, which misses a recursive type with a reserved name.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 
@@ -294,8 +284,9 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     in nesting depth. Encode once and splice, or reserve and patch as Zig does.
   - [ ] TS sub-decoders (`choice`/union arms) drop the child's bit offset when
     control returns to the parent.
-  - [ ] Zig fixed-width placeholders assume a byte-aligned encoder: after a bit
-    field, `patch` overwrites whole bytes at the wrong bit position.
+  - [x] Zig and Python fixed-width placeholders assumed a byte-aligned encoder: after
+    a bit field, `patch` overwrote whole bytes at the wrong bit position.
+    (`computed_inside_byte`, `parent_reference_inside_byte`)
   - [x] Rust struct items of a `byte_length_prefixed` array were measured without
     the compression context, so back-references inside them could mis-size it.
   - [ ] TS instance classes do not declare their lazy fields (TS2420/TS2352), so

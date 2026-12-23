@@ -1,5 +1,6 @@
 import { TestSuite, TestCase } from "../schema/test-schema.js";
 import { generateTypeScript } from "../generators/typescript.js";
+import { decoderClassName, encoderClassName } from "../generators/typescript/type-utils.js";
 import { validateSchema, formatValidationErrors } from "../schema/validator.js";
 import { writeFileSync, mkdirSync } from "fs";
 import { dirname, join } from "path";
@@ -174,8 +175,8 @@ export async function runTestSuite(suite: TestSuite, summaryMode = false): Promi
 
   // Get encoder/decoder class names (use test_type, not first type in schema)
   const typeName = suite.test_type;
-  const EncoderClass = generatedModule[`${typeName}Encoder`];
-  const DecoderClass = generatedModule[`${typeName}Decoder`];
+  const EncoderClass = generatedModule[encoderClassName(typeName)];
+  const DecoderClass = generatedModule[decoderClassName(typeName)];
 
   if (!EncoderClass || !DecoderClass) {
     // Don't log immediately - will be shown in Final Results
@@ -187,7 +188,7 @@ export async function runTestSuite(suite: TestSuite, summaryMode = false): Promi
         type: "generation",
         expected: [],
         actual: [],
-        message: `Could not find ${typeName}Encoder or ${typeName}Decoder in generated code`,
+        message: `Could not find ${encoderClassName(typeName)} or ${decoderClassName(typeName)} in generated code`,
       });
     }
     return result;

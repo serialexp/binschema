@@ -21,6 +21,8 @@ pub struct BitStreamEncoder {
     buffer: Vec<u8>,
     current_byte: u8,
     bit_position: u8,
+    /// Bits of the first byte that come before the output of this encoder.
+    start_bit: u8,
     bit_order: BitOrder,
     /// Where the buffer goes in the output, for content that is encoded apart
     /// from what precedes it.
@@ -34,6 +36,7 @@ impl BitStreamEncoder {
             buffer: Vec::with_capacity(64),
             current_byte: 0,
             bit_position: 0,
+            start_bit: 0,
             bit_order,
             base_offset: 0,
         }
@@ -45,17 +48,37 @@ impl BitStreamEncoder {
             buffer: Vec::with_capacity(capacity),
             current_byte: 0,
             bit_position: 0,
+            start_bit: 0,
             bit_order,
             base_offset: 0,
         }
     }
 
-    /// Start over with an empty buffer, keeping its allocation. `base_offset` is where
-    /// the content goes in the output, which `byte_offset` counts from.
+    /// Empty `content`, keeping its allocation, for content that goes behind its own
+    /// length. It starts at the bit this encoder is at, which is also where the content
+    /// will start: the length in between is a whole number of bytes. `base_offset` is
+    /// where it goes in the output, which `byte_offset` counts from. `append_content`
+    /// adds what it wrote.
     #[inline]
-    pub fn restart_at(&mut self, base_offset: usize) {
-        self.clear();
-        self.base_offset = base_offset;
+    pub fn begin_content(&self, content: &mut BitStreamEncoder, base_offset: usize) {
+        content.clear();
+        content.bit_position = self.bit_position;
+        content.start_bit = self.bit_position;
+        content.base_offset = base_offset;
+    }
+
+    /// Add what `content` wrote, behind the length that was written since `begin_content`.
+    #[inline]
+    pub fn append_content(&mut self, content: &BitStreamEncoder) {
+        // The byte that the length ends in is the one that the content starts in
+        if !content.buffer.is_empty() {
+            let first = self.buffer.len();
+            self.buffer.extend_from_slice(&content.buffer);
+            self.buffer[first] |= self.current_byte;
+            self.current_byte = 0;
+        }
+        self.current_byte |= content.current_byte;
+        self.bit_position = content.bit_position;
     }
 
     /// An empty encoder that goes on where this one is, also in the middle of a byte. For
@@ -65,6 +88,7 @@ impl BitStreamEncoder {
             buffer: Vec::new(),
             current_byte: self.current_byte,
             bit_position: self.bit_position,
+            start_bit: self.bit_position,
             bit_order: self.bit_order,
             base_offset: self.byte_offset(),
         }
@@ -89,6 +113,7 @@ impl BitStreamEncoder {
         self.buffer.clear();
         self.current_byte = 0;
         self.bit_position = 0;
+        self.start_bit = 0;
         self.base_offset = 0;
     }
 
@@ -537,10 +562,10 @@ impl BitStreamEncoder {
     /// written: such content has no byte length to put in a length prefix.
     #[inline]
     pub fn whole_byte_length(&self) -> Result<usize> {
-        if self.bit_position > 0 {
+        if self.bit_position != self.start_bit {
             return Err(BinSchemaError::AlignmentRequired(format!(
                 "length-prefixed content ends {} bits into a byte",
-                self.bit_position
+                (self.bit_position + 8 - self.start_bit) % 8
             )));
         }
         Ok(self.buffer.len())

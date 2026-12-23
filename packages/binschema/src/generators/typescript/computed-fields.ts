@@ -152,7 +152,7 @@ export function generateLengthAndContent(
     .replace(/\bthis\./g, `${content}.`);
 
   let code = `${indent}// What follows '${computed.from_after_field}', on an encoder of its own: '${name}' has its length\n`;
-  code += `${indent}const ${content} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+  code += `${indent}const ${content} = this.newContent();\n`;
   if (redirected.includes(start)) {
     const width = fixedWidthOf(type);
     if (width === undefined) {
@@ -168,7 +168,7 @@ export function generateLengthAndContent(
   const length = `${content}.wholeByteLength()${computed.offset ? ` + ${computed.offset}` : ""}`;
   const write = (at: string) => generateLengthWrite(type, length, endianness ?? globalEndianness, at, encoding);
   code += writtenWhen ? `${indent}if (${writtenWhen}) {\n${write(indent + "  ")}${indent}}\n` : write(indent);
-  return code + `${indent}this.writeBytes(${content}.finish());\n`;
+  return code + `${indent}this.appendContent(${content});\n`;
 }
 
 /**

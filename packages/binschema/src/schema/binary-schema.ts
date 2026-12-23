@@ -2014,6 +2014,9 @@ const TypeRefFieldSchema = z.strictObject({
   }),
   conditional: ConditionSchema,
   type: TypeReferenceSchema,
+  computed: ComputedFieldSchema.optional().meta({
+    description: "Marks this field as automatically computed. The type must be a named number, like `Length: { type: \"uint16\" }`"
+  }),
   variants: z.array(z.string()).optional().meta({
     description: "For the documentation: names of the types that can be found here"
   }),

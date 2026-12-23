@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { lengthTargetEncoding } from "./string-length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, mustEncodeToMeasure } from "./measurable-size.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -1464,7 +1464,6 @@ function generateFromAfterFieldEncoding(
   computedFieldIndex: number,
   computedField: Field,
   defaultEndianness: string,
-  defaultBitOrder: string,
   indent: string,
   schema: BinarySchema | undefined,
   containingTypeName: string
@@ -1478,7 +1477,7 @@ function generateFromAfterFieldEncoding(
       // This one takes care of the fields that are left
       const nestedFromAfterIndex = fields.findIndex((f) => f.name === (fields[i] as any).computed.from_after_field);
       content.push(...generateFromAfterFieldEncoding(
-        fields, nestedFromAfterIndex, i, fields[i], defaultEndianness, defaultBitOrder, inner, schema, containingTypeName,
+        fields, nestedFromAfterIndex, i, fields[i], defaultEndianness, inner, schema, containingTypeName,
       ));
       break;
     }
@@ -1492,7 +1491,7 @@ function generateFromAfterFieldEncoding(
 
   const lines = [
     `${indent}// The fields after '${computed.from_after_field}', whose size goes first`,
-    `${indent}contentBytes, err := func() ([]byte, error) {`,
+    `${indent}content, err := func() (*runtime.BitStreamEncoder, error) {`,
   ];
   const covered = fields.slice(fromAfterFieldIndex + 1).filter((field) => field !== computedField);
   if (schema && definitionContextNeeds(covered, schema).offsets && content.some((line) => /\bchildCtx\b/.test(line))) {
@@ -1501,28 +1500,28 @@ function generateFromAfterFieldEncoding(
       throw new Error(`Go generator: cannot tell the positions of what '${name}' covers: the width of that length depends on them`);
     }
     lines.push(
-      `${inner}contentStart := childCtx.ByteOffset + encoder.Position()`,
+      `${inner}contentStart := childCtx.ByteOffset + encoder.CompletedBytes()`,
       ...onlyIfWritten((at) => [`${at}contentStart += ${width}`], inner),
       `${inner}childCtx := childCtx.WithByteOffset(contentStart)`,
     );
   }
   return [
     ...lines,
-    `${inner}encoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(defaultBitOrder)})`,
+    `${inner}encoder := encoder.NewContent()`,
     ...content,
     `${inner}if _, err := encoder.WholeByteLength(); err != nil {`,
     `${inner}\treturn nil, err`,
     `${inner}}`,
-    `${inner}return encoder.Finish(), nil`,
+    `${inner}return encoder, nil`,
     `${indent}}()`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, err`,
     `${indent}}`,
     ...onlyIfWritten((at) => [
-      ...(computed.offset ? [`${at}contentLength := len(contentBytes)`, ...goApplyLengthOffset("contentLength", computed.offset, at)] : []),
-      goLengthWrite(type, encoding, computed.offset ? "contentLength" : "len(contentBytes)", mapEndianness(endianness || defaultEndianness), at),
+      ...(computed.offset ? [`${at}contentLength := content.CompletedBytes()`, ...goApplyLengthOffset("contentLength", computed.offset, at)] : []),
+      goLengthWrite(type, encoding, computed.offset ? "contentLength" : "content.CompletedBytes()", mapEndianness(endianness || defaultEndianness), at),
     ], indent),
-    `${indent}encoder.WriteBytes(contentBytes)`,
+    `${indent}encoder.AppendContent(content)`,
     ``,
   ];
 }
@@ -1662,7 +1661,6 @@ function generateEncodeMethod(
         i,
         field,
         defaultEndianness,
-        defaultBitOrder,
         "\t",
         schema,
         name
@@ -1781,7 +1779,8 @@ function foldConstantSizeLinesGo(
 
 /** The CalculateSize() method of a struct, or of the struct that wraps an alias. */
 function generateCalculateSizeMethod(name: string, fields: Field[], schema: BinarySchema): string[] {
-  if (mustEncodeToMeasure(fields, schema)) {
+  const joined = joinBitRuns(fields, schema);
+  if (mustEncodeToMeasure(joined, schema, fields)) {
     return [
       `// CalculateSize encodes the value, since its size does not follow from the fields alone.`,
       `func (m *${name}) CalculateSize() int {`,
@@ -1794,7 +1793,7 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
 
   // Fold constant runs so an all-fixed struct collapses to a bare `return N`.
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    fields.flatMap((field) => generateFieldSizeCalculation(field, fields, name, schema, "\t")),
+    joined.flatMap((field) => generateFieldSizeCalculation(field, fields, name, schema, "\t")),
   );
   const body = sole !== null
     ? [`\treturn ${sole.value}${sole.comment ? ` // ${sole.comment}` : ""}`]
@@ -1804,7 +1803,7 @@ function generateCalculateSizeMethod(name: string, fields: Field[], schema: Bina
 
 /**
  * Code that declares `variable` as the bytes that the fields from `from` up to,
- * not including, `to` take. They have to start on a byte boundary.
+ * not including, `to` take, counted from the start of the byte that the first one starts in.
  */
 function goFieldsSize(
   variable: string,
@@ -1815,16 +1814,15 @@ function goFieldsSize(
   schema: BinarySchema,
   indent: string,
 ): string[] {
+  const measured = measurableFields(fields, from, to, schema);
+  if ("unmeasurable" in measured) {
+    throw new Error(
+      `Go generator: cannot tell the position of '${fields[to].name}' in '${containingTypeName}', `
+      + `because the size of '${measured.unmeasurable}' before it is only known once it is encoded`,
+    );
+  }
   const { lines: folded, sole } = foldConstantSizeLinesGo(
-    joinBitRuns(fields.slice(from, to)).flatMap((field) => {
-      if (mustEncodeToMeasure([field], schema)) {
-        throw new Error(
-          `Go generator: cannot tell the position of '${fields[to].name}' in '${containingTypeName}', `
-          + `because the size of '${field.name}' before it is only known once it is encoded`,
-        );
-      }
-      return generateFieldSizeCalculation(field, fields, containingTypeName, schema, indent + "\t");
-    }),
+    measured.flatMap((field) => generateFieldSizeCalculation(field, fields, containingTypeName, schema, indent + "\t")),
   );
   if (folded.length === 0 || sole) {
     return [`${indent}${variable} := ${sole?.value ?? 0}${sole?.comment ? ` // ${sole.comment}` : ""}`];
@@ -3066,8 +3064,8 @@ function goItemVar(fieldName: string): string {
 }
 
 /**
- * Declares `bodyVar`: the bytes that `encode`, indented one deeper, writes to an encoder
- * of its own. They go behind their size, which is a `lengthType`.
+ * Declares `bodyVar`: an encoder with what `encode`, indented one deeper, writes. That
+ * goes behind its size, which is a `lengthType`.
  */
 function goFramedContent(
   content: { definition: unknown; name: string; lengthType: string },
@@ -3076,21 +3074,21 @@ function goFramedContent(
   indent: string,
   schema?: BinarySchema,
 ): string[] {
-  const lines = [`${indent}${bodyVar}, err := func() ([]byte, error) {`];
+  const lines = [`${indent}${bodyVar}, err := func() (*runtime.BitStreamEncoder, error) {`];
   if (schema && definitionContextNeeds(content.definition, schema).offsets) {
     const prefixWidth = fixedWidthOf(content.lengthType);
     if (prefixWidth === undefined) {
       throw new Error(`Go generator: cannot tell where the items of '${content.name}' are: the width of their size prefix depends on them`);
     }
-    lines.push(`${indent}\tchildCtx := childCtx.WithByteOffset(childCtx.ByteOffset + encoder.Position() + ${prefixWidth})`);
+    lines.push(`${indent}\tchildCtx := childCtx.WithByteOffset(childCtx.ByteOffset + encoder.CompletedBytes() + ${prefixWidth})`);
   }
   lines.push(
-    `${indent}\tencoder := runtime.NewBitStreamEncoder(runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`,
+    `${indent}\tencoder := encoder.NewContent()`,
     ...encode,
     `${indent}\tif _, err := encoder.WholeByteLength(); err != nil {`,
     `${indent}\t\treturn nil, err`,
     `${indent}\t}`,
-    `${indent}\treturn encoder.Finish(), nil`,
+    `${indent}\treturn encoder, nil`,
     `${indent}}()`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, err`,
@@ -3148,8 +3146,8 @@ function generateEncodeArrayItems(
       const bodyVar = `${fieldName.replace(/\W/g, "_")}_body`;
       const encodeItems = generateEncodeArray({ ...field, kind: "eof_terminated" }, fieldName, endianness, runtimeEndianness, indent + "\t", schema);
       lines.push(...goFramedContent({ definition: items, name: field.name, lengthType: field.length_type || "uint8" }, bodyVar, encodeItems, indent, schema));
-      lines.push(goLengthPrefixWrite(field, `len(${bodyVar})`, runtimeEndianness, indent));
-      lines.push(`${indent}encoder.WriteBytes(${bodyVar})`);
+      lines.push(goLengthPrefixWrite(field, `${bodyVar}.CompletedBytes()`, runtimeEndianness, indent));
+      lines.push(`${indent}encoder.AppendContent(${bodyVar})`);
       return lines;
     }
   }
@@ -3205,8 +3203,8 @@ function generateEncodeArrayItems(
     } else {
       // The size goes in front of the item, so that is encoded first
       lines.push(...goFramedContent({ definition: items, name: field.name, lengthType: itemLengthType }, `${itemVar}_content`, encodeItem(inner + "\t"), inner, schema));
-      lines.push(goLengthWrite(itemLengthType, undefined, `len(${itemVar}_content)`, runtimeEndianness, inner));
-      lines.push(`${inner}encoder.WriteBytes(${itemVar}_content)`);
+      lines.push(goLengthWrite(itemLengthType, undefined, `${itemVar}_content.CompletedBytes()`, runtimeEndianness, inner));
+      lines.push(`${inner}encoder.AppendContent(${itemVar}_content)`);
     }
 
     lines.push(`${indent}}`);

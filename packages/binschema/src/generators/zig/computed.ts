@@ -602,11 +602,10 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     const elementType = computed.element_type;
     if (!elementType) throw new ZigNotImplemented("sum_of_type_sizes without element_type");
     const ph = placeholderVar(field.name);
-    const width = PATCH_WIDTH[intType];
     return [
       `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
       `${indent}try ${CTX}.addDeferredPatch(.{ .selector_sum = .{ ` +
-        `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
+        `.slot = ${ph}, .endianness = ${e}, ` +
         `.array = try ${CTX}.trackedArray("${bareArrayName(target)}"), .element_type = "${elementType}" } });`,
     ];
   }
@@ -629,13 +628,12 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       throw new ZigNotImplemented("sum_of_sizes targets at differing parent depths");
     }
     const ph = placeholderVar(field.name);
-    const width = PATCH_WIDTH[intType];
     const frame = `(${CTX}.frameAtLevel(${levels}) orelse return ${ERR}.SchemaMismatch)`;
     const names = parsed.map((p) => `"${p!.name}"`).join(", ");
     return [
       `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
       `${indent}try ${CTX}.addDeferredPatch(.{ .parent_sum = .{ ` +
-        `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
+        `.slot = ${ph}, .endianness = ${e}, ` +
         `.frame = ${frame}, .field_names = &[_][]const u8{ ${names} } } });`,
     ];
   }
@@ -659,7 +657,6 @@ function emitParentDeferredPatch(
   alignment: number,
 ): string[] {
   const ph = placeholderVar(field.name);
-  const width = PATCH_WIDTH[intType];
   const frame = `(${CTX}.frameAtLevel(${parent.levels}) orelse return ${ERR}.SchemaMismatch)`;
   const lines = [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
@@ -667,13 +664,13 @@ function emitParentDeferredPatch(
   if (op === "parent_position") {
     lines.push(
       `${indent}try ${CTX}.addDeferredPatch(.{ .parent_position = .{ ` +
-        `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
+        `.slot = ${ph}, .endianness = ${e}, ` +
         `.frame = ${frame}, .field_name = "${parent.name}", .alignment = ${alignment} } });`,
     );
   } else {
     lines.push(
       `${indent}try ${CTX}.addDeferredPatch(.{ .parent_crc32 = .{ ` +
-        `.local_offset = ${ph}.offset, .width = .${width}, .endianness = ${e}, ` +
+        `.slot = ${ph}, .endianness = ${e}, ` +
         `.frame = ${frame}, .field_name = "${parent.name}" } });`,
     );
   }
@@ -695,7 +692,7 @@ function emitSelectorPositionPatch(field: any, intType: string, sel: SelectorTar
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
     `${indent}try ${CTX}.addDeferredPatch(.{ .selector_position = .{ ` +
-      `.local_offset = ${ph}.offset, .width = .${PATCH_WIDTH[intType]}, .endianness = ${e}, ` +
+      `.slot = ${ph}, .endianness = ${e}, ` +
       `.item = ${selectedItem(sel)}, .alignment = ${alignment} } });`,
   ];
 }
@@ -722,7 +719,7 @@ function emitSelectorFramePatch(
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
     `${indent}try ${CTX}.addDeferredPatch(.{ .${op} = .{ ` +
-      `.local_offset = ${ph}.offset, .width = .${PATCH_WIDTH[intType]}, .endianness = ${e}, ` +
+      `.slot = ${ph}, .endianness = ${e}, ` +
       `.item = ${selectedItem(sel)}${subField}${off} } });`,
   ];
 }
@@ -767,7 +764,7 @@ export function emitComputedBackpatch(fields: any[], ctx: EmitCtx, indent: strin
     if (f.conditional) lines.push(`${indent}if (${placeholderVar(f.name)}) |present| {`);
 
     if (c.from_after_field) {
-      const size = `try ${ENC}.wholeBytesSince(${placeholder}.offset + ${placeholder}.width, 0)`;
+      const size = `try ${ENC}.wholeBytesSince(${placeholder}.offset + ${placeholder}.width, ${placeholder}.bit)`;
       const len = c.offset ? `try ${RT}.offsetLength(${size}, ${c.offset})` : size;
       lines.push(`${inner}try ${ENC}.patch(${placeholder}, ${len}, ${e});`);
     } else if (c.type === "position_of") {

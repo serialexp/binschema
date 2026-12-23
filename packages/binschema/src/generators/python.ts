@@ -5,6 +5,7 @@
 import { type BinarySchema, type Field, type Endianness, isEnumType, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { fieldIdBits } from "../schema/field-id.js";
+import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
@@ -644,14 +645,13 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     const uid = _varCounter++;
     const framedEncoder = `_framed_encoder_${uid}`;
     const framedItem = `_framed_item_${uid}`;
-    const framedBytes = `_framed_bytes_${uid}`;
     const framedPrev = `_framed_prev_${uid}`;
     const isDelta = field.transform === "delta";
     const framedIndex = `_framed_index_${uid}`;
     const tracking = arrayTracking(field, framedItem, framedIndex, uid, schema, framedEncoder);
     const patches = framedContent(field, lengthType, uid, schema);
     code += indentLines(patches.before + tracking.enter, indent);
-    code += `${indent}${framedEncoder} = BitStreamEncoder("${bitOrder}")\n`;
+    code += `${indent}${framedEncoder} = encoder.begin_content()\n`;
     if (isDelta) {
       code += `${indent}${framedPrev} = 0\n`;
     }
@@ -664,11 +664,9 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
       code += `${indent}    ${framedPrev} = ${framedItem}\n`;
     }
     code += indentLines(tracking.leave, indent);
-    code += `${indent}${framedEncoder}.whole_byte_length()\n`;
-    code += `${indent}${framedBytes} = ${framedEncoder}.finish()\n`;
-    code += generateLengthPrefixEncode(lengthType, `len(${framedBytes})`, indent, endianness);
+    code += generateLengthPrefixEncode(lengthType, `${framedEncoder}.whole_byte_length()`, indent, endianness);
     code += indentLines(patches.after, indent);
-    code += `${indent}encoder.write_bytes(${framedBytes})\n`;
+    code += `${indent}encoder.append_content(${framedEncoder})\n`;
     return code;
   } else if (kind === "length_prefixed_items") {
     const lengthType = pyLengthPrefixType(field);
@@ -677,7 +675,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     // Each item gets its own byte-length prefix
     const itemLengthType = field.item_length_type || "uint32";
     const uid = _varCounter++;
-    const [item, itemEncoder, itemBytes, index] = ["item", "item_encoder", "item_bytes", "index"].map((name) => `_framed_${name}_${uid}`);
+    const [item, itemEncoder, index] = ["item", "item_encoder", "index"].map((name) => `_framed_${name}_${uid}`);
     const inner = indent + '    ';
     const tracking = arrayTracking(field, item, index, uid, schema, itemEncoder);
     const patches = framedContent(field, itemLengthType, uid, schema);
@@ -692,18 +690,16 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
       : `${indent}for ${item} in ${fieldAccess}:\n`;
     // Encode item to temp buffer to measure byte length
     code += indentLines(patches.before, inner);
-    code += `${inner}${itemEncoder} = BitStreamEncoder("${bitOrder}")\n`;
+    code += `${inner}${itemEncoder} = encoder.begin_content()\n`;
     code += indentLines(tracking.item, inner);
     const itemValue = isDelta ? `(${wrapToItem(items, `${item} - ${previous}`)})` : item;
     code += generateArrayItemEncode(items, itemValue, inner, endianness, schema, bitOrder).replace(/\bencoder\b/g, itemEncoder);
     if (isDelta) {
       code += `${inner}${previous} = ${item}\n`;
     }
-    code += `${inner}${itemEncoder}.whole_byte_length()\n`;
-    code += `${inner}${itemBytes} = ${itemEncoder}.finish()\n`;
-    code += generateLengthPrefixEncode(itemLengthType, `len(${itemBytes})`, inner, endianness);
+    code += generateLengthPrefixEncode(itemLengthType, `${itemEncoder}.whole_byte_length()`, inner, endianness);
     code += indentLines(patches.after, inner);
-    code += `${inner}encoder.write_bytes(${itemBytes})\n`;
+    code += `${inner}encoder.append_content(${itemEncoder})\n`;
     return code + indentLines(tracking.leave, indent);
   }
 
@@ -1080,7 +1076,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       code += generateSelectorCrc32(field, selected, indent, e);
     } else {
       code += `${indent}# CRC32 computed field - write placeholder, back-patch later\n`;
-      code += `${indent}_crc_pos_${field.name} = encoder.byte_offset\n`;
+      code += `${indent}_crc_pos_${field.name} = encoder.bit_position\n`;
       code += generatePlaceholderWrite(field.type, indent, e);
       if (target && target.startsWith('../')) {
         // Plain parent-ref crc32_of: capture parent's field dict for deferred
@@ -1090,7 +1086,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
         const fieldName = rem;
         code += `${indent}_ctx.deferred_patches.append({` +
-          `"local_offset": _crc_pos_${field.name}, ` +
+          `"local_position": _crc_pos_${field.name}, ` +
           `"patch_type": "${field.type}", ` +
           `"endianness": "${e}", ` +
           `"operation": "crc32", ` +
@@ -1103,7 +1099,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
   } else if (computed.type === "position_of") {
     const target = computed.target;
     code += `${indent}# Position computed field - write placeholder, back-patch later\n`;
-    code += `${indent}_pos_${field.name} = encoder.byte_offset\n`;
+    code += `${indent}_pos_${field.name} = encoder.bit_position\n`;
     code += generatePlaceholderWrite(field.type, indent, e);
     // The target may come later: the patch waits until it is written
     const selected = target ? parseSelector(target) : null;
@@ -1114,7 +1110,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         code += `${indent}if _selected_${field.name} is None and not _ctx.trial_mode:\n` + selectorMissing(field, selected, `${indent}    `);
       }
       code += `${indent}_ctx.deferred_patches.append({` +
-        `"local_offset": _pos_${field.name}, ` +
+        `"local_position": _pos_${field.name}, ` +
         `"patch_type": "${field.type}", ` +
         `"endianness": "${e}", ` +
         `"operation": "selector_position", ` +
@@ -1131,7 +1127,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       while (rem.startsWith('../')) { levels++; rem = rem.substring(3); }
       const fieldName = rem;
       code += `${indent}_ctx.deferred_patches.append({` +
-        `"local_offset": _pos_${field.name}, ` +
+        `"local_position": _pos_${field.name}, ` +
         `"patch_type": "${field.type}", ` +
         `"endianness": "${e}", ` +
         `"operation": "position", ` +
@@ -1148,7 +1144,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
       // Defer until the parent has recorded all field extents. Resolver sums
       // (end - start) across the captured parent dicts.
       code += `${indent}# Computed: ${computed.type} (deferred parent-ref sum)\n`;
-      code += `${indent}_sum_pos_${field.name} = encoder.byte_offset\n`;
+      code += `${indent}_sum_pos_${field.name} = encoder.bit_position\n`;
       code += generatePlaceholderWrite(field.type, indent, e);
       const tuples: string[] = [];
       for (const t of parentRefTargets) {
@@ -1158,7 +1154,7 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
         tuples.push(`(_ctx.field_offset_stacks[${-(levels + 1)}], ${JSON.stringify(rem)})`);
       }
       code += `${indent}_ctx.deferred_patches.append({` +
-        `"local_offset": _sum_pos_${field.name}, ` +
+        `"local_position": _sum_pos_${field.name}, ` +
         `"patch_type": "${field.type}", ` +
         `"endianness": "${e}", ` +
         `"operation": "sum_of_sizes", ` +
@@ -1237,6 +1233,7 @@ interface StructEncodeScope {
   bitOrder: string;
 }
 
+/** The variable with the bit position of the zero that the value is patched into */
 const placeholderOf = (field: any): string => `_${field.computed.type === "position_of" ? "pos" : "crc_pos"}_${field.name}`;
 const isBackPatched = (field: any): boolean => field.computed?.type === "position_of" || field.computed?.type === "crc32_of";
 
@@ -1267,7 +1264,7 @@ function generateFieldsEncode(first: number, scope: StructEncodeScope, indent: s
  * about places in it has to follow when its bytes are added to the encoder around it.
  */
 function generateLengthAndContent(index: number, scope: StructEncodeScope, indent: string): string {
-  const { name, fields, schema, endianness, bitOrder } = scope;
+  const { name, fields, schema, endianness } = scope;
   const field = fields[index];
   const covered = fields.slice(index + 1);
   const uniq = `${field.name}_${_varCounter++}`;
@@ -1285,10 +1282,10 @@ function generateLengthAndContent(index: number, scope: StructEncodeScope, inden
     code += `${indent}_ctx.absolute_byte_offset += _start_${uniq}\n`;
   }
   code += `${indent}_outer_${uniq} = encoder\n`;
-  code += `${indent}encoder = BitStreamEncoder("${bitOrder}")\n`;
+  code += `${indent}encoder = encoder.begin_content()\n`;
   code += generateFieldsEncode(index + 1, scope, indent);
   code += `${indent}_length_${uniq} = encoder.whole_byte_length()\n`;
-  code += `${indent}_content_${uniq} = encoder.finish()\n`;
+  code += `${indent}_content_${uniq} = encoder\n`;
   code += `${indent}encoder = _outer_${uniq}\n`;
   if (offsets) code += `${indent}_ctx.absolute_byte_offset -= _start_${uniq}\n`;
 
@@ -1304,10 +1301,10 @@ function generateLengthAndContent(index: number, scope: StructEncodeScope, inden
       if (f.name) code += `${indent}_field_offset_${f.name} += encoder.byte_offset\n`;
       if (!isBackPatched(f)) continue;
       if (f.conditional) code += `${indent}if ${placeholderOf(f)} is not None:\n    `;
-      code += `${indent}${placeholderOf(f)} += encoder.byte_offset\n`;
+      code += `${indent}${placeholderOf(f)} += encoder.byte_offset * 8\n`;
     }
   }
-  return code + `${indent}encoder.write_bytes(_content_${uniq})\n`;
+  return code + `${indent}encoder.append_content(_content_${uniq})\n`;
 }
 
 /** What a selector (`../items[first<Chunk>].payload`) picks, and the path from there. */
@@ -1494,8 +1491,8 @@ function generateComputedWrite(field: any, valueExpr: string, indent: string, en
   return generateLengthPrefixEncode(lengthType, valueExpr, indent, endianness);
 }
 
-function generatePatchCall(fieldType: string, offsetVar: string, valueExpr: string, indent: string, endianness: string): string {
-  return `${indent}encoder.patch_length(${offsetVar}, ${valueExpr}, "${fieldType}", ${pyEndianness(endianness)})\n`;
+function generatePatchCall(fieldType: string, positionVar: string, valueExpr: string, indent: string, endianness: string): string {
+  return `${indent}encoder.patch_length(${positionVar}, ${valueExpr}, "${fieldType}", ${pyEndianness(endianness)})\n`;
 }
 
 /** Reserve the bytes of a computed field whose value is patched in later. */
@@ -2285,7 +2282,7 @@ export function generatePython(
   typeName: string,
   options?: PythonGeneratorOptions
 ): GeneratedPythonCode {
-  const schema = inlineOptionals(monomorphizeTemplates(schemaInput));
+  const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
   const runtimeModule = options?.runtimeModule || "binschema_runtime";
 
   if (!schema.types[typeName]) {

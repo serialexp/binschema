@@ -29,12 +29,13 @@ pub fn computeCrc32(data: []const u8) u32 {
 }
 
 /// Handle returned by a placeholder reservation. Records the absolute byte
-/// offset of a fixed-width slot in the encoder buffer so it can be patched
-/// later. Carrying the width lets `patch()` validate the caller patches with a
+/// offset of a fixed-width slot in the encoder buffer, and the bit of that byte
+/// that it starts at, so it can be patched later. Carrying the width lets `patch()` validate the caller patches with a
 /// matching method.
 pub const Placeholder = struct {
     offset: usize,
     width: u8, // bytes
+    bit: u4 = 0,
 };
 
 pub const BitStreamEncoder = struct {
@@ -302,12 +303,9 @@ pub const BitStreamEncoder = struct {
     /// to be a whole number of bytes, so what follows keeps its place within a byte.
     pub fn insertPrefix(self: *BitStreamEncoder, start_byte: usize, start_bit: u4, prefix: *const BitStreamEncoder) Error!void {
         if (prefix.bit_offset != start_bit) return error.AlignmentRequired;
-        const mask = self.writtenMask(start_bit);
         try self.bytes.insertSlice(self.allocator, start_byte, prefix.bytes.items);
         // The byte that the content began in now starts with the end of the prefix
-        const first = start_byte + prefix.bytes.items.len;
-        const byte = if (first < self.bytes.items.len) &self.bytes.items[first] else &self.current_byte;
-        byte.* = (byte.* & ~mask) | prefix.current_byte;
+        self.replaceStart(start_byte + prefix.bytes.items.len, start_bit, prefix.current_byte);
     }
 
     /// The bits of a byte that the first `count` bits written to it take.
@@ -321,26 +319,30 @@ pub const BitStreamEncoder = struct {
     /// canonical two-pass primitive: write placeholder, encode content, patch.
     pub fn placeholderU8(self: *BitStreamEncoder) Error!Placeholder {
         const off = self.byteOffset();
+        const bit = self.bit_offset;
         try self.writeUint8(0);
-        return .{ .offset = off, .width = 1 };
+        return .{ .offset = off, .width = 1, .bit = bit };
     }
 
     pub fn placeholderU16(self: *BitStreamEncoder) Error!Placeholder {
         const off = self.byteOffset();
+        const bit = self.bit_offset;
         try self.writeUint16(0, .big_endian);
-        return .{ .offset = off, .width = 2 };
+        return .{ .offset = off, .width = 2, .bit = bit };
     }
 
     pub fn placeholderU32(self: *BitStreamEncoder) Error!Placeholder {
         const off = self.byteOffset();
+        const bit = self.bit_offset;
         try self.writeUint32(0, .big_endian);
-        return .{ .offset = off, .width = 4 };
+        return .{ .offset = off, .width = 4, .bit = bit };
     }
 
     pub fn placeholderU64(self: *BitStreamEncoder) Error!Placeholder {
         const off = self.byteOffset();
+        const bit = self.bit_offset;
         try self.writeUint64(0, .big_endian);
-        return .{ .offset = off, .width = 8 };
+        return .{ .offset = off, .width = 8, .bit = bit };
     }
 
     pub fn patchUint8(self: *BitStreamEncoder, offset: usize, value: u8) void {
@@ -409,6 +411,7 @@ pub const BitStreamEncoder = struct {
     /// Patch a placeholder. Fails with `error.InvalidValue` if the value doesn't
     /// fit the width that was reserved.
     pub fn patch(self: *BitStreamEncoder, p: Placeholder, value: u64, endianness: Endianness) Error!void {
+        if (p.bit != 0) return self.patchInsideByte(p, value, endianness);
         switch (p.width) {
             1 => self.patchUint8(p.offset, try checkedIntCast(u8, value)),
             2 => self.patchUint16(p.offset, try checkedIntCast(u16, value), endianness),
@@ -416,6 +419,27 @@ pub const BitStreamEncoder = struct {
             8 => self.patchUint64(p.offset, value, endianness),
             else => unreachable,
         }
+    }
+
+    /// Patch a placeholder that starts inside a byte, and so ends inside another one.
+    fn patchInsideByte(self: *BitStreamEncoder, p: Placeholder, value: u64, endianness: Endianness) Error!void {
+        var buffer: [8]u8 = undefined;
+        var slot = self.prefixEncoder(p.offset, p.bit, &buffer);
+        switch (p.width) {
+            1 => try slot.writeLength(u8, value, endianness),
+            2 => try slot.writeLength(u16, value, endianness),
+            4 => try slot.writeLength(u32, value, endianness),
+            8 => try slot.writeLength(u64, value, endianness),
+            else => unreachable,
+        }
+        @memcpy(self.bytes.items[p.offset..][0..p.width], slot.bytes.items);
+        self.replaceStart(p.offset + p.width, p.bit, slot.current_byte);
+    }
+
+    /// Replace the first `bits` bits of a byte, which may be the one not full yet.
+    fn replaceStart(self: *BitStreamEncoder, offset: usize, bits: u4, start: u8) void {
+        const byte = if (offset < self.bytes.items.len) &self.bytes.items[offset] else &self.current_byte;
+        byte.* = (byte.* & ~self.writtenMask(bits)) | start;
     }
 
     /// Flush any partial byte and return a caller-owned slice of the encoded

@@ -125,7 +125,7 @@ export function generateEncodeArray(
     const inPlace = itemNeeds.offsets && prefixWidth === undefined;
 
     code += `${indent}// The items, on an encoder of their own${inPlace ? " to measure them" : ""}\n`;
-    code += `${indent}const ${itemsVar} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+    code += `${indent}const ${itemsVar} = this.newContent();\n`;
     let itemsContext = contextVar;
     if (inPlace) {
       itemsContext = `${local}_measuring`;
@@ -142,7 +142,7 @@ export function generateEncodeArray(
     code += generateLengthWrite(field.length_type, `${itemsVar}.wholeByteLength()`, globalEndianness, indent, field.length_encoding);
     return code + (inPlace
       ? generateEncodeArray(items, schema, globalEndianness, valuePath, indent, generateEncodeFieldCoreImpl, contextVar)
-      : `${indent}this.writeBytes(${itemsVar}.finish());\n`);
+      : `${indent}this.appendContent(${itemsVar});\n`);
   }
 
   // Note: field_referenced arrays don't write their own length -
@@ -209,11 +209,11 @@ export function generateEncodeArray(
       framedContext = `${itemVar}_framed`;
       code += `${indent}  const ${framedContext}: EncodingContext = { ...${itemContext}, byteOffset: ${itemContext}.byteOffset + this.byteOffset + ${fixedWidthOf(field.item_length_type)} };\n`;
     }
-    code += `${indent}  const ${framedVar} = new (this.constructor as any)() as BitStreamEncoder;\n`;
+    code += `${indent}  const ${framedVar} = this.newContent();\n`;
     code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, encodeValueVar, indent + "  ", framedContext)
       .replace(/\bthis\./g, `${framedVar}.`);
     code += generateLengthWrite(field.item_length_type, `${framedVar}.wholeByteLength()`, globalEndianness, indent + "  ");
-    code += `${indent}  this.writeBytes(${framedVar}.finish());\n`;
+    code += `${indent}  this.appendContent(${framedVar});\n`;
   } else {
     if (framesItems) {
       const itemSize = getItemSize(field.items, schema, globalEndianness);

@@ -6,6 +6,8 @@ import { validateSchema } from "../../schema/validator.js";
 const types = {
   "Samples": { type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "uint16" } },
   "Readings": { type: "Samples" },
+  "Count": { type: "varlength", encoding: "vlq" },
+  "Balance": { type: "varlength", encoding: "zigzag" },
   "Point": { sequence: [{ name: "x", type: "uint8" }] },
 };
 
@@ -32,6 +34,9 @@ const cases: Array<[description: string, field: Record<string, unknown>, message
   ["alias of an alias of an array", { computed: { type: "count_of", target: "readings" } }],
   ["array of an enclosing type", { computed: { type: "count_of", target: "../../items" } }],
   ["varlength count", { type: "varlength", encoding: "leb128", computed: { type: "count_of", target: "items" } }],
+  ["named varlength count", { type: "Count", computed: { type: "count_of", target: "items" } }],
+  ["named signed varlength count", { type: "Balance", computed: { type: "count_of", target: "items" } }, "needs an unsigned varlength encoding, got 'zigzag'"],
+  ["struct as count", { type: "Point", computed: { type: "count_of", target: "items" } }, "must have unsigned integer or varlength type"],
   ["signed count", { type: "int8", computed: { type: "count_of", target: "items" } }, "must have unsigned integer or varlength type"],
   ["no target", { computed: { type: "count_of" } }, "missing 'target'"],
   ["unknown target", { computed: { type: "count_of", target: "itms" } }, "'itms' not found in type 'Message'"],

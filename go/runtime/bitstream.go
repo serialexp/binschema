@@ -36,6 +36,7 @@ type BitStreamEncoder struct {
 	bytes           []byte
 	currentByte     byte
 	bitOffset       int // Bits used in currentByte (0-7)
+	startBit        int // Bits of the first byte that come before the output of this encoder (0-7)
 	bitOrder        BitOrder
 }
 
@@ -59,8 +60,8 @@ func (e *BitStreamEncoder) Position() int {
 // prefix. It fails when the last byte is only partly written: no byte count
 // describes that length.
 func (e *BitStreamEncoder) WholeByteLength() (int, error) {
-	if e.bitOffset > 0 {
-		return 0, NewErrorf(ErrorAlignmentRequired, "content of a byte-length-prefixed field must be a whole number of bytes, but it ends %d bits into byte %d", e.bitOffset, len(e.bytes))
+	if e.bitOffset != e.startBit {
+		return 0, NewErrorf(ErrorAlignmentRequired, "content of a byte-length-prefixed field must be a whole number of bytes, but it ends %d bits into a byte", (e.bitOffset-e.startBit+8)%8)
 	}
 	return len(e.bytes), nil
 }
@@ -137,6 +138,31 @@ func (e *BitStreamEncoder) EndNested(nested *BitStreamEncoder) {
 	e.bytes = append(e.bytes, nested.bytes...)
 	e.currentByte = nested.currentByte
 	e.bitOffset = nested.bitOffset
+}
+
+// NewContent returns an encoder for content that goes behind its own length. It
+// starts at the bit this encoder is at, which is also where the content will start:
+// the length in between is a whole number of bytes. AppendContent adds what it wrote.
+func (e *BitStreamEncoder) NewContent() *BitStreamEncoder {
+	return &BitStreamEncoder{
+		bitOffset: e.bitOffset,
+		startBit:  e.bitOffset,
+		bitOrder:  e.bitOrder,
+	}
+}
+
+// AppendContent adds what content wrote, behind the length that was written since
+// NewContent.
+func (e *BitStreamEncoder) AppendContent(content *BitStreamEncoder) {
+	// The byte that the length ends in is the one that the content starts in
+	if len(content.bytes) > 0 {
+		first := len(e.bytes)
+		e.bytes = append(e.bytes, content.bytes...)
+		e.bytes[first] |= e.currentByte
+		e.currentByte = 0
+	}
+	e.currentByte |= content.currentByte
+	e.bitOffset = content.bitOffset
 }
 
 // Finish returns the encoded bytes, flushing any partial byte

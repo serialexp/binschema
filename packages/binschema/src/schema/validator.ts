@@ -300,7 +300,7 @@ function validateCountOf(field: any, path: string, schema: BinarySchema, errors:
   const report = (message: string) => errors.push({ path, message });
   const { target, offset, encoding } = field.computed;
 
-  if (!isUnsignedIntType(field.type)) {
+  if (!isUnsignedIntType(resolveAlias(field, schema).type)) {
     report(`Computed field with type 'count_of' must have unsigned integer or varlength type (uint8, uint16, uint32, uint64, varlength), got '${field.type}'`);
   }
   if (offset !== undefined || encoding !== undefined) {
@@ -339,18 +339,19 @@ function validateComputedField(
   parentFields: Field[]
 ): void {
   const computed = field.computed;
+  const number = resolveAlias(field, schema);
 
-  if (field.type === "varlength" && ["zigzag", "leb128_signed"].includes(field.encoding)) {
+  if (number.type === "varlength" && ["zigzag", "leb128_signed"].includes(number.encoding)) {
     errors.push({
       path: `${path} (${field.name})`,
-      message: `Computed field with type '${computed.type}' needs an unsigned varlength encoding, got '${field.encoding}'`
+      message: `Computed field with type '${computed.type}' needs an unsigned varlength encoding, got '${number.encoding}'`
     });
   }
 
   // Validate that field type is compatible with computation type
   if (computed.type === "length_of") {
     // length_of requires unsigned integer or varlength type
-    if (!isUnsignedIntType(field.type)) {
+    if (!isUnsignedIntType(number.type)) {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'length_of' must have unsigned integer or varlength type (uint8, uint16, uint32, uint64, varlength), got '${field.type}'`
@@ -361,7 +362,7 @@ function validateComputedField(
     return;
   } else if (computed.type === "crc32_of") {
     // crc32_of requires uint32 type
-    if (field.type !== "uint32") {
+    if (number.type !== "uint32") {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'crc32_of' must have type 'uint32', got '${field.type}'`
@@ -369,7 +370,7 @@ function validateComputedField(
     }
   } else if (computed.type === "position_of") {
     // position_of requires unsigned integer type (to hold byte positions)
-    if (!isUnsignedIntType(field.type)) {
+    if (!isUnsignedIntType(number.type)) {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'position_of' must have unsigned integer type (uint8, uint16, uint32, uint64), got '${field.type}'`
@@ -379,7 +380,7 @@ function validateComputedField(
     // field_id_delta uses a stateful per-struct accumulator; it carries an
     // absolute field 'id' instead of a 'target'. Value type must be an
     // unsigned integer, varlength or bit field (it holds the delta on the wire).
-    if (!isUnsignedIntType(field.type) && field.type !== "bit") {
+    if (!isUnsignedIntType(number.type) && number.type !== "bit") {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'field_id_delta' must have unsigned integer, varlength or bit type (uint8, uint16, uint32, uint64, varlength, bit), got '${field.type}'`
@@ -390,17 +391,17 @@ function validateComputedField(
         path: `${path} (${field.name})`,
         message: `Computed field with type 'field_id_delta' must have an 'id' property`
       });
-    } else if (computed.id < 0 || computed.id >= 2 ** fieldIdBits(field)) {
+    } else if (computed.id < 0 || computed.id >= 2 ** fieldIdBits(number)) {
       errors.push({
         path: `${path} (${field.name})`,
-        message: `The 'id' of a 'field_id_delta' field must be between 0 and 2^${fieldIdBits(field)} - 1 for type '${field.type}', got ${computed.id}`
+        message: `The 'id' of a 'field_id_delta' field must be between 0 and 2^${fieldIdBits(number)} - 1 for type '${field.type}', got ${computed.id}`
       });
     }
     // No target reference; accumulator is resolved at encode/decode time.
     return;
   } else if (computed.type === "sum_of_sizes") {
     // sum_of_sizes requires unsigned integer type
-    if (!isUnsignedIntType(field.type)) {
+    if (!isUnsignedIntType(number.type)) {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'sum_of_sizes' must have unsigned integer type (uint8, uint16, uint32, uint64), got '${field.type}'`
@@ -417,7 +418,7 @@ function validateComputedField(
     return;
   } else if (computed.type === "sum_of_type_sizes") {
     // sum_of_type_sizes requires unsigned integer type
-    if (!isUnsignedIntType(field.type)) {
+    if (!isUnsignedIntType(number.type)) {
       errors.push({
         path: `${path} (${field.name})`,
         message: `Computed field with type 'sum_of_type_sizes' must have unsigned integer type (uint8, uint16, uint32, uint64), got '${field.type}'`
