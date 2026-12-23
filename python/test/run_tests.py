@@ -406,6 +406,9 @@ def main():
 
     if filter_pattern:
         print(f"Filtered by: {filter_pattern}")
+    if not suites:
+        print("No test suites to run: the filter matches none, or the corpus was not exported")
+        sys.exit(1)
 
     total_passed = 0
     total_failed = 0

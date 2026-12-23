@@ -474,7 +474,7 @@ async function main() {
   if (filter && totalFilteredCount === 0) {
     logger.always(`\n⚠️  No tests matched filter: "${filter}"`);
     logger.always(`Total available test suites: ${totalAllCount}`);
-    process.exit(0);
+    process.exit(1);
   } else if (filter) {
     logger.info(`\nℹ️  Ran ${totalFilteredCount} of ${totalAllCount} test suites (filtered)`);
   }

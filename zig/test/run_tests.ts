@@ -817,7 +817,9 @@ function harnessFailures(results: SuiteResult[], zigExit: number): string[] {
     }
   }
   const emitted = results.reduce((n, r) => n + r.emittedCases, 0);
-  if (!FILTER_RE && emitted === 0) {
+  if (results.length === 0 && FILTER_RE) {
+    reasons.push(`no test suite matches the filter '${FILTER_SRC}'`);
+  } else if (!FILTER_RE && emitted === 0) {
     reasons.push(`no test cases were emitted (is the corpus exported to ${TESTS_DIR}?)`);
   }
   return reasons;

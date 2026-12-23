@@ -209,9 +209,12 @@ cases). Work through in order; each item is one commit.
   Python `byte_budget`; Rust inline unions tried each variant instead of using the
   discriminator; TS types of choice arrays.
   Follow-ups:
-  - [ ] Bytes after the end of a raw `deflate` stream are ignored in every runtime.
-  - [ ] The vendored `fflate` does not verify a stored block's length complement
-    (NLEN); the other runtimes do.
+  - [x] A filter that matches no suite passed in the TypeScript, Go, Python and Zig
+    harness, so a typo, or a suite that failed to export, looked like success.
+  - [x] Bytes after the end of a raw `deflate` stream were ignored in every runtime,
+    and in TypeScript also between a gzip member's data and its trailer. Now an error.
+  - [x] The vendored `fflate` did not verify a stored block's length complement
+    (NLEN); the other runtimes do. Patched, see the header of `fflate.js`.
   - [ ] Rust inline union *instances* with a field discriminator still try each
     variant in turn.
   - [ ] Go `length_prefixed_items` emits only a comment for an unsupported

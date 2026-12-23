@@ -33,6 +33,7 @@ func TestBinSchema(t *testing.T) {
 				filtered = append(filtered, suite)
 			}
 		}
+		require.NotEmpty(t, filtered, "No test suite matches TEST_FILTER %q", filter)
 		suites = filtered
 		t.Logf("Filtered to %d test suites matching '%s'", len(suites), filter)
 	}
