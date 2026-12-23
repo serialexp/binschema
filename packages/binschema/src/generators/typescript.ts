@@ -10,7 +10,7 @@ import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
 import { fixedWidthOf } from "./measurable-size.js";
-import { convertConditionalToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, isFieldConditional } from "./typescript/conditional.js";
+import { convertConditionalToTypeScript, convertCountToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, isFieldConditional } from "./typescript/conditional.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -419,12 +419,8 @@ function generateInstanceClass(
         code += `          const position = ${position};\n`;
       }
     } else {
-      // Field reference - generate direct property access
-      const accessPath = generateFieldAccessPath(position);
-      code += `          const position = ${accessPath};\n`;
-      code += `          if (typeof position !== 'number' && typeof position !== 'bigint') {\n`;
-      code += `            throw new Error(\`Field reference '${position}' does not resolve to a numeric value (got \${typeof position})\`);\n`;
-      code += `          }\n`;
+      // `_root` is a property of the instance, like its fields
+      code += `          const position = ${convertCountToTypeScript(position, "this")};\n`;
     }
 
     // Validate alignment if specified
@@ -456,7 +452,7 @@ function generateInstanceClass(
 
       code += `            let value: any;\n`;
       code += generateVariantChain(union.variants, "discriminatorValue", union.discriminator.peek !== undefined, "            ", (variant, indent) =>
-        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(Number(position)), { _rootDecoder: this._decoder }, this._root);\n` +
+        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(position), { _rootDecoder: this._decoder }, this._root);\n` +
         `${indent}decoder.adoptUsage(this._decoder);\n` +
         `${indent}value = { type: '${variant.type}', value: decoder.decode() };\n` +
         `${indent}this._decoder.adoptUsage(decoder);\n`,
@@ -465,7 +461,7 @@ function generateInstanceClass(
       code += `            this._lazyCache.set('${instance.name}', value);\n`;
     } else {
       // Simple type reference
-      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(Number(position)), { _rootDecoder: this._decoder }, this._root);\n`;
+      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(position), { _rootDecoder: this._decoder }, this._root);\n`;
       code += `            decoder.adoptUsage(this._decoder);\n`;
       code += `            const value = decoder.decode();\n`;
       code += `            this._decoder.adoptUsage(decoder);\n`;

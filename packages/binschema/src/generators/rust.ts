@@ -2365,37 +2365,17 @@ function indentBlock(lines: string[]): string[] {
  * Generates code to resolve a position expression for instance fields.
  * Position can be a number (absolute), negative number (from EOF), or string (field reference).
  */
-function generatePositionResolution(position: number | string, indent: string): string[] {
-  const lines: string[] = [];
-
+function generatePositionResolution(position: number | string, indent: string, fields: Field[], schema: BinarySchema): string[] {
   if (typeof position === "number") {
-    if (position < 0) {
-      // Negative position - from EOF
-      lines.push(`${indent}let position = decoder.bytes_len() as i64 + (${position}i64);`);
-      lines.push(`${indent}let position = position as usize;`);
-    } else {
-      // Positive position - absolute
-      lines.push(`${indent}let position = ${position}usize;`);
-    }
-  } else {
-    // Field reference - resolve from already-decoded fields
-    const parts = position.split(".");
-    if (parts.length === 1) {
-      // Simple field reference like "data_offset"
-      const fieldName = toRustLocalName(parts[0]);
-      lines.push(`${indent}let position = ${fieldName} as usize;`);
-    } else {
-      // Nested path like "end_record.dir_offset" or "index.data_offset"
-      // Build access path from decoded locals
-      let accessPath = toRustLocalName(parts[0]);
-      for (let i = 1; i < parts.length; i++) {
-        accessPath += `.${toRustFieldName(parts[i])}`;
-      }
-      lines.push(`${indent}let position = ${accessPath} as usize;`);
-    }
+    if (position >= 0) return [`${indent}let position = ${position}usize;`];
+    return [
+      `${indent}let position = decoder.bytes_len() as i64 + (${position}i64);`,
+      `${indent}let position = position as usize;`,
+    ];
   }
-
-  return lines;
+  return rootPath(position) !== undefined
+    ? [`${indent}let position = decoder.root_count("${position}")?;`]
+    : rustCount("position", position, fields, schema, indent);
 }
 
 /**
@@ -2430,7 +2410,7 @@ function generateInstanceFieldDecoding(
     lines.push(`${indent}// Instance field: ${instance.name}`);
 
     // Resolve position
-    lines.push(...generatePositionResolution(instance.position, indent));
+    lines.push(...generatePositionResolution(instance.position, indent, rootFields(sequenceFields, instances), schema));
 
     // Validate alignment if specified
     if (instance.alignment && instance.alignment > 1) {

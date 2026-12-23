@@ -568,3 +568,119 @@ export const nestedPositionsTestSuite = defineTestSuite({
     }
   ]
 });
+
+export const instancePositionRootTestSuite = defineTestSuite({
+  name: "instance_position_root",
+  description: "Instances of nested types at positions that a field of the message holds",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Header": { sequence: [{ name: "block_offset", type: "uint8" }, { name: "text_offset", type: "uint16" }] },
+      "Block": { sequence: [{ name: "value", type: "uint16" }] },
+      "Text": { sequence: [{ name: "text", type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" }] },
+      "Entry": {
+        sequence: [{ name: "id", type: "uint8" }],
+        instances: [
+          { name: "block", type: "Block", position: "_root.header.block_offset" },
+          { name: "text", type: "Text", position: "_root.header.text_offset" },
+          { name: "last", type: "Block", position: "_root.last_offset" },
+        ],
+      },
+      "Message": {
+        sequence: [
+          { name: "header", type: "Header" },
+          { name: "last_offset", type: "uint64" },
+          { name: "entries", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Entry" } },
+        ],
+        // In the message itself, a path with and without _root. is the same
+        instances: [
+          { name: "block", type: "Block", position: "header.block_offset" },
+          { name: "text", type: "Text", position: "_root.header.text_offset" },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Two entries that share what the header points to",
+      bytes: [14, 0, 16, 0, 0, 0, 0, 0, 0, 0, 19, 2, 1, 2, 0x12, 0x34, 2, 0x68, 0x69, 0x56, 0x78],
+      value: {
+        header: { block_offset: 14, text_offset: 16 },
+        last_offset: 19n,
+        entries: [1, 2].map((id) => ({ id, block: { value: 0x1234 }, text: { text: "hi" }, last: { value: 0x5678 } })),
+        block: { value: 0x1234 },
+        text: { text: "hi" },
+      },
+    },
+    {
+      description: "A position in an entry that is behind the end",
+      bytes: [13, 0, 15, 0, 0, 0, 0, 0, 0, 0, 200, 1, 1, 0x12, 0x34, 2, 0x68, 0x69],
+      value: undefined,
+      should_error: true,
+    },
+  ],
+});
+
+export const instancePositionConditionalTestSuite = defineTestSuite({
+  name: "instance_position_conditional",
+  description: "A position in a field that is only there under a condition",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Header": {
+        sequence: [
+          { name: "version", type: "uint8" },
+          { name: "offset", type: "uint16", conditional: "version == 2" },
+        ],
+      },
+      "Block": { sequence: [{ name: "value", type: "uint8" }] },
+      "Message": {
+        sequence: [{ name: "header", type: "Header" }],
+        instances: [{ name: "block", type: "Block", position: "header.offset" }],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "There",
+      bytes: [2, 0, 4, 0, 0xab],
+      value: { header: { version: 2, offset: 4 }, block: { value: 0xab } },
+    },
+    {
+      description: "Not there",
+      bytes: [1, 0, 4, 0, 0xab],
+      value: undefined,
+      should_error: true,
+    },
+  ],
+});
+
+const withPosition = (position: string) => ({
+  config: { endianness: "big_endian" as const },
+  types: {
+    "Header": { sequence: [{ name: "offset", type: "uint8" }, { name: "is_big", type: "bool" }] },
+    "Block": { sequence: [{ name: "value", type: "uint8" }] },
+    "Entry": { sequence: [{ name: "id", type: "uint8" }], instances: [{ name: "block", type: "Block", position }] },
+    "Message": { sequence: [{ name: "header", type: "Header" }, { name: "entry", type: "Entry" }] },
+  },
+});
+
+export const instancePositionRootUnknownTestSuite = defineTestSuite({
+  name: "instance_position_root_unknown",
+  description: "A _root. path that no type of the schema has",
+  schema: withPosition("_root.header.ofset") as any,
+  test_type: "Message",
+  schema_validation_error: true,
+  error_message: "'_root.header.ofset' is not an integer in any type of the schema",
+});
+
+export const instancePositionRootWrongTypeTestSuite = defineTestSuite({
+  name: "instance_position_root_wrong_type",
+  description: "A _root. path to a boolean",
+  schema: withPosition("_root.header.is_big") as any,
+  test_type: "Message",
+  schema_validation_error: true,
+  error_message: "'_root.header.is_big' is not an integer in any type of the schema",
+});

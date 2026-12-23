@@ -1,6 +1,6 @@
 /**
- * `_root.<path>` as the length of an array or a string, shared by the generators whose
- * decoders publish the values that nested types read from the message being decoded.
+ * `_root.<path>` as the length of an array or a string, or as the position of an instance,
+ * shared by the generators whose decoders publish the values that nested types read from the message being decoded.
  *
  * The message is whatever type a decode starts with, so any type can be it. Only what the
  * schema refers to is published, and only types that can reach a reference take part.
@@ -12,15 +12,17 @@ import { referencedTypes } from "./recursion.js";
 
 const PREFIX = "_root.";
 
-/** The path below the message that a `length_field` refers to, or undefined for one outside it. */
-export function rootPath(lengthField: unknown): string | undefined {
-  return typeof lengthField === "string" && lengthField.startsWith(PREFIX) ? lengthField.slice(PREFIX.length) : undefined;
+/** The path below the message that a `length_field` or `position` refers to, or undefined for one outside it. */
+export function rootPath(reference: unknown): string | undefined {
+  return typeof reference === "string" && reference.startsWith(PREFIX) ? reference.slice(PREFIX.length) : undefined;
 }
 
 function collectPaths(node: any, found: Set<string>): void {
   if (!node || typeof node !== "object") return;
-  const path = rootPath(node.length_field);
-  if (path !== undefined) found.add(path);
+  for (const reference of [node.length_field, node.position]) {
+    const path = rootPath(reference);
+    if (path !== undefined) found.add(path);
+  }
   for (const entry of Object.values(node)) collectPaths(entry, found);
 }
 

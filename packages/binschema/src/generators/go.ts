@@ -2229,53 +2229,24 @@ function generateItemsSize(
 /**
  * Generates code to resolve a position expression for instance fields
  */
-function generatePositionResolution(position: number | string, indent: string): string[] {
-  const lines: string[] = [];
-
+function generatePositionResolution(position: number | string, indent: string, typeName: string, fields: Field[], schema: BinarySchema): string[] {
   if (typeof position === "number") {
-    if (position < 0) {
-      // Negative position - from EOF
-      lines.push(`${indent}position := len(decoder.Bytes()) + (${position})`);
-    } else {
-      // Positive position - absolute
-      lines.push(`${indent}position := ${position}`);
-    }
-  } else {
-    // Field reference - need to resolve the path
-    // Handle dotted paths like "header.offset" or "end_record.dir_offset"
-    const parts = position.split(".");
-
-    if (parts.length === 1) {
-      // Simple field reference like "data_offset"
-      const fieldName = toGoFieldName(parts[0]);
-      lines.push(`${indent}position := int(result.${fieldName})`);
-    } else {
-      // Nested path like "end_record.dir_offset" or "_root.end_record.num_files"
-      // Build the access path
-      let accessPath = "result";
-      for (const part of parts) {
-        if (part === "_root") {
-          // _root refers to the root object, which in this context is still result
-          // since we're in the root decode function
-          accessPath = "result";
-        } else {
-          accessPath += `.${toGoFieldName(part)}`;
-        }
-      }
-      lines.push(`${indent}position := int(${accessPath})`);
-    }
+    return [`${indent}position := ${position < 0 ? `len(decoder.Bytes()) + (${position})` : position}`];
   }
-
-  return lines;
+  return rootPath(position) !== undefined
+    ? goRootCount("position", position, indent)
+    : goCount("position", position, "result", fields, schema, typeName, indent);
 }
 
 /**
  * Generates code to decode instance fields using seek
+ * @param containingTypeName - The type that has the instances
  * @param sequenceFields - The sequence fields of the containing type
  * @param publish - Lines that make the value of a decoded field available to `_root.` references
  */
 function generateInstanceFieldDecoding(
   instances: any[],
+  containingTypeName: string,
   schema: BinarySchema,
   defaultEndianness: string,
   indent: string,
@@ -2302,7 +2273,7 @@ function generateInstanceFieldDecoding(
     lines.push(`${indent}{`);
 
     // Resolve position (inside block to avoid redeclaration errors)
-    lines.push(...generatePositionResolution(instance.position, indent + "\t"));
+    lines.push(...generatePositionResolution(instance.position, indent + "\t", containingTypeName, rootFields(sequenceFields, instances), schema));
 
     // Validate alignment if specified
     if (instance.alignment && instance.alignment > 1) {
@@ -2433,7 +2404,7 @@ function generateDecodeFunction(name: string, fields: Field[], defaultEndianness
   // Generate instance field decoding (position-based)
   if (instances && instances.length > 0) {
     lines.push(``);
-    lines.push(...generateInstanceFieldDecoding(instances, schema, defaultEndianness, "\t", fields, publish));
+    lines.push(...generateInstanceFieldDecoding(instances, name, schema, defaultEndianness, "\t", fields, publish));
   }
 
   lines.push(``);

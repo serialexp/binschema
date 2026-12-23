@@ -10,9 +10,9 @@
 // TypeScript reference (lazy getters); the decoded value is identical either way.
 //
 // `position` may be: a literal number (>=0 absolute, <0 from EOF), a sibling
-// field name, or a dotted path into an already-decoded instance (e.g. a ZIP
-// central-directory offset read from the end-of-central-directory record). Each
-// instance can carry an `alignment` the resolved offset must satisfy.
+// field name, a dotted path into a sibling or an already-decoded instance (e.g. a
+// ZIP central-directory offset read from the end-of-central-directory record), or a
+// `_root.` path into the message. Each instance can carry an `alignment` the resolved offset must satisfy.
 
 import { DEC, ERR, RT } from "./context.js";
 import { zigFieldName, uniqueVar } from "./naming.js";
@@ -21,6 +21,9 @@ import { unionTypeName, unionTypeBody } from "./union.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { withBoxes } from "./recursion.js";
 import { emitDecodeValue } from "./decode.js";
+import { translateCount } from "./expression.js";
+import { rootFields, rootPath } from "../root-values.js";
+import type { BinarySchema, Field } from "../../schema/binary-schema.js";
 
 /**
  * Synthesize a regular "field" object from an instance entry so the existing
@@ -88,11 +91,10 @@ export function collectInstanceUnionTypes(schema: any): Array<{ name: string; bo
  * Resolve an instance `position` spec to a Zig `usize` expression.
  *   number >= 0       -> absolute offset
  *   number <  0       -> from EOF (decoder byte length minus |n|)
- *   "field"           -> sibling field value (result.field)
- *   "inst.subfield"   -> dotted path into an already-decoded instance
- * `_root`-prefixed paths are a later extension (none in the current corpus).
+ *   "field.subfield"  -> an integer in a sibling field or an already-decoded instance
+ *   "_root.field"     -> an integer that the message published
  */
-function resolveInstancePosition(position: any): string {
+function resolveInstancePosition(position: any, fields: Field[], schema: BinarySchema): string {
   if (typeof position === "number") {
     if (Number.isInteger(position)) {
       return position >= 0
@@ -102,11 +104,8 @@ function resolveInstancePosition(position: any): string {
     throw new ZigNotImplemented(`instance position ${position}`);
   }
   if (typeof position === "string") {
-    if (position.startsWith("_root")) {
-      throw new ZigNotImplemented(`instance position '_root' path '${position}'`);
-    }
-    const segs = position.split(".").map((s) => zigFieldName(s));
-    return `try ${RT}.checkedUsize(result.${segs.join(".")})`;
+    if (rootPath(position) !== undefined) return `try ${DEC}.rootCount("${position}")`;
+    return translateCount(position, "result", fields, schema);
   }
   throw new ZigNotImplemented(`instance position ${JSON.stringify(position)}`);
 }
@@ -127,7 +126,7 @@ export function emitInstancesDecode(typeDef: any, ctx: EmitCtx, publish: (fieldN
   for (const inst of insts) {
     const posVar = uniqueVar("_ipos");
     lines.push(`${indent}{`);
-    lines.push(`${indent}    const ${posVar}: usize = ${resolveInstancePosition(inst.position)};`);
+    lines.push(`${indent}    const ${posVar}: usize = ${resolveInstancePosition(inst.position, rootFields(typeDef.sequence || [], insts), ctx.schema)};`);
     if (inst.alignment && inst.alignment > 1) {
       lines.push(`${indent}    if (${posVar} % ${inst.alignment} != 0) return ${ERR}.AlignmentRequired;`);
     }

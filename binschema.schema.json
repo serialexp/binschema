@@ -1542,7 +1542,7 @@
                       ]
                     },
                     "position": {
-                      "description": "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference (e.g., 'header.data_offset')",
+                      "description": "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference: a field of the same type (e.g., 'header.data_offset') or, with '_root.' in front, of the type that the decode started with",
                       "anyOf": [
                         {
                           "type": "integer",

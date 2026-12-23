@@ -2206,7 +2206,7 @@ const PositionFieldSchema = z.strictObject({
     z.number().int(),  // Absolute offset (positive) or offset from EOF (negative)
     z.string()   // Field reference (e.g., "header.offset")
   ]).meta({
-    description: "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference (e.g., 'header.data_offset')"
+    description: "Position to seek to before decoding. Number (positive=absolute offset, negative=from EOF), or field reference: a field of the same type (e.g., 'header.data_offset') or, with '_root.' in front, of the type that the decode started with"
   }),
   size: z.union([
     z.number().int().min(0),  // Fixed size
@@ -2259,7 +2259,7 @@ const PositionFieldSchema = z.strictObject({
   },
   notes: [
     "Position can be negative (from EOF): -22 means last 22 bytes",
-    "Position can reference earlier field: 'header.offset'",
+    "Position can reference earlier field: 'header.offset', or '_root.header.offset' in the message around the type",
     "Alignment is validated at runtime: position % alignment == 0",
     "Size is optional hint for memory allocation"
   ],

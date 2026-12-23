@@ -12,6 +12,7 @@
 import { BinarySchema, Field, TypeDef, isEnumType, isSignedVarlengthEncoding } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { pointerUses } from "../generators/encode-context.js";
+import { rootFields, rootPath } from "../generators/root-values.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
 import { resolveAlias } from "./type-alias.js";
@@ -286,18 +287,6 @@ function validateTypeDef(
       validatePositionField(instance, `types.${typeName}.instances[${i}]`, schema, errors, typeName, fields, typeDefAny.instances);
     }
   }
-}
-
-/**
- * Check if a field type is numeric
- */
-function isNumericType(fieldType: string): boolean {
-  const numericTypes = [
-    "uint8", "uint16", "uint32", "uint64",
-    "int8", "int16", "int32", "int64",
-    "bit"  // bit fields can also be used as positions
-  ];
-  return numericTypes.includes(fieldType);
 }
 
 /**
@@ -615,6 +604,48 @@ function validateComputedField(
   }
 }
 
+/** What is wrong with a `_root.` reference, if anything. Its path starts at the type a decode starts with, which can be any. */
+function rootReferenceProblem(reference: string, schema: BinarySchema): string | undefined {
+  const path = rootPath(reference)!;
+  if (!path.trim()) {
+    return `Invalid _root reference syntax: '${reference}' (expected format: _root.field_name or _root.field.subfield)`;
+  }
+  const leadsToInteger = Object.values(schema.types).some((typeDef) => {
+    try {
+      return resolvePath(path.split("."), rootFields(getTypeFields(typeDef), (typeDef as any).instances), schema).type.kind === "int";
+    } catch {
+      return false;
+    }
+  });
+  return leadsToInteger ? undefined : `'${reference}' is not an integer in any type of the schema`;
+}
+
+/** What is wrong with the field reference in the position or the size of an instance, if anything. */
+function instanceReferenceProblem(
+  label: "Position" | "Size",
+  reference: string,
+  instanceName: string,
+  typeName: string,
+  sequenceFields: Field[],
+  instances: any[] | undefined,
+  schema: BinarySchema,
+): string | undefined {
+  if (rootPath(reference) !== undefined) return rootReferenceProblem(reference, schema);
+  const fields = rootFields(sequenceFields, instances);
+  const steps = reference.split(".");
+  if (!fields.some((field) => field.name === steps[0])) {
+    const available = fields.map((field) => field.name).join(", ");
+    return `${label} field reference '${steps[0]}' not found in type '${typeName}' (available fields: ${available})`;
+  }
+  try {
+    const { type } = resolvePath(steps, fields, schema);
+    if (type.kind === "int") return undefined;
+    return `${label} field '${instanceName}' references non-numeric field '${reference}' (type: ${type.kind})`;
+  } catch (error) {
+    return `${label} field reference '${reference}' in type '${typeName}': ${(error as Error).message}`;
+  }
+}
+
 /**
  * Validate a position field (instance)
  */
@@ -692,205 +723,14 @@ function validatePositionField(
     });
   }
 
-  // Validate position
-  if (typeof instance.position === 'string') {
-    // Field reference - validate it exists and is numeric
-    const positionRef = instance.position;
-
-    // Check for dot notation (nested field reference)
-    const dotIndex = positionRef.indexOf('.');
-    if (dotIndex > 0) {
-      const fieldName = positionRef.substring(0, dotIndex);
-      const subFieldName = positionRef.substring(dotIndex + 1);
-
-      // Check both sequence fields and instance fields
-      let referencedField = sequenceFields.find((f: any) => f.name === fieldName);
-      let referencedInstance = allInstances?.find((inst: any) => inst.name === fieldName);
-
-      if (!referencedField && !referencedInstance) {
-        const fieldNames = [
-          ...sequenceFields.map((f: any) => f.name),
-          ...(allInstances?.map((inst: any) => inst.name) || [])
-        ].join(', ');
-        errors.push({
-          path: `${path} (${instance.name})`,
-          message: `Position field reference '${fieldName}' not found in type '${typeName}' (available fields: ${fieldNames})`
-        });
-      } else if (referencedInstance) {
-        // Referencing an instance field - need to look up its type and check for sub-field
-        const instanceType = schema.types[referencedInstance.type];
-        if (!instanceType) {
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Referenced instance '${fieldName}' has unknown type '${referencedInstance.type}'`
-          });
-        } else {
-          // Get the fields from the instance's type
-          const instanceFields = getTypeFields(instanceType);
-          const subField = instanceFields.find((f: any) => f.name === subFieldName);
-          if (!subField) {
-            const availableFields = instanceFields.map((f: any) => f.name).join(', ');
-            errors.push({
-              path: `${path} (${instance.name})`,
-              message: `Sub-field '${subFieldName}' not found in instance '${fieldName}' of type '${referencedInstance.type}' (available: ${availableFields})`
-            });
-          } else {
-            // Validate that the sub-field is numeric
-            const subFieldType = (subField as any).type;
-            if (!isNumericType(subFieldType)) {
-              errors.push({
-                path: `${path} (${instance.name})`,
-                message: `Position field '${instance.name}' references non-numeric field '${positionRef}' (type: ${subFieldType})`
-              });
-            }
-          }
-        }
-      } else {
-        // Verify the field is a bitfield and the sub-field exists
-        const referencedFieldAny = referencedField as any;
-        if (referencedFieldAny.type !== 'bitfield') {
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Position field reference '${fieldName}' is not a bitfield (cannot reference sub-field '${subFieldName}')`
-          });
-        } else if (!referencedFieldAny.fields || !Array.isArray(referencedFieldAny.fields)) {
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Bitfield '${fieldName}' has no fields array`
-          });
-        } else {
-          const bitfieldSubField = referencedFieldAny.fields.find((bf: any) => bf.name === subFieldName);
-          if (!bitfieldSubField) {
-            const availableFields = referencedFieldAny.fields.map((bf: any) => bf.name).join(', ');
-            errors.push({
-              path: `${path} (${instance.name})`,
-              message: `Bitfield sub-field '${subFieldName}' not found in '${fieldName}' (available: ${availableFields})`
-            });
-          }
-          // Bitfield sub-fields are always numeric, so no need to check type
-        }
-      }
-    } else {
-      // Regular field reference (no dot notation)
-      const referencedField = sequenceFields.find((f: any) => f.name === positionRef);
-
-      if (!referencedField) {
-        const fieldNames = sequenceFields.map((f: any) => f.name).join(', ');
-        errors.push({
-          path: `${path} (${instance.name})`,
-          message: `Position field reference '${positionRef}' not found in type '${typeName}' (available fields: ${fieldNames})`
-        });
-      } else {
-        // Validate that referenced field is numeric type
-        const fieldType = (referencedField as any).type;
-        if (!isNumericType(fieldType)) {
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Position field '${instance.name}' references non-numeric field '${positionRef}' (type: ${fieldType})`
-          });
-        }
-      }
-    }
-  } else if (typeof instance.position === 'number') {
-    // Numeric position - no validation needed (can be positive or negative)
-  } else {
-    errors.push({
-      path: `${path} (${instance.name})`,
-      message: `Position must be a number or string field reference, got ${typeof instance.position}`
-    });
-  }
-
-  // Validate size if specified
-  if (instance.size !== undefined) {
-    if (typeof instance.size === 'string') {
-      // Field reference - can be nested like "end_of_central_dir.central_dir_size"
-      const sizeRef = instance.size;
-      const dotIndex = sizeRef.indexOf('.');
-
-      if (dotIndex > 0) {
-        // Nested field reference
-        const fieldName = sizeRef.substring(0, dotIndex);
-        const subFieldName = sizeRef.substring(dotIndex + 1);
-
-        // Check both sequence fields and instance fields
-        let referencedField = sequenceFields.find((f: any) => f.name === fieldName);
-        let referencedInstance = allInstances?.find((inst: any) => inst.name === fieldName);
-
-        if (!referencedField && !referencedInstance) {
-          const fieldNames = [
-            ...sequenceFields.map((f: any) => f.name),
-            ...(allInstances?.map((inst: any) => inst.name) || [])
-          ].join(', ');
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Size field reference '${fieldName}' not found in type '${typeName}' (available fields: ${fieldNames})`
-          });
-        } else if (referencedInstance) {
-          // Referencing an instance field - need to look up its type and check for sub-field
-          const instanceType = schema.types[referencedInstance.type];
-          if (!instanceType) {
-            errors.push({
-              path: `${path} (${instance.name})`,
-              message: `Referenced instance '${fieldName}' has unknown type '${referencedInstance.type}'`
-            });
-          } else {
-            // Get the fields from the instance's type
-            const instanceFields = getTypeFields(instanceType);
-            const subField = instanceFields.find((f: any) => f.name === subFieldName);
-            if (!subField) {
-              const availableFields = instanceFields.map((f: any) => f.name).join(', ');
-              errors.push({
-                path: `${path} (${instance.name})`,
-                message: `Sub-field '${subFieldName}' not found in instance '${fieldName}' of type '${referencedInstance.type}' (available: ${availableFields})`
-              });
-            } else {
-              // Validate that the sub-field is numeric
-              const subFieldType = (subField as any).type;
-              if (!isNumericType(subFieldType)) {
-                errors.push({
-                  path: `${path} (${instance.name})`,
-                  message: `Size field '${instance.name}' references non-numeric field '${sizeRef}' (type: ${subFieldType})`
-                });
-              }
-            }
-          }
-        } else {
-          // Bitfield reference
-          const referencedFieldAny = referencedField as any;
-          if (referencedFieldAny.type !== 'bitfield') {
-            errors.push({
-              path: `${path} (${instance.name})`,
-              message: `Size field reference '${fieldName}' is not a bitfield (cannot reference sub-field '${subFieldName}')`
-            });
-          }
-        }
-      } else {
-        // Simple field reference (no dot notation)
-        const referencedField = sequenceFields.find((f: any) => f.name === sizeRef);
-
-        if (!referencedField) {
-          const fieldNames = sequenceFields.map((f: any) => f.name).join(', ');
-          errors.push({
-            path: `${path} (${instance.name})`,
-            message: `Size field reference '${sizeRef}' not found in type '${typeName}' (available fields: ${fieldNames})`
-          });
-        } else {
-          // Validate that referenced field is numeric type
-          const fieldType = (referencedField as any).type;
-          if (!isNumericType(fieldType)) {
-            errors.push({
-              path: `${path} (${instance.name})`,
-              message: `Size field '${instance.name}' references non-numeric field '${sizeRef}' (type: ${fieldType})`
-            });
-          }
-        }
-      }
-    } else if (typeof instance.size !== 'number') {
-      errors.push({
-        path: `${path} (${instance.name})`,
-        message: `Size must be a number or string field reference, got ${typeof instance.size}`
-      });
-    }
+  for (const property of ["position", "size"] as const) {
+    const place = instance[property];
+    if (place === undefined || typeof place === "number") continue;
+    const label = property === "position" ? "Position" : "Size";
+    const problem = typeof place === "string"
+      ? instanceReferenceProblem(label, place, instance.name, typeName, sequenceFields, allInstances, schema)
+      : `${label} must be a number or string field reference, got ${typeof place}`;
+    if (problem) errors.push({ path: `${path} (${instance.name})`, message: problem });
   }
 
   // Alignment is validated by Zod schema (must be power of 2)
@@ -1663,19 +1503,8 @@ function validateField(
 
           // Check for _root reference
           if (lengthFieldRef.startsWith('_root.')) {
-            // Reference to root type's fields
-            // We cannot fully validate _root references at schema validation time
-            // because we don't know which type will be used as root at runtime.
-            // We just check that the syntax is valid (has at least one field name after _root)
-            const remainingPath = lengthFieldRef.substring(6); // Remove "_root."
-
-            if (!remainingPath || remainingPath.trim() === '') {
-              errors.push({
-                path: `${path} (${field.name})`,
-                message: `Invalid _root reference syntax: '${lengthFieldRef}' (expected format: _root.field_name or _root.field.subfield)`,
-              });
-            }
-            // Skip further validation - will be checked at code generation time
+            const problem = rootReferenceProblem(lengthFieldRef, schema);
+            if (problem) errors.push({ path: `${path} (${field.name})`, message: problem });
           } else {
             // Regular field reference (not _root)
             // Get available fields for reference (includes header fields if protocol payload type)

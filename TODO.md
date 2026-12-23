@@ -5,9 +5,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 ## Known bugs / paper cuts
 
-- **A `position` of an instance cannot use `_root.` in a nested type**: the
-  validator rejects it.
-
 - **Positions behind something whose size is only known once encoded** are a
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
