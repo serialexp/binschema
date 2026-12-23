@@ -11,8 +11,10 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 
 - **An encoder writes a supplied `byte_budget` length as it is**, also when the variant
   takes more or fewer bytes, and then no decoder reads the result. With
-  `computed: { type: "length_of" }` on that field it is always right. The same may hold
-  for a supplied length behind a `field_referenced` array (not checked).
+  `computed: { type: "length_of" }` on that field it is always right. The same goes for
+  the `length_field` of a `field_referenced` array, string or bytes, in every language
+  (`{ n: 3, items: [7] }` gives `03 07`). Decision for Bart: fail the encode, or let the
+  generators compute such a field, which takes it out of the input types.
 
 - **Go `CalculateSize()` swallows encode errors** and returns 0. No generated encoder
   uses it for a computed field.
