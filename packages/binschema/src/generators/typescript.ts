@@ -580,6 +580,7 @@ function generateDiscriminatedUnionEnum(
  */
 function generateEncodeEntryPoint(inputType: string, hasContext: boolean): string {
   let code = `  encode(value: ${inputType}${hasContext ? ", context: EncodingContext = emptyContext()" : ""}): Uint8Array {\n`;
+  code += `    this.restart();\n`;
   code += `    this.encodeContent(value${hasContext ? ", context" : ""});\n`;
   code += `    return this.finish();\n`;
   code += `  }\n\n`;

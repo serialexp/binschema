@@ -530,6 +530,15 @@ export class BitStreamEncoder {
     return this.bytes.length;
   }
 
+  /** Forget everything written so far, for the encoders of whole messages: each one starts empty. */
+  protected restart(): void {
+    this.bytes = [];
+    this.currentByte = 0;
+    this.bitOffset = 0;
+    this.paddingBits = 0;
+    this.startBit = 0;
+  }
+
   /**
    * Prepare `nested` to write a value that comes next in this stream. It goes on
    * from the bit this encoder is at, since that is where the value will be read

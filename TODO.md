@@ -425,7 +425,7 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     item, in Go, Python and TypeScript, and leaving the field out was an error in the
     last two. A struct now offers the types inside it only what it writes. Suites
     `unwritten_field_*`.
-  - [ ] A second `encode()` on one generated TS encoder appends to the first output.
+  - [x] A second `encode()` on one generated TS encoder appended to the first output.
   - [x] Generated TS names contained a timestamp and a random suffix
     (`makeUniqueComputedVar`), so the output differed on every run.
   - [ ] TS varlength sizes are inline BigInt functions; a runtime helper would be

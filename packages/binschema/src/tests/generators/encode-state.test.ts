@@ -43,22 +43,35 @@ export async function runEncodeStateTests(): Promise<{ passed: number; failed: n
   const file = join(dir, "encode-state.ts");
   writeFileSync(file, generateTypeScript(schema).replace(/from "\.\//g, 'from "../src/runtime/'));
 
-  const description = "A second encode gives the same bytes as the first";
-  let message: string | undefined;
-  try {
-    const mod = await import(pathToFileURL(file).href + `?t=${Date.now()}`);
+  const checks: TestCheck[] = [];
+  const check = (description: string, encodes: () => Uint8Array[]) => {
     const expected = JSON.stringify([1, 97, 0xc0, 0]);
-    for (const round of ["first", "second"]) {
-      const actual = JSON.stringify([...new mod.MessageEncoder().encode({ first: "a", second: "a" })]);
-      if (actual !== expected) message ??= `${round} encode: expected ${expected}, got ${actual}`;
+    try {
+      const wrong = encodes().map((bytes) => JSON.stringify([...bytes])).find((bytes) => bytes !== expected);
+      checks.push(wrong === undefined ? { description, passed: true } : { description, passed: false, message: `expected ${expected}, got ${wrong}` });
+    } catch (error) {
+      checks.push({ description, passed: false, message: String(error) });
     }
-  } catch (error) {
-    message = String(error);
-  }
-  const passed = message === undefined;
-  return {
-    passed: passed ? 1 : 0,
-    failed: passed ? 0 : 1,
-    checks: [passed ? { description, passed } : { description, passed, message: message! }],
   };
+  const value = { first: "a", second: "a" };
+  const mod = await import(pathToFileURL(file).href + `?t=${Date.now()}`);
+
+  check("A second encoder gives the same bytes as the first", () =>
+    [1, 2].map(() => new mod.MessageEncoder().encode(value)));
+  check("A second encode with one encoder gives the same bytes as the first", () => {
+    const encoder = new mod.MessageEncoder();
+    return [encoder.encode(value), encoder.encode(value)];
+  });
+  check("An encode that failed leaves nothing behind", () => {
+    const encoder = new mod.MessageEncoder();
+    try {
+      encoder.encode({ first: "abc", second: "x".repeat(300) });
+    } catch {
+      return [encoder.encode(value)];
+    }
+    throw new Error("300 characters behind a uint8 length were encoded");
+  });
+
+  const passed = checks.filter((result) => result.passed).length;
+  return { passed, failed: checks.length - passed, checks };
 }
