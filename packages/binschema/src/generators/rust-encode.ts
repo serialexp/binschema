@@ -13,8 +13,8 @@ import {
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
-import { arrayDefinition, isPathIntoSibling, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { fieldByPath, fieldsOf, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
+import { arrayDefinition, isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
+import { fieldByPath, fieldsOf, isPathIntoSibling, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -976,15 +976,31 @@ function onTarget(target: Field, scope: StructPlace, absent: string, emit: (plac
  * `fields`: 0, that of no bytes, if something on the way is not written.
  */
 export function checksumAtPath(path: string, base: string, fields: Field[], schema: BinarySchema): string {
+  return atPath(path, base, fields, schema, "0", (_, place) => `binschema_runtime::crc32(${borrow(place)})`);
+}
+
+/** What a `length_of` gives for a path from the struct at `base`, without a context: 0 for what cannot be encoded like that. */
+export function lengthAtPath({ target, encoding }: any, base: string, fields: Field[], schema: BinarySchema): string {
+  return atPath(target, base, fields, schema, "0", (field, place) => {
+    if (encoding) return stringLength(encoding, receiver(place) + textPath(field.type, schema));
+    if (field.type === "string") return stringLength(field.encoding, receiver(place));
+    if (field.type === "array" || field.type === "bytes") return `${receiver(place)}.len()`;
+    if (hasEncoder(field)) return `${receiver(place)}.encode_measuring().map(|b| b.len()).unwrap_or(0)`;
+    return `${place} as usize`;
+  });
+}
+
+/** An expression on the value that a path leads to from the struct at `base`, or `absent` if something on the way is not written. */
+function atPath(path: string, base: string, fields: Field[], schema: BinarySchema, absent: string, emit: (field: any, place: string) => string): string {
   const steps = pathSteps(path, fields, schema);
-  if (steps.length === 0) throw new Error(`Rust generator: crc32_of '${path}' leads to no field`);
-  const checksum = (index: number, struct: string): string => {
+  if (steps.length === 0) throw new Error(`Rust generator: '${path}' leads to no field`);
+  const walk = (index: number, struct: string): string => {
     const step = steps[index];
-    return onTarget(step.field, { fields: step.fields as Field[], schema, base: struct }, "0", (place) => (
-      index === steps.length - 1 ? `binschema_runtime::crc32(${borrow(place)})` : checksum(index + 1, receiver(place))
+    return onTarget(step.field, { fields: step.fields as Field[], schema, base: struct }, absent, (place) => (
+      index === steps.length - 1 ? emit(step.field, place) : walk(index + 1, receiver(place))
     ));
   };
-  return checksum(0, base);
+  return walk(0, base);
 }
 
 /** What a length in a measuring encode is as long as the size that it holds is not known. Its own width may not depend on that. */
@@ -1024,12 +1040,13 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   }
 
   const parentValue = (target: string, call: string): string => {
-    const parent = parseParentPath(target);
+    // The struct with this field tells itself what a path like `head.name` leads to
+    const [context, parent] = isPathIntoSibling(computed) ? ["child_ctx", { levelsUp: 1, fieldName: target }] : ["ctx", parseParentPath(target)];
     if (!parent) throw new Error(`${computed.type} target '${target}' must be a parent reference (../)`);
     const { levelsUp, fieldName } = parent;
     // It may be what is being measured, with this field in it
     const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, computed.type === "length_of" ? whileMeasuring(field) : "0");
-    return `match ctx.get_parent_field(${levelsUp}, "${readName(fieldName, computed)}") { Some(field) => field.${call}, None => ${missing} }`;
+    return `match ${context}.get_parent_field(${levelsUp}, "${readName(fieldName, computed)}") { Some(field) => field.${call}, None => ${missing} }`;
   };
   if (computed.type === "sum_of_sizes") {
     return [
@@ -1060,7 +1077,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   }
   const call = computed.type === "crc32_of" ? "crc32()?" : "length()";
   if (selector) return selectedValue(field, selector, call, variable, scope.schema, indent);
-  if (parseParentPath(target)) return bind(parentValue(target, call));
+  if (parseParentPath(target) || isPathIntoSibling(computed)) return bind(parentValue(target, call));
 
   if (computed.type === "crc32_of") return bind(checksumAtPath(target, scope.base, scope.fields, scope.schema));
 

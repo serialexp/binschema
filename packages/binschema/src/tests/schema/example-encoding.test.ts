@@ -139,6 +139,13 @@ async function corpus(directory = TESTS_DIR): Promise<any[]> {
 /** What this encoder leaves to generated code, by the message it gives. */
 const LEFT_OUT = /not supported in examples|^No value for/;
 
+/** The fields of `decoded`, in it and in the structs inside it, with the values that `given` has for them. */
+function asGiven(given: any, decoded: any): any {
+  const isStruct = (value: any) => value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+  if (!isStruct(given) || !isStruct(decoded)) return given;
+  return Object.fromEntries(Object.entries(decoded).map(([name, value]) => [name, name in given ? asGiven(given[name], value) : value]));
+}
+
 export async function runExampleEncodingCorpusTests(): Promise<TestResult> {
   const wrong: string[] = [];
   let encoded = 0;
@@ -148,11 +155,7 @@ export async function runExampleEncodingCorpusTests(): Promise<TestResult> {
       if (!test.bytes || test.value === undefined || test.should_error || test.should_error_on_encode) continue;
       // The decoded value has the fields that are on the wire, with the computed ones;
       // what those hold is as it was given
-      let value = test.decoded_value ?? test.value;
-      if (test.decoded_value && !Array.isArray(value) && typeof value === "object") {
-        const given = Object.entries(test.value).filter(([name]) => name in test.decoded_value);
-        value = { ...value, ...Object.fromEntries(given) };
-      }
+      const value = test.decoded_value ? asGiven(test.value, test.decoded_value) : test.value;
       const where = `${suite.name}: ${test.description}`;
       try {
         const bytes = encodeValue(suite.schema, suite.test_type, value);

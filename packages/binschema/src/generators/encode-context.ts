@@ -6,7 +6,7 @@
 
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { pointerLayout } from "./back-reference.js";
-import { fieldByPath, optionalValue } from "./length-target.js";
+import { fieldByPath, isPathIntoSibling, optionalValue } from "./length-target.js";
 import { nestingTypes, referencedTypes } from "./recursion.js";
 import { isBuiltinFieldType } from "../schema/field-types.js";
 
@@ -45,14 +45,6 @@ const SELECTOR = /^(?:\.\.\/)*([^[]+)\[(?:first|last|corresponding)<\w+>\](?:\.(
 /** Whether a target or path is looked up in the context instead of in the struct itself. */
 function isContextPath(path: unknown): path is string {
   return typeof path === "string" && /\.\.\/|[<[]/.test(path);
-}
-
-/**
- * Whether this is the position of a field inside another field of the same struct, like
- * `head.name`. The struct tells its own fields that just as it tells the types inside it.
- */
-export function isPathIntoSibling(computed: any): boolean {
-  return computed?.type === "position_of" && /^\w+(\.\w+)+$/.test(computed.target);
 }
 
 /** A path without the `../` in front. */

@@ -15,10 +15,10 @@ import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, mayStartMidByte, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -721,7 +721,8 @@ function generateComputedFieldEncoding(
   endianness: string,
   runtimeEndianness: string,
   indent: string,
-  schema?: BinarySchema
+  schema?: BinarySchema,
+  containingFields?: Field[]
 ): string[] {
   const lines: string[] = [];
   const target = computed.target;
@@ -733,9 +734,26 @@ function generateComputedFieldEncoding(
   const selected = parseSelector(target);
   if (selected) return generateSelectorEncoding(field, computed, selected, runtimeEndianness, indent, schema);
 
-  if (computedType === "position_of") {
-    // The struct with this field tells itself where a path like `head.body` leads
+  if (computedType === "position_of" || computedType === "length_of") {
+    // The struct with this field tells itself what a path like `head.body` leads to
     const [context, { levelsUp, path }] = isPathIntoSibling(computed) ? ["childCtx", { levelsUp: 1, path: target }] : ["ctx", parentPath(target)];
+    if (computedType === "length_of") {
+      const offset = computed.offset ?? 0;
+      // Asking for the size of something that this field is in comes back here. What it then
+      // writes does not matter, unless the width depends on it.
+      const whileMeasuring = field.type === "varlength" ? "runtime.NotMeasurable" : String(Math.max(0, -offset));
+      const lookup = computed.encoding
+        ? `ParentText(${levelsUp}, "${path}", "${computed.encoding}")`
+        : `ParentLength(${levelsUp}, "${path}", "${lengthTargetEncoding(field, containingFields, schema!)}", ${whileMeasuring})`;
+      return [
+        `${indent}${computedVarName}, err := ${context}.${lookup}`,
+        `${indent}if err != nil {`,
+        `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
+        `${indent}}`,
+        ...goApplyLengthOffset(computedVarName, offset, indent),
+        ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent),
+      ];
+    }
     return [
       `${indent}${computedVarName}, err := ${context}.GetParentFieldPosition(${levelsUp}, "${path}")`,
       `${indent}if err != nil {`,
@@ -808,24 +826,6 @@ function generateComputedFieldEncoding(
   const { levelsUp, fieldName: targetFieldName } = parentRef;
   const goTargetFieldName = toGoFieldName(targetFieldName);
 
-  if (computedType === "length_of") {
-    const offset = computed.offset ?? 0;
-    // Asking for the size of something that this field is in comes back here. What it then
-    // writes does not matter, unless the width depends on it.
-    const whileMeasuring = field.type === "varlength" ? "runtime.NotMeasurable" : String(Math.max(0, -offset));
-    const lookup = computed.encoding
-      ? `ParentText(${levelsUp}, "${targetFieldName}", "${computed.encoding}")`
-      : `ParentLength(${levelsUp}, "${targetFieldName}", "${lengthTargetEncoding(field, undefined, schema!)}", ${whileMeasuring})`;
-    return [
-      `${indent}${computedVarName}, err := ctx.${lookup}`,
-      `${indent}if err != nil {`,
-      `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
-      `${indent}}`,
-      ...goApplyLengthOffset(computedVarName, offset, indent),
-      ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent),
-    ];
-  }
-
   // Generate code to get the parent field value
   lines.push(`${indent}// Computed field with parent reference: ${target}`);
   lines.push(`${indent}${computedVarName}Raw, ${computedVarName}Ok := ctx.GetParentField(${levelsUp}, "${targetFieldName}")`);
@@ -839,6 +839,7 @@ function generateComputedFieldEncoding(
       // For count_of, get the count of elements (or copy scalar value)
       lines.push(`${indent}var ${computedVarName} ${goType}`);
       lines.push(`${indent}switch v := ${computedVarName}Raw.(type) {`);
+      lines.push(`${indent}case nil: // not written`);
       // Handle scalar values (copy the value)
       lines.push(`${indent}case uint8:`);
       lines.push(`${indent}\t${computedVarName} = ${goType}(v)`);
@@ -1850,19 +1851,29 @@ function generateEncodeMethod(
       && field.type !== "padding" && !(field as any).computed);
     const nested = [...(schema ? parentTargetPaths(schema) : [])]
       .filter((path) => path.includes("."))
-      .flatMap((path) => goNestedPath(path, fields, name, schema!) ? [{ path, value: goNestedPath(path, fields, name, schema!)!.value }] : []);
+      .flatMap((path) => {
+        const found = goNestedPath(path, fields, name, schema!);
+        return found ? [{ path, value: found.value, written: found.written }] : [];
+      });
+    const told = [
+      ...offered.map((field) => ({ path: field.name, value: `m.${toGoFieldName(field.name)}`, written: goWrittenCondition(field, name, schema) })),
+      ...nested,
+    ];
     const extended = !isAlias && (!schema || encodeContextNeeds(name, schema).references);
     if (!extended) {
       out.push(`\tchildCtx := ctx`);
     } else {
-      if (offered.length + nested.length === 0) {
+      if (told.length === 0) {
         out.push(`\tchildCtx := ctx.ExtendWithParent(nil)`);
       } else {
         out.push(`\t// What nested types can refer to`);
         out.push(`\tchildCtx := ctx.ExtendWithParent(map[string]interface{}{`);
-        for (const field of offered) out.push(`\t\t"${field.name}": m.${toGoFieldName(field.name)},`);
-        for (const { path, value } of nested) out.push(`\t\t"${path}": ${value},`);
+        // A field that is not written is there, without a value
+        for (const { path, value, written } of told) out.push(`\t\t"${path}": ${written ? "nil" : value},`);
         out.push(`\t})`);
+        for (const { path, value, written } of told) {
+          if (written) out.push(`\tif ${written} {`, `\t\tchildCtx.SetField("${path}", ${value})`, `\t}`);
+        }
       }
     }
     if (schema) out.push(...goFieldSizes(fields, name, schema, extended));
@@ -2645,7 +2656,7 @@ function generateEncodeField(
 
     if (hasParentRef || isPathIntoSibling(computed) || computed.type === "sum_of_sizes" || computed.type === "sum_of_type_sizes") {
       // Parent reference or sum_of computed - use special encoding that accesses context
-      return generateComputedFieldEncoding(field, computed, endianness, runtimeEndianness, indent, schema);
+      return generateComputedFieldEncoding(field, computed, endianness, runtimeEndianness, indent, schema, containingFields);
     }
 
     const computedValue = generateComputedValue(

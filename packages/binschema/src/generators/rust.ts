@@ -16,7 +16,7 @@ import {
 } from "./rust-common.js";
 import {
   checksumAtPath, generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
-  generateStructEncoder, generateUnionEncoder, stringLengthCall,
+  generateStructEncoder, generateUnionEncoder, lengthAtPath, stringLengthCall,
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
@@ -1796,42 +1796,8 @@ function generateComputeComputedValue(
     const target = computed.target;
     if (isContextDependentTarget(target)) return null;
 
-    const targetField = allFields.find((f) => f.name === target);
-    if (!targetField) return null;
-
-    const targetRust = toRustFieldName(target as string);
-    const targetPath = `${selfRef}.${targetRust}`;
-    const lines: string[] = [];
-
-    if (computed.encoding) {
-      const text = `${textPath(targetField.type, schema)}.${stringLengthCall(computed.encoding)}`.slice(1);
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, text, "0", allFields, schema)};`);
-    } else if (["choice", "discriminated_union"].includes(targetField.type as string)) {
-      // Union — needs encoding to measure. Use unwrap_or_default
-      // so the From<Input> for Output path is infallible. If encoding fails,
-      // the Output's len field will be 0 — which is wrong, but the subsequent
-      // encode() recomputes it correctly via the encoder path. The From path
-      // is purely for inspection.
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
-    } else if ((targetField.type as string) === "string") {
-      const length = stringLengthCall((targetField as any).encoding);
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, length, "0", allFields, schema)};`);
-    } else if (schema.types && schema.types[targetField.type as string]) {
-      // Composite type — needs encode to measure. Use infallible map for From path.
-      const targetTypeName = targetField.type as string;
-      if (typeNeedsInputOutputSuffix(targetTypeName, schema) && selfRef !== "self") {
-        // In From<Input> for Output, the input field is an Input type — has encode().
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
-      } else {
-        lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "encode_measuring().map(|b| b.len()).unwrap_or(0)", "0", allFields, schema)};`);
-      }
-    } else if ((targetField.type as string) === "array") {
-      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, "len()", "0", allFields, schema)};`);
-    } else {
-      // Primitive — .len() doesn't apply; fall back
-      return null;
-    }
-
+    // Infallible, for looking at only: the encoder computes the length itself
+    const lines = [`${indent}let ${computedVarName}: usize = ${lengthAtPath(computed, selfRef, allFields, schema)};`];
     if (computed.offset != null && computed.offset !== 0) {
       lines.push(`${indent}let ${computedVarName}: usize = binschema_runtime::offset_length(${computedVarName}, ${computed.offset}).unwrap_or(0);`);
     }

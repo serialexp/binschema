@@ -13,10 +13,10 @@ import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, isPathIntoSibling, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, pathSteps, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -1154,8 +1154,8 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     if (selected) return code + generateSelectorLength(field, selected, indent, e, schema, bitOrder);
 
     code += `${indent}# Computed: length_of ${target}\n`;
-    code += target.startsWith("../")
-      ? generateParentLength(field, indent, e, schema)
+    code += target.startsWith("../") ? generateParentLength(field, indent, e, schema)
+      : isPathIntoSibling(computed) ? generateSiblingPathLength(field, valuePath, indent, e, schema, parentFields!)
       : generateLengthCalculation(field, target, resolveComputedTarget(target, valuePath), valuePath, indent, bitOrder, e, schema, parentFields);
   } else if (computed.type === "crc32_of") {
     const target = computed.target;
@@ -1269,10 +1269,20 @@ function checksummedBytes(target: string, valuePath: string, schema: BinarySchem
     const { levelsUp, path } = parentPath(target);
     return `_ctx.parent_bytes(${levelsUp}, "${path}")`;
   }
-  const [first, ...inside] = target.split(".");
-  const bytes = `_as_bytes(${inside.length > 0 ? `_value_at(${valuePath}, "${target}")` : `${valuePath}.get("${target}")`})`;
-  const conditional = fields?.find((f: any) => f.name === first)?.conditional;
-  return conditional ? `${bytes} if ${convertConditionalToPython(conditional, valuePath, { fields: fields!, schema })} else b""` : bytes;
+  return `_as_bytes(${valueAtPath(target, valuePath, schema, fields ?? [])})`;
+}
+
+/** An expression for what a path leads to from the struct with these fields at `valuePath`: None if something on the way is not written. */
+function valueAtPath(path: string, valuePath: string, schema: BinarySchema, fields: readonly any[]): string {
+  let struct = valuePath;
+  const conditions = pathSteps(path, fields, schema).flatMap((step) => {
+    const { conditional, name } = step.field;
+    const written = conditional ? [`(${convertConditionalToPython(conditional, struct, { fields: [...step.fields], schema })})`] : [];
+    struct += `["${name}"]`;
+    return written;
+  });
+  const value = path.includes(".") ? `_value_at(${valuePath}, "${path}")` : `${valuePath}.get("${path}")`;
+  return conditions.length > 0 ? `${value} if ${conditions.join(" and ")} else None` : value;
 }
 
 /** What the code for the fields of a struct has to know about that struct. */
@@ -1455,7 +1465,18 @@ function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: str
   );
 }
 
-/** length_of a field of a struct around this one. */
+/** length_of a field inside another field of the same struct, like `head.name`. */
+function generateSiblingPathLength(field: any, valuePath: string, indent: string, endianness: string, schema: BinarySchema, fields: any[]): string {
+  const { target, encoding, offset = 0 } = field.computed;
+  const measured = pathSteps(target, fields, schema).at(-1)?.field;
+  // The struct has told its context the encoded sizes that something asks for
+  if (measured && !encoding && hasEncodedLength(measured, schema)) return generateParentLength(field, indent, endianness, schema);
+  const lengthVar = `_computed_length_${field.name}`;
+  const length = `_logical_length(${valueAtPath(target, valuePath, schema, fields)}, ${JSON.stringify(lengthTargetPyEncoding(field, fields, schema))})`;
+  return `${indent}${lengthVar} = ${length}${offset ? ` + ${offset}` : ""}\n` + generateComputedWrite(field, lengthVar, indent, endianness);
+}
+
+/** length_of a field of a struct around this one, or of what this one told the context about itself. */
 function generateParentLength(field: any, indent: string, endianness: string, schema: BinarySchema): string {
   const { target, encoding, offset = 0 } = field.computed;
   const lengthVar = `_computed_length_${field.name}`;

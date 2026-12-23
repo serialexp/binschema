@@ -8,9 +8,9 @@ import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
-import { isPathIntoSibling, needsEncodeContext } from "../encode-context.js";
+import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
+import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -360,15 +360,15 @@ export function generateEncodeComputedField(
       targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
       code += parentAccessCheck(targetPath, indent);
       written = writtenCondition(targetField, baseObjectPath, containingFields, schema);
-      const targetFieldName = targetField.split('/')[0]; // Handle paths like "field/subfield"
-      targetFieldDef = containingFields?.find(f => (f as any).name === targetFieldName);
+      targetFieldDef = pathSteps(targetField, containingFields ?? [], schema).at(-1)?.field;
     }
 
     const offset: number = computed.offset ?? 0;
     const plusOffset = offset !== 0 ? ` + ${offset}` : "";
     const isPlaced = !selector && currentItemVar === undefined && !computed.encoding
       && placedSizeFields(containingFields ?? [], schema).includes(targetFieldDef);
-    if (isPlaced) written = undefined; // its FieldSize knows
+    const isSizeInSibling = isPathIntoSibling(computed) && !computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema);
+    if (isPlaced || isSizeInSibling) written = undefined; // its FieldSize knows
 
     if (written) {
       code += `${indent}if (${written}) {\n`;
@@ -380,6 +380,10 @@ export function generateEncodeComputedField(
       code += `${indent}${computedVar} = __bs.itemSize(${fieldName}_item, ${contextVar}.measuring${standIn})${plusOffset};\n`;
     } else if (isPlaced) {
       code += `${indent}${computedVar} = ${fieldSizeVar(targetFieldDef)}.get(${contextVar}.measuring)${plusOffset};\n`;
+    } else if (isSizeInSibling) {
+      const standIn = field.type === "varlength" ? "" : `, ${Math.max(0, -offset)}`;
+      const size = `${contextVar}.parentSizes[${contextVar}.parentSizes.length - 1]["${targetField}"]!`;
+      code += `${indent}${computedVar} = ${size}.get(${hasPlacedSizes(schema) ? "context.measuring" : "false"}${standIn})${plusOffset};\n`;
     } else if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
       code += generateEncodedSize(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
       if (offset !== 0) code += `${indent}${computedVar} += ${offset};\n`;

@@ -2,7 +2,8 @@
 // ABOUTME: and what an enclosing struct has to put in it for the types nested in it
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
-import { isPathIntoSibling, isPointedTo } from "./encode-context.js";
+import { isPointedTo } from "./encode-context.js";
+import { isPathIntoSibling } from "./length-target.js";
 
 // ===== Computed field targets =====
 
@@ -110,7 +111,7 @@ function usesOffset(field: Field, schema: BinarySchema): boolean {
   return positions.has(field.name) || [...fieldPositions].some((path) => path.split(".")[0] === field.name);
 }
 
-/** Whether a field has the position of one inside another field of the struct, which the frame of the struct has. */
+/** Whether a field has the position or the length of one inside another field of the struct, which the frame of the struct has. */
 export function findsPathsIntoSiblings(fields: Field[]): boolean {
   return fields.some((field) => isPathIntoSibling((field as any).computed));
 }
@@ -287,12 +288,10 @@ export function outerReads(schema: BinarySchema): OuterReads {
           else readField(itemReads(arrayPath).fields, itemField, computed);
         } else if (parent && computed.type === "sum_of_type_sizes") {
           itemReads(parent.fieldName).size = true;
-        } else if (parent && computed.type === "position_of") {
-          reads.fieldPositions.add(parent.fieldName);
-        } else if (isPathIntoSibling(computed)) {
-          reads.fieldPositions.add(target);
-        } else if (parent) {
-          readField(reads.fields, parent.fieldName, computed);
+        } else if (parent || isPathIntoSibling(computed)) {
+          const path = parent?.fieldName ?? target;
+          if (computed.type === "position_of") reads.fieldPositions.add(path);
+          else readField(reads.fields, path, computed);
         }
       }
     }

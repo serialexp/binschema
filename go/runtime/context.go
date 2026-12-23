@@ -315,6 +315,11 @@ func (ctx *EncodingContext) ExtendWithParent(fields map[string]interface{}) *Enc
 	return &extended
 }
 
+// SetField gives the value of a field of the struct this context was extended with.
+func (ctx *EncodingContext) SetField(path string, value interface{}) {
+	ctx.Parents[len(ctx.Parents)-1][path] = value
+}
+
 // SetFieldPosition tells where a field of the struct this context was extended with starts.
 func (ctx *EncodingContext) SetFieldPosition(name string, position int) {
 	last := len(ctx.positions) - 1
@@ -491,6 +496,9 @@ func (ctx *EncodingContext) CorrespondingItem(arrayName, itemType string) (Track
 // for it: the number of items, or of bytes in a string of that encoding, or an
 // integer itself. A field that is not there has length zero.
 func LengthOf(value interface{}, encoding string) (uint64, error) {
+	if value == nil {
+		return 0, nil // a field that is not written
+	}
 	v := reflect.ValueOf(value)
 	for {
 		if v.Kind() == reflect.Ptr {

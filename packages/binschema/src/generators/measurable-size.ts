@@ -155,13 +155,18 @@ function needsEncodingItself(field: any, schema: BinarySchema, containingFields?
   return needsEncodingItself(typeDef, schema, undefined, new Set([...seen, field.type]));
 }
 
+/** Whether what a computed field holds follows from the struct that it is in alone. */
+function isInsideStruct({ type, target }: any): boolean {
+  return target === undefined || (type === "position_of" ? /^\w+$/ : /^\w+(\.\w+)*$/).test(target);
+}
+
 /** Whether the size of a value of this type depends on the message around it. */
 export function dependsOnSurroundings(definition: any, schema: BinarySchema, visited: Set<string> = new Set()): boolean {
   const contains = (node: any): boolean => {
     if (!node || typeof node !== "object") return false;
     if (Array.isArray(node)) return node.some(contains);
     if (node.type === "back_reference") return true;
-    if (node.type === "varlength" && node.computed && !/^\w+$/.test(node.computed.target ?? "_")) return true;
+    if (node.type === "varlength" && node.computed && !isInsideStruct(node.computed)) return true;
     return Object.values(node).some(contains);
   };
   if (contains(definition)) return true;

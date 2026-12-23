@@ -25,10 +25,10 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
-import { hasEncodedLength, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, summedPaths } from "../length-target.js";
+import { hasEncodedLength, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
-import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, isPathIntoSibling, positionedFields, positionedNames, selectedArrays, selectedFields } from "../encode-context.js";
+import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, positionedNames, selectedArrays, selectedFields } from "../encode-context.js";
 
 const INT_FIELD_TYPES = new Set([
   "uint8", "uint16", "uint32", "uint64",
@@ -320,19 +320,27 @@ function checksummedSlice(field: any, access: string, ctx: EmitCtx): string | nu
   return `(if (${translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema)}) (${access} orelse "") else "")`;
 }
 
-/** The same for the field that a path leads to from the struct being encoded. A struct on the way may be absent. */
-function checksummedPath(path: string, ctx: EmitCtx): string | null {
+/**
+ * An expression on the value of the field that a path leads to from the struct being encoded,
+ * or `absent` if a struct on the way is. A condition on the field itself is up to `emit`.
+ */
+function atPath(path: string, ctx: EmitCtx, absent: string, emit: (field: any, access: string, place: EmitCtx) => string | null): string | null {
   const steps = pathSteps(path, ctx.fields ?? [], ctx.schema);
-  const covered = (index: number, struct: string): string | null => {
+  const walk = (index: number, struct: string): string | null => {
     const { field, fields } = steps[index];
     const place = { ...ctx, selfPath: struct, fields: fields as any[] };
     const access = `${struct}.${zigFieldName(field.name)}`;
-    if (index === steps.length - 1) return checksummedSlice(field, access, place);
-    if (!field.conditional) return covered(index + 1, access);
-    const inside = covered(index + 1, `step_${index}`);
-    return inside && `(if (${translateConditional(field.conditional, struct, place.fields, ctx.schema)}) (if (${access}) |step_${index}| ${inside} else "") else "")`;
+    if (index === steps.length - 1) return emit(field, access, place);
+    if (!field.conditional) return walk(index + 1, access);
+    const inside = walk(index + 1, `step_${index}`);
+    return inside && `(if (${translateConditional(field.conditional, struct, place.fields, ctx.schema)}) (if (${access}) |step_${index}| ${inside} else ${absent}) else ${absent})`;
   };
-  return steps.length > 0 ? covered(0, ctx.selfPath) : null;
+  return steps.length > 0 ? walk(0, ctx.selfPath) : null;
+}
+
+/** What checksummedSlice() gives for the field that a path leads to. */
+function checksummedPath(path: string, ctx: EmitCtx): string | null {
+  return atPath(path, ctx, `""`, checksummedSlice);
 }
 
 const checksummedNamesCache = new WeakMap<object, ReadonlySet<string>>();
@@ -606,8 +614,20 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       const text = { ...sel, subPath: sel.subPath && textName(sel.subPath, computed.encoding) };
       return emitSelectorFramePatch(field, intType, text, e, "selector_length", indent, offset, t === "count_of" || computed.encoding !== undefined);
     }
-    const [, up, path] = target.match(/^((?:\.\.\/)+)(\w+(?:\.\w+)*)$/) ?? [];
-    if (t === "length_of" && path && (path.includes(".") || (!computed.encoding && measuredParentPaths(ctx.schema).has(path)))) {
+    const intoSibling = isPathIntoSibling(computed);
+    if (intoSibling) {
+      const { field: measured } = pathSteps(target, ctx.fields ?? [], ctx.schema).at(-1) ?? {};
+      if (computed.encoding || ["string", "bytes", "array"].includes(measured?.type)) {
+        return writeValue(atPath(target, ctx, "0", (inside, access, place) => lengthOf(inside, access, place, computed.encoding))!);
+      }
+      const indexOf = (name: string) => ctx.fields?.findIndex((f) => f.name === name) ?? -1;
+      if (isVarlen && indexOf(target.split(".")[0]) > indexOf(field.name)) {
+        throw new ZigNotImplemented(`varlength length_of '${target}', which comes later and has to be encoded to measure it`);
+      }
+    }
+    // A path like `head.name` starts in the frame of this struct itself
+    const [, up, path] = target.match(/^((?:\.\.\/)*)(\w+(?:\.\w+)*)$/) ?? [];
+    if (t === "length_of" && (intoSibling || (up && (path.includes(".") || (!computed.encoding && measuredParentPaths(ctx.schema).has(path)))))) {
       const name = textName(path, computed.encoding);
       // The encoded size of a field may only be known later: that needs a slot
       const length = uniqueVar("_length");

@@ -33,10 +33,19 @@ export interface MeasuredParentField {
   isOptional?: boolean;
 }
 
+/**
+ * Whether this is the position or the length of a field inside another field of the same
+ * struct, like `head.name`. The struct tells its own fields that just as it tells the types
+ * inside it.
+ */
+export function isPathIntoSibling(computed: any): boolean {
+  return ["position_of", "length_of"].includes(computed?.type) && /^\w+(\.\w+)+$/.test(computed.target);
+}
+
 const targetPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
 const measuredPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
 
-/** The paths, without the `../`, of what computed fields take the length, size, count or checksum of. */
+/** The paths, without the `../`, of what computed fields take the length, size, count or checksum of through the context. */
 export function parentTargetPaths(schema: BinarySchema): ReadonlySet<string> {
   const known = targetPaths.get(schema);
   if (known) return known;
@@ -46,7 +55,7 @@ export function parentTargetPaths(schema: BinarySchema): ReadonlySet<string> {
     if (!node || typeof node !== "object") return;
     if (["length_of", "count_of", "crc32_of"].includes(node.computed?.type) && typeof node.computed.target === "string") {
       const path = node.computed.target.replace(/^(\.\.\/)+/, "");
-      if (path !== node.computed.target && /^[\w.]+$/.test(path)) paths.add(path);
+      if ((path !== node.computed.target && /^[\w.]+$/.test(path)) || isPathIntoSibling(node.computed)) paths.add(path);
     }
     Object.values(node).forEach(visit);
   };

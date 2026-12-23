@@ -36,18 +36,20 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   message around them** (`length_of ../body`), counts a `position_of` in one from the
   start of its own struct instead of the message, and measures back references as if
   nothing were written before them. A sibling varlength size that
-  depends on them can be off by a byte. `encode()` computes all of them. The
+  depends on them can be off by a byte. A value that its condition leaves out stays
+  in a nested type that is the same type in the output (no computed or const fields). `encode()` computes all of them. The
   harness compares such cases by re-encoding and lists them. Belongs with the API
   decision in T5.
 
-- **A length of a field inside another struct** (`../head.name`,
+- **A length of a field inside another struct** (`head.name`, `../head.name`,
   `../items[first<T>].name`) whose size depends on its place (a varlength computed
   from `../` in it, or a back reference) is a generation error in Go, Python, Rust
   and TypeScript. The `crc32_of` a whole selected item in Python is still taken of
   the item as encoded on its own.
 
 - **A varlength `length_of ../field` of a named type or union** works in every
-  language if the field comes first. In front of it, Zig refuses at run time.
+  language if the field comes first. In front of it, Zig refuses at run time, and
+  for a path into a field of the same struct (`head.body`) when generating.
   Rust measures such fields one by one, and arrays whose items have to be measured
   after them. It refuses a varlength in one of them that measures a later one.
 
@@ -60,10 +62,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in Go and TypeScript. So is the position of an item in an optional
   array with `presence_type: "bit"`, whose items start one bit further; the other
   languages give the byte that the item starts in.
-
-- **`length_of head.name`, a path into a field of the same struct**, passes the
-  validator, but Go, Python, Rust and Zig have no code for it. `crc32_of` and
-  `position_of` do take such paths.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
 
