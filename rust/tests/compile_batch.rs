@@ -554,10 +554,20 @@ fn main() {
                 }
 
                 // Generate value construction using Input type for composite types
-                harness.push_str(&generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type));
+                let construction = generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type);
 
                 // Encode (handle Result)
-                harness.push_str("            match test_value.encode() {\n");
+                if should_error_on_encode {
+                    // An enum value that does not exist is refused before there is anything to
+                    // encode: `from_value` is where the program finds out.
+                    harness.push_str("            let encode = || -> Result<Vec<u8>> {\n");
+                    harness.push_str(&construction.replace(ENUM_VALUE_END, ")?"));
+                    harness.push_str("            test_value.encode()\n            };\n");
+                    harness.push_str("            match encode() {\n");
+                } else {
+                    harness.push_str(&construction);
+                    harness.push_str("            match test_value.encode() {\n");
+                }
 
                 if should_error_on_encode {
                     // The value is expressible in the Input type (see value_supplies_computed),
@@ -752,7 +762,7 @@ fn generate_value_construction(
         };
         if let serde_json::Value::Number(n) = value {
             let val = n.as_u64().unwrap_or(0);
-            return format!("            let {} = {}::from_value({} as {}).unwrap();\n", var_name, type_name, val, rust_repr);
+            return format!("            let {} = {}::from_value({} as {}{};\n", var_name, type_name, val, rust_repr, ENUM_VALUE_END);
         }
     }
 
@@ -1501,6 +1511,7 @@ fn format_value_as_newtype(
             TypeDef::Array { items, .. } => {
                 return format_array_alias(value, type_name, items, schema, prefix, "Output");
             }
+            TypeDef::Enum { repr, .. } => return format_enum_value(value, type_name, repr, prefix),
             _ => {}
         }
     }
@@ -1520,10 +1531,13 @@ fn format_nested_struct(
     format_nested_struct_with_suffix(value, type_name, schema, prefix, "Input")
 }
 
+/// How the expression for an enum value ends, for a value that the enum should have
+const ENUM_VALUE_END: &str = ").unwrap()";
+
 /// Format a value of an enum type
 fn format_enum_value(value: &serde_json::Value, type_name: &str, repr: &str, prefix: &str) -> String {
     let rust_repr = repr.replace("uint", "u");
-    format!("{}_{}::from_value({} as {}).unwrap()", prefix, to_pascal_case(type_name), value.as_u64().unwrap_or(0), rust_repr)
+    format!("{}_{}::from_value({} as {}{}", prefix, to_pascal_case(type_name), value.as_u64().unwrap_or(0), rust_repr, ENUM_VALUE_END)
 }
 
 /// Format the payload of a union's variant, which holds the decoded form of its type

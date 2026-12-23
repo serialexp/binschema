@@ -3,6 +3,7 @@
 // decode validates the value is a declared variant, else errors.
 
 import { RT, ENC, CTX, DEC, ALLOC, ROOT, ERR, decodeEntryPoints } from "./context.js";
+import { fixedWidthOf } from "../measurable-size.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigBitOrder } from "./types.js";
 import { ZigNotImplemented } from "./encode.js";
@@ -49,8 +50,8 @@ function emitReprRead(repr: string, lhs: string, e: string, indent: string): str
 }
 
 /**
- * Field-level enum encode: the stored value is already the repr integer, so we
- * just write it. `typeDef` is the resolved enum type.
+ * Field-level enum encode: the stored value is already the repr integer, which is
+ * written if the enum has it. `typeDef` is the resolved enum type.
  */
 export function emitEnumEncode(
   typeDef: any,
@@ -60,7 +61,7 @@ export function emitEnumEncode(
   indent: string,
 ): string[] {
   const e = zigEndianness(fieldEndianness, defaultEndianness);
-  return emitReprWrite(typeDef.repr, value, e, indent);
+  return [...emitEnumValidate(typeDef, value, indent), ...emitReprWrite(typeDef.repr, value, e, indent)];
 }
 
 /**
@@ -84,7 +85,8 @@ export function emitEnumDecode(
 /** Emit a `switch` that returns InvalidValue if `expr` isn't a declared variant. */
 function emitEnumValidate(typeDef: any, expr: string, indent: string): string[] {
   const values = variantValues(typeDef);
-  if (values.length === 0) return [];
+  // Zig refuses an `else` that nothing is left for
+  if (values.length === 2 ** (8 * fixedWidthOf(typeDef.repr)!)) return [];
   const prongs = values.join(", ");
   return [
     `${indent}switch (${expr}) {`,
@@ -97,7 +99,7 @@ function emitEnumValidate(typeDef: any, expr: string, indent: string): string[] 
 /**
  * Emit a top-level enum type: a repr-integer alias plus free
  * `encode<Name>`/`decode<Name>` functions so the enum can be used as a standalone
- * entry point (its own `test_type`). Decode validates the variant.
+ * entry point (its own `test_type`). Both validate the variant.
  */
 export function generateEnumCode(
   name: string,
@@ -119,6 +121,7 @@ export function generateEnumCode(
   lines.push(`pub fn encode${typeNameZ}(value: ${reprType}, ${ALLOC}: std.mem.Allocator) ${ERR}![]u8 {`);
   lines.push(`    var ${ENC} = ${RT}.BitStreamEncoder.init(${ALLOC}, ${bo});`);
   lines.push(`    errdefer ${ENC}.deinit();`);
+  lines.push(...emitEnumValidate(typeDef, "value", "    "));
   lines.push(...emitReprWrite(repr, "value", e, "    "));
   lines.push(`    return ${ENC}.finish();`);
   lines.push(`}`);

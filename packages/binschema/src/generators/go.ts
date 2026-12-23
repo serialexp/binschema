@@ -1172,6 +1172,12 @@ function generateGoEnumType(name: string, typeDef: any, defaultEndianness: strin
 
   // EncodeWithContext method (for struct field encoding)
   lines.push(...generateGoEncodeWithContext(goName, runtimeBitOrder));
+  const allValues = Object.values(variants).join(", ");
+  lines.push(`\tswitch m {`);
+  lines.push(`\tcase ${allValues}:`);
+  lines.push(`\tdefault:`);
+  lines.push(`\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "invalid ${goName} value: %d", ${repr}(m))`);
+  lines.push(`\t}`);
   if (repr === "uint8") {
     lines.push(`\tencoder.WriteUint8(uint8(m))`);
   } else if (repr === "uint16") {
@@ -1210,7 +1216,6 @@ function generateGoEnumType(name: string, typeDef: any, defaultEndianness: strin
   lines.push(`\t}`);
   // Validate and convert: use combined case clause with type conversion
   // The batch prefixer's typeConvRegex handles Direction(val) -> prefix_Direction(val)
-  const allValues = Object.values(variants).join(", ");
   lines.push(`\tswitch val {`);
   lines.push(`\tcase ${allValues}:`);
   lines.push(`\t\tresult := ${goName}(val)`);

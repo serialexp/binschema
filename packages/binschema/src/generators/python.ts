@@ -962,13 +962,21 @@ function generateOptionalEncode(field: any, fieldAccess: string, indent: string,
   return code;
 }
 
+/** Fail unless `value` is one that the enum has. */
+function generateEnumCheck(enumName: string, value: string, indent: string): string {
+  return (
+    `${indent}if ${value} not in _${toSnakeCase(enumName)}_from_value:\n` +
+    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid ${toPascalCase(enumName)} value: {${value.replace(/"/g, "'")}}")\n`
+  );
+}
+
 function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string, valuePath?: string): string {
   let code = generateValueRecording(field.type, fieldAccess, schema, indent);
   const typeDef = schema.types[field.type];
 
   if (isEnumType(typeDef)) {
-    // Enum type - encode directly
     const repr = (typeDef as any).repr;
+    code += generateEnumCheck(field.type, fieldAccess, indent);
     switch (repr) {
       case "uint8":
         code += `${indent}encoder.write_uint8(${fieldAccess})\n`;
@@ -2277,8 +2285,7 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
         code += `${indent}${fieldAssign} = decoder.read_uint32(${pyEndianness(e)})\n`;
         break;
     }
-    code += `${indent}if ${fieldAssign} not in _${toSnakeCase(field.type)}_from_value:\n`;
-    code += `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"Invalid ${toPascalCase(field.type)} value: {${fieldAssign.replace(/"/g, "'")}}")\n`;
+    code += generateEnumCheck(field.type, fieldAssign, indent);
   } else if ('sequence' in typeDef || (typeDef as any).type === 'back_reference' || nestingTypes(schema).has(field.type)) {
     code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.type)}(decoder, _root)\n`;
   } else if ((typeDef as any).type === 'string') {
@@ -2654,6 +2661,7 @@ function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endi
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   lines.push(...encodeEntryPoint("int", bitOrder, false));
+  lines.push(generateEnumCheck(name, "value", "        ").trimEnd());
   switch (repr) {
     case "uint8":
       lines.push(`        encoder.write_uint8(value)`);

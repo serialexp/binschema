@@ -209,6 +209,87 @@ export const invalidEnumInStructTestSuite = defineTestSuite({
   ],
 });
 
+/** Every place an enum can be in, for values it does not have: no decoder accepts those. */
+export const unknownEnumOnEncodeTestSuite = defineTestSuite({
+  name: "unknown_enum_on_encode",
+  description: "Encoding a value that its enum does not have",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Status: { type: "enum", repr: "uint16", variants: { Active: 0, Inactive: 1, Unknown: 256 } },
+      Level: { type: "enum", repr: "uint32", variants: { Low: 1, High: 70000 } },
+      State: { type: "Status" },
+      Mark: { sequence: [{ name: "level", type: "Level" }] },
+      Report: {
+        sequence: [
+          { name: "status", type: "Status" },
+          { name: "state", type: "State" },
+          { name: "history", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Status" } },
+          { name: "next", type: "optional", value_type: "Status" },
+          { name: "mark", type: "Mark" },
+          { name: "kind", type: "uint8" },
+          {
+            name: "body",
+            type: "discriminated_union",
+            discriminator: { field: "kind" },
+            variants: [{ type: "Level", when: "value == 0" }, { type: "Mark", when: "value == 1" }],
+          },
+        ],
+      },
+    },
+  },
+  test_type: "Report",
+  test_cases: [
+    {
+      description: "values they have",
+      value: { status: 256, state: 1, history: [0, 1], next: 1, mark: { level: 70000 }, kind: 0, body: { type: "Level", value: 1 } },
+      bytes: [1, 0, 0, 1, 2, 0, 0, 0, 1, 1, 0, 1, 0, 1, 0x11, 0x70, 0, 0, 0, 0, 1],
+    },
+    ...[
+      { description: "a field", status: 2 },
+      { description: "a field of an alias", state: 2 },
+      { description: "an item", history: [0, 255] },
+      { description: "an optional", next: 257 },
+      { description: "a field of a nested struct", mark: { level: 0 } },
+      { description: "a variant of a union", body: { type: "Level", value: 2 } },
+    ].map(({ description, ...unknown }) => ({
+      description,
+      value: { status: 0, state: 0, history: [], next: 0, mark: { level: 1 }, kind: 0, body: { type: "Level", value: 1 }, ...unknown },
+      bytes: [],
+      should_error_on_encode: true,
+      error_message: "Invalid",
+    })),
+  ],
+});
+
+export const unknownEnumMessageTestSuite = defineTestSuite({
+  name: "unknown_enum_message",
+  description: "Encoding a message that is an enum, with a value that it does not have",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: { Status: { type: "enum", repr: "uint8", variants: { Active: 0, Inactive: 1 } } },
+  },
+  test_type: "Status",
+  test_cases: [
+    { description: "has", value: 1, bytes: [1] },
+    { description: "has not", value: 2, bytes: [], should_error_on_encode: true, error_message: "Invalid Status value" },
+  ],
+});
+
+export const fullEnumTestSuite = defineTestSuite({
+  name: "full_enum",
+  description: "An enum with a name for every number that fits: there is no other value to refuse",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Octet: { type: "enum", repr: "uint8", variants: Object.fromEntries(Array.from({ length: 256 }, (_, value) => [`V${value}`, value])) },
+      Pair: { sequence: [{ name: "a", type: "Octet" }, { name: "b", type: "Octet" }] },
+    },
+  },
+  test_type: "Pair",
+  test_cases: [{ description: "first and last", value: { a: 0, b: 255 }, bytes: [0, 255] }],
+});
+
 /**
  * Test suite for non-contiguous enum values (gaps in numbering)
  */

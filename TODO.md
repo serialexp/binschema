@@ -219,8 +219,9 @@ cases). Work through in order; each item is one commit.
   - [x] Python raised a plain `ValueError`, not `BinSchemaError`, for an unknown
     enum value, and accepted one in an enum inside a struct. TypeScript and Go also
     raise their own error type now.
-  - [ ] No encoder but Rust's refuses an enum value that the enum does not have: it
-    writes a number that every decoder rejects.
+  - [x] No encoder but Rust's refused an enum value that the enum does not have: it
+    wrote a number that every decoder rejects. An enum with all 256 values of a `uint8`
+    did not compile in Zig. Suites `unknown_enum_*`, `full_enum`.
 - [x] **T14 Float edge cases untested.** The corpus covers NaN, negative zero,
   subnormals and the largest finite values, also in arrays, optionals, conditionals
   and at unaligned positions. Every harness now compares decoded floats exactly:

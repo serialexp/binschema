@@ -264,7 +264,7 @@ function generateEnumTypeCode(
   code += `export class ${encoderClassName(typeName)} extends BitStreamEncoder {\n`;
   code += `  constructor() { super("${globalBitOrder}"); }\n\n`;
   code += generateEncodeEntryPoint(typeName, false);
-  code += generateEnumEncodeBody(repr, "value", "    ", globalEndianness);
+  code += generateEnumEncodeBody(typeName, repr, "value", "    ", globalEndianness);
   code += `  }\n\n`;
   code += `  /** Calculate the encoded size of a ${typeName} value. */\n`;
   code += `  calculateSize(_value: ${typeName}): number {\n`;
@@ -287,16 +287,20 @@ function generateEnumTypeCode(
 }
 
 /**
- * Generate the encode body for an enum repr value
+ * Generate the encode body for an enum repr value, which must be one that the enum has
  */
-function generateEnumEncodeBody(repr: string, valuePath: string, indent: string, endianness: Endianness): string {
+function generateEnumEncodeBody(typeName: string, repr: string, valuePath: string, indent: string, endianness: Endianness): string {
+  const check =
+    `${indent}if (!${typeName}_fromValue.has(${valuePath})) {\n` +
+    `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, \`Invalid ${typeName} value: \${${valuePath}}\`);\n` +
+    `${indent}}\n`;
   switch (repr) {
     case "uint8":
-      return `${indent}this.writeUint8(${valuePath});\n`;
+      return `${check}${indent}this.writeUint8(${valuePath});\n`;
     case "uint16":
-      return `${indent}this.writeUint16(${valuePath}, "${endianness}");\n`;
+      return `${check}${indent}this.writeUint16(${valuePath}, "${endianness}");\n`;
     case "uint32":
-      return `${indent}this.writeUint32(${valuePath}, "${endianness}");\n`;
+      return `${check}${indent}this.writeUint32(${valuePath}, "${endianness}");\n`;
     default:
       throw new Error(`Unsupported enum repr: ${repr}`);
   }
@@ -1537,7 +1541,7 @@ function generateEncodeInFull(
 
   // Handle enum types - write the underlying repr value
   if (isEnumType(typeDef)) {
-    return generateEnumEncodeBody(typeDefAny.repr, valuePath, indent, globalEndianness);
+    return generateEnumEncodeBody(typeRef, typeDefAny.repr, valuePath, indent, globalEndianness);
   }
 
   // Handle standalone string types - encode using the aliased string type
