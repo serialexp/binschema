@@ -11,7 +11,7 @@ from __future__ import annotations
 import struct
 import math
 import zlib
-from typing import Any, Iterable, Literal, NamedTuple
+from typing import Any, Callable, Iterable, Literal, NamedTuple
 from .errors import BinSchemaError, ErrorCode
 # Re-exported so generated code (and the test harness, which rewrites the
 # runtime import to `runtime.bitstream`) can pull the codec registry from a
@@ -27,11 +27,18 @@ def compute_crc32(data: bytes | bytearray) -> int:
 
 
 def _logical_length(value: Any, encoding: str) -> int:
-    """What a length_of field holds for a value inside a selected item: the number
-    of items, or of bytes in a string of that encoding, or an integer itself."""
+    """What a length_of field holds for a value that is not encoded for it: the
+    number of items, or of bytes in a string of that encoding, or a number itself.
+    A field that is not there has length zero."""
+    if value is None:
+        return 0
     if isinstance(value, str):
         return len(value.encode(encoding))
-    return len(value) if isinstance(value, (list, bytes, bytearray)) else int(value)
+    if isinstance(value, (list, bytes, bytearray)):
+        return len(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    raise BinSchemaError(ErrorCode.INVALID_VALUE, f"A length_of needs a list, a string, bytes or a number, not a {type(value).__name__}")
 
 
 def _as_bytes(value: Any) -> bytes:
@@ -131,12 +138,38 @@ class SelectedItem(NamedTuple):
     value: Any
 
 
+class _FieldSize:
+    """How many bytes a field takes, measured once something asks for it. `measure`
+    gives the size in the context that it is called with."""
+
+    __slots__ = ("measure", "size", "measuring")
+
+    def __init__(self, measure: Callable[["EncodeContext"], int]):
+        self.measure = measure
+        self.size: int | None = None
+        self.measuring = False
+
+
+class _StructFrame:
+    """What the context of a struct has next to the struct itself."""
+
+    __slots__ = ("sizes", "array_count", "current_array")
+
+    def __init__(self, sizes: dict[str, _FieldSize], array_count: int, current_array: TrackedArray | None):
+        # The encoded sizes of the fields that a length_of with a `../` path measures
+        self.sizes = sizes
+        # The context when the encoder of the struct began
+        self.array_count = array_count
+        self.current_array = current_array
+
+
 class EncodeContext:
     """What encoders of nested types get from the encoders around them."""
 
     __slots__ = (
         "parents",
         "field_offset_stacks",
+        "frames",
         "arrays",
         "current_array",
         "deferred_patches",
@@ -150,6 +183,7 @@ class EncodeContext:
         self.parents: list[dict[str, Any]] = []
         # For each of them, where the fields that `../` paths name start and end
         self.field_offset_stacks: list[dict[str, dict[str, int]]] = []
+        self.frames: list[_StructFrame] = []
         # The arrays in those structs that selectors look into, outermost first
         self.arrays: list[TrackedArray] = []
         # The innermost array whose items can hold a corresponding<T> selector
@@ -167,20 +201,60 @@ class EncodeContext:
         context = EncodeContext(trial_mode=True)
         context.parents = self.parents.copy()
         context.field_offset_stacks = self.field_offset_stacks.copy()
+        context.frames = self.frames.copy()
         context.arrays = self.arrays.copy()
         context.current_array = self.current_array
         context.absolute_byte_offset = self.absolute_byte_offset
         context.compression_dict = self.compression_dict.copy()
         return context
 
+    def enter_struct(self, value: dict[str, Any], sizes: dict[str, Callable[["EncodeContext"], int]] | None = None) -> None:
+        """Before the fields of a struct. `sizes` measures those of them that the
+        types inside may ask the encoded size of."""
+        self.parents.append(value)
+        self.field_offset_stacks.append({})
+        measured = {path: _FieldSize(measure) for path, measure in sizes.items()} if sizes else {}
+        self.frames.append(_StructFrame(measured, len(self.arrays), self.current_array))
+
+    def leave_struct(self) -> None:
+        self.parents.pop()
+        self.field_offset_stacks.pop()
+        del self.arrays[self.frames.pop().array_count:]
+
+    def parent_length(self, levels: int, path: str, encoding: str, while_measuring: int | None = 0, text: bool = False) -> int:
+        """What a length_of field holds for a field of the struct `levels` levels up: its
+        encoded size if it has a type of its own or is a union, unless only its `text`
+        counts. Asked by something inside the field that is being measured, this gives
+        `while_measuring`, or fails if the width of the length depends on it."""
+        size = None if text else self.frames[-(levels + 1)].sizes.get(path)
+        if size is None:
+            value: Any = self.parents[-(levels + 1)]
+            for name in path.split("."):
+                value = None if value is None else value.get(name)
+            return _logical_length(value, encoding)
+        if size.size is not None:
+            return size.size
+        if size.measuring:
+            if while_measuring is None:
+                raise BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of")
+            return while_measuring
+
+        # Measure it where it is, with only the structs around it
+        context = self.measuring()
+        inner = context.frames[-levels]
+        del context.arrays[inner.array_count:]
+        context.current_array = self.frames[-(levels + 1)].current_array
+        for stack in (context.parents, context.field_offset_stacks, context.frames):
+            del stack[-levels:]
+        size.measuring = True
+        size.size = size.measure(context)
+        size.measuring = False
+        return size.size
+
     def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
         """Before a struct with an array that selectors look into, given the type and
         value of its items: whatever comes before the array can refer to it already."""
         self.arrays.append(TrackedArray(name, items))
-
-    def untrack_arrays(self, count: int) -> None:
-        """The struct with the last `count` of them is written."""
-        del self.arrays[-count:]
 
     def tracked_array(self, name: str) -> TrackedArray | None:
         """The array of that name in the closest struct that has one."""

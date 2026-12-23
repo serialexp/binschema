@@ -63,6 +63,8 @@ import {
   frameFields,
   schemaHasAncestorFieldRefs,
   emitFrameLengthRegistration,
+  frameMarkVar,
+  isOnParentPath,
   structHasFieldIdDelta,
   lengthOfNeedsMeasure,
   isParentRef,
@@ -286,6 +288,7 @@ function generateStructCode(
     } else {
       if (recorded.includes(field)) {
         encBody.push(`        const ${frameStartVar(field.name)} = ${ENC}.byteOffset();`);
+        if (isOnParentPath(field.name, schema)) encBody.push(`        const ${frameMarkVar(field.name)} = ${CTX}.frameMark();`);
       }
       const code = generateFieldEncode(field, emit);
       const placeholder = `const ${placeholderVar(field.name)} =`;
@@ -299,6 +302,7 @@ function generateStructCode(
         encBody.push(
           `        try ${CTX}.setRange(_frame, "${field.name}", ${frameStartVar(field.name)}, ${ENC}.byteOffset());`,
         );
+        if (isOnParentPath(field.name, schema)) encBody.push(`        try ${CTX}.setFrame(_frame, "${field.name}", ${frameMarkVar(field.name)});`);
       }
     }
     // The innermost first, which is the last one that started

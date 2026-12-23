@@ -16,7 +16,9 @@
 //! `../field` against an ancestor frame:
 //!   - `length_of ../field`  — read synchronously from the ancestor frame's
 //!     pre-registered length (the parent registers lengths before encoding
-//!     children, so the value is available when the child encodes).
+//!     children, so the value is available when the child encodes). The length of
+//!     a field with a type of its own is its encoded size: a deferred patch, if
+//!     the field is not encoded yet.
 //!   - `position_of ../field` / `crc32_of ../field` — the field's offset/bytes
 //!     are not known when the child encodes (the field comes later in the
 //!     parent), so the child writes a fixed-width placeholder and registers a
@@ -56,12 +58,46 @@ pub const ByteRange = struct { start: usize, end: usize };
 pub const FieldInfo = struct {
     length: ?u64 = null,
     range: ?ByteRange = null,
+    /// Whether a `length_of` this field is its encoded size: it has a type of its own,
+    /// or is a union.
+    measured: bool = false,
+    /// The frame of the struct in this field, once that is encoded and if a path like
+    /// `../head.name` leads through it.
+    frame: ?*Frame = null,
+
+    /// What a `length_of` this field gives, or null if that is not known yet. With
+    /// `content` it is the items or the text of the field in any case.
+    fn lengthOf(self: FieldInfo, content: bool) ?u64 {
+        if (!self.measured or content) return self.length;
+        const range = self.range orelse return null;
+        return range.end - range.start;
+    }
 };
+
+/// The value of a `length_of ../field`, or the frame in which it will be known.
+pub const ParentLength = union(enum) { known: u64, later: *Frame };
 
 /// One struct-encode scope. Field name -> info. Arena-allocated; referenced by
 /// pointer so captures survive the frame being popped.
 pub const Frame = struct {
     fields: std.StringHashMapUnmanaged(FieldInfo) = .empty,
+
+    /// What a `length_of` the field at `path`, like `head.name`, gives.
+    fn lengthOf(self: *const Frame, path: []const u8) ?u64 {
+        var frame = self;
+        var rest = path;
+        while (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+            const outer = frame.fields.get(rest[0..dot]) orelse return null;
+            frame = outer.frame orelse {
+                // Nothing is written for a struct whose condition fails
+                const range = outer.range orelse return null;
+                return if (range.start == range.end) 0 else null;
+            };
+            rest = rest[dot + 1 ..];
+        }
+        const info = frame.fields.get(rest) orelse return null;
+        return info.lengthOf(false);
+    }
 };
 
 /// Where content starts that gets its length in front of it by `insertLength`, and
@@ -147,6 +183,15 @@ pub const Patch = union(enum) {
         frame: *Frame,
         field_name: []const u8,
     },
+    /// `length_of(../field)` of a field whose size is known once it is encoded.
+    parent_length: struct {
+        slot: Placeholder,
+        endianness: Endianness,
+        frame: *Frame,
+        path: []const u8,
+        /// The schema's constant `offset`, added to the length.
+        offset: i64 = 0,
+    },
     /// `position_of(array[first<T>|last<T>|corresponding<T>])`.
     selector_position: struct {
         slot: Placeholder,
@@ -154,14 +199,17 @@ pub const Patch = union(enum) {
         item: SelectedItem,
         alignment: usize = 1,
     },
-    /// `length_of(array[first<T>|last<T>|corresponding<T>].subfield)` — logical
-    /// length of a sub-field on the selected element (read from its frame).
+    /// `length_of(array[first<T>|last<T>|corresponding<T>].subfield)` — length of
+    /// a sub-field on the selected element (read from its frame).
     selector_length: struct {
         slot: Placeholder,
         endianness: Endianness,
         item: SelectedItem,
         /// Null for the element as a whole.
         sub_field: ?[]const u8 = null,
+        /// Whether the items or the text of the sub-field count, also if its type has a
+        /// name.
+        content: bool = false,
         /// The schema's constant `offset`, added to the length.
         offset: i64 = 0,
     },
@@ -278,7 +326,27 @@ pub const EncodeContext = struct {
         gop.value_ptr.range = .{ .start = start, .end = end };
     }
 
-    /// Logical length of `../field` `levels_up` frames up (for length_of/count_of).
+    /// A `length_of` this field is its encoded size.
+    pub fn setMeasured(self: *EncodeContext, frame: *Frame, name: []const u8) Error!void {
+        const gop = try frame.fields.getOrPut(self.alloc(), name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.measured = true;
+    }
+
+    /// After the struct in this field is encoded, given the frameMark from before it.
+    pub fn setFrame(self: *EncodeContext, frame: *Frame, name: []const u8, mark: usize) Error!void {
+        const gop = try frame.fields.getOrPut(self.alloc(), name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.frame = self.frameAt(mark);
+    }
+
+    /// What `length_of ../path` gives, `levels_up` frames up. Fails without such a frame.
+    pub fn lengthOfParent(self: *EncodeContext, levels_up: usize, path: []const u8) Error!ParentLength {
+        const frame = self.frameAtLevel(levels_up) orelse return error.SchemaMismatch;
+        return if (frame.lengthOf(path)) |length| .{ .known = length } else .{ .later = frame };
+    }
+
+    /// Number of items, or of bytes in a string, of `../field` `levels_up` frames up.
     pub fn parentLength(self: *EncodeContext, levels_up: usize, name: []const u8) ?u64 {
         const f = self.frameAtLevel(levels_up) orelse return null;
         const info = f.fields.get(name) orelse return null;
@@ -477,6 +545,10 @@ pub const EncodeContext = struct {
                     if (r.end <= r.start) break :blk @as(u64, bitstream.computeCrc32(""));
                     break :blk bitstream.computeCrc32(enc.bytes.items[r.start..r.end]);
                 },
+                .parent_length => |pl| blk: {
+                    const length = pl.frame.lengthOf(pl.path) orelse break :blk null;
+                    break :blk try bitstream.offsetLength(length, pl.offset);
+                },
                 .selector_position => |sp| blk: {
                     const item = sp.item.find() orelse {
                         // For first/last, "no such item" has a value of its own; a
@@ -491,7 +563,7 @@ pub const EncodeContext = struct {
                     const sub_field = sp.sub_field orelse break :blk try bitstream.offsetLength(item.end - item.offset, sp.offset);
                     const fr = item.frame orelse break :blk null;
                     const info = fr.fields.get(sub_field) orelse break :blk null;
-                    break :blk try bitstream.offsetLength(info.length orelse break :blk null, sp.offset);
+                    break :blk try bitstream.offsetLength(info.lengthOf(sp.content) orelse break :blk null, sp.offset);
                 },
                 .selector_crc32 => |sp| blk: {
                     const item = sp.item.find() orelse break :blk null;
@@ -549,6 +621,39 @@ test "parent frames resolve ../field length at depth" {
     // Popped frame storage survives in the arena, but it leaves the active stack.
     try testing.expect(ctx.parentLength(0, "blob") == null);
     try testing.expectEqual(@as(u64, 100), ctx.parentLength(0, "payload").?);
+}
+
+test "the length of a measured field is its encoded size, once that is known" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+
+    const outer = try ctx.pushParent();
+    try ctx.setLength(outer, "items", 2);
+    try ctx.setMeasured(outer, "items");
+    _ = try ctx.pushParent();
+    const slots = [_]Placeholder{ try enc.placeholderU8(), try enc.placeholderU8(), try enc.placeholderU8() };
+    for (slots, [_][]const u8{ "items", "head.name", "absent.name" }) |slot, path| {
+        const waiting = try ctx.lengthOfParent(1, path);
+        try ctx.addDeferredPatch(.{ .parent_length = .{ .slot = slot, .endianness = .big_endian, .frame = waiting.later, .path = path, .offset = 1 } });
+    }
+    ctx.popParent();
+    try testing.expectError(error.SchemaMismatch, ctx.lengthOfParent(1, "items"));
+
+    try ctx.setRange(outer, "items", 3, 8);
+    const mark = ctx.frameMark();
+    const head = try ctx.pushParent();
+    try ctx.setLength(head, "name", 7);
+    ctx.popParent();
+    try ctx.setFrame(outer, "head", mark);
+    try ctx.setRange(outer, "absent", 8, 8);
+
+    try testing.expectEqual(@as(u64, 5), (try ctx.lengthOfParent(0, "items")).known);
+    try testing.expectEqual(@as(u64, 7), (try ctx.lengthOfParent(0, "head.name")).known);
+    try testing.expectEqual(@as(u64, 2), ctx.parentLength(0, "items").?);
+    try ctx.resolveDeferredPatches(&enc);
+    try testing.expectEqualSlices(u8, &.{ 6, 8, 1 }, try enc.view());
 }
 
 test "deferred parent_position patch resolves against captured frame after pop" {

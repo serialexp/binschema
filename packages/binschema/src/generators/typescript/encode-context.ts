@@ -10,6 +10,7 @@ import {
   arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences,
   needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
 } from "../encode-context.js";
+import { measuredParentFields, measuredParentPaths } from "../length-target.js";
 import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
 import { generateArrayHeaderSize, generateFieldsSize, generateValueSize } from "./size-calculation.js";
@@ -67,8 +68,12 @@ export function generateContextInterface(schema: BinarySchema): string {
     );
     empty.push("parents: []");
   }
+  if (measuredParentPaths(schema).size > 0) {
+    members.push("/** The encoded sizes of fields of those structs */", "parentSizes: ReadonlyArray<{ [path: string]: (() => number) | undefined }>;");
+    empty.push("parentSizes: []");
+  }
   if (positionedFields(schema).size > 0) {
-    members.push("/** Where fields of those structs start in the message */", "parentPositions: ReadonlyArray<Record<string, number>>;");
+    members.push("/** Where fields of those structs start in the message */", "parentPositions: ReadonlyArray<{ [name: string]: number }>;");
     empty.push("parentPositions: []");
   }
   if (selectedArrays(schema).size > 0) {
@@ -113,6 +118,27 @@ export function nestedContextArgument(typeName: string, contextVar: string, sche
 }
 
 /**
+ * Code that sets `resultVar` to the encoded size of a value of a named type or a union.
+ * The value of a choice has the fields of the variant next to its type.
+ */
+export function generateEncodedSize(field: any, valuePath: string, resultVar: string, indent: string, contextVar: string, schema: BinarySchema): string {
+  const sizeOf = (type: string, path: string) =>
+    `${resultVar} = new ${encoderClassName(type)}().calculateSize(${path}${contextArgument(type, contextVar, schema)});\n`;
+  const union = field.type === "choice" || field.type === "discriminated_union" ? unionItems(field, schema) : undefined;
+  if (!union) return `${indent}${sizeOf(field.type, valuePath)}`;
+
+  let code = "";
+  for (const type of union.types) {
+    code += `${code === "" ? indent : " else "}if (${valuePath}.type === '${type}') {\n`;
+    code += `${indent}  ${sizeOf(type, valuePath + union.payload)}`;
+    code += `${indent}}`;
+  }
+  code += ` else {\n`;
+  code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown variant type: \${(${valuePath} as any).type}\`);\n`;
+  return code + `${indent}}\n`;
+}
+
+/**
  * Whether these items are of a union, and if so how the value of a variant is reached.
  * The items of other arrays are all of the declared type, also when they have a field
  * called `type`.
@@ -139,6 +165,20 @@ export function generateNestedContext(typeName: string, fields: Field[], schema:
   if (parents.size > 0) {
     const offers = fields.some((field) => parents.has(field.name) && !(field as any).computed);
     members.push(`parents: [...context.parents, ${offers ? "value" : "{}"}]`);
+  }
+  if (measuredParentPaths(schema).size > 0) {
+    const sizes = measuredParentFields(fields, schema).map(({ path, field }) => {
+      const written = !path.includes(".") && isFieldConditional(field)
+        ? `!(${convertConditionalToTypeScript((field as any).conditional, "value", { fields, schema })}) || ` : "";
+      return `${indent}    "${path}": __bs.sizeOnce(() => {\n`
+        + `${indent}      const target = value.${path.split(".").join("?.")};\n`
+        + `${indent}      if (${written}target === undefined) return 0;\n`
+        + `${indent}      let size: number;\n`
+        + generateEncodedSize(field, "target", "size", `${indent}      `, NESTED_CONTEXT, schema)
+        + `${indent}      return size;\n`
+        + `${indent}    }),\n`;
+    });
+    members.push(sizes.length > 0 ? `parentSizes: [...context.parentSizes, {\n${sizes.join("")}${indent}  }]` : "parentSizes: [...context.parentSizes, {}]");
   }
   if (positionedFields(schema).size > 0) {
     for (const field of positioned) {

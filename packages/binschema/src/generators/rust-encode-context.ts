@@ -177,10 +177,10 @@ export function takesContext(needs: ContextNeeds): boolean {
 // ===== What nested types read =====
 
 /**
- * What a computed field can read of a field that another struct holds: its number, count of
- * items or length ("value"), its encoded size, or its encoded content.
+ * What a computed field can read of a field that another struct holds: its number or count
+ * of items ("value"), what a length_of it gives, its encoded size, or its encoded content.
  */
-export type Aspect = "value" | "size" | "content";
+export type Aspect = "value" | "length" | "size" | "content";
 
 /** What the computed fields of a schema read of a field that another struct holds. */
 export type FieldReads = Set<Aspect>;
@@ -189,6 +189,7 @@ function aspectOf(computedType: string): Aspect {
   switch (computedType) {
     case "crc32_of": return "content";
     case "sum_of_sizes": return "size";
+    case "length_of": return "length";
     default: return "value";
   }
 }

@@ -15,7 +15,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { lengthTargetEncoding } from "./string-length-target.js";
+import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -566,7 +566,7 @@ function arrayTracking(
  * Around the fields of a struct: the structs inside can ask for the struct itself,
  * its fields and its arrays.
  */
-function structScope(name: string, fields: any[], valueVar: string, schema: BinarySchema): { enter: string; leave: string } {
+function structScope(name: string, fields: any[], valueVar: string, schema: BinarySchema, endianness: string, bitOrder: string): { enter: string; leave: string } {
   if (!encodeContextNeeds(name, schema).references) return { enter: "", leave: "" };
   const arrays = arraysNamed(selectedArrays(schema), fields, schema);
   const tracked = arrays.map((array) => {
@@ -579,10 +579,38 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
     const written = field.conditional ? ` if ${convertConditionalToPython(field.conditional, valueVar, { fields, schema })} else []` : "";
     return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written})\n`;
   });
+  const uid = _varCounter++;
+  const measured = measuredParentFields(fields, schema).map(({ path, field }, index) => {
+    const name = `_size_${uid}_${index}`;
+    return { path, name, code: generateMeasureFunction(name, path, field, fields, valueVar, endianness, schema, bitOrder) };
+  });
+  const sizes = measured.map(({ path, name }) => `"${path}": ${name}`).join(", ");
   return {
-    enter: `_ctx.parents.append(${valueVar})\n_ctx.field_offset_stacks.append({})\n` + tracked.join(""),
-    leave: (arrays.length > 0 ? `_ctx.untrack_arrays(${arrays.length})\n` : "") + `_ctx.parents.pop()\n_ctx.field_offset_stacks.pop()\n`,
+    enter: measured.map(({ code }) => code).join("")
+      + `_ctx.enter_struct(${valueVar}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
+    leave: `_ctx.leave_struct()\n`,
   };
+}
+
+/**
+ * A Python function that gives the number of bytes that a field takes, when it is
+ * encoded in the context that the function is called with. `path` leads to the field
+ * from the struct with `fields`. A field that is not written takes none.
+ */
+function generateMeasureFunction(name: string, path: string, field: any, fields: any[] | undefined, valueVar: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
+  let code = `def ${name}(_ctx):\n`;
+  let struct = valueVar;
+  let structFields = fields;
+  for (const segment of path.split(".").slice(0, -1)) {
+    code += `    if ${struct}.get("${segment}") is None:\n        return 0\n`;
+    struct += `["${segment}"]`;
+    const type = structFields?.find((candidate) => candidate.name === segment)?.type;
+    structFields = (schema.types[type] as any)?.sequence;
+  }
+  // The names of the code around this one stay as they are
+  code += `    _measured = BitStreamEncoder("${bitOrder}")\n`;
+  code += generateFieldEncode(field, struct, "    ", endianness, schema, bitOrder, structFields).replace(/\bencoder\b/g, "_measured");
+  return code + `    return len(_measured.finish())\n`;
 }
 
 /**
@@ -847,7 +875,7 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
       const typeDef = schema.types[choice.type];
       if ('sequence' in typeDef) {
         // A struct of its own, so that `../` in it starts from the struct around the choice
-        const scope = structScope(choice.type, typeDef.sequence, fieldAccess, schema);
+        const scope = structScope(choice.type, typeDef.sequence, fieldAccess, schema, endianness, bitOrder);
         code += indentLines(scope.enter, indent + '    ');
         for (const subfield of typeDef.sequence) {
           const extent = fieldExtentRecording(subfield, choice.type, schema);
@@ -1054,12 +1082,12 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     const target = computed.target;
 
     const selected = parseSelector(target);
-    if (selected) return code + generateSelectorLength(field, selected, indent, e, schema);
+    if (selected) return code + generateSelectorLength(field, selected, indent, e, schema, bitOrder);
 
-    // Calculate length by trial encoding the target field
-    const targetAccess = resolveComputedTarget(target, valuePath);
     code += `${indent}# Computed: length_of ${target}\n`;
-    code += generateLengthCalculation(field, target, targetAccess, valuePath, indent, bitOrder, e, schema, parentFields);
+    code += target.startsWith("../")
+      ? generateParentLength(field, indent, e, schema)
+      : generateLengthCalculation(field, target, resolveComputedTarget(target, valuePath), valuePath, indent, bitOrder, e, schema, parentFields);
   } else if (computed.type === "crc32_of") {
     const target = computed.target;
     const selected = parseSelector(target);
@@ -1358,12 +1386,25 @@ function lengthTargetPyEncoding(field: any, parentFields: any[] | undefined, sch
 }
 
 /** length_of a selected item, or of a field in it. */
-function generateSelectorLength(field: any, selected: SelectorTarget, indent: string, endianness: string, schema: BinarySchema): string {
+function generateSelectorLength(field: any, selected: SelectorTarget, indent: string, endianness: string, schema: BinarySchema, bitOrder: string): string {
   const lengthVar = `_computed_length_${field.name}`;
-  const encoding = lengthTargetPyEncoding(field, undefined, schema);
-  const length = selected.path.length > 0 ? `_logical_length(${selectedValue(field, selected)}, ${JSON.stringify(encoding)})` : `len(${encodedSelectedItem(field, selected)})`;
+  const path = selected.path.join(".");
+  const target: any = path && !field.computed.encoding ? fieldOfType(selected.filterType, path, schema) : undefined;
+  let measure = "";
+  let length: string;
+  if (!path) {
+    length = `len(${encodedSelectedItem(field, selected)})`;
+  } else if (target && hasEncodedLength(target, schema)) {
+    const item = `_selected_${field.name}.value`;
+    const fields = (schema.types[selected.filterType] as any).sequence;
+    measure = indentLines(generateMeasureFunction(`_size_${field.name}`, path, target, fields, item, endianness, schema, bitOrder), indent);
+    length = `_size_${field.name}(EncodeContext(trial_mode=True))`;
+  } else {
+    length = `_logical_length(${selectedValue(field, selected)}, ${JSON.stringify(lengthTargetPyEncoding(field, undefined, schema))})`;
+  }
   const { offset } = field.computed;
   return (
+    measure +
     generateFromSelected(field, selected, lengthVar, length + (offset ? ` + ${offset}` : ""), indent) +
     generateComputedWrite(field, lengthVar, indent, endianness)
   );
@@ -1377,6 +1418,24 @@ function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: str
     generateFromSelected(field, selected, crcVar, `compute_crc32(${value})`, indent) +
     generateComputedWrite(field, crcVar, indent, endianness)
   );
+}
+
+/** length_of a field of a struct around this one. */
+function generateParentLength(field: any, indent: string, endianness: string, schema: BinarySchema): string {
+  const { target, encoding, offset = 0 } = field.computed;
+  const lengthVar = `_computed_length_${field.name}`;
+  const path = target.replace(/^(\.\.\/)+/, "");
+  const levels = (target.length - path.length) / 3;
+  const args = [levels, JSON.stringify(path), JSON.stringify(lengthTargetPyEncoding(field, undefined, schema))];
+  if (encoding) {
+    args.push("text=True");
+  } else if (field.type === "varlength") {
+    args.push("while_measuring=None");
+  } else if (offset < 0) {
+    args.push(`while_measuring=${-offset}`);
+  }
+  return `${indent}${lengthVar} = _ctx.parent_length(${args.join(", ")})${offset ? ` + ${offset}` : ""}\n`
+    + generateComputedWrite(field, lengthVar, indent, endianness);
 }
 
 function generateLengthCalculation(field: any, target: string, targetAccess: string, valuePath: string, indent: string, bitOrder: string, endianness: string, schema: BinarySchema, parentFields?: any[]): string {
@@ -1393,9 +1452,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
   let targetType: string | undefined;
   let targetFieldDef: any = undefined;
   if (parentFields) {
-    // Strip "../" prefixes from target — those are parent-relative refs.
-    const cleanTarget = target.replace(/^(\.\.\/)+/, '');
-    const tf = parentFields.find((f: any) => f && f.name === cleanTarget);
+    const tf = parentFields.find((f: any) => f && f.name === target);
     if (tf) {
       targetFieldDef = tf;
       targetType = (tf as any).type;
@@ -1403,7 +1460,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
   }
 
   // Nothing is written for a conditional target whose condition fails
-  if (targetFieldDef?.conditional && !target.startsWith("../")) {
+  if (targetFieldDef?.conditional) {
     const written = convertConditionalToPython(targetFieldDef.conditional, valuePath.split('.')[0], { fields: parentFields!, schema });
     code += `${indent}_target_val_${field.name} = ${valuePath}.get("${target}") if ${written} else None\n`;
     code += `${indent}if _target_val_${field.name} is None:\n`;
@@ -1429,10 +1486,10 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
   //   1. Schema-typed target: dispatch to its top-level encoder class
   //   2. Inline DU/choice/array: trial-encode the field def against a temp encoder
   //   3. Primitive: use fixed size
-  //   4. Fallback: isinstance-based runtime measurement
+  //   4. Fallback: _logical_length of the runtime
   // Only inline DU/choice need trial-encoding for length_of — arrays use
   // element count (len(list)), strings use UTF-8 byte length, bytes use len().
-  // Those scalar cases are handled by the isinstance fallback below.
+  // Those scalar cases are handled by the fallback below.
   const isInlineComposite = targetFieldDef && (
     targetFieldDef.type === 'discriminated_union' ||
     targetFieldDef.type === 'choice'
@@ -1453,17 +1510,7 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     code += targetCode.replace(/\bencoder\b/g, tempEnc);
     code += `${indent}${lengthVar} = len(${tempEnc}.finish())\n`;
   } else {
-    code += `${indent}if isinstance(_target_val_${field.name}, (list, bytes, bytearray)):\n`;
-    code += `${indent}    ${lengthVar} = len(_target_val_${field.name})\n`;
-    code += `${indent}elif isinstance(_target_val_${field.name}, str):\n`;
-    code += `${indent}    ${lengthVar} = len(_target_val_${field.name}.encode(${encoding}))\n`;
-    code += `${indent}elif isinstance(_target_val_${field.name}, (int, float)):\n`;
-    code += `${indent}    ${lengthVar} = int(_target_val_${field.name})\n`;
-    // A parent's field that was not written
-    code += `${indent}elif _target_val_${field.name} is None:\n`;
-    code += `${indent}    ${lengthVar} = 0\n`;
-    code += `${indent}else:\n`;
-    code += `${indent}    raise TypeError(f"length_of '${target}': no length for a {type(_target_val_${field.name}).__name__}")\n`;
+    code += `${indent}${lengthVar} = _logical_length(_target_val_${field.name}, ${encoding})\n`;
   }
 
   indent = outerIndent;
@@ -2351,7 +2398,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   if (references) {
     lines.push(`        _first_patch = len(_ctx.deferred_patches)`);
   }
-  const scope = structScope(name, fields, "value", schema);
+  const scope = structScope(name, fields, "value", schema, endianness, bitOrder);
   if (scope.enter) lines.push(indentLines(scope.enter, "        ").trimEnd());
 
   // Validate: error if user provides computed fields

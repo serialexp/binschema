@@ -25,6 +25,7 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
+import { hasEncodedLength, measuredParentPaths, parentTargetPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
 import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
@@ -313,8 +314,19 @@ export function emitFrameLengthRegistration(
   for (const f of fields) {
     const call = frameLengthCall(f, ctx, frameVar);
     if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
+    if (hasEncodedLength(f, ctx.schema)) lines.push(`${indent}try ${CTX}.setMeasured(${frameVar}, "${f.name}");`);
   }
   return lines;
+}
+
+/** Whether a path like `../head.name` may lead through the struct in the field `name`. */
+export function isOnParentPath(name: string, schema: any): boolean {
+  return [...parentTargetPaths(schema)].some((path) => path.split(".").slice(0, -1).includes(name));
+}
+
+/** Local var with the frame history from before a field that is on such a path. */
+export function frameMarkVar(name: string): string {
+  return zigFieldLocal("_mark_", name);
 }
 
 /** Local var holding where the content that the varlength field `name` measures starts. */
@@ -491,7 +503,30 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (sel.subPath?.includes(".")) {
         throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
       }
-      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, offset);
+      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, offset, t === "count_of" || computed.encoding !== undefined);
+    }
+    const [, up, path] = target.match(/^((?:\.\.\/)+)(\w+(?:\.\w+)*)$/) ?? [];
+    if (t === "length_of" && path && !computed.encoding && (path.includes(".") || measuredParentPaths(ctx.schema).has(path))) {
+      // The encoded size of a field may only be known later: that needs a slot
+      const length = uniqueVar("_length");
+      const frame = uniqueVar("_frame");
+      const lines = [
+        `${indent}switch (try ${CTX}.lengthOfParent(${up.length / 3}, "${path}")) {`,
+        `${indent}    .known => |${length}| {`,
+        ...writeValue(length).map((line) => `        ${line}`),
+        `${indent}    },`,
+      ];
+      if (isVarlen) {
+        // Its width depends on the size
+        lines.push(`${indent}    .later => return ${ERR}.InvalidValue,`);
+      } else {
+        lines.push(
+          `${indent}    .later => |${frame}| try ${CTX}.addDeferredPatch(.{ .parent_length = .{ ` +
+            `.slot = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}(), .endianness = ${e}, ` +
+            `.frame = ${frame}, .path = "${path}", .offset = ${offset} } }),`,
+        );
+      }
+      return [...lines, `${indent}}`];
     }
     const parent = parsePlainParentRef(target);
     if (parent) {
@@ -682,9 +717,10 @@ function emitSelectorPositionPatch(field: any, intType: string, sel: SelectorTar
 /**
  * Emit a placeholder + a deferred `selector_length` / `selector_crc32` patch for
  * `length_of`/`crc32_of arr[first<T>|last<T>|corresponding<T>].subfield`, which
- * reads the sub-field from the item's frame: its logical length
- * (selector_length) or its encoded bytes (selector_crc32). A length without a
- * sub-field is the item's own encoded size.
+ * reads the sub-field from the item's frame: its length (selector_length) or its
+ * encoded bytes (selector_crc32). With `content` the length is the number of items, or
+ * of bytes of text, whatever the type. A length without a sub-field is the item's own
+ * encoded size.
  */
 function emitSelectorFramePatch(
   field: any,
@@ -694,15 +730,17 @@ function emitSelectorFramePatch(
   op: "selector_length" | "selector_crc32",
   indent: string,
   offset = 0,
+  content = false,
 ): string[] {
   const ph = placeholderVar(field.name);
+  const counted = content ? ", .content = true" : "";
   const off = offset ? `, .offset = ${offset}` : "";
   const subField = sel.subPath ? `, .sub_field = "${sel.subPath}"` : "";
   return [
     `${indent}const ${ph} = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}();`,
     `${indent}try ${CTX}.addDeferredPatch(.{ .${op} = .{ ` +
       `.slot = ${ph}, .endianness = ${e}, ` +
-      `.item = ${selectedItem(sel)}${subField}${off} } });`,
+      `.item = ${selectedItem(sel)}${subField}${counted}${off} } });`,
   ];
 }
 

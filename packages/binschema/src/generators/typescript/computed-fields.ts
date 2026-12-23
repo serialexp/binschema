@@ -6,43 +6,11 @@
 import { BinarySchema, Field, Endianness } from "../../schema/binary-schema.js";
 import { encoderClassName } from "./type-utils.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { contextArgument } from "./encode-context.js";
+import { contextArgument, generateEncodedSize } from "./encode-context.js";
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { lengthTargetEncoding } from "../string-length-target.js";
-
-/**
- * Generate size dispatch code for a target field that is a discriminated_union, or a
- * choice, whose value has the fields of the variant next to its type.
- * Dispatches on .type and calls each variant encoder's calculateSize.
- * Returns empty string for any other field.
- */
-function generateUnionSizeDispatch(
-  targetFieldDef: any,
-  targetPath: string,
-  computedVar: string,
-  indent: string,
-  contextVar: string,
-  schema: BinarySchema
-): string {
-  const isChoice = targetFieldDef?.type === "choice";
-  if (!isChoice && targetFieldDef?.type !== "discriminated_union") {
-    return "";
-  }
-  const types = new Set<string>((isChoice ? targetFieldDef.choices : targetFieldDef.variants).map((variant: any) => variant.type));
-  const variantPath = isChoice ? targetPath : `${targetPath}.value`;
-  let code = "";
-  for (const type of types) {
-    code += `${code === "" ? indent : " else "}if (${targetPath}.type === '${type}') {\n`;
-    code += `${indent}  ${computedVar} = new ${encoderClassName(type)}().calculateSize(${variantPath}${contextArgument(type, contextVar, schema)});\n`;
-    code += `${indent}}`;
-  }
-  code += ` else {\n`;
-  code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VARIANT, \`Unknown variant type: \${(${targetPath} as any).type}\`);\n`;
-  code += `${indent}}\n`;
-  return code;
-}
+import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentPaths } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -438,7 +406,8 @@ export function generateEncodeComputedField(
       code += generateRequiredItem(itemVar, selector, contextVar, indent);
       targetPath = `${itemVar}.value${selector.rest}`;
       // The length of the item itself is its encoded size.
-      if (selector.rest === "") targetFieldDef = { type: selector.itemType };
+      targetFieldDef = selector.rest === "" ? { type: selector.itemType } : fieldOfType(selector.itemType, selector.rest.slice(1), schema);
+      if (targetFieldDef && isFieldConditional(targetFieldDef)) written = `${targetPath} !== undefined`;
     } else {
       targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
       code += parentAccessCheck(targetPath, indent);
@@ -452,16 +421,24 @@ export function generateEncodeComputedField(
       indent += "  ";
     }
 
-    const unionDispatch = computed.encoding ? "" : generateUnionSizeDispatch(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
     const offset: number = computed.offset ?? 0;
-    if (unionDispatch) {
-      code += unionDispatch;
+    const plusOffset = offset !== 0 ? ` + ${offset}` : "";
+    if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
+      code += generateEncodedSize(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
       if (offset !== 0) code += `${indent}${computedVar} += ${offset};\n`;
-    } else if (!computed.encoding && targetFieldDef && schema.types[targetFieldDef.type]) {
-      code += `${indent}${computedVar} = new ${encoderClassName(targetFieldDef.type)}().calculateSize(${targetPath}${contextArgument(targetFieldDef.type, contextVar, schema)})${offset !== 0 ? ` + ${offset}` : ""};\n`;
     } else {
       const encoding = lengthTargetEncoding(field, containingFields, schema);
-      code += `${indent}${computedVar} = __bs.lengthOf(${targetPath}, "${encoding}"${offset !== 0 ? `, ${offset}` : ""});\n`;
+      const contentLength = `__bs.lengthOf(${targetPath}, "${encoding}"${offset !== 0 ? `, ${offset}` : ""})`;
+      const [, levelsUp] = targetPath.match(/^context\.parents\[context\.parents\.length - (\d+)\]/) ?? [];
+      const parentPath = targetField.replace(/^(\.\.\/)+/, "");
+      if (levelsUp && !computed.encoding && measuredParentPaths(schema).has(parentPath)) {
+        // Which of the two it is depends on the struct that this one is in
+        const size = `context.parentSizes[context.parentSizes.length - ${levelsUp}]["${parentPath}"]`;
+        code += `${indent}const ${fieldName}_size = ${size};\n`;
+        code += `${indent}${computedVar} = ${fieldName}_size !== undefined ? ${fieldName}_size()${plusOffset} : ${contentLength};\n`;
+      } else {
+        code += `${indent}${computedVar} = ${contentLength};\n`;
+      }
     }
 
     if (written) {

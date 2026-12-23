@@ -807,8 +807,8 @@ function onTarget(target: Field, scope: EncodeScope, absent: string, emit: (plac
 }
 
 /** What to do about a target that is not there. A measuring encode goes on: its context may lack what the real one has. */
-function missingTarget(message: string): string {
-  return `if ctx.is_measuring() { 0 } else { return Err(BinSchemaError::InvalidValue("${message}".to_string())) }`;
+function missingTarget(message: string, whileMeasuring = "0"): string {
+  return `if ctx.is_measuring() { ${whileMeasuring} } else { return Err(BinSchemaError::InvalidValue("${message}".to_string())) }`;
 }
 
 function encodeComputed(field: Field, scope: EncodeScope, indent: string): string[] {
@@ -838,7 +838,11 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     const parent = parseParentPath(target);
     if (!parent) throw new Error(`${computed.type} target '${target}' must be a parent reference (../)`);
     const { levelsUp, fieldName } = parent;
-    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`);
+    // It may be what is being measured, with this field in it
+    const whileMeasuring = computed.type !== "length_of" ? "0"
+      : field.type === "varlength" ? `return Err(BinSchemaError::InvalidValue("The width of the length '${field.name}' depends on the size of '${target}', which is not known yet".to_string()))`
+      : String(Math.max(0, -(computed.offset ?? 0)));
+    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, whileMeasuring);
     return `match ctx.get_parent_field(${levelsUp}, "${readName(fieldName, computed.type)}") { Some(field) => field.${call}, None => ${missing} }`;
   };
   if (computed.type === "sum_of_sizes") {
@@ -1043,6 +1047,13 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
       add(aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
     }
   }
+  for (const [path, aspects] of reads.fields) {
+    if (!path.includes(".")) continue;
+    for (const aspect of aspects) {
+      const value = nestedField(path.split("."), scope, deeper(indent), aspect);
+      if (value !== null) measured.push(`("${aspectName(path, aspect)}", ${value})`);
+    }
+  }
 
   const list = (entries: string[]) => (entries.length === 0
     ? "vec![]"
@@ -1057,6 +1068,21 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     ...measured.map((entry) => `${indent}parent_fields.push(${entry});`),
     `${indent}let child_ctx = ctx.extend_with_parent(parent_fields);`,
   ];
+}
+
+/** The `FieldValue` for a field inside a field of this struct, like `head.name`, or null if there is none. */
+function nestedField(path: string[], scope: EncodeScope, indent: string, aspect: Aspect): string | null {
+  const { schema } = scope;
+  const field = scope.fields.find((candidate) => candidate.name === path[0] && isInput(candidate));
+  if (!field) return null;
+  if (path.length === 1) {
+    return parentField(field, scope, indent, aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
+  }
+  const fields = (schema.types[field.type] as any)?.sequence as Field[] | undefined;
+  if (!fields) return null;
+  const within = (place: string, inner: string) =>
+    nestedField(path.slice(1), { ...scope, fields, typeName: field.type, base: receiver(place) }, inner, aspect);
+  return within("", indent) === null ? null : parentField(field, scope, indent, aspect, (place, inner) => within(place, inner)!);
 }
 
 /** `emit` on the value of a field, or an empty value when that is conditional and not written. */
@@ -1110,10 +1136,11 @@ function fieldValue(field: any, place: string, aspect: Aspect, context: string, 
   }
   if (type === "string") return `FieldValue::Count(${stringLength(field.encoding, receiver(place))})`;
   if (isBytes) return `FieldValue::Count(${receiver(place)}.len())`;
-  if (aspect === "value") {
+  if (aspect === "value" || aspect === "length") {
     if (type === "varlength") return `FieldValue::${isSignedVarlengthEncoding(field.encoding) ? "I64" : "U64"}(${place})`;
     if (type === "bit" || type === "int" || (type === "bitfield" && !field.fields?.length)) return `FieldValue::U64(${place} as u64)`;
-    if (type === "array" || arrayAliasDepth(type, scope.schema) > 0) return `FieldValue::Count(${itemCount(field, place, scope)})`;
+    // Of a type that names an array, the length is its encoded size
+    if (type === "array" || (aspect === "value" && arrayAliasDepth(type, scope.schema) > 0)) return `FieldValue::Count(${itemCount(field, place, scope)})`;
   }
   return `FieldValue::Count(${encodedLength(content, place, context, scope, indent)})`;
 }

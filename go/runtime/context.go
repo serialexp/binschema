@@ -17,6 +17,10 @@ type EncodingContext struct {
 	// output that a position_of with a ../ path points to.
 	positions []map[string]int
 
+	// sizes has, for each of the Parents, how to tell the encoded size of those of its
+	// fields that a length_of with a ../ path measures.
+	sizes []map[string]*fieldSize
+
 	// ArrayName is the name of the field that is being encoded, if its type is an
 	// array that selectors look items up in.
 	ArrayName string
@@ -39,6 +43,18 @@ type EncodingContext struct {
 	// Shared across all contexts to enable cross-encoder compression.
 	CompressionDict map[string]int
 }
+
+// fieldSize is the encoded size of a field, which is measured once something asks for it.
+type fieldSize struct {
+	measure   func() (uint64, error)
+	size      uint64
+	measured  bool
+	measuring bool
+}
+
+// NotMeasurable is for a length of variable width, which cannot measure something that
+// it is a part of.
+const NotMeasurable = -1
 
 // ArrayIteration tells which item of an array is being encoded.
 type ArrayIteration struct {
@@ -107,6 +123,7 @@ func (ctx *EncodingContext) ExtendWithParent(fields map[string]interface{}) *Enc
 	// The full slice expression makes append copy: siblings share the backing array
 	extended.Parents = append(ctx.Parents[:len(ctx.Parents):len(ctx.Parents)], fields)
 	extended.positions = append(ctx.positions[:len(ctx.positions):len(ctx.positions)], nil)
+	extended.sizes = append(ctx.sizes[:len(ctx.sizes):len(ctx.sizes)], nil)
 	return &extended
 }
 
@@ -127,6 +144,52 @@ func (ctx *EncodingContext) GetParentFieldPosition(levelsUp int, fieldName strin
 		}
 	}
 	return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, fieldName)
+}
+
+// SetFieldSize tells how to measure a field of the struct this context was extended with.
+func (ctx *EncodingContext) SetFieldSize(path string, measure func() (uint64, error)) {
+	last := len(ctx.sizes) - 1
+	if ctx.sizes[last] == nil {
+		ctx.sizes[last] = make(map[string]*fieldSize)
+	}
+	ctx.sizes[last][path] = &fieldSize{measure: measure}
+}
+
+// ParentLength tells what a length_of field holds for a field of the struct N levels up:
+// its encoded size if it has a type of its own or is a union, or else what LengthOf gives.
+// The value whileMeasuring stands in for the size if this is asked to measure that size.
+func (ctx *EncodingContext) ParentLength(levelsUp int, path, encoding string, whileMeasuring int) (uint64, error) {
+	if ctx != nil && levelsUp >= 1 && levelsUp <= len(ctx.sizes) {
+		if field := ctx.sizes[len(ctx.sizes)-levelsUp][path]; field != nil {
+			if field.measured {
+				return field.size, nil
+			}
+			if field.measuring {
+				if whileMeasuring == NotMeasurable {
+					return 0, NewErrorf(ErrorInvalidValue, "a length of variable width measures something that it is a part of")
+				}
+				return uint64(whileMeasuring), nil
+			}
+			field.measuring = true
+			size, err := field.measure()
+			field.measuring = false
+			if err != nil {
+				return 0, err
+			}
+			field.size, field.measured = size, true
+			return size, nil
+		}
+	}
+	return ctx.ParentText(levelsUp, path, encoding)
+}
+
+// ParentText is LengthOf a field of the struct N levels up, also if it has a type of its own.
+func (ctx *EncodingContext) ParentText(levelsUp int, path, encoding string) (uint64, error) {
+	value, ok := ctx.GetParentField(levelsUp, path)
+	if !ok {
+		return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, path)
+	}
+	return LengthOf(value, encoding)
 }
 
 // EnterArray creates the context for the items of an array. Call NextItem on its

@@ -1,0 +1,50 @@
+"""What encoders of nested types get from the structs around them."""
+
+import unittest
+
+from runtime.bitstream import EncodeContext
+from runtime.errors import BinSchemaError
+
+
+class ParentLengthTest(unittest.TestCase):
+    def test_a_field_is_measured_once_and_where_it_is(self):
+        contexts = []
+
+        def size_of_name(context):
+            contexts.append(context)
+            # Something inside the field that asks for its size
+            context.enter_struct({})
+            self.assertEqual(context.parent_length(1, "name", "utf-8", 7), 7)
+            with self.assertRaises(BinSchemaError):
+                context.parent_length(1, "name", "utf-8", None)
+            context.leave_struct()
+            return 4
+
+        context = EncodeContext()
+        outer = {"text": "hé", "name": "hé", "head": {"text": "abc"}}
+        context.enter_struct(outer, {"name": size_of_name})
+        context.track_array("outer", [])
+        context.enter_struct({})
+        context.track_array("inner", [])
+
+        self.assertEqual([context.parent_length(1, "name", "utf-8") for _ in range(2)], [4, 4])
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(contexts[0].parents, [outer])
+        self.assertEqual([array.name for array in contexts[0].arrays], ["outer"])
+        self.assertEqual(len(context.parents), 2)
+
+        self.assertEqual(context.parent_length(1, "text", "utf-8"), 3)
+        self.assertEqual(context.parent_length(1, "name", "latin-1", text=True), 2)
+        self.assertEqual(context.parent_length(1, "head.text", "utf-8"), 3)
+        self.assertEqual(context.parent_length(1, "absent", "utf-8"), 0)
+        with self.assertRaises(BinSchemaError):
+            context.parent_length(1, "head", "utf-8")
+
+        context.leave_struct()
+        self.assertEqual([array.name for array in context.arrays], ["outer"])
+        context.leave_struct()
+        self.assertEqual(context.arrays, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

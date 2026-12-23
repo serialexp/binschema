@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { lengthTargetEncoding } from "./string-length-target.js";
+import { fieldOfType, hasEncodedLength, lengthTargetEncoding, measuredParentFields, parentTargetPaths } from "./length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -538,8 +538,11 @@ function generateSelectorEncoding(
   switch (computed.type) {
     case "length_of":
     case "count_of":
-      if (path.length === 0 && computed.type === "length_of") {
-        lines.push(`${indent}${variable} := uint64(${value}.CalculateSize())`);
+      const measured = path.length > 0 ? fieldOfType(filterType, path.join("."), schema!) : { type: filterType };
+      if (computed.type === "length_of" && !computed.encoding && measured && hasEncodedLength(measured, schema!)) {
+        lines.push(`${indent}var ${variable} uint64`);
+        const written = path.length === 1 ? goWrittenCondition(measured as Field, filterType, schema, value.slice(0, value.lastIndexOf("."))) : undefined;
+        lines.push(...goEncodedSizeLines(measured, value, `${variable} = `, written, "runtime.NewEncodingContext()", indent, schema!));
       } else {
         lines.push(
           `${indent}${variable}, err := runtime.LengthOf(${value}, "${computed.type === "length_of" ? lengthTargetEncoding(field, undefined, schema!) : "utf8"}")`,
@@ -569,13 +572,89 @@ function generateSelectorEncoding(
 function goWrittenCondition(
   field: Field | undefined,
   containingTypeName: string | undefined,
-  schema: BinarySchema | undefined
+  schema: BinarySchema | undefined,
+  value = "m"
 ): string | undefined {
   if (!field || !(field as any).conditional) return undefined;
-  const condition = convertConditionalToGo((field as any).conditional, "m", structFields(containingTypeName, schema), schema!, containingTypeName);
+  const condition = convertConditionalToGo((field as any).conditional, value, structFields(containingTypeName, schema), schema!, containingTypeName);
   return goFieldIsPointer(containingTypeName, field, schema)
-    ? `(${condition}) && m.${toGoFieldName(field.name)} != nil`
+    ? `(${condition}) && ${value}.${toGoFieldName(field.name)} != nil`
     : condition;
+}
+
+/**
+ * Lines that put the encoded size of a field with a named type, or a union, behind
+ * `assign`: "x = " or "return ". They do that only under the condition `written`. The
+ * size may depend on the values around it, which are in the context `measuringCtx`.
+ */
+function goEncodedSizeLines(
+  field: any,
+  value: string,
+  assign: string,
+  written: string | undefined,
+  measuringCtx: string,
+  indent: string,
+  schema: BinarySchema
+): string[] {
+  const inner = written ? `${indent}\t` : indent;
+  // An inline union is an empty interface
+  const isInterface = field.type === "choice" || field.type === "discriminated_union";
+  const withError = assign === "return " ? ", nil" : "";
+  let body: string[];
+  if (!isInterface && isStringTypeAlias(field.type, schema)) {
+    body = [`${inner}${assign}uint64(${goStringSizeExpr(schema.types[field.type], value)})${withError}`];
+  } else if (dependsOnSurroundings(field, schema)) {
+    // CalculateSize knows only the value itself
+    body = [
+      `${inner}measured, err := ${value}${isInterface ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}.EncodeWithContext(${measuringCtx})`,
+      `${inner}if err != nil {`,
+      `${inner}\treturn ${assign === "return " ? "0" : "nil"}, err`,
+      `${inner}}`,
+      `${inner}${assign}uint64(len(measured))${withError}`,
+    ];
+    if (!written && !withError) body = [`${indent}{`, ...body.map((line) => `\t${line}`), `${indent}}`];
+  } else {
+    body = [`${inner}${assign}uint64(${value}${isInterface ? ".(interface{ CalculateSize() int })" : ""}.CalculateSize())${withError}`];
+  }
+  return written ? [`${indent}if ${written} {`, ...body, `${indent}}`] : body;
+}
+
+/**
+ * The fields inside a field of a struct that types in it refer to, like `head.name`, with
+ * the condition under which there is one. None in a type that may contain the struct.
+ */
+function goNestedPath(path: string, fields: readonly Field[], typeName: string, schema: BinarySchema): { value: string; field: Field; written?: string } | undefined {
+  let value = "m";
+  let containing = typeName;
+  let candidates = fields;
+  let field: Field | undefined;
+  const conditions: string[] = [];
+  for (const segment of path.split(".")) {
+    field = candidates.find((candidate) => candidate.name === segment);
+    if (!field || field.type === "padding" || (field as any).computed || goFieldIsPointer(containing, field, schema)) return undefined;
+    const condition = goWrittenCondition(field, containing, schema, value);
+    if (condition) conditions.push(`(${condition})`);
+    value += `.${toGoFieldName(segment)}`;
+    containing = field.type;
+    candidates = structFields(containing, schema);
+  }
+  return { value, field: field!, written: conditions.join(" && ") || undefined };
+}
+
+/** Lines that tell `childCtx` the encoded sizes that a `length_of` in a type inside this struct may ask for. */
+function goFieldSizes(fields: readonly Field[], typeName: string, schema: BinarySchema): string[] {
+  return measuredParentFields(fields, schema).flatMap(({ path, field }) => {
+    const nested = path.includes(".") ? goNestedPath(path, fields, typeName, schema) : undefined;
+    if (path.includes(".") && !nested) return [];
+    const value = nested?.value ?? `m.${toGoFieldName(field.name)}`;
+    const written = nested ? nested.written : goWrittenCondition(field, typeName, schema);
+    return [
+      `\tchildCtx.SetFieldSize("${path}", func() (uint64, error) {`,
+      ...goEncodedSizeLines(field, value, "return ", written, "childCtx.Measuring()", "\t\t", schema),
+      ...(written ? [`\t\treturn 0, nil`] : []),
+      `\t})`,
+    ];
+  });
 }
 
 /**
@@ -724,6 +803,24 @@ function generateComputedFieldEncoding(
   const { levelsUp, fieldName: targetFieldName } = parentRef;
   const goTargetFieldName = toGoFieldName(targetFieldName);
 
+  if (computedType === "length_of") {
+    const offset = computed.offset ?? 0;
+    // Asking for the size of something that this field is in comes back here. What it then
+    // writes does not matter, unless the width depends on it.
+    const whileMeasuring = field.type === "varlength" ? "runtime.NotMeasurable" : String(Math.max(0, -offset));
+    const lookup = computed.encoding
+      ? `ParentText(${levelsUp}, "${targetFieldName}", "${computed.encoding}")`
+      : `ParentLength(${levelsUp}, "${targetFieldName}", "${lengthTargetEncoding(field, undefined, schema!)}", ${whileMeasuring})`;
+    return [
+      `${indent}${computedVarName}, err := ctx.${lookup}`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
+      `${indent}}`,
+      ...goApplyLengthOffset(computedVarName, offset, indent),
+      ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent),
+    ];
+  }
+
   // Generate code to get the parent field value
   lines.push(`${indent}// Computed field with parent reference: ${target}`);
   lines.push(`${indent}${computedVarName}Raw, ${computedVarName}Ok := ctx.GetParentField(${levelsUp}, "${targetFieldName}")`);
@@ -733,16 +830,6 @@ function generateComputedFieldEncoding(
 
   // Generate code based on computed type
   switch (computedType) {
-    case "length_of": {
-      lines.push(
-        `${indent}${computedVarName}, err := runtime.LengthOf(${computedVarName}Raw, "${lengthTargetEncoding(field, undefined, schema!)}")`,
-        `${indent}if err != nil {`,
-        `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
-        `${indent}}`,
-      );
-      break;
-    }
-
     case "count_of": {
       // For count_of, get the count of elements (or copy scalar value)
       lines.push(`${indent}var ${computedVarName} ${goType}`);
@@ -790,10 +877,6 @@ function generateComputedFieldEncoding(
 
     default:
       throw new Error(`Unsupported computed field type for parent reference: ${computedType}`);
-  }
-
-  if (computedType === "length_of") {
-    lines.push(...goApplyLengthOffset(computedVarName, computed.offset, indent));
   }
 
   return [...lines, ...generateComputedFieldWrite(field, computedVarName, runtimeEndianness, indent)];
@@ -1741,15 +1824,22 @@ function generateEncodeMethod(
     // Computed and padding fields don't exist in the struct
     const offered = fields.filter((field) => schema && contextReferencedNames(schema).has(field.name)
       && field.type !== "padding" && !(field as any).computed);
+    const nested = [...(schema ? parentTargetPaths(schema) : [])]
+      .filter((path) => path.includes("."))
+      .flatMap((path) => goNestedPath(path, fields, name, schema!) ? [{ path, value: goNestedPath(path, fields, name, schema!)!.value }] : []);
     if (isAlias || (schema && !encodeContextNeeds(name, schema).references)) {
       out.push(`\tchildCtx := ctx`);
-    } else if (offered.length === 0) {
-      out.push(`\tchildCtx := ctx.ExtendWithParent(nil)`);
     } else {
-      out.push(`\t// What nested types can refer to`);
-      out.push(`\tchildCtx := ctx.ExtendWithParent(map[string]interface{}{`);
-      for (const field of offered) out.push(`\t\t"${field.name}": m.${toGoFieldName(field.name)},`);
-      out.push(`\t})`);
+      if (offered.length + nested.length === 0) {
+        out.push(`\tchildCtx := ctx.ExtendWithParent(nil)`);
+      } else {
+        out.push(`\t// What nested types can refer to`);
+        out.push(`\tchildCtx := ctx.ExtendWithParent(map[string]interface{}{`);
+        for (const field of offered) out.push(`\t\t"${field.name}": m.${toGoFieldName(field.name)},`);
+        for (const { path, value } of nested) out.push(`\t\t"${path}": ${value},`);
+        out.push(`\t})`);
+      }
+      if (schema) out.push(...goFieldSizes(fields, name, schema));
     }
     out.push(``);
   }

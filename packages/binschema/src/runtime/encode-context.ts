@@ -138,6 +138,25 @@ export function parentPosition(
   return position;
 }
 
+/**
+ * The size of a field that types inside the same struct ask for, measured when the first
+ * one does. Fails when that needs the size itself: a length of variable width cannot
+ * measure something it is in.
+ */
+export function sizeOnce(measure: () => number): () => number {
+  let size: number | undefined;
+  let measuring = false;
+  return () => {
+    if (size === undefined) {
+      if (measuring) throw new BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of");
+      measuring = true;
+      size = measure();
+      measuring = false;
+    }
+    return size;
+  };
+}
+
 const utf8 = new TextEncoder();
 
 /**

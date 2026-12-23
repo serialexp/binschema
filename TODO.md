@@ -29,9 +29,18 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   harness compares such cases by re-encoding and lists them. Belongs with the API
   decision in T5.
 
-- **`length_of ../field` of a named string or array type** counts the text or the
-  items in some generators, and next to the field it is the encoded size of the
-  type. Needs a suite, and one rule for both.
+- **A length of a selected item whose own size depends on its place** (a varlength
+  computed from `../` in it, or a back reference) is measured in the wrong context
+  in Go, Python, Rust and TypeScript. For a path like `../head.name` that is a
+  generation error.
+
+- **A varlength `length_of ../field` of a named type or union** works in every
+  language if the field comes first. In front of it, Zig refuses at run time.
+  Rust measures such fields one by one, and refuses a varlength in one of them
+  that measures another one.
+
+- **`computed.encoding` on a `length_of` a named string** next to it counts the text
+  in TypeScript, and is ignored by the other generators.
 
 - **`from_after_field` content does not know its absolute offset** in Go, Python
   and TypeScript when the length before it is a `varlength`. A position inside
