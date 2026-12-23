@@ -445,7 +445,7 @@ function generateVarlengthEncode(field: any, fieldAccess: string, indent: string
     case "leb128_signed":
       return `${indent}encoder.write_varlength_sleb128(${fieldAccess})\n`;
     default:
-      return `${indent}encoder.write_varlength_der(${fieldAccess})\n`;
+      throw new Error(`Python generator: unknown varlength encoding '${encoding}'`);
   }
 }
 
@@ -517,19 +517,10 @@ function generateLengthPrefixEncode(prefixType: string, lengthExpr: string, inde
     case "uint32":
     case "uint64":
       return `${indent}encoder.write_length(${lengthExpr}, "${prefixType}", ${pyEndianness(endianness)})\n`;
-    case "varlength":
-    case "varlength_der":
-      return `${indent}encoder.write_varlength_der(${lengthExpr})\n`;
-    case "varlength_leb128":
-    case "varlength_leb128_canonical":
-      return `${indent}encoder.write_varlength_leb128(${lengthExpr})\n`;
-    case "varlength_ebml":
-      return `${indent}encoder.write_varlength_ebml(${lengthExpr})\n`;
-    case "varlength_vlq":
-      return `${indent}encoder.write_varlength_vlq(${lengthExpr})\n`;
-    default:
-      throw new Error(`Python generator: unsupported length type '${prefixType}'`);
   }
+  const [, encoding] = /^varlength(?:_(\w+))?$/.exec(prefixType) ?? [];
+  if (!prefixType.startsWith("varlength")) throw new Error(`Python generator: unsupported length type '${prefixType}'`);
+  return generateVarlengthEncode({ encoding }, lengthExpr, indent);
 }
 
 /** The type of an array's item, as a Python expression: unions carry it, other items are all the same. */
@@ -1450,7 +1441,8 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
   if (resolvedType && schema.types[resolvedType]) {
     // Schema-typed target — trial-encode via the dedicated encoder.
     const encClass = `${toPascalCase(resolvedType)}Encoder`;
-    code += `${indent}${lengthVar} = len(${encClass}().encode(_target_val_${field.name}))\n`;
+    const context = needsEncodeContext(resolvedType, schema) ? ", _ctx.measuring()" : "";
+    code += `${indent}${lengthVar} = len(${encClass}().encode(_target_val_${field.name}${context}))\n`;
   } else if (isInlineComposite) {
     // Inline DU/choice/array/string: trial-encode the target field def against
     // a temp encoder and measure. Pass valuePath as-is so the generated code

@@ -1,6 +1,6 @@
 # BinSchema Feature Gap Analysis
 
-Originally analyzed 2026-03-03. **Updated 2026-12-22** after shipping signed/zigzag
+Originally analyzed 2026-03-03. **Updated 2026-12-23** after shipping signed/zigzag
 varlengths, `packed_count`, `field_id_delta`, full varlength size calculation, and
 a cross-generator audit across TypeScript, Go, Rust, Python, and Zig.
 
@@ -25,7 +25,7 @@ The type system is remarkably complete for binary format definition:
 - **Random-access**: position fields with seekable parsing
 - **Streaming**: async-generator decode wrappers (`decode{Type}Stream`) for chunked inputs
 - **Generators**: TypeScript (reference), Go, Rust, Python, Zig
-- **Real-world formats modeled**: DNS, ZIP, PNG, MIDI, PCF fonts, Kerberos, Parquet pages
+- **Real-world formats modeled**: DNS, ZIP, PNG, MIDI, PCF fonts, Kerberos, Parquet files
 
 ## Genuinely Missing Features
 
@@ -91,11 +91,6 @@ Useful for both format validation and self-documenting schemas.
 
 ## Smaller Gaps
 
-### `_root.` lengths outside instances
-`length_field: "_root.name"` works in a type that a position field (`instances`)
-leads to. In a struct that is an ordinary field or array item, the TypeScript, Go
-and Rust decoders report the field as missing. Python and Zig decode it.
-
 ### Named `choice` types
 A `choice` works inline everywhere. As a type of its own it does not in Go and Python.
 
@@ -119,18 +114,16 @@ Can't write `condition ? value_a : value_b` in conditional or computed expressio
 | Named `choice` types | ✅ | ❌ | ✅ | ❌ | ✅ |
 | Parent field references (../) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `_root.` lengths in instance types | ✅ | ✅ | ✅ | ✅ | ✅ |
-| `_root.` lengths in other nested structs | ❌ | ❌ | ❌ | ✅ | ✅ |
+| `_root.` lengths in other nested structs | ✅ | ✅ | ✅ | ✅ | ✅ |
 | String type aliases | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Pluggable compression codecs | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Decompression output limit | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-Every suite of the shared corpus passes in all five languages, except the suites
-whose root is a bare string alias, which the Go harness skips (it prints them).
+Every suite of the shared corpus passes in all five languages.
 That says something about the shapes the corpus has, and nothing about others:
 what is known not to work is listed above and in `TODO.md`. Each schema in
 `examples/` has a suite of its own (`example_<name>`), so the code generated for
-it is compiled and run in every language. Of the Parquet example that is `Page`,
-since `ParquetFile` as a whole cannot be decoded.
+it is compiled and run in every language.
 
 ## Known Bugs
 

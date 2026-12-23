@@ -352,6 +352,12 @@ pub const EncodeContext = struct {
         } };
     }
 
+    /// The encoded size of an item of an array that comes before what is being encoded.
+    pub fn itemSize(self: *const EncodeContext, array_name: []const u8, selector: SelectorKind, item_type: []const u8) Error!usize {
+        const item = (try self.selectItem(array_name, selector, item_type)).find() orelse return error.InvalidValue;
+        return item.end - item.offset;
+    }
+
     // ---- Lengths of variable width ----
 
     /// Call before encoding content that gets its length in front of it.
@@ -371,12 +377,12 @@ pub const EncodeContext = struct {
         self: *EncodeContext,
         enc: *BitStreamEncoder,
         start: ContentStart,
-        comptime write: fn (*BitStreamEncoder, u64) Error!void,
+        comptime write: anytype, // of a u64, or of an i64 in the signed encodings
         length: u64,
     ) Error!usize {
         var buffer: [16]u8 = undefined; // more than any encoding of a u64 takes
         var prefix = enc.prefixEncoder(start.byte, start.bit, &buffer);
-        try write(&prefix, length);
+        try write(&prefix, @intCast(length));
         try enc.insertPrefix(start.byte, start.bit, &prefix);
 
         const width = prefix.bytes.items.len;

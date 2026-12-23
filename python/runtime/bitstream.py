@@ -161,6 +161,18 @@ class EncodeContext:
         # Whether the output is only measured, possibly before all of it is known
         self.trial_mode = trial_mode
 
+    def measuring(self) -> "EncodeContext":
+        """The context for encoding a value only to know its size. What encoders of
+        nested types record in it does not get into the message."""
+        context = EncodeContext(trial_mode=True)
+        context.parents = self.parents.copy()
+        context.field_offset_stacks = self.field_offset_stacks.copy()
+        context.arrays = self.arrays.copy()
+        context.current_array = self.current_array
+        context.absolute_byte_offset = self.absolute_byte_offset
+        context.compression_dict = self.compression_dict.copy()
+        return context
+
     def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
         """Before a struct with an array that selectors look into, given the type and
         value of its items: whatever comes before the array can refer to it already."""

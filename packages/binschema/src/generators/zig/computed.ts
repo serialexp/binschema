@@ -24,6 +24,7 @@ import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
+import { referencedTypes } from "../recursion.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
 import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, selectedArrays, selectedFields } from "../encode-context.js";
@@ -113,6 +114,22 @@ export function parseSelectorTarget(target: string | undefined): SelectorTarget 
     filterType: m[3],
     subPath: m[4] ?? "",
   };
+}
+
+/** Whether every array of this name is in the output before the structs of the type that is being emitted. */
+function isArrayWrittenBefore(arrayName: string, { schema, selfTypeName }: EmitCtx): boolean {
+  if (!selfTypeName) return false;
+  const holdsSelf = (definition: any, seen: Set<string>): boolean =>
+    [...referencedTypes(definition, schema)].some((name) => {
+      if (name === selfTypeName) return true;
+      if (seen.has(name)) return false;
+      seen.add(name);
+      return holdsSelf(schema.types[name], seen);
+    });
+  return Object.values<any>(schema.types).every(({ sequence }) => {
+    const index = sequence?.findIndex((field: any) => field.name === arrayName) ?? -1;
+    return index < 0 || !holdsSelf(sequence.slice(0, index + 1), new Set());
+  });
 }
 
 /** Those of a struct's own arrays that must record their items. */
@@ -418,10 +435,10 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
   const e = zigEndianness(field.endianness, ctx.endianness);
   const intType = field.type;
   // varlength (DER/LEB128/…) computed fields are supported only on the
-  // synchronous length_of/count_of slice path below, where the value is known
-  // directly from the input (`self.<target>.len`) and written with the
-  // varlength method — no fixed-width placeholder is possible. All other
-  // computed kinds (position_of/crc32_of/measure/selector/sum) require a
+  // synchronous length_of/count_of paths below, where the value is known
+  // directly from the input (`self.<target>.len`) or from what is written, and
+  // written with the varlength method — no fixed-width placeholder is possible.
+  // All other computed kinds (position_of/crc32_of/measure/sum) require a
   // back-patchable fixed slot and stay integer-only.
   const isVarlen = intType === "varlength";
   if (!(intType in PLACEHOLDER_SUFFIX) && !isVarlen) {
@@ -456,7 +473,13 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     if (!target) throw new ZigNotImplemented(`${t} without target`);
     const sel = parseSelectorTarget(target);
     if (sel) {
-      if (isVarlen) throw new ZigNotImplemented("varlength length_of selector (needs a fixed back-patch slot)");
+      if (isVarlen) {
+        // Its width depends on the number, so there is no slot to fill in later
+        if (sel.subPath || !isArrayWrittenBefore(sel.arrayName, ctx)) {
+          throw new ZigNotImplemented("varlength length_of selector, unless it picks an item of an array that comes before");
+        }
+        return writeValue(`(try ${CTX}.itemSize("${sel.arrayName}", .${sel.selector}, "${sel.filterType}"))`);
+      }
       // `length_of arr[first<T>|…].subfield`: the selected element's logical
       // sub-field length isn't known here (the element encodes later), so reserve
       // a slot now and defer a selector_length patch. The resolver reads the

@@ -79,7 +79,11 @@ const LENGTH_WIDTHS: Record<string, number> = { uint8: 1, uint16: 2, uint32: 4, 
  */
 function emitLengthWrite(lengthType: string, varlengthEncoding: string | undefined, valueExpr: string, rustEndianness: string): string {
   const operand = /^[\w.()#]+$/.test(valueExpr) ? valueExpr : `(${valueExpr})`;
-  if (lengthType === "varlength") return `encoder.write_varlength(${operand} as u64, "${varlengthEncoding || "der"}")?;`;
+  if (lengthType === "varlength") {
+    return isSignedVarlengthEncoding(varlengthEncoding)
+      ? `encoder.write_varlength_signed(${operand} as i64, "${varlengthEncoding}")?;`
+      : `encoder.write_varlength(${operand} as u64, "${varlengthEncoding || "der"}")?;`;
+  }
   if (!(lengthType in LENGTH_WIDTHS)) throw new Error(`Rust generator: unsupported length type '${lengthType}'`);
   return `encoder.write_length(${operand} as u64, ${LENGTH_WIDTHS[lengthType]}, Endianness::${rustEndianness})?;`;
 }

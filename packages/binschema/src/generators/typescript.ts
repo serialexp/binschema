@@ -16,7 +16,7 @@ import {
   generateDecodeBitfield
 } from "./typescript/bitfield-support.js";
 import {
-  generateEncodeComputedField, generateLengthAndContent
+  generateEncodeComputedField, generateLengthAndContent, getVarlengthWriteMethod
 } from "./typescript/computed-fields.js";
 import {
   generateAliasCalculateSizeMethod,
@@ -1167,18 +1167,7 @@ function generateEncodeFieldCoreImpl(
       return `${indent}this.writeInt64(${valuePath}, "${endianness}");\n`;
 
     case "varlength": {
-      const encoding = 'encoding' in field ? field.encoding : 'der';
-      const methodMap: Record<string, string> = {
-        'der': 'writeVarlengthDER',
-        'leb128': 'writeVarlengthLEB128',
-        'leb128_canonical': 'writeVarlengthLEB128',
-        'ebml': 'writeVarlengthEBML',
-        'vlq': 'writeVarlengthVLQ',
-        'zigzag': 'writeVarlengthZigZag',
-        'leb128_signed': 'writeVarlengthSLEB128'
-      };
-      const method = methodMap[encoding as string];
-      return `${indent}this.${method}(${valuePath});\n`;
+      return `${indent}this.${getVarlengthWriteMethod(field.encoding ?? "der")}(${valuePath});\n`;
     }
 
     case "float32":

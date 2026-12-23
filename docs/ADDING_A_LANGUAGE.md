@@ -644,6 +644,12 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     field, an array item, a union variant, a recursive type and a region, with the
     same name in a struct in between. (`root-length.test.ts`)
 
+27. **The size of a value can depend on the message around it.** A varlength
+    `length_of ../body` takes one byte or two. Measuring such a value on its own gave
+    a zero in Go, whose `CalculateSize()` drops the error, and an exception in Python.
+    Measure it by encoding it with a context marked as measuring, and let the error
+    through. (`length-in-context.test.ts`)
+
 ### Zig-specific
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are

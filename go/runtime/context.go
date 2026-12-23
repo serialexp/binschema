@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 )
 
@@ -84,6 +85,17 @@ func (a *TrackedArray) Add(itemType string, position int, value interface{}) {
 // NewEncodingContext creates an empty encoding context.
 func NewEncodingContext() *EncodingContext {
 	return &EncodingContext{CompressionDict: make(map[string]int)}
+}
+
+// Measuring creates the context for encoding a value only to know its size. The
+// offsets that this records for back_references are not those of the message.
+func (ctx *EncodingContext) Measuring() *EncodingContext {
+	if ctx == nil {
+		return NewEncodingContext()
+	}
+	measuring := *ctx
+	measuring.CompressionDict = maps.Clone(ctx.CompressionDict)
+	return &measuring
 }
 
 // ExtendWithParent creates the context for the types nested in a struct with these fields.

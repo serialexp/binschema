@@ -351,6 +351,7 @@ fn generate_test_harness(suites: &[(String, TestSuite)]) -> String {
     let mut decode_only_names: Vec<String> = Vec::new();
     let mut not_run_names: Vec<String> = Vec::new();
     let mut unchecked_names: Vec<String> = Vec::new();
+    let mut reencoded_names: Vec<String> = Vec::new();
     let mut harness = String::from(
         r#"// Generated test harness
 use binschema_runtime::{BitStreamEncoder, BitStreamDecoder, Endianness, BitOrder, Result, BinSchemaError};
@@ -393,6 +394,8 @@ fn main() {
         } else {
             prefixed_type.clone()
         };
+
+        let nested_values_need_message = uses_input_output && nested_values_need_message(&suite.test_type, &suite.schema);
 
         // Check if the test type has instance fields (position-based decode-only fields)
         // Types with instances skip encoding and only test decoding from expected bytes
@@ -601,15 +604,25 @@ fn main() {
                         if uses_input_output {
                             // Verify From<Input> for Output populates computed/const fields
                             // identically to what decode produces. The assertion runs
-                            // UNCONDITIONALLY — any type with placeholder values in computed
-                            // fields will fail here, and that's the point: the failure tells
-                            // us which cases the From impl doesn't yet handle.
+                            // for every type whose computed fields can be known without a
+                            // message — any other placeholder value in a computed field will
+                            // fail here, and that's the point: the failure tells us which
+                            // cases the From impl doesn't yet handle. For the types that do
+                            // need a message, the converted value has to encode the same.
                             harness.push_str(&format!(
                                 "                                let via_into: {} = test_value.clone().into();\n",
                                 output_type
                             ));
-                            harness.push_str("                                if !same_value(&via_into, &decoded) {\n");
-                            harness.push_str("                                    result.error = Some(format!(\"input.into() != decoded: via .into() = {:?}, decoded = {:?}\", via_into, decoded));\n");
+                            if nested_values_need_message {
+                                reencoded_names.push(format!("{}: {}", suite.name, tc.description));
+                                harness.push_str("                                let _ = decoded;\n");
+                                harness.push_str(&format!("                                let reencoded = {}::from(via_into).encode();\n", input_type));
+                                harness.push_str("                                if !matches!(&reencoded, Ok(bytes) if *bytes == expected) {\n");
+                                harness.push_str("                                    result.error = Some(format!(\"input.into() encodes differently: got {:?}, want {:?}\", reencoded, expected));\n");
+                            } else {
+                                harness.push_str("                                if !same_value(&via_into, &decoded) {\n");
+                                harness.push_str("                                    result.error = Some(format!(\"input.into() != decoded: via .into() = {:?}, decoded = {:?}\", via_into, decoded));\n");
+                            }
                             harness.push_str("                                    results.push(result);\n");
                             harness.push_str("                                } else {\n");
                             harness.push_str("                                    result.pass = true;\n");
@@ -703,6 +716,10 @@ fn main() {
     println!("Cases not generated (not expressible in Rust Input types): {}", not_run_cases);
     println!("Cases decode-only, no value comparison (instance types): {}", decode_only_cases);
     println!("Cases decoded but value not compared: {}", unchecked_names.len());
+    println!("Cases whose input.into() is compared by its encoding only: {}", reencoded_names.len());
+    for name in &reencoded_names {
+        println!("  into() encoded: {}", name);
+    }
     for name in &decode_only_names {
         println!("  decode-only: {}", name);
     }
@@ -1141,6 +1158,34 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
         TypeDef::Array { items, .. } => of_field(items, held),
         TypeDef::Direct { type_name, .. } => held.push(type_name),
     }
+}
+
+/// Whether a value inside one of this type has a computed field that only the message around
+/// it can tell, like a `length_of ../body`. `From<Input> for Output` has no message, so it
+/// leaves those fields zero, and `encode` computes them.
+fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
+    fn needs_message(computed: &serde_json::Value) -> bool {
+        let is_sum = computed["type"].as_str().map_or(false, |kind| kind.starts_with("sum_of"));
+        is_sum || computed["target"].as_str().map_or(false, |target| target.contains(['/', '[']) || target.starts_with("_root."))
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    if let Some(type_def) = schema.types.get(type_name) {
+        held_types(type_def, &mut pending);
+    }
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(type_def) = schema.types.get(name) else { continue };
+        if let TypeDef::Sequence { sequence, .. } = type_def {
+            if sequence.iter().filter_map(|field| field.computed.as_ref()).any(needs_message) {
+                return true;
+            }
+        }
+        held_types(type_def, &mut pending);
+    }
+    false
 }
 
 /// Whether the field's value can hold another value of the type the field is in.

@@ -1,100 +1,278 @@
 {
   "meta": {
-    "title": "Apache Parquet (container + page framing; Thrift metadata partially modeled)",
+    "title": "Apache Parquet",
     "version": "parquet-format 2.x / parquet.thrift",
-    "description": "Models the Apache Parquet file format in BinSchema. The OUTER CONTAINER and PAGE FRAMING map cleanly onto BinSchema's layout primitives (const magics, position_of offsets, length_of/crc32_of computed fields, opaque field-referenced payloads) — these are real and generate working codecs. The THRIFT TCompactProtocol metadata (page headers + footer) is only PARTIALLY expressible: BinSchema can emit the per-field header bytes as compile-time constants when the struct shape is fixed and fields are written in ascending field-id order, but it lacks two primitives Thrift needs, which are STUBBED below and called out explicitly:\n\n  STUB-1 (zigzag varint): Thrift encodes i16/i32/i64 as zigzag-then-LEB128. BinSchema's `varlength` has `leb128` but no signed/zigzag variant (see GAPS.md §4). We use `leb128`, which carries the correct VALUE but is NOT byte-identical to Thrift for the zigzag transform. Every such field is marked STUB-1.\n\n  STUB-2 (packed collection header): Thrift list/map headers pack `(count << 4) | element_type` into one byte with a 0xF escape for count>=15. That is a data-dependent shift-or with a conditional escape; BinSchema's `computed` system cannot express it. The footer's `schema` and `row_groups` lists therefore cannot be faithfully laid out; the footer BODY is modeled as one opaque `binary` blob (STUB-2) rather than field-by-field.\n\n  STUB-3 (compression/encoding): page bodies are RLE/dictionary/bit-packed then zstd/snappy-compressed. Those are algorithms, not layouts — BinSchema models the page body as an opaque length-prefixed byte array, exactly as it models ZIP's compressed `body`. This is by design, not a deficiency."
+    "description": "A whole Apache Parquet file: the magics, the column chunks with their pages, and the footer. Page headers and the footer are Thrift structs in the compact protocol, modeled field by field. This schema describes the files that Apache Arrow's C++ writer (pyarrow) produces for one row group with three required columns, one data page (V1) per column, no dictionary and no statistics. Thrift leaves out optional fields, and a field header holds the distance to the field before it, so a file with other fields needs other field headers.\n\nHow the compact protocol maps to BinSchema: a field header is one byte, (field id - previous field id) << 4 | type, which is a constant here because the fields that are present are fixed. The types used are I32 = 5, I64 = 6, BINARY = 8, LIST = 9 and STRUCT = 12. Integers are zigzag varlengths, a list is a packed_count array, a string has a leb128 length, and a struct ends with a zero byte.\n\nPage bodies are levels and values in their encodings (PLAIN, RLE, dictionary, ...), possibly compressed. Those are algorithms and not layouts, so a body is opaque bytes."
   },
   "config": {
     "endianness": "little_endian",
     "bit_order": "msb_first"
   },
   "types": {
-    "DataPageHeaderV1": {
-      "description": "Thrift DataPageHeader (parquet.thrift:678), nested inside PageHeader field 5. Fixed shape: all four required i32 fields, written in ascending field-id order, so each Thrift field-header byte is a compile-time constant 0x15 = (delta=1 << 4) | (type=I32=5). Terminated by a 0x00 stop byte.",
+    "ThriftString": {
+      "description": "Thrift BINARY: the length in bytes as an unsigned varint, then the text.",
+      "type": "string",
+      "kind": "length_prefixed",
+      "length_type": "varlength",
+      "length_encoding": "leb128",
+      "encoding": "utf8"
+    },
+    "EmptyStruct": {
+      "description": "A Thrift struct without any fields: only the stop byte.",
       "sequence": [
-        { "name": "fh_num_values", "type": "uint8", "const": 21, "description": "Thrift field header: 0x15 = (delta 1 << 4) | I32(5). Field id 1 = num_values." },
-        { "name": "num_values", "type": "varlength", "encoding": "leb128", "description": "STUB-1: Thrift zigzag-i32; we emit LEB128 (value-correct, not byte-identical)." },
-        { "name": "fh_encoding", "type": "uint8", "const": 21, "description": "Thrift field header: 0x15. Field id 2 = encoding." },
-        { "name": "encoding", "type": "varlength", "encoding": "leb128", "description": "STUB-1: Encoding enum (PLAIN=0, RLE_DICTIONARY=8, ...) as zigzag-i32; emitted LEB128." },
-        { "name": "fh_def_level_encoding", "type": "uint8", "const": 21, "description": "Thrift field header: 0x15. Field id 3 = definition_level_encoding." },
-        { "name": "definition_level_encoding", "type": "varlength", "encoding": "leb128", "description": "STUB-1." },
-        { "name": "fh_rep_level_encoding", "type": "uint8", "const": 21, "description": "Thrift field header: 0x15. Field id 4 = repetition_level_encoding." },
-        { "name": "repetition_level_encoding", "type": "varlength", "encoding": "leb128", "description": "STUB-1." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "DataPageHeaderV1": {
+      "description": "Thrift DataPageHeader.",
+      "sequence": [
+        { "name": "fh_num_values", "type": "uint8", "const": 21, "description": "0x15: field 1, I32." },
+        { "name": "num_values", "type": "varlength", "encoding": "zigzag", "description": "Number of values in the page, nulls included." },
+        { "name": "fh_encoding", "type": "uint8", "const": 21, "description": "0x15: field 2, I32." },
+        { "name": "encoding", "type": "varlength", "encoding": "zigzag", "description": "Encoding of the values: PLAIN = 0, RLE_DICTIONARY = 8, ..." },
+        { "name": "fh_def_level_encoding", "type": "uint8", "const": 21, "description": "0x15: field 3, I32." },
+        { "name": "definition_level_encoding", "type": "varlength", "encoding": "zigzag", "description": "RLE = 3." },
+        { "name": "fh_rep_level_encoding", "type": "uint8", "const": 21, "description": "0x15: field 4, I32." },
+        { "name": "repetition_level_encoding", "type": "varlength", "encoding": "zigzag", "description": "RLE = 3." },
+        { "name": "fh_statistics", "type": "uint8", "const": 28, "description": "0x1C: field 5, STRUCT." },
+        { "name": "statistics", "type": "EmptyStruct", "description": "Arrow writes this struct also when it has no statistics." },
         { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
       ]
     },
     "PageHeader": {
-      "description": "Thrift PageHeader (parquet.thrift:809). Models a V1 data page: required type/uncompressed_page_size/compressed_page_size (ids 1-3, I32) followed by the nested data_page_header struct (id 5, type STRUCT=12). The id 3→5 jump makes the nested-struct field header 0x2C = (delta 2 << 4) | STRUCT(12). crc (id 4, optional) is omitted, which is exactly why delta is 2.",
+      "description": "Thrift PageHeader of a V1 data page. The optional crc (field 4) is absent.",
       "sequence": [
-        { "name": "fh_type", "type": "uint8", "const": 21, "description": "0x15 = (delta 1 << 4) | I32(5). Field id 1 = type (PageType: DATA_PAGE=0)." },
-        { "name": "page_type", "type": "varlength", "encoding": "leb128", "description": "STUB-1: PageType enum as zigzag-i32." },
-        { "name": "fh_uncompressed", "type": "uint8", "const": 21, "description": "0x15. Field id 2 = uncompressed_page_size." },
-        { "name": "uncompressed_page_size", "type": "varlength", "encoding": "leb128", "description": "STUB-1. Pre-compression size — not derivable from the container (the uncompressed bytes are not stored), so the writer must supply it; left as a plain LEB128 input value." },
-        { "name": "fh_compressed", "type": "uint8", "const": 21, "description": "0x15. Field id 3 = compressed_page_size." },
+        { "name": "fh_type", "type": "uint8", "const": 21, "description": "0x15: field 1, I32." },
+        { "name": "page_type", "type": "varlength", "encoding": "zigzag", "description": "PageType: DATA_PAGE = 0." },
+        { "name": "fh_uncompressed", "type": "uint8", "const": 21, "description": "0x15: field 2, I32." },
+        { "name": "uncompressed_page_size", "type": "varlength", "encoding": "zigzag", "description": "Size of the body before compression. The file does not have those bytes, so the writer supplies it." },
+        { "name": "fh_compressed", "type": "uint8", "const": 21, "description": "0x15: field 3, I32." },
         {
           "name": "compressed_page_size",
           "type": "varlength",
-          "encoding": "leb128",
-          "description": "STUB-1 for the wire form, but the VALUE is computed faithfully by BinSchema: the on-disk length of the page body. This is the real win — length_of works.",
+          "encoding": "zigzag",
+          "description": "Size of the page body in the file, computed.",
           "computed": { "type": "length_of", "target": "../body" }
         },
-        { "name": "fh_data_page_header", "type": "uint8", "const": 44, "description": "0x2C = (delta 2 << 4) | STRUCT(12). Field id 5 = data_page_header (id 4 crc skipped)." },
-        { "name": "data_page_header", "type": "DataPageHeaderV1", "description": "Nested Thrift struct (real: BinSchema composes user types)." },
-        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte for PageHeader." }
+        { "name": "fh_data_page_header", "type": "uint8", "const": 44, "description": "0x2C: field 5, STRUCT. Field 4 (crc) is skipped." },
+        { "name": "data_page_header", "type": "DataPageHeaderV1", "description": "What is specific to a V1 data page." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
       ]
     },
     "Page": {
-      "description": "One page = its Thrift PageHeader followed by the page body. The body is the rep-levels + def-levels + encoded values, optionally dictionary/RLE/bit-packed and then zstd/snappy-compressed (STUB-3): opaque to the container, modeled as a field-referenced byte array whose length is the header's compressed_page_size — identical in spirit to ZIP's compressed `body`.",
+      "description": "A page: its header, and a body of compressed_page_size bytes.",
       "sequence": [
-        { "name": "header", "type": "PageHeader", "description": "Thrift page header (see PageHeader)." },
+        { "name": "header", "type": "PageHeader", "description": "Thrift page header." },
         {
           "name": "body",
           "type": "array",
           "kind": "field_referenced",
           "length_field": "header.compressed_page_size",
           "items": { "type": "uint8" },
-          "description": "STUB-3: opaque compressed+encoded page payload. BinSchema lays out the container; the codec/compressor produces these bytes externally."
+          "description": "Repetition levels, definition levels and values, encoded and compressed outside of BinSchema."
         }
       ]
     },
     "ColumnChunk": {
-      "description": "A column chunk = its pages written back to back. Modeled here as a single data page for tractability (real Parquet may prepend a dictionary page and append more data pages — all the same Page shape). Real: BinSchema arrays compose this trivially; the count would come from the footer, which is STUB-2 below.",
+      "description": "The pages of one column in one row group. One data page here; a file can have a dictionary page before it and more data pages behind it.",
       "sequence": [
-        { "name": "page", "type": "Page", "description": "The (only, in this model) data page of the chunk." }
+        { "name": "page", "type": "Page", "description": "The data page." }
       ]
     },
-    "FooterBody": {
-      "description": "STUB-2: the Thrift TCompactProtocol-encoded FileMetaData body (parquet.thrift:1364). FileMetaData contains list<SchemaElement> and list<RowGroup>, whose Thrift encoding begins with a packed collection header byte = (count << 4) | element_type (with a 0xF escape for count>=15). That is a data-dependent shift-or with a conditional escape, which BinSchema's `computed` cannot express. So unlike the page headers — whose shape is fixed and whose field-header bytes are therefore compile-time constants — the footer's variable-length lists cannot be laid out field-by-field. We reserve the whole footer body as one opaque blob the writer supplies; BinSchema still frames it (offset, length, trailing magic) faithfully.",
+    "SchemaRoot": {
+      "description": "The first SchemaElement of the footer: a group with all columns.",
       "sequence": [
+        { "name": "fh_first", "type": "uint8", "const": 53, "description": "0x35: field 3, I32. A group has no type (field 1), which tells it from a column." },
+        { "name": "repetition_type", "type": "varlength", "encoding": "zigzag", "description": "REQUIRED = 0, OPTIONAL = 1, REPEATED = 2." },
+        { "name": "fh_name", "type": "uint8", "const": 24, "description": "0x18: field 4, BINARY." },
+        { "name": "name", "type": "ThriftString", "description": "Name of the group." },
+        { "name": "fh_num_children", "type": "uint8", "const": 21, "description": "0x15: field 5, I32." },
+        { "name": "num_children", "type": "varlength", "encoding": "zigzag", "description": "Number of columns." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "SchemaColumn": {
+      "description": "SchemaElement of a column.",
+      "sequence": [
+        { "name": "fh_first", "type": "uint8", "const": 21, "description": "0x15: field 1, I32: the type of the column." },
+        { "name": "column_type", "type": "varlength", "encoding": "zigzag", "description": "BOOLEAN = 0, INT32 = 1, INT64 = 2, FLOAT = 4, DOUBLE = 5, BYTE_ARRAY = 6." },
+        { "name": "fh_repetition_type", "type": "uint8", "const": 37, "description": "0x25: field 3, I32. Field 2 (type_length) is skipped." },
+        { "name": "repetition_type", "type": "varlength", "encoding": "zigzag", "description": "REQUIRED = 0, OPTIONAL = 1, REPEATED = 2." },
+        { "name": "fh_name", "type": "uint8", "const": 24, "description": "0x18: field 4, BINARY." },
+        { "name": "name", "type": "ThriftString", "description": "Name of the column." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "PageEncodingStats": {
+      "description": "Thrift PageEncodingStats: how many pages of a type have an encoding.",
+      "sequence": [
+        { "name": "fh_page_type", "type": "uint8", "const": 21, "description": "0x15: field 1, I32." },
+        { "name": "page_type", "type": "varlength", "encoding": "zigzag", "description": "PageType: DATA_PAGE = 0." },
+        { "name": "fh_encoding", "type": "uint8", "const": 21, "description": "0x15: field 2, I32." },
+        { "name": "encoding", "type": "varlength", "encoding": "zigzag", "description": "PLAIN = 0, ..." },
+        { "name": "fh_count", "type": "uint8", "const": 21, "description": "0x15: field 3, I32." },
+        { "name": "count", "type": "varlength", "encoding": "zigzag", "description": "Number of pages." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "ColumnMetaData": {
+      "description": "Thrift ColumnMetaData: where the chunk of a column is, and what is in it.",
+      "sequence": [
+        { "name": "fh_type", "type": "uint8", "const": 21, "description": "0x15: field 1, I32." },
+        { "name": "column_type", "type": "varlength", "encoding": "zigzag", "description": "As in SchemaColumn." },
+        { "name": "fh_encodings", "type": "uint8", "const": 25, "description": "0x19: field 2, LIST." },
         {
-          "name": "thrift_filemetadata",
+          "name": "encodings",
           "type": "array",
-          "kind": "eof_terminated",
-          "items": { "type": "uint8" },
-          "description": "STUB-2: opaque TCompact-encoded FileMetaData. (eof_terminated only as a placeholder; in the real file its length is pinned by footer_len below.)"
-        }
+          "kind": "packed_count",
+          "element_type_tag": 5,
+          "items": { "type": "varlength", "encoding": "zigzag" },
+          "description": "list<Encoding>: the encodings used in the chunk."
+        },
+        { "name": "fh_path_in_schema", "type": "uint8", "const": 25, "description": "0x19: field 3, LIST." },
+        {
+          "name": "path_in_schema",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 8,
+          "items": { "type": "ThriftString" },
+          "description": "list<string>: the names that lead to the column."
+        },
+        { "name": "fh_codec", "type": "uint8", "const": 21, "description": "0x15: field 4, I32." },
+        { "name": "codec", "type": "varlength", "encoding": "zigzag", "description": "UNCOMPRESSED = 0, SNAPPY = 1, GZIP = 2, ZSTD = 6, ..." },
+        { "name": "fh_num_values", "type": "uint8", "const": 22, "description": "0x16: field 5, I64." },
+        { "name": "num_values", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Number of values in the chunk, nulls included." },
+        { "name": "fh_total_uncompressed_size", "type": "uint8", "const": 22, "description": "0x16: field 6, I64." },
+        { "name": "total_uncompressed_size", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Size of the pages before compression, with their headers." },
+        { "name": "fh_total_compressed_size", "type": "uint8", "const": 22, "description": "0x16: field 7, I64." },
+        {
+          "name": "total_compressed_size",
+          "type": "varlength",
+          "encoding": "zigzag",
+          "max_bytes": 10,
+          "description": "Size of the chunk in the file, computed.",
+          "computed": { "type": "length_of", "target": "../../../../chunks[corresponding<ColumnChunk>]" }
+        },
+        { "name": "fh_data_page_offset", "type": "uint8", "const": 38, "description": "0x26: field 9, I64. Field 8 (key_value_metadata) is skipped." },
+        {
+          "name": "data_page_offset",
+          "type": "varlength",
+          "encoding": "zigzag",
+          "max_bytes": 10,
+          "description": "Where the first data page is in the file."
+        },
+        { "name": "fh_encoding_stats", "type": "uint8", "const": 73, "description": "0x49: field 13, LIST. The index page, dictionary page and statistics (fields 10 to 12) are absent." },
+        {
+          "name": "encoding_stats",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 12,
+          "items": { "type": "PageEncodingStats" },
+          "description": "list<PageEncodingStats>."
+        },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "ColumnChunkInfo": {
+      "description": "Thrift ColumnChunk: the footer's entry for one ColumnChunk of the file.",
+      "sequence": [
+        { "name": "fh_file_offset", "type": "uint8", "const": 38, "description": "0x26: field 2, I64. Field 1 (file_path) is skipped: the chunk is in this file." },
+        { "name": "file_offset", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Deprecated, Arrow writes 0." },
+        { "name": "fh_meta_data", "type": "uint8", "const": 28, "description": "0x1C: field 3, STRUCT." },
+        { "name": "meta_data", "type": "ColumnMetaData", "description": "What is in the chunk." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "RowGroup": {
+      "description": "Thrift RowGroup.",
+      "sequence": [
+        { "name": "fh_columns", "type": "uint8", "const": 25, "description": "0x19: field 1, LIST." },
+        {
+          "name": "columns",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 12,
+          "items": { "type": "ColumnChunkInfo" },
+          "description": "list<ColumnChunk>, in the order of the columns in the schema."
+        },
+        { "name": "fh_total_byte_size", "type": "uint8", "const": 22, "description": "0x16: field 2, I64." },
+        { "name": "total_byte_size", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Size of all chunks before compression." },
+        { "name": "fh_num_rows", "type": "uint8", "const": 22, "description": "0x16: field 3, I64." },
+        { "name": "num_rows", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Number of rows in the row group." },
+        { "name": "fh_file_offset", "type": "uint8", "const": 38, "description": "0x26: field 5, I64. Field 4 (sorting_columns) is skipped." },
+        { "name": "file_offset", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Where the first page of the row group is in the file." },
+        { "name": "fh_total_compressed_size", "type": "uint8", "const": 22, "description": "0x16: field 6, I64." },
+        { "name": "total_compressed_size", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Size of all chunks in the file." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte. Field 7 (ordinal) is absent." }
+      ]
+    },
+    "ColumnOrder": {
+      "description": "Thrift union ColumnOrder with its only member, TYPE_ORDER.",
+      "sequence": [
+        { "name": "fh_type_order", "type": "uint8", "const": 28, "description": "0x1C: field 1, STRUCT." },
+        { "name": "type_order", "type": "EmptyStruct", "description": "TypeDefinedOrder." },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
+      ]
+    },
+    "FileMetaData": {
+      "description": "Thrift FileMetaData: the footer. It ends with its own stop byte, so a reader that comes from the front does not need footer_len.",
+      "sequence": [
+        { "name": "fh_version", "type": "uint8", "const": 21, "description": "0x15: field 1, I32." },
+        { "name": "version", "type": "varlength", "encoding": "zigzag", "description": "Version of the format." },
+        { "name": "fh_schema", "type": "uint8", "const": 25, "description": "0x19: field 2, LIST." },
+        {
+          "name": "schema",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 12,
+          "items": { "type": "choice", "choices": [{ "type": "SchemaRoot" }, { "type": "SchemaColumn" }] },
+          "description": "list<SchemaElement>: the root and then the columns. The first field header tells them apart."
+        },
+        { "name": "fh_num_rows", "type": "uint8", "const": 22, "description": "0x16: field 3, I64." },
+        { "name": "num_rows", "type": "varlength", "encoding": "zigzag", "max_bytes": 10, "description": "Number of rows in the file." },
+        { "name": "fh_row_groups", "type": "uint8", "const": 25, "description": "0x19: field 4, LIST." },
+        {
+          "name": "row_groups",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 12,
+          "items": { "type": "RowGroup" },
+          "description": "list<RowGroup>."
+        },
+        { "name": "fh_created_by", "type": "uint8", "const": 40, "description": "0x28: field 6, BINARY. Field 5 (key_value_metadata) is skipped." },
+        { "name": "created_by", "type": "ThriftString", "description": "The program that wrote the file." },
+        { "name": "fh_column_orders", "type": "uint8", "const": 25, "description": "0x19: field 7, LIST." },
+        {
+          "name": "column_orders",
+          "type": "array",
+          "kind": "packed_count",
+          "element_type_tag": 12,
+          "items": { "type": "ColumnOrder" },
+          "description": "list<ColumnOrder>: how the statistics of each column are sorted."
+        },
+        { "name": "stop", "type": "uint8", "const": 0, "description": "Thrift struct stop byte." }
       ]
     },
     "ParquetFile": {
-      "description": "Top-level Parquet layout (parquet-format README): leading magic, column chunks (each a sequence of pages), the Thrift FileMetaData footer, a 4-byte little-endian footer length, and the trailing magic. The framing — magics, the footer length via length_of, and (in a fuller model) per-chunk data_page_offset via position_of — is all REAL BinSchema. Only the footer's internal Thrift list layout is stubbed (STUB-2).",
+      "description": "The file: magic, column chunks, footer, length of the footer, magic. A reader normally starts at the end: it reads the last 8 bytes, goes back footer_len bytes, and finds the chunks through the footer.",
       "sequence": [
-        { "name": "magic_head", "type": "uint32", "const": 827474256, "description": "'PAR1' (0x50 0x41 0x52 0x31) read as little-endian u32 = 0x31524150." },
+        { "name": "magic_head", "type": "uint32", "const": 827474256, "description": "'PAR1' (0x50 0x41 0x52 0x31) as a little-endian number: 0x31524150." },
         {
           "name": "chunks",
           "type": "array",
           "kind": "fixed",
           "length": 3,
           "items": { "type": "ColumnChunk" },
-          "description": "One ColumnChunk per column. Modeled as scry's 3 metrics columns (fingerprint, ts, value). Real: BinSchema fixed array; the count in a fuller model is footer-driven."
+          "description": "One chunk for each column. In a real file their number is in the footer; here there are three columns."
         },
-        { "name": "footer", "type": "FooterBody", "description": "Thrift FileMetaData (body stubbed — STUB-2)." },
+        { "name": "footer", "type": "FileMetaData", "description": "Thrift FileMetaData." },
         {
           "name": "footer_len",
           "type": "uint32",
-          "description": "REAL: 4-byte little-endian length of the footer in bytes, computed by BinSchema.",
+          "description": "Size of the footer in bytes, computed.",
           "computed": { "type": "length_of", "target": "footer" }
         },
-        { "name": "magic_tail", "type": "uint32", "const": 827474256, "description": "Trailing 'PAR1'. Readers seek here, back up 4 bytes for footer_len, then back footer_len bytes to parse the footer." }
+        { "name": "magic_tail", "type": "uint32", "const": 827474256, "description": "'PAR1' again." }
       ]
     }
   }

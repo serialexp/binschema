@@ -17,7 +17,7 @@ import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContext
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { lengthTargetEncoding } from "./string-length-target.js";
-import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
+import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
  * Get all field names for a type (only for struct types with sequence)
@@ -366,11 +366,11 @@ function generateComputedValue(
       // For struct types: m.Target.CalculateSize()
       const goFieldName = toGoFieldName(target);
 
-      // Check if target is a discriminated_union (inline, calculates size via variant dispatch)
+      // Check if target is an inline union (calculates size via variant dispatch)
       if (containingFields) {
         const targetField = containingFields.find(f => f.name === target);
-        if (targetField && (targetField as any).type === 'discriminated_union') {
-          // For discriminated_union, we need to dispatch on variant type
+        if (targetField && ['choice', 'discriminated_union'].includes((targetField as any).type)) {
+          // For a union, we need to dispatch on variant type
           // This is complex inline code, handled by generateComputedFieldEncoding
           return `__DU_LENGTH_OF__`;
         }
@@ -1915,11 +1915,11 @@ function generateUnconditionalFieldSize(
         `${indent}\tif ${written} {`,
         `${indent}\t\tlength = ${length}`,
         `${indent}\t}`,
-        `${indent}\tsize += ${goVarlengthSizeExpr(field.encoding, `uint64(length${offset})`)} // ${name} (computed)`,
+        `${indent}\tsize += ${goVarlengthSizeExpr(field.encoding, `${goVarlengthNumberType(field.encoding)}(length${offset})`)} // ${name} (computed)`,
         `${indent}}`,
       ];
     }
-    return [`${indent}size += ${goVarlengthSizeExpr(field.encoding, `uint64(${length}${offset})`)} // ${name} (computed)`];
+    return [`${indent}size += ${goVarlengthSizeExpr(field.encoding, `${goVarlengthNumberType(field.encoding)}(${length}${offset})`)} // ${name} (computed)`];
   }
 
   if (field.const !== undefined) {
@@ -2559,9 +2559,21 @@ function generateEncodeField(
 
     // Everything else is computed as a uint64 and narrowed by the checked write
     const computedVarName = `${toGoFieldName(field.name)}_computed`;
-    if (computedValue === '__DU_LENGTH_OF__') {
-      // A discriminated_union is an interface value: assert that it can report its size
-      lines.push(`${indent}// Compute length_of discriminated_union field '${computed.target}'`);
+    const targetField = containingFields?.[targetIndex] as any;
+    if (computed.type === "length_of" && schema && targetField?.type !== "array" && dependsOnSurroundings(targetField, schema)) {
+      // CalculateSize knows only the value itself
+      const bytesVar = `${toGoFieldName(field.name)}_measured`;
+      // An inline union is an empty interface
+      const measured = `m.${toGoFieldName(target)}${computedValue === '__DU_LENGTH_OF__' ? ".(interface{ EncodeWithContext(*runtime.EncodingContext) ([]byte, error) })" : ""}`;
+      lines.push(`${indent}var ${computedVarName} uint64`);
+      lines.push(`${indent}${written ? `if ${written} ` : ""}{`);
+      lines.push(`${indent}\t${bytesVar}, err := ${measured}.EncodeWithContext(childCtx.Measuring())`);
+      lines.push(`${indent}\tif err != nil {`, `${indent}\t\treturn nil, err`, `${indent}\t}`);
+      lines.push(`${indent}\t${computedVarName} = uint64(len(${bytesVar}))`);
+      lines.push(`${indent}}`);
+    } else if (computedValue === '__DU_LENGTH_OF__') {
+      // An inline union is an interface value: assert that it can report its size
+      lines.push(`${indent}// Compute length_of union field '${computed.target}'`);
       lines.push(`${indent}var ${computedVarName} uint64`);
       lines.push(`${indent}if sizable, ok := m.${toGoFieldName(computed.target)}.(interface{ CalculateSize() int }); ok${written ? ` && (${written})` : ""} {`);
       lines.push(`${indent}\t${computedVarName} = uint64(sizable.CalculateSize())`);
@@ -2811,22 +2823,7 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
 
     case "varlength": {
       // Variable-length integer - use encoding-specific method
-      const varlengthEncoding = (field as any).encoding || "der";
-      const methodMap: { [key: string]: string } = {
-        'der': 'WriteVarlengthDER',
-        'leb128': 'WriteVarlengthLEB128',
-        'leb128_canonical': 'WriteVarlengthLEB128',
-        'ebml': 'WriteVarlengthEBML',
-        'vlq': 'WriteVarlengthVLQ',
-        'zigzag': 'WriteVarlengthZigZag',
-        'leb128_signed': 'WriteVarlengthSLEB128'
-      };
-      const method = methodMap[varlengthEncoding] || 'WriteVarlengthDER';
-      if (GO_FALLIBLE_VARLENGTH_WRITES.has(method)) {
-        lines.push(`${indent}if err := encoder.${method}(${fieldName}); err != nil { return nil, err }`);
-      } else {
-        lines.push(`${indent}encoder.${method}(${fieldName})`);
-      }
+      lines.push(goVarlengthWrite((field as any).encoding, fieldName, indent));
       break;
     }
 
@@ -4701,14 +4698,22 @@ function getPrimitiveSize(typeName: string): number {
 /** The varlength writers that cannot hold every uint64 and return an error. */
 const GO_FALLIBLE_VARLENGTH_WRITES: ReadonlySet<string> = new Set(["WriteVarlengthVLQ", "WriteVarlengthEBML"]);
 
-/** Go encoder method for an unsigned varlength encoding (default DER). */
+/** Go encoder method for a varlength encoding (default DER). The signed ones take an int64, the others a uint64. */
 function goVarlengthWriteMethod(encoding: string | undefined): string {
   switch (encoding || "der") {
+    case "der": return "WriteVarlengthDER";
     case "leb128": case "leb128_canonical": return "WriteVarlengthLEB128";
     case "ebml": return "WriteVarlengthEBML";
     case "vlq": return "WriteVarlengthVLQ";
-    default: return "WriteVarlengthDER";
+    case "zigzag": return "WriteVarlengthZigZag";
+    case "leb128_signed": return "WriteVarlengthSLEB128";
+    default: throw new Error(`Go generator: unknown varlength encoding '${encoding}'`);
   }
+}
+
+/** The Go type of the numbers in a varlength encoding. */
+function goVarlengthNumberType(encoding: string | undefined): string {
+  return isSignedVarlengthEncoding(encoding) ? "int64" : "uint64";
 }
 
 /** Go decoder method for an unsigned varlength encoding (default DER). */
@@ -4720,6 +4725,14 @@ function goVarlengthReadMethod(encoding: string | undefined): string {
     case "vlq": return "ReadVarlengthVLQ";
     default: return "ReadVarlengthDER";
   }
+}
+
+/** Statement writing `number`, which has the type of goVarlengthNumberType. */
+function goVarlengthWrite(encoding: string | undefined, number: string, indent: string): string {
+  const method = goVarlengthWriteMethod(encoding);
+  return GO_FALLIBLE_VARLENGTH_WRITES.has(method)
+    ? `${indent}if err := encoder.${method}(${number}); err != nil { return nil, err }`
+    : `${indent}encoder.${method}(${number})`;
 }
 
 /**
@@ -4742,10 +4755,7 @@ function goLengthWrite(lengthType: string, varlengthEncoding: string | undefined
     return `${indent}if err := encoder.WriteLength(uint64(${valueExpr}), ${widths[lengthType]}, runtime.${runtimeEndianness}); err != nil { return nil, err }`;
   }
   if (lengthType === "varlength") {
-    const method = goVarlengthWriteMethod(varlengthEncoding);
-    return GO_FALLIBLE_VARLENGTH_WRITES.has(method)
-      ? `${indent}if err := encoder.${method}(uint64(${valueExpr})); err != nil { return nil, err }`
-      : `${indent}encoder.${method}(uint64(${valueExpr}))`;
+    return goVarlengthWrite(varlengthEncoding, `${goVarlengthNumberType(varlengthEncoding)}(${valueExpr})`, indent);
   }
   throw new Error(`Go generator: unsupported length type '${lengthType}'`);
 }

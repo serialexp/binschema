@@ -1845,8 +1845,8 @@ function generateComputeComputedValue(
     const targetPath = `${selfRef}.${targetRust}`;
     const lines: string[] = [];
 
-    if ((targetField.type as string) === "discriminated_union") {
-      // Discriminated union — needs encoding to measure. Use unwrap_or_default
+    if (["choice", "discriminated_union"].includes(targetField.type as string)) {
+      // Union — needs encoding to measure. Use unwrap_or_default
       // so the From<Input> for Output path is infallible. If encoding fails,
       // the Output's len field will be 0 — which is wrong, but the subsequent
       // encode() recomputes it correctly via the encoder path. The From path
@@ -2032,7 +2032,7 @@ function generateFieldByteSizeExpr(
       }
     }
     case "varlength":
-      return isSignedVarlengthEncoding(fa.encoding) ? null : varlengthSize(accessor === "value" ? "*value" : accessor);
+      return varlengthSize(accessor === "value" ? "*value" : accessor);
     default: {
       if (schema.types && schema.types[t]) {
         // Composite — call .encode() on Input field.
@@ -2241,8 +2241,8 @@ function generateArrayVariantRefresh(
 /**
  * The compute helper emits `let X_computed: usize = ...;` for length-like
  * values and `: u32` for crc32. The Output field's actual Rust type may be
- * uint8/uint16/uint32/uint64/varlength — cast appropriately. For varlength
- * the Rust type is u64.
+ * uint8/uint16/uint32/uint64/varlength — cast appropriately. A varlength
+ * is an i64 in the signed encodings, and otherwise a u64.
  */
 function castComputedExprToFieldType(varName: string, field: Field): string {
   switch (field.type) {
@@ -2254,7 +2254,7 @@ function castComputedExprToFieldType(varName: string, field: Field): string {
     case "int16": return `${varName} as i16`;
     case "int32": return `${varName} as i32`;
     case "int64": return `${varName} as i64`;
-    case "varlength": return `${varName} as u64`;
+    case "varlength": return `${varName} as ${isSignedVarlengthEncoding(field.encoding) ? "i64" : "u64"}`;
     default:
       return varName;
   }

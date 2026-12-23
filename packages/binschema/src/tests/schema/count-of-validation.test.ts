@@ -35,7 +35,7 @@ const cases: Array<[description: string, field: Record<string, unknown>, message
   ["array of an enclosing type", { computed: { type: "count_of", target: "../../items" } }],
   ["varlength count", { type: "varlength", encoding: "leb128", computed: { type: "count_of", target: "items" } }],
   ["named varlength count", { type: "Count", computed: { type: "count_of", target: "items" } }],
-  ["named signed varlength count", { type: "Balance", computed: { type: "count_of", target: "items" } }, "needs an unsigned varlength encoding, got 'zigzag'"],
+  ["named signed varlength count", { type: "Balance", computed: { type: "count_of", target: "items" } }],
   ["struct as count", { type: "Point", computed: { type: "count_of", target: "items" } }, "must have unsigned integer or varlength type"],
   ["signed count", { type: "int8", computed: { type: "count_of", target: "items" } }, "must have unsigned integer or varlength type"],
   ["no target", { computed: { type: "count_of" } }, "missing 'target'"],

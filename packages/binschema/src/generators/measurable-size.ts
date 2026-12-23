@@ -139,7 +139,7 @@ function needsEncodingItself(field: any, schema: BinarySchema, containingFields?
 }
 
 /** Whether the size of a value of this type depends on the message around it. */
-function dependsOnSurroundings(definition: any, schema: BinarySchema, visited: Set<string>): boolean {
+export function dependsOnSurroundings(definition: any, schema: BinarySchema, visited: Set<string> = new Set()): boolean {
   const contains = (node: any): boolean => {
     if (!node || typeof node !== "object") return false;
     if (Array.isArray(node)) return node.some(contains);
@@ -162,7 +162,7 @@ function dependsOnSurroundings(definition: any, schema: BinarySchema, visited: S
  */
 export function mustEncodeToMeasure(fields: Field[], schema: BinarySchema, containingFields: Field[] = fields): boolean {
   return fields.some((field) => needsEncodingItself(field, schema, containingFields))
-    || dependsOnSurroundings(fields, schema, new Set());
+    || dependsOnSurroundings(fields, schema);
 }
 
 /**

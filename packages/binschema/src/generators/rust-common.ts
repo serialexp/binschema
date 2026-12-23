@@ -29,6 +29,10 @@ export function rustLengthPrefixSizeExpr(field: any, lenExpr: string): string {
       return `(((64 - (${v} | 1).leading_zeros() as usize) + 6) / 7)`;
     case "ebml":
       return `({ let v = ${v}; let mut n = 1usize; while n < 8 && v >= (1u64 << (7 * n)) - 1 { n += 1; } n })`;
+    case "zigzag":
+      return `({ let v = (${lenExpr}) as i64; ((64 - ((((v << 1) ^ (v >> 63)) as u64) | 1).leading_zeros() as usize) + 6) / 7 })`;
+    case "leb128_signed": // One bit more than the number, for the sign
+      return `({ let v = (${lenExpr}) as i64; ((65 - (v ^ (v >> 63)).leading_zeros() as usize) + 6) / 7 })`;
     default:
       throw new Error(`Unknown varlength length_encoding: ${field.length_encoding}`);
   }

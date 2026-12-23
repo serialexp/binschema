@@ -13,11 +13,12 @@ import { fixedWidthOf } from "../measurable-size.js";
 import { lengthTargetEncoding } from "../string-length-target.js";
 
 /**
- * Generate size dispatch code for a discriminated_union target field.
+ * Generate size dispatch code for a target field that is a discriminated_union, or a
+ * choice, whose value has the fields of the variant next to its type.
  * Dispatches on .type and calls each variant encoder's calculateSize.
- * Returns empty string if the field is not a discriminated_union.
+ * Returns empty string for any other field.
  */
-function generateDiscriminatedUnionSizeDispatch(
+function generateUnionSizeDispatch(
   targetFieldDef: any,
   targetPath: string,
   computedVar: string,
@@ -25,14 +26,16 @@ function generateDiscriminatedUnionSizeDispatch(
   contextVar: string,
   schema: BinarySchema
 ): string {
-  if (!targetFieldDef || targetFieldDef.type !== 'discriminated_union') {
+  const isChoice = targetFieldDef?.type === "choice";
+  if (!isChoice && targetFieldDef?.type !== "discriminated_union") {
     return "";
   }
-  const types = new Set<string>((targetFieldDef.variants || []).map((variant: any) => variant.type));
+  const types = new Set<string>((isChoice ? targetFieldDef.choices : targetFieldDef.variants).map((variant: any) => variant.type));
+  const variantPath = isChoice ? targetPath : `${targetPath}.value`;
   let code = "";
   for (const type of types) {
     code += `${code === "" ? indent : " else "}if (${targetPath}.type === '${type}') {\n`;
-    code += `${indent}  ${computedVar} = new ${encoderClassName(type)}().calculateSize(${targetPath}.value${contextArgument(type, contextVar, schema)});\n`;
+    code += `${indent}  ${computedVar} = new ${encoderClassName(type)}().calculateSize(${variantPath}${contextArgument(type, contextVar, schema)});\n`;
     code += `${indent}}`;
   }
   code += ` else {\n`;
@@ -85,9 +88,13 @@ export function getVarlengthWriteMethod(encoding: string): string {
     'leb128': 'writeVarlengthLEB128',
     'leb128_canonical': 'writeVarlengthLEB128',
     'ebml': 'writeVarlengthEBML',
-    'vlq': 'writeVarlengthVLQ'
+    'vlq': 'writeVarlengthVLQ',
+    'zigzag': 'writeVarlengthZigZag',
+    'leb128_signed': 'writeVarlengthSLEB128'
   };
-  return methodMap[encoding] || 'writeVarlengthDER'; // Default to DER
+  const method = methodMap[encoding];
+  if (!method) throw new Error(`TypeScript generator: unknown varlength encoding '${encoding}'`);
+  return method;
 }
 
 /** Field types that can carry a computed length, count, size or position. */
@@ -445,7 +452,7 @@ export function generateEncodeComputedField(
       indent += "  ";
     }
 
-    const unionDispatch = computed.encoding ? "" : generateDiscriminatedUnionSizeDispatch(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
+    const unionDispatch = computed.encoding ? "" : generateUnionSizeDispatch(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);
     const offset: number = computed.offset ?? 0;
     if (unionDispatch) {
       code += unionDispatch;

@@ -9,7 +9,7 @@
  * - Circular type dependencies
  */
 
-import { BinarySchema, Field, TypeDef, isEnumType } from "./binary-schema.js";
+import { BinarySchema, Field, TypeDef, isEnumType, isSignedVarlengthEncoding } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
@@ -341,7 +341,7 @@ function validateComputedField(
   const computed = field.computed;
   const number = resolveAlias(field, schema);
 
-  if (number.type === "varlength" && ["zigzag", "leb128_signed"].includes(number.encoding)) {
+  if (computed.type === "field_id_delta" && number.type === "varlength" && isSignedVarlengthEncoding(number.encoding)) {
     errors.push({
       path: `${path} (${field.name})`,
       message: `Computed field with type '${computed.type}' needs an unsigned varlength encoding, got '${number.encoding}'`

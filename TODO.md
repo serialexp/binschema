@@ -8,8 +8,26 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **A `position` of an instance cannot use `_root.` in a nested type**: the
   validator rejects it.
 
-- **The Parquet example cannot be decoded as a whole**: the footer of
-  `ParquetFile` is an `eof_terminated` stub that takes the bytes after it too.
+- **Positions behind something whose size is only known once encoded** are a
+  generation error in TypeScript, so `data_page_offset` in the Parquet example is
+  a value the writer supplies.
+
+- **Go `CalculateSize()` swallows encode errors** and returns 0. `length_of` a value
+  whose size depends on its surroundings no longer uses it; `sum_of_sizes`,
+  `sum_of_type_sizes` and selectors still do.
+
+- **Zig varlength `length_of` a selected item** works only for a whole item of an
+  array that comes earlier. Varlength `sum_of_sizes` and `position_of`, and a
+  selector with a path behind it, are refused.
+
+- **To check: `length_of` an earlier sibling with back references** is measured with
+  a dictionary that already has its names, which may give too small a size.
+
+- **Rust `input.into()` leaves computed fields zero in nested values that need the
+  message around them** (`length_of ../body`), and a sibling varlength size that
+  depends on them can be off by a byte. `encode()` computes all of them. The
+  harness compares such cases by re-encoding and lists them. Belongs with the API
+  decision in T5.
 
 - **`length_of ../field` of a named string or array type** counts the text or the
   items in some generators, and next to the field it is the encoded size of the
@@ -540,8 +558,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
 
 **Status: complete for the cases the test corpus currently exercises.**
 Rust suite: 320/320 passing, 756/756 tests. The `via_into == decoded`
-assertion in `rust/tests/compile_batch.rs` runs unconditionally for
-every Input/Output-split type.
+assertion in `rust/tests/compile_batch.rs` runs for every Input/Output-split
+type, except when a nested value has a computed field that needs the message.
 
 What `generateComputeComputedValue` (in
 `packages/binschema/src/generators/rust.ts`) now populates from Input

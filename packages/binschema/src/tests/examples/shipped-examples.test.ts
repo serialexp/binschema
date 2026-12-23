@@ -111,47 +111,157 @@ export const exampleMidiTestSuite = defineTestSuite({
   ],
 });
 
-export const exampleParquetTestSuite = defineTestSuite({
-  name: "example_parquet",
-  description: "examples/parquet.schema.json: a data page",
-  schema: example("parquet"),
-  test_type: "Page",
-  test_cases: [
-    {
-      description: "Page header with the computed size of the body behind it",
-      value: {
-        header: {
-          page_type: 0,
-          uncompressed_page_size: 200,
-          data_page_header: {
-            num_values: 5, encoding: 0, definition_level_encoding: 3, repetition_level_encoding: 3,
+/** A page of the metrics file: two values of 8 bytes. */
+const parquetPage = (body: number[]) => ({
+  header: {
+    page_type: 0,
+    uncompressed_page_size: 16,
+    data_page_header: {
+      num_values: 2, encoding: 0, definition_level_encoding: 3, repetition_level_encoding: 3, statistics: {},
+    },
+  },
+  body,
+});
+
+const parquetDecodedPage = (body: number[]) => ({
+  header: {
+    fh_type: 0x15, page_type: 0,
+    fh_uncompressed: 0x15, uncompressed_page_size: 16,
+    fh_compressed: 0x15, compressed_page_size: 16,
+    fh_data_page_header: 0x2c,
+    data_page_header: {
+      fh_num_values: 0x15, num_values: 2,
+      fh_encoding: 0x15, encoding: 0,
+      fh_def_level_encoding: 0x15, definition_level_encoding: 3,
+      fh_rep_level_encoding: 0x15, repetition_level_encoding: 3,
+      fh_statistics: 0x1c, statistics: { stop: 0 },
+      stop: 0,
+    },
+    stop: 0,
+  },
+  body,
+});
+
+/** The columns of the metrics file, their Parquet types, their two values, and where Arrow says their page is. */
+const PARQUET_COLUMNS = [
+  { name: "fingerprint", column_type: 2, body: [7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0], offset: 4 },
+  { name: "ts", column_type: 2, body: [0xe8, 3, 0, 0, 0, 0, 0, 0, 0xd0, 7, 0, 0, 0, 0, 0, 0], offset: 39 },
+  { name: "value", column_type: 5, body: [0, 0, 0, 0, 0, 0, 0xe0, 0x3f, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f], offset: 74 },
+];
+
+const parquetMetricsFile = {
+  chunks: PARQUET_COLUMNS.map(({ body }) => ({ page: parquetPage(body) })),
+  footer: {
+    version: 2,
+    schema: [
+      { type: "SchemaRoot", repetition_type: 0, name: "schema", num_children: 3 },
+      ...PARQUET_COLUMNS.map(({ name, column_type }) => ({ type: "SchemaColumn", column_type, repetition_type: 0, name })),
+    ],
+    num_rows: 2,
+    row_groups: [
+      {
+        columns: PARQUET_COLUMNS.map(({ name, column_type, offset }) => ({
+          file_offset: 0,
+          meta_data: {
+            column_type, encodings: [3, 0], path_in_schema: [name], codec: 0, num_values: 2,
+            total_uncompressed_size: 35, data_page_offset: offset,
+            encoding_stats: [{ page_type: 0, encoding: 0, count: 1 }],
           },
-        },
-        body: [0xaa, 0xbb, 0xcc],
+        })),
+        total_byte_size: 105, num_rows: 2, file_offset: 4, total_compressed_size: 105,
       },
-      decoded_value: {
-        header: {
-          fh_type: 0x15, page_type: 0,
-          fh_uncompressed: 0x15, uncompressed_page_size: 200,
-          fh_compressed: 0x15, compressed_page_size: 3,
-          fh_data_page_header: 0x2c,
-          data_page_header: {
-            fh_num_values: 0x15, num_values: 5,
-            fh_encoding: 0x15, encoding: 0,
-            fh_def_level_encoding: 0x15, definition_level_encoding: 3,
-            fh_rep_level_encoding: 0x15, repetition_level_encoding: 3,
+    ],
+    created_by: "parquet-cpp-arrow version 27.0.0",
+    column_orders: PARQUET_COLUMNS.map(() => ({ type_order: {} })),
+  },
+};
+
+const parquetDecodedMetricsFile = {
+  magic_head: 0x31524150,
+  chunks: PARQUET_COLUMNS.map(({ body }) => ({ page: parquetDecodedPage(body) })),
+  footer: {
+    fh_version: 0x15, version: 2,
+    fh_schema: 0x19,
+    schema: [
+      {
+        type: "SchemaRoot",
+        fh_first: 0x35, repetition_type: 0, fh_name: 0x18, name: "schema", fh_num_children: 0x15, num_children: 3, stop: 0,
+      },
+      ...PARQUET_COLUMNS.map(({ name, column_type }) => ({
+        type: "SchemaColumn",
+        fh_first: 0x15, column_type, fh_repetition_type: 0x25, repetition_type: 0, fh_name: 0x18, name, stop: 0,
+      })),
+    ],
+    fh_num_rows: 0x16, num_rows: 2,
+    fh_row_groups: 0x19,
+    row_groups: [
+      {
+        fh_columns: 0x19,
+        columns: PARQUET_COLUMNS.map(({ name, column_type, offset }) => ({
+          fh_file_offset: 0x26, file_offset: 0,
+          fh_meta_data: 0x1c,
+          meta_data: {
+            fh_type: 0x15, column_type,
+            fh_encodings: 0x19, encodings: [3, 0],
+            fh_path_in_schema: 0x19, path_in_schema: [name],
+            fh_codec: 0x15, codec: 0,
+            fh_num_values: 0x16, num_values: 2,
+            fh_total_uncompressed_size: 0x16, total_uncompressed_size: 35,
+            fh_total_compressed_size: 0x16, total_compressed_size: 35,
+            fh_data_page_offset: 0x26, data_page_offset: offset,
+            fh_encoding_stats: 0x49,
+            encoding_stats: [
+              { fh_page_type: 0x15, page_type: 0, fh_encoding: 0x15, encoding: 0, fh_count: 0x15, count: 1, stop: 0 },
+            ],
             stop: 0,
           },
           stop: 0,
-        },
-        body: [0xaa, 0xbb, 0xcc],
+        })),
+        fh_total_byte_size: 0x16, total_byte_size: 105,
+        fh_num_rows: 0x16, num_rows: 2,
+        fh_file_offset: 0x26, file_offset: 4,
+        fh_total_compressed_size: 0x16, total_compressed_size: 105,
+        stop: 0,
       },
-      bytes: [
-        0x15, 0, 0x15, 0xc8, 0x01, 0x15, 3, 0x2c,
-        0x15, 5, 0x15, 0, 0x15, 3, 0x15, 3, 0,
-        0,
-        0xaa, 0xbb, 0xcc,
-      ],
+    ],
+    fh_created_by: 0x28, created_by: "parquet-cpp-arrow version 27.0.0",
+    fh_column_orders: 0x19,
+    column_orders: PARQUET_COLUMNS.map(() => ({ fh_type_order: 0x1c, type_order: { stop: 0 }, stop: 0 })),
+    stop: 0,
+  },
+  footer_len: 237,
+  magic_tail: 0x31524150,
+};
+
+// The file that pyarrow 27.0.0 writes for three required columns (int64, int64, float64) and two rows:
+//   pq.write_table(table, path, compression="NONE", use_dictionary=False, write_statistics=False,
+//                  store_schema=False, data_page_version="1.0")
+const PARQUET_METRICS_BYTES = [...Buffer.from(`
+  50 41 52 31 15 00 15 20 15 20 2c 15 04 15 00 15 06 15 06 1c 00 00 00 07 00 00 00 00 00 00 00 07
+  00 00 00 00 00 00 00 15 00 15 20 15 20 2c 15 04 15 00 15 06 15 06 1c 00 00 00 e8 03 00 00 00 00
+  00 00 d0 07 00 00 00 00 00 00 15 00 15 20 15 20 2c 15 04 15 00 15 06 15 06 1c 00 00 00 00 00 00
+  00 00 00 e0 3f 00 00 00 00 00 00 f8 3f 15 04 19 4c 35 00 18 06 73 63 68 65 6d 61 15 06 00 15 04
+  25 00 18 0b 66 69 6e 67 65 72 70 72 69 6e 74 00 15 04 25 00 18 02 74 73 00 15 0a 25 00 18 05 76
+  61 6c 75 65 00 16 04 19 1c 19 3c 26 00 1c 15 04 19 25 06 00 19 18 0b 66 69 6e 67 65 72 70 72 69
+  6e 74 15 00 16 04 16 46 16 46 26 08 49 1c 15 00 15 00 15 02 00 00 00 26 00 1c 15 04 19 25 06 00
+  19 18 02 74 73 15 00 16 04 16 46 16 46 26 4e 49 1c 15 00 15 00 15 02 00 00 00 26 00 1c 15 0a 19
+  25 06 00 19 18 05 76 61 6c 75 65 15 00 16 04 16 46 16 46 26 94 01 49 1c 15 00 15 00 15 02 00 00
+  00 16 d2 01 16 04 26 08 16 d2 01 00 28 20 70 61 72 71 75 65 74 2d 63 70 70 2d 61 72 72 6f 77 20
+  76 65 72 73 69 6f 6e 20 32 37 2e 30 2e 30 19 3c 1c 00 00 1c 00 00 1c 00 00 00 ed 00 00 00 50 41
+  52 31
+`.replace(/\s+/g, ""), "hex")];
+
+export const exampleParquetTestSuite = defineTestSuite({
+  name: "example_parquet",
+  description: "examples/parquet.schema.json: a file written by Apache Arrow",
+  schema: example("parquet"),
+  test_type: "ParquetFile",
+  test_cases: [
+    {
+      description: "Two rows of the columns fingerprint, ts and value",
+      value: parquetMetricsFile,
+      decoded_value: parquetDecodedMetricsFile,
+      bytes: PARQUET_METRICS_BYTES,
     },
   ],
 });
