@@ -10,11 +10,11 @@ import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
-import { pointerLayout } from "./back-reference.js";
+import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
@@ -1204,7 +1204,7 @@ function generateTypeAlias(name: string, typeDef: any, defaultEndianness: string
     name: "value",
     type: typeDef.type,
     ...typeDef,
-    isAliasValue: true,
+    aliasOf: typeDef,
   };
 
   lines.push(...generateStruct(name, [field], undefined, schema));
@@ -1238,7 +1238,10 @@ function generateStringAliasFunctions(goName: string, typeDef: any, defaultEndia
     ``,
     `// Decode${goName} decodes a ${goName} that is a message of its own.`,
     `func Decode${goName}(bytes []byte) (*${goName}, error) {`,
-    `\tdecoder := runtime.NewBitStreamDecoder(bytes, runtime.${bitOrder})`,
+    `\treturn decode${goName}WithDecoder(runtime.NewBitStreamDecoder(bytes, runtime.${bitOrder}))`,
+    `}`,
+    ``,
+    `func decode${goName}WithDecoder(decoder *runtime.BitStreamDecoder) (*${goName}, error) {`,
     `\tvar result struct{ Value string }`,
     ...generateDecodeString(field, "Value", "value", defaultEndianness, "\t"),
     `\treturn &result.Value, nil`,
@@ -2686,6 +2689,9 @@ function generateEncodeFieldImpl(field: Field, fieldName: string, endianness: st
   // Type references resolve here, leaving the switch exhaustive over keywords.
   const fieldType = field.type;
   if (!isBuiltinFieldType(fieldType)) {
+    if (schema && isPointedTo(fieldType, schema)) {
+      lines.push(`${indent}{`, ...goRecordValue(fieldName, fieldType, schema, `${indent}\t`, "err"), `${indent}}`);
+    }
     // Check if this is a string type alias — inline encoding
     if (schema && isStringTypeAlias(fieldType, schema)) {
       const typeDef = schema.types[fieldType] as any;
@@ -2842,10 +2848,6 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
   if (typeof valueType === "object") {
     // Inline type object — spread all properties
     valueField = { name: "", ...valueType };
-  } else if (schema && isStringTypeAlias(valueType, schema)) {
-    // String type alias — inline the string encoding config
-    const typeDef = schema.types[valueType] as any;
-    valueField = { name: "", ...typeDef };
   } else {
     valueField = { name: "", type: valueType };
   }
@@ -3024,7 +3026,7 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
   }
   return [
     `${indent}{ // corresponding<T> selectors in the items need to know which one they are in`,
-    `${indent}\tchildCtx := childCtx.EnterArray(${field.isAliasValue ? "childCtx.ArrayName" : `"${name}"`})`,
+    `${indent}\tchildCtx := childCtx.EnterArray(${field.aliasOf ? "childCtx.ArrayName" : `"${name}"`})`,
     ...generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent + "\t", [
       `childCtx.CurrentArray.NextItem(${goUnionTypes(items, schema) ? goItemVar(fieldName) : "nil"})`,
     ], schema),
@@ -3131,10 +3133,7 @@ function generateEncodeArrayItems(
     // Just encode items - no prefix, no terminator
   }
 
-  // For string type aliases, inline the encoding config
-  const itemField: Field = schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema)
-    ? { name: "", ...(schema.types[items.type] as any) }
-    : { name: "", type: items.type, ...(items as any) };
+  const itemField: Field = { name: "", type: items.type, ...(items as any) };
 
   // Delta transform: loop-local i64 accumulator holding the previous absolute
   // value. Each element is written as value[i] - prev using the item's own
@@ -3264,12 +3263,19 @@ function goNestedContext(definition: unknown, offset: string, schema?: BinarySch
   return references ? "childCtx" : "nil";
 }
 
-/** Tells where the value that comes next, a pointer to this type, is, for the back references after it. */
+/** The bytes that back references know a value of this type, or a pointer to it, by. */
+function goValueInFull(value: string, typeName: string, schema?: BinarySchema): string {
+  const isText = (schema?.types[typeName] as any)?.type === "string";
+  if (isText && isStringTypeAlias(typeName, schema!)) return `Encode${toGoTypeName(typeName)}(${value})`;
+  const receiver = value.startsWith("*") ? `(${value})` : value;
+  return isText ? `${receiver}.Encode()` : `childCtx.EncodeInFull(${receiver}.EncodeWithContext)`;
+}
+
+/** Tells where the value that comes next, of this type or a pointer to it, is, for the back references after it. */
 function goRecordValue(value: string, typeName: string, schema: BinarySchema, indent: string, errorExpr: string): string[] {
-  const isText = (schema.types[typeName] as any)?.type === "string";
   return [
     `${indent}// A later back reference may point here`,
-    `${indent}encoded, err := ${isText ? `${value}.Encode()` : `childCtx.EncodeInFull(${value}.EncodeWithContext)`}`,
+    `${indent}encoded, err := ${goValueInFull(value, typeName, schema)}`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${errorExpr}`,
     `${indent}}`,
@@ -3735,7 +3741,12 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       return lines; // Early return - union handling includes assignment
 
     case "back_reference":
-      lines.push(...generateDecodeBackReference(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName));
+      if (fieldName) {
+        // A block of its own, as a struct may hold several back references
+        lines.push(`${indent}{`, ...generateDecodeBackReference(field as any, fieldName, varName, endianness, runtimeEndianness, indent + "\t", schema, parentTypeName), `${indent}}`);
+      } else {
+        lines.push(...generateDecodeBackReference(field as any, fieldName, varName, endianness, runtimeEndianness, indent, schema, parentTypeName));
+      }
       return lines; // Early return - back reference handling includes assignment
 
     case "compressed":
@@ -4501,9 +4512,9 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     ((schema.types[items.type] as any).type === "discriminated_union" ||
      (schema.types[items.type] as any).variants !== undefined);
   const isStringAlias = schema && typeof items.type === "string" && isStringTypeAlias(items.type, schema);
-  const isStructItem = !isBuiltinFieldType(items.type) &&
-    !isDiscriminatedUnionTypeRef &&
-    !isStringAlias;
+  const isStructItem = items.type === "back_reference"
+    ? (schema?.types[items.target_type] as any)?.type !== "discriminated_union"
+    : !isBuiltinFieldType(items.type) && !isDiscriminatedUnionTypeRef && !isStringAlias;
   let itemValue = isStructItem ? `*${itemVar}` : itemVar;
 
   // Delta transform: the decoded value is a delta; reconstruct the absolute via
@@ -5278,8 +5289,10 @@ function generateEncodeInlineChoice(
 
   for (const choice of choices) {
     const variantTypeName = toGoTypeName(choice.type);
+    const error = `fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`;
     lines.push(`${indent}case *${variantTypeName}:`);
-    lines.push(...generateNestedEncode(choice.type, schema, "v", "variantNested", `${indent}\t`, `fmt.Errorf("failed to encode ${choice.type} variant: %w", err)`));
+    if (schema && isPointedTo(choice.type, schema)) lines.push(...goRecordValue("v", choice.type, schema, `${indent}\t`, error));
+    lines.push(...generateNestedEncode(choice.type, schema, "v", "variantNested", `${indent}\t`, error));
   }
 
   lines.push(`${indent}default:`);
@@ -5303,23 +5316,39 @@ function generateEncodeBackReferenceImpl(
   const { target_type: targetType } = field;
   const { storage, size, mask, marker, relative } = pointerLayout(field);
   const error = `fmt.Errorf("failed to encode back_reference target: %w", err)`;
-  const writePointer = `encoder.Write${storage.replace("u", "U")}(${marker}|${storage}(offset)${storage === "uint8" ? "" : `, runtime.${runtimeEndianness}`})`;
+  const writePointer = (value: string) => `encoder.Write${storage.replace("u", "U")}(${value}${storage === "uint8" ? "" : `, runtime.${runtimeEndianness}`})`;
 
   const isText = (schema?.types[targetType] as any)?.type === "string";
-  const encodeText = schema && isStringTypeAlias(targetType, schema) ? `Encode${toGoTypeName(targetType)}(${fieldName})` : `${fieldName}.Encode()`;
+  // A block of its own, as a struct may hold several back references
+  const inner = `${indent}\t`;
+  const writeInFull = isText
+    ? [`${inner}\tencoder.WriteBytes(target)`]
+    : generateNestedEncode(targetType, schema, fieldName.startsWith("*") ? `(${fieldName})` : fieldName, "targetNested", `${inner}\t`, error);
+  // An alias has a copy of the definition in the schema
+  const isRequired = schema && isRequiredPointer(field.aliasOf ?? field, schema);
   return [
-    `${indent}// What it would be without anything before it to point to`,
-    `${indent}target, err := ${isText ? encodeText : `childCtx.EncodeInFull(${fieldName}.EncodeWithContext)`}`,
-    `${indent}if err != nil {`,
-    `${indent}\treturn nil, ${error}`,
-    `${indent}}`,
-    `${indent}if offset, ok := childCtx.${relative ? `RecordedDistance(target, encoder, ${size})` : "RecordedOffset(target)"}; ok && offset&${mask} == offset {`,
-    `${indent}\t${writePointer}`,
-    `${indent}} else {`,
-    `${indent}\tchildCtx.${schema && pointsToLatest(schema) ? "RecordLatestValue" : "RecordValue"}(target, encoder)`,
-    ...(isText
-      ? [`${indent}\tencoder.WriteBytes(target)`]
-      : generateNestedEncode(targetType, schema, fieldName, "targetNested", `${indent}\t`, error)),
+    `${indent}{`,
+    `${inner}// What it would be without anything before it to point to`,
+    `${inner}target, err := ${goValueInFull(fieldName, targetType, schema)}`,
+    `${inner}if err != nil {`,
+    `${inner}\treturn nil, ${error}`,
+    `${inner}}`,
+    `${inner}if offset, ok := childCtx.${relative ? `RecordedDistance(target, encoder, ${size})` : "RecordedOffset(target)"}; ok && offset&${mask} == offset {`,
+    `${inner}\t${writePointer(`${marker}|${storage}(offset)`)}`,
+    ...(isRequired ? [
+      `${inner}} else if childCtx.IsInFull() {`,
+      ...writeInFull,
+      `${inner}} else if childCtx.IsMeasuring() {`,
+      `${inner}\t// What it points to may come once this is written`,
+      `${inner}\t${writePointer(marker)}`,
+      `${inner}} else {`,
+      `${inner}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "%s", ${JSON.stringify(nothingToPointTo(field))})`,
+    ] : [
+      `${inner}} else {`,
+      `${inner}\tchildCtx.${schema && pointsToLatest(schema) ? "RecordLatestValue" : "RecordValue"}(target, encoder)`,
+      ...writeInFull,
+    ]),
+    `${inner}}`,
     `${indent}}`,
   ];
 }

@@ -244,6 +244,7 @@ function zigValueType(field: any, schema: any, alias: string): string {
     case "varlength": return varlengthIsSigned(field) ? "i64" : "u64";
     case "choice": case "discriminated_union": return `${alias}.${unionTypeName(field)}`;
     case "compressed": return zigValueType(compressedInner(field), schema, alias);
+    case "back_reference": return zigValueType({ type: field.target_type }, schema, alias);
   }
   const resolved = resolveAlias(schema, field.type);
   if (isNumber(resolved)) return zigValueType(resolved, schema, alias);
@@ -255,6 +256,7 @@ function zigValueType(field: any, schema: any, alias: string): string {
       if (isRecursiveArray(field.type, schema)) return `${alias}.${zigTypeName(resolveAliasName(schema, field.type))}`;
       return `[]const ${zigValueType(itemField(resolved.items), schema, alias)}`;
     case "enum": return enumReprType(resolved);
+    case "back_reference": return zigValueType({ type: resolved.target_type }, schema, alias);
     case "choice": case "discriminated_union": return `${alias}.${unionTypeName(resolved)}`;
     default: throw new UnsupportedValue(`value type for '${field.type}'`);
   }
@@ -320,6 +322,8 @@ function valueExpr(field: any, value: any, schema: any, alias: string): string {
   // A compressed region's value is the inner type on both sides (the framing is
   // consumed, never in the value), so construct the inner value directly.
   if (field.type === "compressed") return valueExpr(compressedInner(field), value, schema, alias);
+  // A pointer's value is what it points to.
+  if (field.type === "back_reference") return valueExpr({ type: field.target_type }, value, schema, alias);
 
   // Type reference.
   const resolved = resolveAlias(schema, field.type);
@@ -335,6 +339,7 @@ function valueExpr(field: any, value: any, schema: any, alias: string): string {
     }
     case "struct": return structValue(field.type, resolved, value, schema, alias);
     case "enum": return intLiteral(value);
+    case "back_reference": return valueExpr({ type: resolved.target_type }, value, schema, alias);
     case "choice": return choiceValue(resolved, value, schema, alias);
     case "discriminated_union": return duValue(resolved, value, schema, alias);
     default: throw new UnsupportedValue(`value for type '${field.type}'`);

@@ -641,10 +641,6 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
   // Special handling for back_reference type aliases
   if (typeDef.type === "back_reference") {
     const targetType = typeDef.target_type;
-    const { storage, mask, relative } = pointerLayout(typeDef);
-    const backRefEndianness = typeDef.endianness || defaultEndianness;
-    const rustEndianness = mapEndianness(backRefEndianness);
-
     // Get the Rust type name for the target type
     const targetRustTypeName = toRustTypeName(targetType);
     const targetTypeDef = schema.types[targetType];
@@ -673,36 +669,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
     // Generate decode_with_decoder method
     lines.push(`    pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {`);
     const bodyStart = lines.length;
-    lines.push(`        // Read the reference value (${storage})`);
-
-    // Read the storage value
-    switch (storage) {
-      case "uint8":
-        lines.push(`        let reference_value = decoder.read_uint8()?;`);
-        break;
-      case "uint16":
-        lines.push(`        let reference_value = decoder.read_uint16(Endianness::${rustEndianness})?;`);
-        break;
-      case "uint32":
-        lines.push(`        let reference_value = decoder.read_uint32(Endianness::${rustEndianness})?;`);
-        break;
-      default:
-        lines.push(`        let reference_value = decoder.read_uint16(Endianness::${rustEndianness})?;`);
-    }
-
-    lines.push(`        let offset = (reference_value & ${mask}) as usize;`);
-    lines.push(``);
-    lines.push(`        // Save current position and seek to the referenced offset`);
-    lines.push(`        let outer_view = decoder.view_input();`);
-
-    lines.push(`        decoder.${relative ? "seek_back" : "seek"}(offset)?;`);
-
-    lines.push(``);
-    lines.push(`        // Decode the target type at the referenced position`);
-    lines.push(`        let value = ${targetDecodeName}::decode_with_decoder(decoder)?;`);
-    lines.push(``);
-    lines.push(`        // Restore position`);
-    lines.push(`        decoder.restore(outer_view);`);
+    lines.push(...generateDecodeBackReference(typeDef, "value", defaultEndianness, "        ", schema));
     lines.push(``);
     lines.push(`        Ok(Self(${boxed ? `${BOX}::new(value)` : "value"}))`);
     guardNesting(lines, bodyStart, schemaTypeName, schema);
@@ -2750,6 +2717,10 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       break;
     }
 
+    case "back_reference":
+      lines.push(...generateDecodeBackReference(field, varName, defaultEndianness, indent, schema));
+      break;
+
     case "choice": {
       // Inline choice type - generate the choice enum name from choices
       const choiceFieldAny = field as any;
@@ -3574,6 +3545,12 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       break;
     }
     // What these need besides the value stays in a block of their own
+    case "back_reference":
+      lines.push(`${indent}let item = {`);
+      lines.push(...generateDecodeBackReference(items, "target", defaultEndianness, `${indent}    `, schema));
+      lines.push(`${indent}    target`);
+      lines.push(`${indent}};`);
+      break;
     case "string":
       lines.push(`${indent}let item = {`);
       lines.push(...generateDecodeString(items, "text", endianness, `${indent}    `, aligned));

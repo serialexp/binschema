@@ -7,6 +7,7 @@
 import type { BinarySchema } from "../schema/binary-schema.js";
 import { pointerLayout } from "./back-reference.js";
 import { nestingTypes, referencedTypes } from "./recursion.js";
+import { isBuiltinFieldType } from "../schema/field-types.js";
 
 /** What encoding a type takes from the context, for itself or for a type inside it. */
 export interface EncodeContextNeeds {
@@ -28,8 +29,11 @@ interface ContextAnalysis {
   selectedFields: ReadonlySet<string>;
   hasBackReferences: boolean;
   hasRelativeBackReferences: boolean;
-  /** The types that a back_reference points to. */
+  /** The types whose values a back_reference points to: no aliases, and what a union holds instead of the union. */
   targets: ReadonlySet<string>;
+  /** The definitions of back references that stand where their target may stand too. */
+  optionalPointers: ReadonlySet<unknown>;
+  hasRequiredPointers: boolean;
 }
 
 const NONE: EncodeContextNeeds = { references: false, correlates: false, offsets: false };
@@ -80,6 +84,74 @@ export function arrayDefinition(field: any, types: Record<string, any>): any {
   return definition?.type === "array" ? definition : undefined;
 }
 
+/** The type that a name stands for, which is another one if it is an alias. */
+export function finalType(name: string, types: Record<string, any>): string {
+  const seen = new Set<string>();
+  while (types[name] && !isBuiltinFieldType(types[name].type) && types[types[name].type] && !seen.has(name)) {
+    seen.add(name);
+    name = types[name].type;
+  }
+  return name;
+}
+
+/** The types that a union can hold. */
+function memberTypes(definition: any, types: Record<string, any>): string[] {
+  return (definition?.variants?.length ? definition.variants : definition?.choices ?? [])
+    .filter((member: any) => typeof member.type === "string")
+    .map((member: any) => finalType(member.type, types));
+}
+
+/** The types a value of a type is written as. Those of a union are the ones it can hold in full. */
+function writtenTypes(name: string, types: Record<string, any>, seen: ReadonlySet<string> = new Set()): string[] {
+  const type = finalType(name, types);
+  const members = memberTypes(types[type], types);
+  if (members.length === 0 || seen.has(type)) return [type];
+  return members
+    .filter((member) => types[member]?.type !== "back_reference")
+    .flatMap((member) => writtenTypes(member, types, new Set([...seen, type])));
+}
+
+/** The names of the types that a node itself says a value has. */
+function namedTypes(node: any): string[] {
+  return [node.type, node.items, node.value_type]
+    .filter((name) => typeof name === "string")
+    .map((name: string) => name.match(/^\w+<(.+)>$/)?.[1] ?? name);
+}
+
+/**
+ * The definitions of named back references by how they are used. A union that peeks at what
+ * comes next and has the target as a member too reads the value in full just as well. In
+ * any other place the decoder expects a pointer.
+ */
+export function pointerUses(schema: BinarySchema): { optional: ReadonlyMap<unknown, string>; required: ReadonlyMap<unknown, string> } {
+  const types = (schema.types ?? {}) as Record<string, any>;
+  const optional = new Map<unknown, string>();
+  const required = new Map<unknown, string>();
+  const choosing = new Set<unknown>();
+  const definitions = new Set<unknown>(Object.values(types));
+  visitNodes(types, (node) => {
+    if (node.variants?.length && node.discriminator?.peek) {
+      const members = new Set(memberTypes(node, types));
+      for (const variant of node.variants) {
+        const pointer = types[finalType(variant.type, types)];
+        if (pointer?.type !== "back_reference" || typeof pointer.target_type !== "string") continue;
+        if (!writtenTypes(pointer.target_type, types).every((type) => members.has(type))) continue;
+        optional.set(pointer, finalType(variant.type, types));
+        choosing.add(variant);
+      }
+    }
+    if (choosing.has(node)) return;
+    // A definition that is only another name for one is no use of it
+    const { type: _, ...contents } = node;
+    const uses = namedTypes(definitions.has(node) ? contents : node);
+    for (const name of [...uses, ...(typeof node.target_type === "string" ? [node.target_type] : [])]) {
+      const type = finalType(name, types);
+      if (types[type]?.type === "back_reference") required.set(types[type], type);
+    }
+  });
+  return { optional, required };
+}
+
 const cache = new WeakMap<BinarySchema, ContextAnalysis>();
 
 function analyze(schema: BinarySchema): ContextAnalysis {
@@ -95,10 +167,15 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   let hasBackReferences = false;
   let hasRelativeBackReferences = false;
   const targets = new Set<string>();
+  const optionalPointers = new Set(pointerUses(schema).optional.keys());
+  let hasRequiredPointers = false;
   visitNodes(types, (node) => {
     if (node.type === "back_reference") {
       hasBackReferences = true;
-      targets.add(node.target_type);
+      if (!optionalPointers.has(node)) hasRequiredPointers = true;
+      if (typeof node.target_type === "string") {
+        for (const type of writtenTypes(node.target_type, types)) targets.add(type);
+      }
       if (pointerLayout(node).relative) hasRelativeBackReferences = true;
     }
     for (const path of contextPaths(node)) {
@@ -115,7 +192,7 @@ function analyze(schema: BinarySchema): ContextAnalysis {
     }
   });
 
-  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets };
+  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets, optionalPointers, hasRequiredPointers };
   const own = new Map<string, EncodeContextNeeds>();
   const users = new Map<string, string[]>(Object.keys(types).map((name) => [name, []]));
   for (const [name, typeDef] of Object.entries(types)) {
@@ -142,7 +219,9 @@ function analyze(schema: BinarySchema): ContextAnalysis {
 }
 
 function canBePointedTo(typeName: string, { types, targets, hasBackReferences }: Omit<ContextAnalysis, "needs">): boolean {
-  return targets.has(typeName) || (hasBackReferences && types[typeName]?.type === "string");
+  if (targets.has(typeName)) return true;
+  // A text whose length is in another field cannot be read from somewhere else
+  return hasBackReferences && types[typeName]?.type === "string" && types[typeName].kind !== "field_referenced";
 }
 
 function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<ContextAnalysis, "needs">): EncodeContextNeeds {
@@ -155,8 +234,7 @@ function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<Co
     if (node.type === "back_reference") offsets = true;
     // Positions count from the start of the message
     if (node.computed?.type === "position_of" || analysis.positionedArrays.has(node.name) || analysis.positionedFields.has(node.name)) offsets = true;
-    // What a union holds is something a later back_reference can point to
-    if ([...(node.variants?.length ? node.variants : []), ...(node.choices ?? [])].some((variant: any) => canBePointedTo(variant.type, analysis))) offsets = true;
+    if (namedTypes(node).some((type) => canBePointedTo(type, analysis))) offsets = true;
   });
   return { references, correlates, offsets };
 }
@@ -216,11 +294,24 @@ export function hasBackReferences(schema: BinarySchema): boolean {
 }
 
 /**
- * Whether a union with a value of this type in it remembers where that is, for the
+ * Whether what writes a value of this type, by its name, remembers where that is, for the
  * back_references that follow. Those point to the same bytes, so to any text.
  */
 export function isPointedTo(typeName: string, schema: BinarySchema): boolean {
   return canBePointedTo(typeName, analyze(schema));
+}
+
+/**
+ * Whether a back reference with this definition, the one in the schema and no copy of it,
+ * has to be a pointer, since the decoder reads one there and nothing else. Without anything
+ * to point to it cannot be encoded.
+ */
+export function isRequiredPointer(definition: unknown, schema: BinarySchema): boolean {
+  return !analyze(schema).optionalPointers.has(definition);
+}
+
+export function hasRequiredPointers(schema: BinarySchema): boolean {
+  return analyze(schema).hasRequiredPointers;
 }
 
 /**

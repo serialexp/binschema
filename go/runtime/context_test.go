@@ -124,3 +124,23 @@ func TestEncodeInFull(t *testing.T) {
 		t.Error("a value that was not written is recorded")
 	}
 }
+
+func TestContextModes(t *testing.T) {
+	expect := func(name string, ctx *EncodingContext, measuring, inFull bool) {
+		t.Helper()
+		if ctx.IsMeasuring() != measuring || ctx.IsInFull() != inFull {
+			t.Errorf("%s: measuring %v, in full %v", name, ctx.IsMeasuring(), ctx.IsInFull())
+		}
+	}
+	ctx := NewEncodingContext()
+	expect("no context", nil, false, false)
+	expect("writing", ctx, false, false)
+	expect("measuring", ctx.Measuring(), true, false)
+	if _, err := ctx.EncodeInFull(func(inner *EncodingContext) ([]byte, error) {
+		expect("in full", inner, true, true)
+		expect("nested in full", inner.ExtendWithParent(nil), true, true)
+		return nil, nil
+	}); err != nil {
+		t.Error(err)
+	}
+}

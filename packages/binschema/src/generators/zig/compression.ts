@@ -3,11 +3,11 @@
 
 import type { BinarySchema } from "../../schema/binary-schema.js";
 import { RT, ENC, CTX, DEC, ALLOC, ROOT } from "./context.js";
-import { pointsToLatest } from "../encode-context.js";
-import { type PointerLayout, pointerLayout } from "../back-reference.js";
+import { isRequiredPointer, pointsToLatest } from "../encode-context.js";
+import { type PointerLayout, nothingToPointTo, pointerLayout } from "../back-reference.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
 import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
-import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
+import { ZigNotImplemented, emitUnrecordedValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
 import { emitIntWrite } from "./computed.js";
 
@@ -138,7 +138,7 @@ function emitValueKey(key: string, payload: any, value: string, ctx: EmitCtx, in
   return [
     `${indent}const ${key}: ?[]const u8 = if (!${CTX}.compressing) null else ${block}: {`,
     `${indent}    const ${start} = ${CTX}.startKey(${ENC});`,
-    ...emitEncodeValue(payload, value, ctx, indent + "    "),
+    ...emitUnrecordedValue(payload, value, ctx, indent + "    "),
     `${indent}    break :${block} try ${CTX}.endKey(${ENC}, ${start});`,
     `${indent}};`,
   ];
@@ -166,7 +166,8 @@ function parseBackRef(def: any): PointerLayout {
  * text), given as the field `payload`. If that value was already encoded earlier in this message, at an
  * offset that fits, emit a pointer to it. Otherwise register the current offset
  * under it and encode the target inline as a literal — the standard DNS "first
- * occurrence is literal, later ones compress" rule.
+ * occurrence is literal, later ones compress" rule. Where the decoder expects a
+ * pointer, that is an error, except in what is only encoded as the key of a value around it.
  */
 export function emitBackReferenceEncode(def: any, payload: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const br = parseBackRef(def);
@@ -177,9 +178,16 @@ export function emitBackReferenceEncode(def: any, payload: any, value: string, c
     ...emitValueKey(key, payload, value, ctx, indent),
     `${indent}if (${CTX}.${br.relative ? `compressionDistance(${key}, ${ENC}, ${br.size}, ${br.mask})` : `compressionOffset(${key}, ${br.mask})`}) |${off}| {`,
     ...emitIntWrite(br.storage, `(${br.marker} | ${off})`, e, indent + "    "),
-    `${indent}} else {`,
-    `${indent}    try ${CTX}.${compressionInsert(ctx.schema)}(${key}, ${ENC});`,
-    ...emitEncodeValue(payload, value, ctx, indent + "    "),
+    ...(isRequiredPointer(def, ctx.schema) ? [
+      `${indent}} else if (${key} == null) {`,
+      ...emitUnrecordedValue(payload, value, ctx, indent + "    "),
+      `${indent}} else {`,
+      `${indent}    return error.InvalidValue; // ${nothingToPointTo(def)}`,
+    ] : [
+      `${indent}} else {`,
+      `${indent}    try ${CTX}.${compressionInsert(ctx.schema)}(${key}, ${ENC});`,
+      ...emitUnrecordedValue(payload, value, ctx, indent + "    "),
+    ]),
     `${indent}}`,
   ];
 }

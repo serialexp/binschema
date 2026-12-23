@@ -9,11 +9,11 @@ import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
-import { pointerLayout } from "./back-reference.js";
+import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, placedSizeFields } from "./length-target.js";
@@ -355,13 +355,8 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
       code += generateCompressedEncode(field, fieldAccess, indent, endianness, schema);
       break;
     case "back_reference":
-      // Not implemented in the Python generator. Previously this fell into the
-      // type-reference default and emitted a placeholder comment, so the
-      // field vanished from the generated encoder and the output silently did
-      // not match the schema. Failing at generation time is the honest answer.
-      throw new Error(
-        "Python generator does not support 'back_reference' fields (offset/pointer semantics are unimplemented)",
-      );
+      code += generateBackReferenceEncode(field, fieldAccess, indent, endianness, schema);
+      break;
 
     default:
       // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
@@ -868,10 +863,7 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
     // Encode the variant value
     if (schema.types[variant.type]) {
       code += `${indent}    _variant_data = ${fieldAccess}["value"]\n`;
-      // A later back_reference may point here
-      if (isPointedTo(variant.type, schema)) {
-        code += `${indent}    _ctx.record_value(_ctx.value_key(${toPascalCase(variant.type)}Encoder(), _variant_data), encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
-      }
+      code += generateValueRecording(variant.type, "_variant_data", schema, indent + "    ");
       code += generateNestedEncode(variant.type, "_variant_data", schema, indent + "    ");
     }
   }
@@ -896,6 +888,7 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
     if (nestingTypes(schema).has(choice.type)) {
       code += generateTypeRefEncode({ type: choice.type }, fieldAccess, indent + '    ', endianness, schema, bitOrder);
     } else if (schema.types[choice.type]) {
+      code += generateValueRecording(choice.type, fieldAccess, schema, indent + '    ');
       const typeDef = schema.types[choice.type];
       if ('sequence' in typeDef) {
         // A struct of its own, so that `../` in it starts from the struct around the choice
@@ -952,8 +945,7 @@ function generateOptionalEncode(field: any, fieldAccess: string, indent: string,
 }
 
 function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, endianness: string, schema: BinarySchema, bitOrder: string, valuePath?: string): string {
-  let code = '';
-  const typeName = toPascalCase(field.type);
+  let code = generateValueRecording(field.type, fieldAccess, schema, indent);
   const typeDef = schema.types[field.type];
 
   if (isEnumType(typeDef)) {
@@ -970,7 +962,7 @@ function generateTypeRefEncode(field: any, fieldAccess: string, indent: string, 
         code += `${indent}encoder.write_uint32(${fieldAccess}, ${pyEndianness(endianness)})\n`;
         break;
     }
-  } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice' || nestingTypes(schema).has(field.type)) {
+  } else if ('sequence' in typeDef || (typeDef as any).type === 'discriminated_union' || (typeDef as any).type === 'choice' || (typeDef as any).type === 'back_reference' || nestingTypes(schema).has(field.type)) {
     code += generateNestedEncode(field.type, fieldAccess, schema, indent);
   } else if ((typeDef as any).type === 'string') {
     // String type alias
@@ -1734,10 +1726,8 @@ function generateFieldDecode(field: any, resultPath: string, indent: string, end
       code += generateCompressedDecode(field, fieldAssign, indent, endianness, schema, bitOrder);
       break;
     case "back_reference":
-      // See the encode side: unimplemented, and silently dropped before.
-      throw new Error(
-        "Python generator does not support 'back_reference' fields (offset/pointer semantics are unimplemented)",
-      );
+      code += generateBackReferenceDecode(field, fieldAssign, indent, endianness, schema);
+      break;
 
     default:
       // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
@@ -2316,7 +2306,7 @@ function generateTypeRefDecode(field: any, fieldAssign: string, indent: string, 
         code += `${indent}${fieldAssign} = decoder.read_uint32(${pyEndianness(e)})\n`;
         break;
     }
-  } else if ('sequence' in typeDef || nestingTypes(schema).has(field.type)) {
+  } else if ('sequence' in typeDef || (typeDef as any).type === 'back_reference' || nestingTypes(schema).has(field.type)) {
     code += `${indent}${fieldAssign} = decode_${toSnakeCase(field.type)}(decoder, _root)\n`;
   } else if ((typeDef as any).type === 'string') {
     code += generateStringDecode(typeDef as any, fieldAssign, '', indent, endianness);
@@ -2913,20 +2903,83 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
   return lines;
 }
 
+/** Remember where a value of a named type starts, if a later back_reference may point to it. */
+function generateValueRecording(typeName: string, valueExpr: string, schema: BinarySchema, indent: string): string {
+  if (!isPointedTo(typeName, schema)) return '';
+  return `${indent}_ctx.record_value(_ctx.value_key(${toPascalCase(typeName)}Encoder(), ${valueExpr}), encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
+}
+
+/** The type that a back_reference points to, which has an encoder class and a decode function of its own. */
+function pointerTarget(definition: any, schema: BinarySchema): string {
+  const target = finalType(definition.target_type, schema.types as Record<string, any>);
+  const typeDef = schema.types[target] as any;
+  if (!typeDef || !('sequence' in typeDef || ["string", "array", "discriminated_union"].includes(typeDef.type))) {
+    throw new Error(`Python generator does not support a back_reference to '${definition.target_type}'`);
+  }
+  return target;
+}
+
 /**
- * Generate encoder/decoder for a back_reference type (DNS-style label compression).
- *
- * Encode semantics:
- *   - If the value was written before (the same bytes are in _ctx.compression_dict), at an
- *     offset that fits, emit a pointer to it.
- *   - Otherwise record where this one is and encode the target_type value inline
- *     (via the target_type's encoder).
- *
- * Decode semantics:
- *   - Read the storage word, mask to get the offset, push position, seek to
- *     offset, decode the target_type at that position, then pop position.
- *   - Detect circular references via a visited-set.
+ * Encode a back_reference (DNS-style label compression). If the value was written before
+ * (its bytes are in the context), at an offset that fits, this is a pointer to it.
+ * Otherwise it is the value in full, or an error where the decoder expects a pointer.
  */
+function generateBackReferenceEncode(definition: any, valueExpr: string, indent: string, endianness: string, schema: BinarySchema): string {
+  const { storage, size, mask, marker, relative } = pointerLayout(definition);
+  const target = pointerTarget(definition, schema);
+  const endiannessArg = storage === "uint8" ? "" : `, "${definition.endianness || endianness}"`;
+  const inFull = generateNestedEncode(target, valueExpr, schema, "    ").trimEnd();
+  const lines = [
+    `_key = _ctx.value_key(${toPascalCase(target)}Encoder(), ${valueExpr})`,
+    `_offset = _ctx.written_at(_key)`,
+    ...(relative ? [
+      `if _offset is not None:`,
+      `    # Not negative: a value that is only measured may seem to come before its target`,
+      `    _offset = max(0, _ctx.absolute_byte_offset + encoder.byte_offset + ${size} - _offset)`,
+    ] : []),
+    `if _offset is not None and _offset & ${mask} == _offset:`,
+    `    encoder.write_${storage}(${marker} | _offset${endiannessArg})`,
+    ...(isRequiredPointer(definition, schema) ? [
+      `elif _key is None:`,
+      `    # For the key of a value around this one`,
+      inFull,
+      `elif _ctx.trial_mode:`,
+      `    # What it points to may come once this is written`,
+      `    encoder.write_${storage}(${marker}${endiannessArg})`,
+      `else:`,
+      `    raise BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(nothingToPointTo(definition))})`,
+    ] : [
+      `else:`,
+      `    _ctx.record_value(_key, encoder${pointsToLatest(schema) ? ", latest=True" : ""})`,
+      inFull,
+    ]),
+  ];
+  return indentLines(lines.join("\n") + "\n", indent);
+}
+
+/** Decode the value that a back_reference points to, and go on behind the pointer. */
+function generateBackReferenceDecode(definition: any, fieldAssign: string, indent: string, endianness: string, schema: BinarySchema): string {
+  const { storage, mask, relative } = pointerLayout(definition);
+  const lines = [
+    `_ref_val = decoder.read_${storage}(${storage === "uint8" ? "" : `"${definition.endianness || endianness}"`})`,
+    `_offset = ${relative ? "decoder.position - " : ""}(_ref_val & ${mask})`,
+    `if not hasattr(decoder, "_visited_offsets"):`,
+    `    decoder._visited_offsets = set()`,
+    `if _offset in decoder._visited_offsets:`,
+    `    raise RuntimeError(f"Circular back_reference detected at offset {_offset}")`,
+    `decoder._visited_offsets.add(_offset)`,
+    `_saved_pos = decoder.position`,
+    `_saved_view = decoder.view_input()`,
+    `decoder.seek(_offset)`,
+    `${fieldAssign} = decode_${toSnakeCase(pointerTarget(definition, schema))}(decoder, _root)`,
+    `decoder.seek(_saved_pos)`,
+    `decoder.restore_view(_saved_view)`,
+    `decoder._visited_offsets.discard(_offset)`,
+  ];
+  return lines.map((line) => `${indent}${line}\n`).join("");
+}
+
+/** Generate encoder/decoder for a back_reference type. */
 function generateBackReferenceTypeCode(
   name: string,
   typeDef: any,
@@ -2936,51 +2989,18 @@ function generateBackReferenceTypeCode(
 ): string[] {
   const lines: string[] = [];
   const className = toPascalCase(name);
-  const { storage, size, mask, marker, relative } = pointerLayout(typeDef);
-  const targetType: string = typeDef.target_type;
-  const fieldEndianness: string = typeDef.endianness || endianness;
 
-  // ---- Encoder ----
   lines.push(`class ${className}Encoder(BitStreamEncoder):`);
   lines.push(`    def __init__(self):`);
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   lines.push(...encodeEntryPoint("Any", bitOrder, true));
-  lines.push(`        _key = _ctx.value_key(${toPascalCase(targetType)}Encoder(), value)`);
-  lines.push(`        _offset = _ctx.written_at(_key)`);
-  if (relative) {
-    lines.push(`        if _offset is not None:`);
-    lines.push(`            # Not negative: a value that is only measured may seem to come before its target`);
-    lines.push(`            _offset = max(0, _ctx.absolute_byte_offset + encoder.byte_offset + ${size} - _offset)`);
-  }
-  lines.push(`        if _offset is not None and _offset & ${mask} == _offset:`);
-  lines.push(`            encoder.write_${storage}(${marker} | _offset${storage === "uint8" ? "" : `, "${fieldEndianness}"`})`);
-  lines.push(`        else:`);
-  lines.push(`            _ctx.record_value(_key, encoder${pointsToLatest(schema) ? ", latest=True" : ""})`);
-  lines.push(generateNestedEncode(targetType, "value", schema, "            ").trimEnd());
+  lines.push(generateBackReferenceEncode(typeDef, "value", "        ", endianness, schema).trimEnd());
   lines.push(``);
 
-  // ---- Decoder ----
   lines.push(`def decode_${toSnakeCase(name)}(decoder: BitStreamDecoder, _root: dict[str, Any] | None = None) -> Any:`);
   const bodyStart = lines.length;
-  if (storage === "uint8") {
-    lines.push(`    _ref_val = decoder.read_uint8()`);
-  } else {
-    lines.push(`    _ref_val = decoder.read_${storage}("${fieldEndianness}")`);
-  }
-  lines.push(`    _offset = ${relative ? "decoder.position - " : ""}(_ref_val & ${mask})`);
-  lines.push(`    if not hasattr(decoder, "_visited_offsets"):`);
-  lines.push(`        decoder._visited_offsets = set()`);
-  lines.push(`    if _offset in decoder._visited_offsets:`);
-  lines.push(`        raise RuntimeError(f"Circular back_reference detected at offset {_offset}")`);
-  lines.push(`    decoder._visited_offsets.add(_offset)`);
-  lines.push(`    _saved_pos = decoder.position`);
-  lines.push(`    _saved_view = decoder.view_input()`);
-  lines.push(`    decoder.seek(_offset)`);
-  lines.push(`    _result = decode_${toSnakeCase(targetType)}(decoder, _root)`);
-  lines.push(`    decoder.seek(_saved_pos)`);
-  lines.push(`    decoder.restore_view(_saved_view)`);
-  lines.push(`    decoder._visited_offsets.discard(_offset)`);
+  lines.push(generateBackReferenceDecode(typeDef, "_result", "    ", endianness, schema).trimEnd());
   lines.push(`    return _result`);
   guardNesting(lines, bodyStart, name, schema);
   lines.push(``);

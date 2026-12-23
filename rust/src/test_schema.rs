@@ -134,6 +134,8 @@ pub struct Field {
     #[serde(default)]
     pub value_type: Option<serde_json::Value>,  // Type name, or an inline type object (optional/compressed)
     #[serde(default)]
+    pub target_type: Option<String>,  // For back_reference fields: the type of the value it points to
+    #[serde(default)]
     pub presence_type: Option<String>,  // For optional fields: "uint8" or "bit"
     #[serde(default)]
     pub align_to: Option<u32>,  // For padding fields

@@ -471,3 +471,158 @@ export const backReferenceToUnionTestSuite = defineTestSuite({
     },
   ],
 });
+
+export const backReferenceAlwaysPointerTestSuite = defineTestSuite({
+  name: "back_reference_always_pointer",
+  description: "A pointer in a place where no value can stand in full",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...nameTypes({ storage: "uint16", endianness: "big_endian", offset_mask: "0x3FFF" }),
+      "Message": {
+        sequence: [
+          { name: "start", type: "uint8" },
+          { name: "first", type: "Name" },
+          { name: "second", type: "Pointer" },
+          { name: "more", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Pointer" } },
+        ],
+      },
+      "Pointer": pointerTo("Label"),
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "To a text before it",
+      value: { start: 9, first: label("abc"), second: "abc", more: ["abc", "abc"] },
+      bytes: [9, ...ABC, 0xc0, 0x01, 2, 0xc0, 0x01, 0xc0, 0x01],
+    },
+    {
+      description: "Nothing to point to",
+      value: { start: 9, first: label("abc"), second: "abd", more: [] },
+      bytes: [],
+      should_error_on_encode: true,
+      error_message: "point",
+    },
+    {
+      description: "Nothing to point to from an array",
+      value: { start: 9, first: label("abc"), second: "abc", more: ["abc", "ab"] },
+      bytes: [],
+      should_error_on_encode: true,
+      error_message: "point",
+    },
+  ],
+});
+
+export const backReferenceChosenPointerTestSuite = defineTestSuite({
+  name: "back_reference_chosen_pointer",
+  description: "A pointer that an earlier field announces, which a value in full would contradict",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      "Pointer": pointerTo("Label"),
+      "Entry": {
+        sequence: [
+          { name: "is_pointer", type: "uint8" },
+          {
+            name: "name", type: "discriminated_union", discriminator: { field: "is_pointer" },
+            variants: [{ type: "Label", when: "value == 0" }, { type: "Pointer", when: "value == 1" }],
+          },
+        ],
+      },
+      "Message": { sequence: [{ name: "first", type: "Entry" }, { name: "second", type: "Entry" }] },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "To a text before it",
+      value: { first: { is_pointer: 0, name: label("abc") }, second: { is_pointer: 1, name: { type: "Pointer", value: "abc" } } },
+      bytes: [0, ...ABC, 1, 0xc0, 0x01],
+    },
+    {
+      description: "Nothing to point to",
+      value: { first: { is_pointer: 0, name: label("abc") }, second: { is_pointer: 1, name: { type: "Pointer", value: "a" } } },
+      bytes: [],
+      should_error_on_encode: true,
+      error_message: "point",
+    },
+  ],
+});
+
+export const backReferenceToPlainFieldTestSuite = defineTestSuite({
+  name: "back_reference_to_plain_field",
+  description: "What a pointer points to can be any field or item before it, not only what a union holds",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      "Pair": { sequence: [{ name: "a", type: "uint8" }, { name: "b", type: "uint8" }] },
+      "LabelPointer": pointerTo("Label"),
+      "PairPointer": pointerTo("Pair"),
+      "Message": {
+        sequence: [
+          { name: "title", type: "Label" },
+          { name: "labels", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Label" } },
+          { name: "pair", type: "Pair" },
+          { name: "inline_pointer", ...pointerTo("Label") },
+          { name: "label_pointers", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "LabelPointer" } },
+          { name: "pair_pointer", type: "PairPointer" },
+          { name: "inline_pointers", type: "array", kind: "length_prefixed", length_type: "uint8", items: pointerTo("Pair") },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "To a field, an item and a struct",
+      value: {
+        title: "abc", labels: ["d", "abc", "ef"], pair: { a: 7, b: 8 },
+        inline_pointer: "abc", label_pointers: ["ef", "d", "abc"], pair_pointer: { a: 7, b: 8 },
+        inline_pointers: [{ a: 7, b: 8 }],
+      },
+      // The labels start at 0, 5, 7 and 11, the pair at 14
+      bytes: [...ABC, 3, 1, 0x64, ...ABC, 2, 0x65, 0x66, 7, 8, 0xc0, 0x00, 3, 0xc0, 0x0b, 0xc0, 0x05, 0xc0, 0x00, 0xc0, 0x0e, 1, 0xc0, 0x0e],
+    },
+    {
+      description: "A pair with other numbers",
+      value: {
+        title: "abc", labels: [], pair: { a: 7, b: 8 },
+        inline_pointer: "abc", label_pointers: [], pair_pointer: { a: 7, b: 9 }, inline_pointers: [],
+      },
+      bytes: [],
+      should_error_on_encode: true,
+      error_message: "point",
+    },
+  ],
+});
+
+export const backReferenceMeasuredPointerTestSuite = defineTestSuite({
+  name: "back_reference_measured_pointer",
+  description: "A length in front of the text that the pointer it measures points to",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      "LabelPointer": pointerTo("Label"),
+      "Message": {
+        sequence: [
+          { name: "size", type: "uint8", computed: { type: "length_of", target: "pointer" } },
+          { name: "title", type: "Label" },
+          { name: "pointer", type: "LabelPointer" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The size of the pointer, not of the text",
+      value: { title: "abc", pointer: "abc" },
+      decoded_value: { size: 2, title: "abc", pointer: "abc" },
+      bytes: [2, ...ABC, 0xc0, 0x01],
+    },
+  ],
+});

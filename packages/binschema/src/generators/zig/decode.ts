@@ -11,6 +11,7 @@ import {
   zigDeclaredType,
   zigItemType,
   resolveAlias,
+  resolveAliasName,
   classifyTypeDef,
   varlengthReadMethod,
   stringNeedsTranscode,
@@ -21,8 +22,8 @@ import { emitEnumDecode } from "./enum.js";
 import { emitBitfieldDecode } from "./bitfield.js";
 import { emitOptionalDecode } from "./optional.js";
 import { emitChoiceDecode, emitDuDecode } from "./union.js";
-import { emitCompressedDecode } from "./compression.js";
-import { aliasFunctionName, emitPointerDecode, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
+import { emitBackReferenceDecode, emitCompressedDecode } from "./compression.js";
+import { aliasFunctionName, emitNestingGuard, emitPointerDecode, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { FIELD_ID_ACC } from "./computed.js";
 import { fieldIdBits } from "../../schema/field-id.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
@@ -172,6 +173,7 @@ export function emitDecodeValue(
     case "discriminated_union": return emitDuDecode(field, ctx, lhs, structVar, indent);
     case "choice": return emitChoiceDecode(field, ctx, lhs, indent);
     case "compressed": return emitCompressedDecode(field, ctx, lhs, indent);
+    case "back_reference": return emitBackReferenceDecode(field, { type: field.target_type }, ctx, lhs, structVar, indent);
   }
 
   // A built-in keyword that falls past the switch above is a gap in this
@@ -211,6 +213,13 @@ export function emitDecodeValue(
       return emitDuDecode(resolved, ctx, lhs, structVar, indent);
     case "choice":
       return emitChoiceDecode(resolved, ctx, lhs, indent);
+    case "back_reference":
+      return [
+        `${indent}{`,
+        ...emitNestingGuard(resolveAliasName(ctx.schema, field.type), ctx.schema, indent + "    "),
+        ...emitBackReferenceDecode(resolved, { type: resolved.target_type }, ctx, lhs, structVar, indent + "    "),
+        `${indent}}`,
+      ];
     default:
       throw new ZigNotImplemented(`field type '${field.type}' (type reference)`);
   }

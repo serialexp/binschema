@@ -26,10 +26,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   current_position` pointer just out of reach. Zig writes the right length. In Rust the error also comes when a
   nested struct first writes such a name and then the length.
 
-- **A `back_reference` outside a union** is written in full if there is nothing to
-  point to, or nothing its offset can reach, but its decoder always reads a pointer.
-  The validator could require a union, or encoding could fail.
-
 - **Encoders write strings and byte arrays that start in the middle of a byte, but
   no decoder reads them**: a read of a run of bytes fails there with
   `ALIGNMENT_REQUIRED` in every language. Null-terminated strings do work.
@@ -65,6 +61,12 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   array inside an `optional`.
 
 - **Rust measures nested types that need their parents at every level**: 2^depth.
+
+- **A type alias as a union variant** (`{ "type": "<other type>" }`) has no encoder
+  class in the generated Python, so encoding it fails.
+
+- **`benchmarks/rust-compare/src/dns_message.rs`** uses a runtime API that no longer
+  exists. It has to be generated again.
 
 ## Cross-language test integrity and robustness audit (2026-11-01)
 

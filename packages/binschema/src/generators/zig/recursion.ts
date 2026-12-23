@@ -77,7 +77,7 @@ export function emitPointerDecode(
  * The type a reference names, if that type contains itself without a struct in
  * between (an array of itself, say). Other aliases are written out where they are
  * used; that would never end for these, so they are coded by functions. (Not a
- * back-reference: those only occur as union variants, which write them out.)
+ * back-reference: that is written out too, with a call for the type it refers to.)
  */
 export function recursiveAlias(typeName: string, schema: BinarySchema): string | null {
   const name = resolveAliasName(schema, typeName);

@@ -35,3 +35,8 @@ export function pointerLayout(definition: any): PointerLayout {
     relative: offsetFrom === "current_position",
   };
 }
+
+/** The message of the error for a back reference that has to be a pointer and finds nothing before it. */
+export function nothingToPointTo(definition: any): string {
+  return `Nothing to point to: no '${definition.target_type}' with this value was written before it, where the back_reference can reach`;
+}

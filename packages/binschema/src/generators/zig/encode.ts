@@ -8,6 +8,7 @@ import {
   zigEndianness,
   zigPrimitiveType,
   resolveAlias,
+  resolveAliasName,
   classifyTypeDef,
   varlengthWriteMethod,
   zigDeclaredType,
@@ -30,7 +31,8 @@ import { emitEnumEncode } from "./enum.js";
 import { emitBitfieldEncode } from "./bitfield.js";
 import { emitOptionalEncode } from "./optional.js";
 import { emitChoiceEncode, emitDuEncode } from "./union.js";
-import { emitCompressedEncode } from "./compression.js";
+import { emitBackReferenceEncode, emitCompressedEncode, emitRecordValue } from "./compression.js";
+import { isPointedTo } from "../encode-context.js";
 import { aliasFunctionName, isPointer, recursiveAlias, withoutBox } from "./recursion.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -191,6 +193,16 @@ export function zigStringLiteral(s: string): string {
  */
 export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
   if (isPointer(field)) return emitEncodeValue(withoutBox(field), `${value}.*`, ctx, indent);
+  const name = isBuiltinFieldType(field.type) ? field.type : resolveAliasName(ctx.schema, field.type);
+  return [
+    ...(isPointedTo(name, ctx.schema) ? emitRecordValue({ type: name }, value, ctx, indent) : []),
+    ...emitUnrecordedValue(field, value, ctx, indent),
+  ];
+}
+
+/** Encode a value without remembering where, although a back reference may point to its type. */
+export function emitUnrecordedValue(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
+  if (isPointer(field)) return emitUnrecordedValue(withoutBox(field), `${value}.*`, ctx, indent);
   const e = zigEndianness(field.endianness, ctx.endianness);
 
   const prim = zigPrimitiveType(field);
@@ -206,10 +218,10 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
     case "optional": return emitOptionalEncode(field, value, ctx, indent, emitEncodeValue);
     case "bitfield": return emitBitfieldEncode(field, value, indent);
     case "discriminated_union": return emitDuEncode(field, value, ctx, indent);
-    case "choice": return emitChoiceEncode(field, value, indent);
+    case "choice": return emitChoiceEncode(field, value, ctx, indent);
     case "compressed": return emitCompressedEncode(field, value, ctx, indent);
+    case "back_reference": return emitBackReferenceEncode(field, { type: field.target_type }, value, ctx, indent);
   }
-
 
   // A built-in keyword that falls past the switch above is a gap in this
   // generator, not a type reference. Resolving it as one would report a
@@ -248,7 +260,9 @@ export function emitEncodeValue(field: any, value: string, ctx: EmitCtx, indent:
     case "discriminated_union":
       return emitDuEncode(resolved, value, ctx, indent);
     case "choice":
-      return emitChoiceEncode(resolved, value, indent);
+      return emitChoiceEncode(resolved, value, ctx, indent);
+    case "back_reference":
+      return emitBackReferenceEncode(resolved, { type: resolved.target_type }, value, ctx, indent);
     default:
       throw new ZigNotImplemented(`field type '${field.type}' (type reference)`);
   }

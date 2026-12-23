@@ -19,7 +19,7 @@ import { convertConditionalToTypeScript, isFieldConditional } from "./conditiona
 import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
-import { hasPlacedSizes } from "../length-target.js";
+import { tracksMeasuring } from "./encode-context.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -491,7 +491,7 @@ export function generateFieldsSize(
 export function measuringContext(contextVar: string, schema: BinarySchema): string {
   const changes = [
     ...(hasBackReferences(schema) ? [`compressionDict: ${contextVar}.compressionDict && new Map(${contextVar}.compressionDict)`] : []),
-    ...(hasPlacedSizes(schema) ? ["measuring: true"] : []),
+    ...(tracksMeasuring(schema) ? ["measuring: true"] : []),
   ];
   return changes.length > 0 ? `{ ...${contextVar}, ${changes.join(", ")} }` : contextVar;
 }

@@ -181,6 +181,17 @@ func (ctx *EncodingContext) Measuring() *EncodingContext {
 	return &measuring
 }
 
+// IsMeasuring tells that the output is only measured, possibly before all that comes before
+// it in the message is known.
+func (ctx *EncodingContext) IsMeasuring() bool {
+	return ctx != nil && ctx.measuring
+}
+
+// IsInFull tells that no back_reference is written, and every value in full.
+func (ctx *EncodingContext) IsInFull() bool {
+	return ctx != nil && ctx.inFull
+}
+
 // ExtendWithParent creates the context for the types nested in a struct with these fields.
 func (ctx *EncodingContext) ExtendWithParent(fields map[string]interface{}) *EncodingContext {
 	if ctx == nil {

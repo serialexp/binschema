@@ -11,6 +11,7 @@
 
 import { BinarySchema, Field, TypeDef, isEnumType, isSignedVarlengthEncoding } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
+import { pointerUses } from "../generators/encode-context.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
 import { resolveAlias } from "./type-alias.js";
@@ -107,6 +108,18 @@ export function validateSchema(schema: BinarySchema): ValidationResult {
   // Validate each type definition
   for (const [typeName, typeDef] of Object.entries(schema.types)) {
     validateTypeDef(typeName, typeDef, schema, errors);
+  }
+
+  const pointers = pointerUses(schema);
+  for (const [definition, typeName] of pointers.optional) {
+    if (!pointers.required.has(definition)) continue;
+    errors.push({
+      path: `types.${typeName}`,
+      message:
+        `Back reference '${typeName}' is used in a union that can also hold its target in full, and in a place ` +
+        `where only a pointer can stand. Encoding a value that nothing before it equals differs between the two: ` +
+        `declare a back_reference type for each`,
+    });
   }
 
   // Check for circular dependencies

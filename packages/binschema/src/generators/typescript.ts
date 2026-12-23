@@ -621,7 +621,9 @@ function generateTypeAliasEncoder(
   // Generate encoding logic for the aliased type
   // Create a pseudo-field with no name to use existing encoding logic
   const pseudoField = { ...aliasedType, name: 'value', __typeAlias: true };
-  code += generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, 'value', '    ');
+  code += aliasedType.type === "back_reference"
+    ? generateEncodeBackReference(pseudoField, schema, globalEndianness, 'value', '    ', generateEncodeInFull, "context", aliasedType)
+    : generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, 'value', '    ');
 
   code += `  }\n`;
 
@@ -1204,7 +1206,7 @@ function generateEncodeFieldCoreImpl(
       return generateEncodeChoice(field, schema, globalEndianness, valuePath, indent, contextVar);
 
     case "back_reference":
-      return generateEncodeBackReference(field, schema, globalEndianness, valuePath, indent, generateEncodeTypeReference, contextVar);
+      return generateEncodeBackReference(field, schema, globalEndianness, valuePath, indent, generateEncodeInFull, contextVar);
 
     case "optional":
       return generateEncodeOptional(field, schema, globalEndianness, valuePath, indent, contextVar);
@@ -1391,14 +1393,6 @@ function generateEncodeDiscriminatedUnion(
 
     code += `${indent}${ifKeyword} (${valuePath}.type === '${payloadType}') {\n`;
 
-    // A later back_reference may point here
-    if (isPointedTo(payloadType, schema)) {
-      code += `${indent}  if (${contextVar}.compressionDict && this.bitPosition % 8 === 0) {\n`;
-      code += `${indent}    const valueKey = ${backReferenceKey(payloadType, `${valuePath}.value`, contextVar, schema)};\n`;
-      code += `${indent}    ${pointsToLatest(schema) ? "" : `if (!${contextVar}.compressionDict.has(valueKey)) `}${contextVar}.compressionDict.set(valueKey, ${contextVar}.byteOffset + this.byteOffset);\n`;
-      code += `${indent}  }\n`;
-    }
-
     code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ", contextVar);
 
     code += `${indent}}`;
@@ -1476,9 +1470,30 @@ function generateEncodeOptional(
  */
 
 /**
- * Generate encoding for type reference
+ * Generate encoding for a value of a named type, which a later back_reference may point to
  */
 function generateEncodeTypeReference(
+  typeRef: string | undefined,
+  schema: BinarySchema,
+  globalEndianness: Endianness,
+  valuePath: string,
+  indent: string,
+  contextVar: string = "context"
+): string {
+  let code = "";
+  if (typeRef && isPointedTo(typeRef, schema)) {
+    const dictionary = `${contextVar}.compressionDict`;
+    code += `${indent}if (${dictionary} && this.bitPosition % 8 === 0) {\n`;
+    code += `${indent}  // A later back_reference may point here\n`;
+    code += `${indent}  const valueKey = ${backReferenceKey(typeRef, valuePath, contextVar, schema)};\n`;
+    code += `${indent}  ${pointsToLatest(schema) ? "" : `if (!${dictionary}.has(valueKey)) `}${dictionary}.set(valueKey, ${contextVar}.byteOffset + this.byteOffset);\n`;
+    code += `${indent}}\n`;
+  }
+  return code + generateEncodeInFull(typeRef, schema, globalEndianness, valuePath, indent, contextVar);
+}
+
+/** Generate encoding for a value of a named type */
+function generateEncodeInFull(
   typeRef: string | undefined,
   schema: BinarySchema,
   globalEndianness: Endianness,
@@ -1546,6 +1561,9 @@ function generateEncodeTypeReference(
     // Type alias - encode directly using the aliased type
     const aliasedType = typeDef as any;
     const pseudoField = { ...aliasedType, name: valuePath.split('.').pop() };
+    if (aliasedType.type === "back_reference") {
+      return generateEncodeBackReference(pseudoField, schema, globalEndianness, valuePath, indent, generateEncodeInFull, contextVar, typeDef);
+    }
     return generateEncodeFieldCoreImpl(pseudoField, schema, globalEndianness, valuePath, indent, contextVar);
   }
 

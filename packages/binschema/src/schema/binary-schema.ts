@@ -1392,7 +1392,9 @@ const BackReferenceFieldSchema = BackReferenceElementSchema.extend({
   notes: [
     "offset_mask extracts offset bits (allows packing flags in unused bits)",
     "The encoder sets the two highest bits of the storage integer, except those in offset_mask, to mark a reference",
-    "The encoder writes a value in full if it was not written before, or at an offset that does not fit offset_mask",
+    "In a union that peeks and can also hold the target, the encoder writes a value in full if it was not written before, or at an offset that does not fit offset_mask",
+    "Anywhere else only a reference can be read, so encoding such a value is an error. Declare a type of its own for such a reference",
+    "The earlier value may be any field or array item, unless its length is in another field",
     "Cannot reference data that comes later (no forward references)",
     "Common in DNS (name compression) and other protocols with repeated data"
   ],

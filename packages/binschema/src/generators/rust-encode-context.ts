@@ -53,18 +53,21 @@ export interface ContextNeeds {
   parents: boolean;
   /** It may hold back references, which look up earlier values. */
   dictionary: boolean;
+  /** Back references that follow may point into it, so it remembers where values are. */
+  records: boolean;
   /** Something in it selects the item that corresponds to the array item it is in. */
   correlation: boolean;
   /** Its bytes depend on the offset it is written at. An encoder knows that by itself, without a context. */
   offset: boolean;
 }
 
-export const NO_NEEDS: ContextNeeds = { parents: false, dictionary: false, correlation: false, offset: false };
+export const NO_NEEDS: ContextNeeds = { parents: false, dictionary: false, records: false, correlation: false, offset: false };
 
 export function combineNeeds(all: ContextNeeds[]): ContextNeeds {
   return {
     parents: all.some((needs) => needs.parents),
     dictionary: all.some((needs) => needs.dictionary),
+    records: all.some((needs) => needs.records),
     correlation: all.some((needs) => needs.correlation),
     offset: all.some((needs) => needs.offset),
   };
@@ -88,9 +91,10 @@ function referencedTypes(shape: any, schema: BinarySchema): string[] {
     case "choice":
     case "discriminated_union":
       return unionMembers(shape);
-    // These encode what they hold on its own
-    case "compressed":
     case "back_reference":
+      return referencedTypes(shape.target_type, schema);
+    // This encodes what it holds on its own
+    case "compressed":
       return [];
     default:
       return referencedTypes(shape.type, schema);
@@ -112,17 +116,20 @@ export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
   return {
     parents: targets.some((target) => parseParentPath(target) !== null),
     dictionary: false,
+    records: false,
     correlation: targets.some((target) => parseSelector(target)?.selector === "corresponding"),
     offset: fields.some((field) => usesOffset(field, schema)),
   };
 }
 
-/** What the unions in this shape need themselves: a back reference can point to what is in one. */
-function unionNeeds(shape: any, schema: BinarySchema): ContextNeeds {
-  if (shape?.type === "array") return unionNeeds(shape.items, schema);
-  if (shape?.type === "optional") return unionNeeds(shape.value_type, schema);
-  if (!Array.isArray(shape?.variants ?? shape?.choices)) return NO_NEEDS;
-  return unionMembers(shape).some((member) => isPointedTo(member, schema)) ? { ...NO_NEEDS, dictionary: true, offset: true } : NO_NEEDS;
+/** What writing a value of this shape needs for the sake of back references, besides what the encoders of the types in it do. */
+function backReferenceNeeds(shape: any, schema: BinarySchema): ContextNeeds {
+  if (typeof shape === "string") return backReferenceNeeds({ type: shape }, schema);
+  if (shape?.type === "array") return backReferenceNeeds(shape.items, schema);
+  if (shape?.type === "optional") return backReferenceNeeds(shape.value_type, schema);
+  if (shape?.type === "back_reference") return { ...NO_NEEDS, dictionary: true, records: true, offset: true };
+  const written = Array.isArray(shape?.variants ?? shape?.choices) ? unionMembers(shape) : [shape?.type];
+  return written.some((type) => isPointedTo(type, schema)) ? { ...NO_NEEDS, records: true, offset: true } : NO_NEEDS;
 }
 
 interface TypeNode {
@@ -134,17 +141,14 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
   const definition = schema.types[typeName] as any;
   if (definition.sequence) {
     return {
-      own: combineNeeds([ownNeeds(definition.sequence, schema), ...definition.sequence.map((field: Field) => unionNeeds(field, schema))]),
+      own: combineNeeds([ownNeeds(definition.sequence, schema), ...definition.sequence.map((field: Field) => backReferenceNeeds(field, schema))]),
       references: definition.sequence.flatMap((field: Field) => referencedTypes(field, schema)),
     };
   }
-  if (definition.type === "back_reference") {
-    return { own: { ...NO_NEEDS, dictionary: true, offset: true }, references: referencedTypes(definition.target_type, schema) };
-  }
   // The variants of an enum are numbers by name
   if (definition.variants && !Array.isArray(definition.variants)) return { own: NO_NEEDS, references: [] };
-  if (definition.variants) return { own: unionNeeds(definition, schema), references: unionMembers(definition) };
-  return { own: unionNeeds(definition, schema), references: referencedTypes(definition, schema) };
+  if (definition.variants) return { own: backReferenceNeeds(definition, schema), references: unionMembers(definition) };
+  return { own: backReferenceNeeds(definition, schema), references: referencedTypes(definition, schema) };
 }
 
 const needsCache = new WeakMap<BinarySchema, Map<string, ContextNeeds>>();
@@ -173,14 +177,24 @@ export function typeContextNeeds(typeName: string, schema: BinarySchema): Contex
   return combined;
 }
 
-/** What encoding a value of this shape (a field, array items, or a type name) needs. */
+/** What encoding a value of this shape (a field or array items) takes where it stands, which includes remembering where that is. */
 export function contextNeeds(shape: any, schema: BinarySchema): ContextNeeds {
-  return combineNeeds([unionNeeds(shape, schema), ...referencedTypes(shape, schema).map((name) => typeContextNeeds(name, schema))]);
+  return combineNeeds([backReferenceNeeds(shape, schema), ...referencedTypes(shape, schema).map((name) => typeContextNeeds(name, schema))]);
+}
+
+/** What the encoder of the type of this shape, a named type or an inline union, takes. */
+export function encoderNeeds(shape: any, schema: BinarySchema): ContextNeeds {
+  return schema.types[shape.type] ? typeContextNeeds(shape.type, schema) : contextNeeds(shape, schema);
+}
+
+/** Whether something with these needs remembers where values are, or looks that up. */
+export function usesCompression(needs: ContextNeeds): boolean {
+  return needs.dictionary || needs.records;
 }
 
 /** Whether the encoder of something with these needs takes a context. */
 export function takesContext(needs: ContextNeeds): boolean {
-  return needs.parents || needs.dictionary;
+  return needs.parents || usesCompression(needs);
 }
 
 // ===== What nested types read =====

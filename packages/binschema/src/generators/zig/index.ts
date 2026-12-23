@@ -166,8 +166,8 @@ export function generateZig(
       lines.push(...generateAliasFunctions(name, typeDef as any, schema, defaultEndianness, defaultBitOrder));
     } else if ((typeDef as any).type === "back_reference") {
       // A named back_reference (e.g. DNS `LabelPointer`) has no standalone Zig
-      // type: it is only ever referenced as a discriminated_union variant, where
-      // its pointer encode/decode is inlined (see union.ts + compression.ts).
+      // type: its pointer encode/decode is inlined wherever it is referenced
+      // (see compression.ts).
     } else if (typeof (typeDef as any).type === "string" && schema.types[(typeDef as any).type]) {
       // Bare alias to another named type (e.g. `Realm -> KerberosString`). For a
       // struct/enum terminal, emit a nominal Zig type alias so referencing fields

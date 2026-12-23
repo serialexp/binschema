@@ -665,7 +665,17 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     before, and each nested pointer would be encoded for its own key and for that of
     everything around it, 2^depth in all. So encode the key with the dictionary
     switched off, which also stops nested values from making keys. Record every value
-    in a union that a pointer may target, structs too (`isPointedTo`).
+    that a pointer may target (`isPointedTo`): in a union, a plain field, an array item
+    or an optional, structs too.
+
+30. **A pointer can only fall back to its target in full where the decoder can tell.**
+    That is a union that peeks and has the target as a variant. In a plain field, an
+    array item, or a union chosen by an earlier field, the decoder reads a pointer
+    whatever is there, so with nothing to point to the encoder has to fail
+    (`isRequiredPointer`). Not while it only measures: the target may be written later
+    than the length, and a pointer has the same size anyway. Suites
+    `back_reference_always_pointer`, `_chosen_pointer`, `_to_plain_field`,
+    `_measured_pointer`.
 
 ### Zig-specific
 

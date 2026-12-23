@@ -211,13 +211,22 @@ function peekMethod(intType: string, e: string): string {
   }
 }
 
-export function emitChoiceEncode(field: any, value: string, indent: string): string[] {
+export function emitChoiceEncode(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
   const names = variantTypeNames(field);
   const lines: string[] = [];
   lines.push(`${indent}switch (${value}) {`);
   for (const n of names) {
     const v = uniqueVar("_uv");
-    lines.push(`${indent}    .${zigTypeName(n)} => |${v}| try ${v}.encodeInto(${ENC}, ${CTX}),`);
+    if (!isPointedTo(n, ctx.schema)) {
+      lines.push(`${indent}    .${zigTypeName(n)} => |${v}| try ${v}.encodeInto(${ENC}, ${CTX}),`);
+      continue;
+    }
+    lines.push(
+      `${indent}    .${zigTypeName(n)} => |${v}| {`,
+      ...emitRecordValue({ type: n }, v, ctx, indent + "        "),
+      `${indent}        try ${v}.encodeInto(${ENC}, ${CTX});`,
+      `${indent}    },`,
+    );
   }
   lines.push(`${indent}}`);
   return lines;

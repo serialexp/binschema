@@ -9,11 +9,11 @@ import {
   itemField, optionalValue,
 } from "./rust-common.js";
 import {
-  combineNeeds, contextNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, unionMembers,
+  combineNeeds, contextNeeds, encoderNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, typeContextNeeds, unionMembers, usesCompression,
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
-import { pointerLayout } from "./back-reference.js";
-import { isPointedTo, pointsToLatest } from "./encode-context.js";
+import { nothingToPointTo, pointerLayout } from "./back-reference.js";
+import { isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
 import { measuredParentPaths, placedSizeFields } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
@@ -186,7 +186,7 @@ function encodeFunctions(needs: ContextNeeds, schema: BinarySchema, body: string
       ``,
     ];
   }
-  const compression = needs.dictionary ? ".with_compression()" : "";
+  const compression = usesCompression(needs) ? ".with_compression()" : "";
   return [
     `    /// For a caller that only wants the size: what refers to an enclosing struct is left out.`,
     `    pub fn encode_measuring(&self) -> Result<Vec<u8>> {`,
@@ -230,7 +230,7 @@ export function generateStructEncoder(fields: Field[], typeName: string, schema:
 /** The encoding functions of a tuple struct around a string. */
 export function generateStringNewtypeEncoder(definition: any, typeName: string, schema: BinarySchema): string[] {
   const scope = encodeScope([], typeName, schema);
-  return encodeFunctions(contextNeeds(typeName, schema), schema, encodeValue(definition, "self.0", scope, "        ", false));
+  return encodeFunctions(typeContextNeeds(typeName, schema), schema, encodeValue(definition, "self.0", scope, "        ", false));
 }
 
 /** The encoding functions of an enum of numbers. */
@@ -245,49 +245,50 @@ function recordCompression(schema: BinarySchema): string {
 }
 
 /** The bytes of a value without any back reference in it, by which back references find it. */
-function bytesInFull(value: string, typeName: string, schema: BinarySchema): string {
-  return takesContext(contextNeeds(typeName, schema)) ? `${value}.encode_with_context(&ctx.in_full())?` : `${value}.encode()?`;
+function bytesInFull(value: string, typeName: string, context: string, schema: BinarySchema): string {
+  return takesContext(typeContextNeeds(typeName, schema))
+    ? `${value}.encode_with_context(&${context.replace(/^&/, "")}.in_full())?`
+    : `${value}.encode()?`;
 }
 
-function encodeCall(value: string, typeName: string, schema: BinarySchema): string {
-  return takesContext(contextNeeds(typeName, schema)) ? `${value}.encode_into_with_context(encoder, ctx)?;` : `${value}.encode_into(encoder)?;`;
+/** The statement that writes a value with the encoder of its type, given the context as an argument. */
+function encodeCall(value: string, needs: ContextNeeds, context: string): string {
+  return takesContext(needs) ? `${value}.encode_into_with_context(encoder, ${context})?;` : `${value}.encode_into(encoder)?;`;
 }
 
-function recordInFull(value: string, typeName: string, schema: BinarySchema, indent: string): string[] {
+/** The statements that write a value of a named type and remember where, if a back reference may point to it. */
+function encodeNamed(value: string, typeName: string, context: string, schema: BinarySchema, indent: string): string[] {
+  const call = encodeCall(value, typeContextNeeds(typeName, schema), context);
+  if (!isPointedTo(typeName, schema)) return [`${indent}${call}`];
+  const record = `${context.replace(/^&/, "")}.${recordCompression(schema)}(&bytes, encoder);`;
+  if ((schema.types[typeName] as any).type === "string") {
+    return [
+      `${indent}{`,
+      `${indent}    // A later back reference may point here`,
+      `${indent}    let bytes = ${value}.encode()?;`,
+      `${indent}    ${record}`,
+      `${indent}    encoder.write_slice(&bytes);`,
+      `${indent}}`,
+    ];
+  }
   return [
-    `${indent}if ctx.has_compression() {`,
-    `${indent}    let bytes = ${bytesInFull(value, typeName, schema)};`,
-    `${indent}    ctx.${recordCompression(schema)}(&bytes, encoder);`,
+    `${indent}if ${context.replace(/^&/, "")}.has_compression() {`,
+    `${indent}    // A later back reference may point here`,
+    `${indent}    let bytes = ${bytesInFull(value, typeName, context, schema)};`,
+    `${indent}    ${record}`,
     `${indent}}`,
+    `${indent}${call}`,
   ];
 }
 
 /** The encoding functions of the enum `enumName` of a union, plus the name of the type it holds. */
 export function generateUnionEncoder(enumName: string, memberTypes: string[], schema: BinarySchema): string[] {
   const needs = contextNeeds({ type: "choice", choices: memberTypes.map((type) => ({ type })) }, schema);
-  const arms = memberTypes.flatMap((type) => {
-    const arm = `            ${enumName}::${toRustTypeName(type)}(v) =>`;
-    if (isPointedTo(type, schema) && (schema.types[type] as any).type === "string") {
-      return [
-        `${arm} {`,
-        `                // A later back reference may point here`,
-        `                let bytes = v.encode()?;`,
-        `                ctx.${recordCompression(schema)}(&bytes, encoder);`,
-        `                encoder.write_slice(&bytes);`,
-        `            }`,
-      ];
-    }
-    if (isPointedTo(type, schema)) {
-      return [
-        `${arm} {`,
-        `                // A later back reference may point here`,
-        ...recordInFull("v", type, schema, "                "),
-        `                ${encodeCall("v", type, schema)}`,
-        `            }`,
-      ];
-    }
-    return [`${arm} ${takesContext(contextNeeds(type, schema)) ? "v.encode_into_with_context(encoder, ctx)?" : "v.encode_into(encoder)?"},`];
-  });
+  const arms = memberTypes.flatMap((type) => [
+    `            ${enumName}::${toRustTypeName(type)}(v) => {`,
+    ...encodeNamed("v", type, "ctx", schema, "                "),
+    `            }`,
+  ]);
   return [
     ...encodeFunctions(needs, schema, [`        match self {`, ...arms, `        }`]),
     `    /// The schema's name for the type of this value.`,
@@ -302,22 +303,48 @@ export function generateUnionEncoder(enumName: string, memberTypes: string[], sc
 
 /** The encoding functions of a tuple struct around the target of a back reference. */
 export function generateBackReferenceEncoder(definition: any, typeName: string, schema: BinarySchema): string[] {
+  const body = encodeBackReference(definition, "self.0", encodeScope([], typeName, schema), "        ");
+  return encodeFunctions(typeContextNeeds(typeName, schema), schema, body);
+}
+
+/**
+ * The statements that write a pointer to where `value` was written before. Without one that
+ * is within reach they write the value in full, or fail where only a pointer can stand.
+ */
+function encodeBackReference(definition: any, value: string, scope: EncodeScope, indent: string): string[] {
+  const { schema } = scope;
   const { storage, size, mask, marker, relative } = pointerLayout(definition);
-  const rustEndianness = mapEndianness(definition.endianness || schema.config?.endianness || "big_endian");
-  const type = mapPrimitiveToRustType(storage);
-  const offset = relative ? `ctx.compression_distance(&target_bytes, encoder, ${size})` : `ctx.compression_offset(&target_bytes)`;
+  const context = scope.context.replace(/^&/, "");
+  const rustEndianness = mapEndianness(definition.endianness || scope.endianness);
+  const offset = relative ? `${context}.compression_distance(bytes, encoder, ${size})` : `${context}.compression_offset(bytes)`;
   const target = definition.target_type;
-  return encodeFunctions(contextNeeds(typeName, schema), schema, [
-    `        if ctx.has_compression() {`,
-    `            let target_bytes = ${bytesInFull("self.0", target, schema)};`,
-    `            if let Some(offset) = ${offset}.filter(|offset| offset & ${mask} == *offset) {`,
-    `                ${emitEncoderWrite(storage, `${marker} | offset as ${type}`, rustEndianness, false)}`,
-    `                return Ok(());`,
-    `            }`,
-    `            ctx.${recordCompression(schema)}(&target_bytes, encoder);`,
-    `        }`,
-    `        ${encodeCall("self.0", target, schema)}`,
-  ]);
+  const inner = deeper(indent);
+  const inFull = `${deeper(inner)}${encodeCall(value, typeContextNeeds(target, schema), scope.context)}`;
+  return [
+    `${indent}{`,
+    `${inner}let target_bytes = if ${context}.has_compression() { Some(${bytesInFull(value, target, context, schema)}) } else { None };`,
+    `${inner}let offset = target_bytes.as_deref().and_then(|bytes| ${offset}).filter(|offset| offset & ${mask} == *offset);`,
+    `${inner}if let Some(offset) = offset {`,
+    `${inner}    ${emitEncoderWrite(storage, `${marker} | offset as ${mapPrimitiveToRustType(storage)}`, rustEndianness, false)}`,
+    ...(isRequiredPointer(definition, schema) ? [
+      `${inner}} else if target_bytes.is_none() {`,
+      `${inner}    // For the bytes of a value around this one`,
+      inFull,
+      `${inner}} else if ${context}.is_measuring() {`,
+      `${inner}    // What it points to may come once this is written`,
+      `${inner}    ${emitEncoderWrite(storage, marker, rustEndianness, false)}`,
+      `${inner}} else {`,
+      `${inner}    return Err(BinSchemaError::InvalidValue(${JSON.stringify(nothingToPointTo(definition))}.to_string()));`,
+    ] : [
+      `${inner}} else {`,
+      `${inner}    if let Some(bytes) = &target_bytes {`,
+      `${inner}        ${context}.${recordCompression(schema)}(bytes, encoder);`,
+      `${inner}    }`,
+      inFull,
+    ]),
+    `${inner}}`,
+    `${indent}}`,
+  ];
 }
 
 /**
@@ -330,7 +357,7 @@ export function generateFromAfterContentHelpers(fields: Field[], typeName: strin
     const fromAfter = fromAfterIndexOf(field, fields);
     if (fromAfter === undefined) return [];
     const body = encodeBody(contentIndices(fields, field, fromAfter), scope, "        ");
-    const compression = fieldNeeds(fields, schema).dictionary ? ".with_compression()" : "";
+    const compression = usesCompression(fieldNeeds(fields, schema)) ? ".with_compression()" : "";
     return [
       ``,
       `    pub(crate) fn _post_${toRustFieldName(field.name)}_bytes(&self) -> Result<Vec<u8>> {`,
@@ -380,7 +407,7 @@ function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, 
   const placed = placedSizeFields(fields, schema);
   const lines = encodeField(field, aligned, scope, indent);
   // A type in this field may ask for the size of it, or of a field after it. By now more names are written.
-  const isLater = fieldNeeds(fields.slice(0, index), schema).dictionary && contextNeeds(field, schema).parents;
+  const isLater = fieldNeeds(fields.slice(0, index), schema).records && contextNeeds(field, schema).parents;
   const stale = isLater ? placed.filter((other) => fields.indexOf(other) >= index && measuredParentPaths(schema).has(other.name)) : [];
   const measure = stale.map((other) => `${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()")}`);
   if (!placed.includes(field)) return [...measure, ...lines];
@@ -582,9 +609,9 @@ function encodeValue(field: any, place: string, scope: EncodeScope, indent: stri
   const endianness = field.endianness || scope.endianness;
   const type = field.type as Field["type"];
   if (hasEncoder(field)) {
-    return [takesContext(contextNeeds(field, scope.schema))
-      ? `${indent}${receiver(place)}.encode_into_with_context(encoder, ${scope.context})?;`
-      : `${indent}${receiver(place)}.encode_into(encoder)?;`];
+    return isBuiltinFieldType(type)
+      ? [`${indent}${encodeCall(receiver(place), encoderNeeds(field, scope.schema), scope.context)}`]
+      : encodeNamed(receiver(place), type, scope.context, scope.schema, indent);
   }
   if (!isBuiltinFieldType(type)) throw new Error(`Rust generator: no encoder for type '${type}'`);
 
@@ -632,9 +659,8 @@ function encodeValue(field: any, place: string, scope: EncodeScope, indent: stri
       ];
     }
 
-    // One outside a type of its own has no dictionary, so it holds its target
     case "back_reference":
-      return [`${indent}${receiver(place)}.encode_into(encoder)?;`];
+      return encodeBackReference(field, receiver(place), scope, indent);
 
     case "compressed": {
       const { size_type: sizeType = "uint32", length_type: lengthType = "uint32" } = field;
@@ -777,7 +803,7 @@ function arrayStatements(field: any, place: string, scope: EncodeScope, indent: 
       const needs = contextNeeds(items, schema);
       return encodeFramed({
         lengthType: field.length_type || "uint8",
-        dependsOnOffset: needs.dictionary || needs.offset || scope.recordsPositions === true,
+        dependsOnOffset: needs.offset || scope.recordsPositions === true,
         content: (inner) => encodeItems(field, place, scope, inner, aligned),
         writeLength: (inner) => [`${inner}${emitLengthPrefixWrite(field, "framed_length", rustEndianness)}`],
       }, scope, indent);
@@ -844,7 +870,7 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
     perItem.push(`${inner}${emitLengthWrite(itemLengthType, undefined, `${FIXED_SIZES[items.type]}`, rustEndianness)}`);
   } else if (itemLengthType) {
     const needs = contextNeeds(items, schema);
-    const start = needs.dictionary || needs.offset ? `encoder.byte_offset() + ${LENGTH_WIDTHS[itemLengthType]}` : "0";
+    const start = needs.offset ? `encoder.byte_offset() + ${LENGTH_WIDTHS[itemLengthType]}` : "0";
     before.push(`${indent}let mut item_encoder = ${newEncoder(scope)};`);
     return [
       ...before,
@@ -982,7 +1008,7 @@ function targetLength(target: any, place: string, scope: EncodeScope): string {
   if (target.type === "string") return stringLength(target.encoding, receiver(place));
   if (target.type === "array" || target.type === "bytes") return `${receiver(place)}.len()`;
   if (!hasEncoder(target)) throw new Error(`Rust generator does not support length_of a '${target.type}' field ('${target.name}')`);
-  return takesContext(contextNeeds(target, scope.schema))
+  return takesContext(encoderNeeds(target, scope.schema))
     ? `${receiver(place)}.encode_with_context(&${contextFor(target, scope).replace(/^&/, "")}.as_measuring())?.len()`
     : `${receiver(place)}.encode_measuring()?.len()`;
 }
@@ -997,7 +1023,7 @@ function checksummedBytes(target: any, place: string, scope: EncodeScope): strin
   if (target.type === "bytes" || (target.type === "array" && target.items.type === "uint8")) return borrow(place);
   if (target.type === "string" && (target.encoding ?? "utf8") === "utf8") return `${receiver(place)}.as_bytes()`;
   if (!hasEncoder(target)) return null;
-  const needs = contextNeeds(target, scope.schema);
+  const needs = encoderNeeds(target, scope.schema);
   if (needs.dictionary) return null;
   return takesContext(needs)
     ? `&${receiver(place)}.encode_with_context(${contextFor(target, scope)})?`
@@ -1109,10 +1135,13 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
   for (const field of fields.filter(isInput)) {
     const name = field.name!;
     const itemReads = holdsArray(field, schema) ? reads.items.get(name) : undefined;
-    const entries = contextNeeds(field, schema).parents ? measured : known;
+    const enter = (value: string) => {
+      const isMeasured = contextNeeds(field, schema).parents || mentions([value], "measuring_ctx");
+      (isMeasured ? measured : known).push(value);
+    };
     const isPlaced = placedSizeFields(fields, schema).includes(field);
     const add = (aspect: Aspect, emit: (place: string, indent: string) => string) => {
-      entries.push(`("${aspectName(name, aspect)}", ${parentField(field, scope, deeper(indent), aspect, emit)})`);
+      enter(`("${aspectName(name, aspect)}", ${parentField(field, scope, deeper(indent), aspect, emit)})`);
     };
     // The items are also a value: they have a count
     if (itemReads) {
@@ -1125,7 +1154,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
       if (aspect === "value" && itemReads) continue;
       if (aspect === "length" && isPlaced) {
         const size = measurePlaced(field, scope, deeper(indent), "&measuring_ctx");
-        entries.push(`("${aspectName(name, aspect)}", { ${size} FieldValue::Size(${sizeVariable(field)}.clone()) })`);
+        enter(`("${aspectName(name, aspect)}", { ${size} FieldValue::Size(${sizeVariable(field)}.clone()) })`);
         continue;
       }
       add(aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
@@ -1215,7 +1244,8 @@ function fieldValue(field: any, place: string, aspect: Aspect, context: string, 
   if (aspect === "content") {
     if (isBytes) return `FieldValue::Bytes(${receiver(place)}.clone())`;
     // Its content is not known yet, which makes a checksum of it fail
-    if (takesContext(contextNeeds(field, scope.schema))) return noValue("value");
+    const { parents, dictionary } = contextNeeds(field, scope.schema);
+    if (parents || dictionary) return noValue("value");
     return `FieldValue::Bytes(${encodedBytes(content, place, context, scope, indent)})`;
   }
   if (type === "string") return `FieldValue::Count(${stringLength(field.encoding, receiver(place))})`;
@@ -1252,7 +1282,7 @@ function encodedLength(field: any, place: string, context: string, scope: Encode
     return `${receiver(place)}.len() * ${FIXED_SIZES[field.items.type]}`;
   }
   if (!hasEncoder(field)) return `${encodedBytes(field, place, context, scope, indent)}.len()`;
-  const needs = contextNeeds(field, scope.schema);
+  const needs = encoderNeeds(field, scope.schema);
   if (!takesContext(needs)) return `${receiver(place)}.encode_measuring()?.len()`;
   return `${receiver(place)}.encode_with_context(${needs.parents ? context : "&ctx.as_measuring()"})?.len()`;
 }

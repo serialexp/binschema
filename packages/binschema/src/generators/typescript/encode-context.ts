@@ -7,7 +7,7 @@
 import { type BinarySchema, type Field, isEnumType } from "../../schema/binary-schema.js";
 import { isBuiltinFieldType } from "../../schema/field-types.js";
 import {
-  arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences,
+  arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences, hasRequiredPointers,
   needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
 } from "../encode-context.js";
 import { hasPlacedSizes, measuredParentFields, measuredParentPaths, placedSizeFields } from "../length-target.js";
@@ -72,7 +72,7 @@ export function generateContextInterface(schema: BinarySchema): string {
     members.push("/** The encoded sizes of fields of those structs */", "parentSizes: ReadonlyArray<{ [path: string]: __bs.FieldSize | undefined }>;");
     empty.push("parentSizes: []");
   }
-  if (hasPlacedSizes(schema)) {
+  if (tracksMeasuring(schema)) {
     members.push("/** Whether the output is only measured, possibly before all that comes before it is known */", "measuring: boolean;");
     empty.push("measuring: false");
   }
@@ -103,6 +103,11 @@ export function generateContextInterface(schema: BinarySchema): string {
     + `const emptyContext = (): EncodingContext => ({${empty.length > 0 ? ` ${empty.join(", ")} ` : ""}});\n\n`;
 }
 
+/** Whether the context tells if the output is only measured. */
+export function tracksMeasuring(schema: BinarySchema): boolean {
+  return hasPlacedSizes(schema) || hasRequiredPointers(schema);
+}
+
 /** The variable with the context for what is inside a value of a struct type. */
 export function nestedContextVar(typeName: string, schema: BinarySchema): string {
   return encodeContextNeeds(typeName, schema).references ? NESTED_CONTEXT : "context";
@@ -127,11 +132,11 @@ export function nestedContextArgument(typeName: string, contextVar: string, sche
  * this take as many steps as the value has bytes, and not twice as many for each level.
  */
 export function backReferenceKey(typeName: string, valueExpr: string, contextVar: string, schema: BinarySchema): string {
-  const measuring = hasPlacedSizes(schema) ? ", measuring: true" : "";
+  const measuring = tracksMeasuring(schema) ? ", measuring: true" : "";
   const context = needsEncodeContext(typeName, schema)
     ? `, { ...${contextVar}, byteOffset: 0, compressionDict: undefined${measuring} }`
     : "";
-  return `__bs.bytesKey(new ${typeName}Encoder().encode(${valueExpr}${context}))`;
+  return `__bs.bytesKey(new ${encoderClassName(typeName)}().encode(${valueExpr}${context}))`;
 }
 
 /**

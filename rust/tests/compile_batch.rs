@@ -1144,6 +1144,7 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
     fn of_field<'a>(field: &'a Field, held: &mut Vec<&'a str>) {
         held.push(&field.field_type);
         held.extend(field.value_type_name());
+        held.extend(field.target_type.as_deref());
         if let Some(items) = &field.items {
             of_field(items, held);
         }
@@ -1178,6 +1179,9 @@ fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
         if !seen.insert(name) {
             continue;
         }
+        if name == "back_reference" {
+            return true;
+        }
         let Some(type_def) = schema.types.get(name) else { continue };
         if let TypeDef::BackReference { .. } = type_def {
             return true;
@@ -1197,6 +1201,7 @@ fn is_recursive_field(field: &Field, containing_type_name: &str, schema: &Schema
     let mut seen = std::collections::HashSet::new();
     let mut pending: Vec<&str> = match field.field_type.as_str() {
         "optional" | "compressed" => field.value_type_name().into_iter().collect(),
+        "back_reference" => field.target_type.as_deref().into_iter().collect(),
         name => vec![name],
     };
     while let Some(name) = pending.pop() {
@@ -1255,7 +1260,7 @@ fn format_unboxed_value(
                         let inner = format_nested_struct_with_suffix(value, value_type, schema, prefix, suffix);
                         return format!("Some({})", inner);
                     }
-                    TypeDef::Direct { .. } => {
+                    TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
                         // Direct type reference (newtype wrapper)
                         let inner = format_value_as_newtype(value, value_type, prefix, schema);
                         return format!("Some({})", inner);
@@ -1278,6 +1283,11 @@ fn format_unboxed_value(
     } else {
         present
     }
+}
+
+/// The field as if it held the target of its back reference itself
+fn target_field(field: &Field, target_type: &str) -> Field {
+    Field { field_type: target_type.to_string(), target_type: None, ..field.clone() }
 }
 
 /// Format the value of a field that is there, without the `Some` of a conditional
@@ -1303,6 +1313,11 @@ fn format_present_value(
             };
             return format_bitfield_struct_with_name(value, &struct_name, prefix);
         }
+    }
+
+    // The value of a pointer without a type of its own is what it points to
+    if let ("back_reference", Some(target_type)) = (field_type.as_str(), &field.target_type) {
+        return format_present_value(value, &target_field(field, target_type), schema, prefix, containing_type_name, suffix);
     }
 
     // Handle array fields - propagate suffix for choice types inside arrays
@@ -1364,7 +1379,7 @@ fn format_present_value(
             TypeDef::DiscriminatedUnion { .. } => {
                 return format_discriminated_union_value(value, field_type, schema, prefix);
             }
-            TypeDef::BackReference { target_type, .. } => {
+            TypeDef::BackReference { .. } => {
                 // Back reference - format as the target type newtype wrapper
                 return format_value_as_newtype(value, field_type, prefix, schema);
             }
@@ -1465,11 +1480,8 @@ fn format_value_as_newtype(
                 let inner = format_value_as_newtype(value, wrapped_type, prefix, schema);
                 return format!("{} {{ value: {} }}", rust_type, inner);
             }
-            TypeDef::BackReference { target_type, .. } => {
-                // Back reference - wrap the value in the target type first
-                // The target type is what the back_reference points to (e.g., Label for LabelPointer)
-                let inner = format_value_as_newtype(value, target_type, prefix, schema);
-                return format!("{}({})", rust_type, inner);
+            TypeDef::BackReference { .. } => {
+                return format_nested_struct_with_suffix(value, type_name, schema, prefix, "Output");
             }
             TypeDef::Array { items, .. } => {
                 return format_array_alias(value, type_name, items, schema, prefix, "Output");
@@ -1551,7 +1563,8 @@ fn format_nested_struct_with_suffix(
             // Boxed if the union can hold the pointer
             format!("({}).into()", format_discriminated_union_value(value, target_type, schema, prefix))
         } else {
-            format_nested_struct_with_suffix(value, target_type, schema, prefix, suffix)
+            // The wrapper holds the decoded form, whichever form the value around it has
+            format_nested_struct_with_suffix(value, target_type, schema, prefix, "Output")
         };
         return format!("{}({})", rust_type_name, inner);
     }
@@ -1848,6 +1861,11 @@ fn format_array_with_field_and_suffix(
             return format!("vec![{}]", items.join(", "));
         }
     };
+
+    if let ("back_reference", Some(target_type)) = (items.field_type.as_str(), &items.target_type) {
+        let field = Field { items: Some(Box::new(target_field(items, target_type))), ..field.clone() };
+        return format_array_with_field_and_suffix(arr, &field, schema, prefix, suffix, containing_type_name);
+    }
 
     let item_type = &items.field_type;
 

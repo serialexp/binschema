@@ -1002,6 +1002,10 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 				typeDefType, _ := typeDef["type"].(string)
 				goTypeName := typePrefix + "_" + capitalizeFirst(valueType)
 
+				if typeDefType == "back_reference" {
+					return "&" + formatPointerValue(val, valueType, typeDef, types, typePrefix)
+				}
+
 				// Type reference to string type
 				if typeDefType == "string" {
 					if strVal, ok := val.(string); ok {
@@ -1034,9 +1038,18 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 		}
 	}
 
+	// A back reference decodes to what it points to
+	if fieldType == "back_reference" {
+		return formatPointerTarget(val, fieldDef, types, typePrefix)
+	}
+
 	// Handle type references (field type is a name in types map)
 	if typeDef, hasTypeDef := types[fieldType].(map[string]interface{}); hasTypeDef {
 		typeDefType, _ := typeDef["type"].(string)
+
+		if typeDefType == "back_reference" {
+			return formatPointerValue(val, fieldType, typeDef, types, typePrefix)
+		}
 
 		// Handle type reference to enum type - value is just a number
 		if typeDefType == "enum" {
@@ -1101,6 +1114,17 @@ func formatValueWithSchema(val interface{}, fieldDef map[string]interface{}, typ
 
 	// For other types, use existing formatValueWithType
 	return formatValueWithType(val, fieldType)
+}
+
+// formatPointerTarget formats the value that a back_reference with this definition points to.
+func formatPointerTarget(val interface{}, definition map[string]interface{}, types map[string]interface{}, typePrefix string) string {
+	target := map[string]interface{}{"type": definition["target_type"]}
+	return formatValueWithSchema(val, target, types, typePrefix, "", "")
+}
+
+// formatPointerValue formats a value of a named back_reference type: a struct around what it points to.
+func formatPointerValue(val interface{}, typeName string, typeDef map[string]interface{}, types map[string]interface{}, typePrefix string) string {
+	return fmt.Sprintf("%s_%s{Value: %s}", typePrefix, capitalizeFirst(typeName), formatPointerTarget(val, typeDef, types, typePrefix))
 }
 
 // isStringTypeAliasSuite checks if a suite's test_type resolves to a bare string type alias,
@@ -1224,6 +1248,12 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 
 	itemType, _ := items["type"].(string)
 
+	// The items of an array of back references are what those point to
+	if itemType == "back_reference" {
+		itemType, _ = items["target_type"].(string)
+		items = map[string]interface{}{"type": itemType}
+	}
+
 	// Handle inline choice type arrays
 	if itemType == "choice" {
 		return formatChoiceArray(arr, items, types, typePrefix, schemaTypeName, fieldName)
@@ -1303,6 +1333,13 @@ func formatArrayWithSchema(arr []interface{}, fieldDef map[string]interface{}, t
 
 		// Handle reference to struct type
 		goTypeName := typePrefix + "_" + capitalizeFirst(itemType)
+		if typeDefType == "back_reference" {
+			elements := make([]string, 0, len(arr))
+			for _, elem := range arr {
+				elements = append(elements, formatPointerValue(elem, itemType, typeDef, types, typePrefix))
+			}
+			return fmt.Sprintf("[]%s{%s}", goTypeName, strings.Join(elements, ", "))
+		}
 		if len(arr) == 0 {
 			return fmt.Sprintf("[]%s{}", goTypeName)
 		}
@@ -1513,29 +1550,7 @@ func formatDiscriminatedUnionValue(val map[string]interface{}, unionDef map[stri
 
 		// Handle back_reference types - wrap value in target type struct
 		if typeDefType == "back_reference" {
-			targetType, _ := variantTypeDef["target_type"].(string)
-			if targetType != "" {
-				goTargetTypeName := typePrefix + "_" + capitalizeFirst(targetType)
-				// Look up target type definition
-				targetTypeDef, _ := types[targetType].(map[string]interface{})
-				if targetTypeDef != nil {
-					targetTypeType, _ := targetTypeDef["type"].(string)
-					// If target type is a string, wrap the value appropriately
-					if targetTypeType == "string" {
-						if strVal, ok := variantValue.(string); ok {
-							return fmt.Sprintf("&%s{Value: %s{Value: %q}}", goTypeName, goTargetTypeName, strVal)
-						}
-					}
-					// If target value is a map (struct), format it as nested struct
-					if valMap, ok := variantValue.(map[string]interface{}); ok {
-						if targetTypeType == "discriminated_union" {
-						return fmt.Sprintf("&%s{Value: %s}", goTypeName, formatDiscriminatedUnionValue(valMap, targetTypeDef, types, typePrefix))
-					}
-					innerValue := formatStructValue(valMap, targetTypeDef, types, typePrefix, targetType)
-						return fmt.Sprintf("&%s{Value: %s}", goTypeName, innerValue)
-					}
-				}
-			}
+			return "&" + formatPointerValue(variantValue, variantType, variantTypeDef, types, typePrefix)
 		}
 	}
 

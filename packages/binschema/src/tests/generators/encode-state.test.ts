@@ -30,7 +30,7 @@ const schema = {
     },
     Message: {
       sequence: [
-        { name: "first", type: "Pointer" },
+        { name: "first", type: "Label" },
         { name: "second", type: "Pointer" },
       ],
     },

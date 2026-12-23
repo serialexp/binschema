@@ -4,8 +4,8 @@
  */
 
 import { BinarySchema, Endianness } from "../../schema/binary-schema.js";
-import { pointerLayout } from "../back-reference.js";
-import { pointsToLatest } from "../encode-context.js";
+import { nothingToPointTo, pointerLayout } from "../back-reference.js";
+import { isRequiredPointer, pointsToLatest } from "../encode-context.js";
 import { backReferenceKey } from "./encode-context.js";
 
 /**
@@ -28,7 +28,9 @@ export function resolveBackReferenceType(typeName: string, schema: BinarySchema)
 
 /**
  * Generate encoding code for back reference (class-based style).
- * Handles compression dictionary and back-reference encoding.
+ * Handles compression dictionary and back-reference encoding. `definition` is the one
+ * in the schema, which `field` may be a copy of. `encodeInFull` writes a value of the
+ * target type without remembering where.
  */
 export function generateEncodeBackReference(
   field: any,
@@ -36,8 +38,9 @@ export function generateEncodeBackReference(
   globalEndianness: Endianness,
   valuePath: string,
   indent: string,
-  generateEncodeTypeReference: (typeRef: string, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVar: string) => string,
-  contextVar: string
+  encodeInFull: (typeRef: string, schema: BinarySchema, endianness: Endianness, valuePath: string, indent: string, contextVar: string) => string,
+  contextVar: string,
+  definition: any = field
 ): string {
   const { storage, size, mask, marker, relative } = pointerLayout(field);
   const targetType = field.target_type;
@@ -73,12 +76,22 @@ export function generateEncodeBackReference(
   code += `${indent}if (offset !== undefined && ((offset & ${mask}) >>> 0) === offset) {\n`;
   const endiannessArg = storage === "uint8" ? "" : `, "${endianness}"`;
   code += `${indent}  this.write${capitalize(storage)}(${marker} + offset${endiannessArg});\n`;
-  code += `${indent}} else {\n`;
-
-  // A later value may be near enough to this one to point to, though this one is too far from its target
-  code += `${indent}  // Written in full: later ones can point here, if this is at the start of a byte\n`;
-  code += `${indent}  if (written && ${pointsToLatest(schema) ? "" : "recorded === undefined && "}this.bitPosition % 8 === 0) written.set(valueKey, start);\n`;
-  code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
+  if (isRequiredPointer(definition, schema)) {
+    code += `${indent}} else if (!written) {\n`;
+    code += `${indent}  // For the key of a value around this one\n`;
+    code += encodeInFull(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
+    code += `${indent}} else if (${contextVar}.measuring) {\n`;
+    code += `${indent}  // What it points to may come once this is written\n`;
+    code += `${indent}  this.write${capitalize(storage)}(${marker}${endiannessArg});\n`;
+    code += `${indent}} else {\n`;
+    code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, ${JSON.stringify(nothingToPointTo(field))});\n`;
+  } else {
+    code += `${indent}} else {\n`;
+    // A later value may be near enough to this one to point to, though this one is too far from its target
+    code += `${indent}  // Written in full: later ones can point here, if this is at the start of a byte\n`;
+    code += `${indent}  if (written && ${pointsToLatest(schema) ? "" : "recorded === undefined && "}this.bitPosition % 8 === 0) written.set(valueKey, start);\n`;
+    code += encodeInFull(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
+  }
   code += `${indent}}\n`;
   code += `${outerIndent}}\n`;
 

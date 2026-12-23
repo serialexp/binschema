@@ -722,6 +722,56 @@ const BACK_REFERENCE_VALIDATION_TESTS: BackReferenceTestCase[] = [
         } as any,
       },
     },
+
+  },
+  {
+    description: "A pointer type in a union with its target and on its own",
+    shouldPass: false,
+    schema: {
+      types: {
+        "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" } as any,
+        "LabelPointer": {
+          type: "back_reference", storage: "uint16", offset_mask: "0x3FFF",
+          offset_from: "message_start", target_type: "Label", endianness: "big_endian",
+        } as any,
+        "Message": {
+          sequence: [
+            {
+              name: "name", type: "discriminated_union", discriminator: { peek: "uint8" },
+              variants: [{ type: "Label", when: "value < 0xC0" }, { type: "LabelPointer", when: "value >= 0xC0" }],
+            } as any,
+            { name: "pointer", type: "LabelPointer" } as any,
+          ],
+        },
+      },
+    },
+    expectedErrors: ["LabelPointer", "where only a pointer can stand"],
+  },
+  {
+    description: "A pointer type for the union and one to stand on its own",
+    shouldPass: true,
+    schema: {
+      types: {
+        "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" } as any,
+        "LabelPointer": {
+          type: "back_reference", storage: "uint16", offset_mask: "0x3FFF",
+          offset_from: "message_start", target_type: "Label", endianness: "big_endian",
+        } as any,
+        "OnlyPointer": {
+          type: "back_reference", storage: "uint16", offset_mask: "0x3FFF",
+          offset_from: "message_start", target_type: "Label", endianness: "big_endian",
+        } as any,
+        "Message": {
+          sequence: [
+            {
+              name: "name", type: "discriminated_union", discriminator: { peek: "uint8" },
+              variants: [{ type: "Label", when: "value < 0xC0" }, { type: "LabelPointer", when: "value >= 0xC0" }],
+            } as any,
+            { name: "pointer", type: "OnlyPointer" } as any,
+          ],
+        },
+      },
+    },
   },
 ];
 
