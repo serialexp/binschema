@@ -508,8 +508,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
       Rust, and from the start of the struct in TypeScript. (C16)
     - [x] A Rust alias of an array of an inline `choice` got no enum for it. (C16)
     - [ ] Rust does not check the length of a fixed array on encode.
-  - [ ] A `../` target that is conditional: a nested `count_of`/`length_of`
-    does not know whether the parent writes it.
+  - [x] A `../` target that is conditional: a nested `count_of`/`length_of`
+    did not know whether the parent writes it. (C9, `unwritten_field_*`)
   - [x] The generated TypeScript of `count_of` with `../` does not pass strict
     `tsc`, like the other parent references in `typecheck-baseline.json`. (C16)
   - [ ] `makeUniqueComputedVar` puts the time and a random string into the

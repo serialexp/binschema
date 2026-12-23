@@ -153,3 +153,69 @@ export const unwrittenFieldOfItemTestSuite = defineTestSuite({
     },
   ],
 });
+
+export const unwrittenFieldInsideItemTestSuite = defineTestSuite({
+  name: "unwritten_field_inside_item",
+  description: "Fields of a struct inside an item that a selector picks",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      Info: {
+        sequence: [
+          about("length_of", "name_length", "../items[first<Entry>].head.name"),
+          about("length_of", "point_length", "../items[last<Entry>].head.point"),
+          { name: "data_checksum", type: "uint32", computed: { type: "crc32_of", target: "../items[first<Entry>].head.data" } },
+        ],
+      },
+      Point: { sequence: [{ name: "x", type: "uint16" }] },
+      Head: {
+        sequence: [
+          { name: "marker", type: "uint8", const: 8 },
+          { name: "name", type: "string", kind: "null_terminated" },
+          { name: "point", type: "Point" },
+          { name: "data", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "uint8" } },
+        ],
+      },
+      Entry: {
+        sequence: [
+          { name: "kind", type: "uint8", const: 9 },
+          { name: "has_head", type: "uint8" },
+          { name: "head", type: "Head", conditional: "has_head == 1" },
+        ],
+      },
+      Message: {
+        sequence: [
+          { name: "info", type: "Info" },
+          { name: "items", type: "array", kind: "length_prefixed", length_type: "uint8", items: { type: "Entry" } },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Written",
+      value: { info: {}, items: [{ has_head: 1, head: { name: "ab", point: { x: 7 }, data: [1, 2, 3] } }] },
+      decoded_value: {
+        info: { name_length: 2, point_length: 2, data_checksum: 0x55bc801d },
+        items: [{ kind: 9, has_head: 1, head: { marker: 8, name: "ab", point: { x: 7 }, data: [1, 2, 3] } }],
+      },
+      bytes: [2, 2, ...CHECKSUM, 1, 9, 1, 8, 0x61, 0x62, 0, 0, 7, 3, 1, 2, 3],
+    },
+    {
+      description: "The struct is written in the first item only",
+      value: { info: {}, items: [{ has_head: 1, head: { name: "ab", point: { x: 7 }, data: [1, 2, 3] } }, { has_head: 0 }] },
+      decoded_value: {
+        info: { name_length: 2, point_length: 0, data_checksum: 0x55bc801d },
+        items: [{ kind: 9, has_head: 1, head: { marker: 8, name: "ab", point: { x: 7 }, data: [1, 2, 3] } }, { kind: 9, has_head: 0 }],
+      },
+      bytes: [2, 0, ...CHECKSUM, 2, 9, 1, 8, 0x61, 0x62, 0, 0, 7, 3, 1, 2, 3, 9, 0],
+    },
+    {
+      description: "The struct is there, but not written",
+      value: { info: {}, items: [{ has_head: 0, head: { name: "ab", point: { x: 7 }, data: [1, 2, 3] } }] },
+      decoded_value: { info: { name_length: 0, point_length: 0, data_checksum: 0 }, items: [{ kind: 9, has_head: 0 }] },
+      bytes: [0, 0, 0, 0, 0, 0, 1, 9, 0],
+    },
+  ],
+});

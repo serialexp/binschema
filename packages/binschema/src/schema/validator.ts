@@ -339,9 +339,9 @@ function sumTargetProblem(target: string, schema: BinarySchema): string | undefi
   return undefined;
 }
 
-/** Why a crc32_of cannot have this target, or undefined if it can: a byte array, or a whole item that a selector picks. */
+/** Why a crc32_of cannot have this target, or undefined if it can: a byte array. */
 function checksumTargetProblem(target: string, siblings: Field[], schema: BinarySchema): string | undefined {
-  if (target.endsWith("]")) return undefined;
+  if (target.endsWith("]")) return "must be a byte array, got a whole item. Name one of its fields";
   const fields = targetFields(target, siblings, schema);
   // Which struct a path starts from depends on where this one is used: that shows when encoding
   if (fields.some(({ type, items }) => type === "bytes" || (type === "array" && items?.type === "uint8"))) return undefined;

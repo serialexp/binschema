@@ -163,4 +163,5 @@ export const crc32OfOuterWordsTestSuite = refused("crc32_of_outer_words", "../pa
 export const crc32OfOuterStructTestSuite = refused("crc32_of_outer_struct", "../packet", "must be a byte array, got 'Packet'");
 export const crc32OfOuterUnknownTestSuite = refused("crc32_of_outer_unknown", "../packet.nothing", "no struct has such a field");
 export const crc32OfStringInItemTestSuite = refused("crc32_of_string_in_item", "../packets[first<Packet>].text", "must be a byte array, got 'string'");
+export const crc32OfWholeItemTestSuite = refused("crc32_of_whole_item", "../packets[first<Packet>]", "must be a byte array, got a whole item");
 export const crc32OfStringInSiblingTestSuite = refused("crc32_of_string_in_sibling", "own.text", "must be a byte array, got 'string'");

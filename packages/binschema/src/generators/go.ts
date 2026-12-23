@@ -508,12 +508,7 @@ function generateSelectorEncoding(
       return [...lines, ...write()];
 
     case "crc32_of": {
-      const definition = fieldAtPath(filterType, path, schema);
-      const isBytes = definition?.type === "bytes" || (definition?.type === "array" && definition.items?.type === "uint8");
-      if (!isBytes && definition?.type !== "string") {
-        throw new Error(`Go generator only supports crc32_of a byte array or string field of a selected item: ${target}`);
-      }
-      const checksum = `uint64(runtime.CRC32(${isBytes ? value : `[]byte(${value})`}))`;
+      const checksum = `uint64(runtime.CRC32(${value}))`;
       lines.push(...(written
         ? [`${indent}var ${variable} uint64`, `${indent}if ${written} {`, `${indent}\t${variable} = ${checksum}`, `${indent}}`]
         : [`${indent}${variable} := ${checksum}`]));

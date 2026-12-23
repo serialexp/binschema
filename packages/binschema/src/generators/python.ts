@@ -1457,12 +1457,11 @@ function generateSelectorLength(field: any, selected: SelectorTarget, indent: st
   );
 }
 
-/** crc32_of a selected item, or of the bytes of a field in it. */
+/** crc32_of the bytes that a field of a selected item holds. */
 function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: string, endianness: string, schema: BinarySchema): string {
   const crcVar = `_crc_val_${field.name}`;
-  const value = selected.path.length > 0 ? `_as_bytes(${selectedValue(field, selected, schema)})` : encodedSelectedItem(field, selected, schema);
   return (
-    generateFromSelected(field, selected, crcVar, `compute_crc32(${value})`, indent) +
+    generateFromSelected(field, selected, crcVar, `compute_crc32(_as_bytes(${selectedValue(field, selected, schema)}))`, indent) +
     generateComputedWrite(field, crcVar, indent, endianness)
   );
 }

@@ -28,7 +28,6 @@ interface ContextAnalysis {
   positionedFields: ReadonlySet<string>;
   positionedNames: ReadonlySet<string>;
   referencedNames: ReadonlySet<string>;
-  selectedFields: ReadonlySet<string>;
   hasBackReferences: boolean;
   hasRelativeBackReferences: boolean;
   /** The types whose values a back_reference points to: no aliases, and what a union holds instead of the union. */
@@ -40,7 +39,7 @@ interface ContextAnalysis {
 
 const NONE: EncodeContextNeeds = { references: false, correlates: false, offsets: false };
 
-const SELECTOR = /^(?:\.\.\/)*([^[]+)\[(?:first|last|corresponding)<\w+>\](?:\.(\w+))?/;
+const SELECTOR = /^(?:\.\.\/)*([^[]+)\[(?:first|last|corresponding)<\w+>\]/;
 
 /** Whether a target or path is looked up in the context instead of in the struct itself. */
 function isContextPath(path: unknown): path is string {
@@ -166,7 +165,6 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   const positionedArrays = new Set<string>();
   const positionedFields = new Set<string>();
   const referencedNames = new Set<string>();
-  const selectedFields = new Set<string>();
   let hasBackReferences = false;
   let hasRelativeBackReferences = false;
   const targets = new Set<string>();
@@ -182,9 +180,8 @@ function analyze(schema: BinarySchema): ContextAnalysis {
       if (pointerLayout(node).relative) hasRelativeBackReferences = true;
     }
     for (const path of contextPaths(node)) {
-      const [, array, itemField] = isSumOfItems(node) ? [path, bareName(path)] : path.match(SELECTOR) ?? [];
+      const [, array] = isSumOfItems(node) ? [path, bareName(path)] : path.match(SELECTOR) ?? [];
       if (array) selectedArrays.add(array);
-      if (itemField) selectedFields.add(itemField);
       if (node.computed?.type === "position_of") {
         if (array) positionedArrays.add(array);
         else positionedFields.add(bareName(path));
@@ -196,7 +193,7 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   });
 
   const positionedNames = new Set([...positionedFields].flatMap((path) => path.split(".")));
-  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, positionedNames, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets, optionalPointers, hasRequiredPointers };
+  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, positionedNames, referencedNames, hasBackReferences, hasRelativeBackReferences, targets, optionalPointers, hasRequiredPointers };
   const own = new Map<string, EncodeContextNeeds>();
   const users = new Map<string, string[]>(Object.keys(types).map((name) => [name, []]));
   for (const [name, typeDef] of Object.entries(types)) {
@@ -343,7 +340,3 @@ export function contextReferencedNames(schema: BinarySchema): ReadonlySet<string
   return analyze(schema).referencedNames;
 }
 
-/** The fields that a path takes from the item that a selector picks. */
-export function selectedFields(schema: BinarySchema): ReadonlySet<string> {
-  return analyze(schema).selectedFields;
-}

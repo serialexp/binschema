@@ -676,13 +676,13 @@ pub const EncodeContext = struct {
                     const item = sp.item.find() orelse break :blk null;
                     const sub_field = sp.sub_field orelse break :blk try bitstream.offsetLength(item.end - item.offset, sp.offset);
                     const fr = item.frame orelse break :blk null;
-                    const info = fr.fields.get(sub_field) orelse break :blk null;
+                    const info = fr.find(sub_field) orelse break :blk null;
                     break :blk try bitstream.offsetLength(info.lengthOf(sp.content) orelse break :blk null, sp.offset);
                 },
                 .selector_crc32 => |sp| blk: {
                     const item = sp.item.find() orelse break :blk null;
                     const fr = item.frame orelse break :blk null;
-                    const info = fr.fields.get(sp.sub_field) orelse break :blk null;
+                    const info = fr.find(sp.sub_field) orelse break :blk null;
                     break :blk info.checksum(enc.bytes.items);
                 },
                 .selector_sum => |sp| blk: {

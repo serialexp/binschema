@@ -25,10 +25,10 @@ import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
 import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
-import { hasEncodedLength, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, summedPaths } from "../length-target.js";
+import { hasEncodedLength, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, selectedItemPaths, summedPaths } from "../length-target.js";
 import { ZigNotImplemented, type EmitCtx } from "./encode.js";
 import { unionTypeSwitchExpr } from "./union.js";
-import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, positionedNames, selectedArrays, selectedFields } from "../encode-context.js";
+import { arraysNamed, contextReferencedNames, definitionContextNeeds, hasBackReferences, positionedFields, positionedNames, selectedArrays } from "../encode-context.js";
 
 const INT_FIELD_TYPES = new Set([
   "uint8", "uint16", "uint32", "uint64",
@@ -232,8 +232,8 @@ export function frameStartVar(name: string): string {
  * item that a selector picks.
  */
 export function frameFields(fields: any[], schema: any): any[] {
-  const summed = new Set([...summedPaths(schema)].flatMap((path) => path.split(".")));
-  const names = [contextReferencedNames(schema), positionedNames(schema), selectedFields(schema), summed];
+  const onPaths = new Set([...summedPaths(schema), ...selectedItemPaths(schema)].flatMap((path) => path.split(".")));
+  const names = [contextReferencedNames(schema), positionedNames(schema), onPaths];
   return fields.filter((field) => names.some((set) => set.has(field.name)));
 }
 
@@ -426,9 +426,9 @@ export function emitFrameLengthRegistration(
   return lines;
 }
 
-/** Whether a path like `../head.name` may lead through the struct in the field `name`. */
+/** Whether a path like `../head.name` or `../items[first<T>].head.name` may lead through the struct in the field `name`. */
 export function isOnParentPath(name: string, schema: any): boolean {
-  return [...parentTargetPaths(schema), ...positionedFields(schema)].some((path) => path.split(".").slice(0, -1).includes(name));
+  return [...parentTargetPaths(schema), ...selectedItemPaths(schema), ...positionedFields(schema)].some((path) => path.split(".").slice(0, -1).includes(name));
 }
 
 /** Local var with the frame history from before a field that is on such a path. */
@@ -608,9 +608,6 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (!sel.subPath && t !== "length_of") {
         throw new ZigNotImplemented(`${t} selector without a sub-field`);
       }
-      if (sel.subPath?.includes(".")) {
-        throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
-      }
       const text = { ...sel, subPath: sel.subPath && textName(sel.subPath, computed.encoding) };
       return emitSelectorFramePatch(field, intType, text, e, "selector_length", indent, offset, t === "count_of" || computed.encoding !== undefined);
     }
@@ -717,12 +714,6 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       // `crc32_of arr[first<T>|…].subfield`: defer a selector_crc32 patch that
       // CRCs the bytes of the chosen element's sub-field (read from its frame)
       // once the whole tree is encoded.
-      if (!sel.subPath) {
-        throw new ZigNotImplemented(`crc32_of selector without a sub-field (element byte range — Phase 4)`);
-      }
-      if (sel.subPath.includes(".")) {
-        throw new ZigNotImplemented(`crc32_of selector nested sub-path '.${sel.subPath}'`);
-      }
       return emitSelectorFramePatch(field, intType, sel, e, "selector_crc32", indent);
     }
     const covered = checksummedPath(target ?? "", ctx);

@@ -1139,9 +1139,6 @@ function targetLength(target: any, place: string, scope: EncodeScope): string {
 function selectedValue(field: Field, selector: SelectorTarget, call: string, variable: string, schema: BinarySchema, indent: string): string[] {
   const { computed } = field as any;
   const { levelsUp, arrayPath, filterType, itemField: subField } = selector;
-  if (computed.type === "crc32_of" && !subField) {
-    throw new Error(`Rust generator does not support crc32_of a whole ${selector.selector}<${filterType}> item, only of one of its fields`);
-  }
   const corresponding = selector.selector === "corresponding";
   const pick = corresponding ? `get(${variable}_index)` : `${selector.selector}()`;
   const isPlaced = !subField && isPlacedItem(arrayPath, filterType, schema);
@@ -1317,8 +1314,11 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
   ];
 }
 
-/** The `FieldValue` for a field inside a field of this struct, like `head.name`, or null if there is none. */
-function nestedField(path: string[], scope: EncodeScope, indent: string, aspect: Aspect): string | null {
+/**
+ * The `FieldValue` for a field inside a field of this struct, like `head.name`, or null if there
+ * is none. `context` is for what has to be encoded for it.
+ */
+function nestedField(path: string[], scope: EncodeScope, indent: string, aspect: Aspect, context = "&measuring_ctx"): string | null {
   const { schema } = scope;
   const field = scope.fields.find((candidate) => candidate.name === path[0]);
   if (!field) return null;
@@ -1330,12 +1330,12 @@ function nestedField(path: string[], scope: EncodeScope, indent: string, aspect:
     return isFieldConditional(field) ? `if ${conditionOf(field, scope)} { ${size} } else { ${noValue(aspect)} }` : size;
   }
   if (path.length === 1) {
-    return parentField(field, scope, indent, aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
+    return parentField(field, scope, indent, aspect, (place, inner) => fieldValue(field, place, aspect, context, scope, inner));
   }
   const fields = (schema.types[field.type] as any)?.sequence as Field[] | undefined;
   if (!fields) return null;
   const within = (place: string, inner: string) =>
-    nestedField(path.slice(1), { ...scope, fields, typeName: field.type, base: receiver(place) }, inner, aspect);
+    nestedField(path.slice(1), { ...scope, fields, typeName: field.type, base: receiver(place) }, inner, aspect, context);
   return within("", indent) === null ? null : parentField(field, scope, indent, aspect, (place, inner) => within(place, inner)!);
 }
 
@@ -1446,10 +1446,11 @@ function arrayItems(field: any, place: string, read: ItemReads, placed: boolean,
   const readFields = (typeName: string, base: string, at: string): string | null => {
     const fields = ((schema.types[typeName] as any)?.sequence ?? []) as Field[];
     const itemScope = { ...scope, fields, typeName, base };
-    const entries = fields.filter(isInput).flatMap((f) => [...(read.fields.get(f.name!) ?? [])].map((aspect) =>
-      `${deeper(at)}("${aspectName(f.name!, aspect)}", ${parentField(f, itemScope, deeper(at), aspect, (place, indent) =>
-        // What the item's own frame would give these is not known here
-        fieldValue(f, place, aspect, "&EncodeContext::measuring()", itemScope, indent))}),`));
+    const entries = [...read.fields].flatMap(([path, aspects]) => [...aspects].flatMap((aspect) => {
+      // What the item's own frame would give these is not known here
+      const value = nestedField(path.split("."), itemScope, deeper(at), aspect, "&EncodeContext::measuring()");
+      return value === null ? [] : [`${deeper(at)}("${aspectName(path, aspect)}", ${value}),`];
+    }));
     return entries.length === 0 ? null : ["vec![", ...entries, `${at}]`].join("\n");
   };
 

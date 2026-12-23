@@ -65,6 +65,21 @@ export function parentTargetPaths(schema: BinarySchema): ReadonlySet<string> {
   return paths;
 }
 
+const itemPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
+
+/** The paths from an item on, like `head.name`, of what computed fields take the length or checksum of in an item that a selector picks. */
+export function selectedItemPaths(schema: BinarySchema): ReadonlySet<string> {
+  const known = itemPaths.get(schema);
+  if (known) return known;
+  const paths = new Set<string>();
+  for (const { computed } of Object.keys(schema.types).flatMap((name) => fieldsOf(name, schema))) {
+    const [, path] = typeof computed?.target === "string" ? computed.target.match(/\[\w+<\w+>\]\.(\w+(?:\.\w+)*)$/) ?? [] : [];
+    if (path) paths.add(path);
+  }
+  itemPaths.set(schema, paths);
+  return paths;
+}
+
 const sumPaths = new WeakMap<BinarySchema, ReadonlySet<string>>();
 
 /** The paths, without the `../`, of what sum_of_sizes fields add up. */
