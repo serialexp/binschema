@@ -1869,20 +1869,25 @@ function resolveTypeName(name: string, schema: BinarySchema): { typeDef: TypeDef
 }
 
 /**
- * The types of which every value of `element` contains one.
+ * The types that a value of `element` cannot do without. Every group is a list of
+ * alternatives of which a value contains at least one: the variants of a union or
+ * choice, and a single type anywhere else.
  *
- * Optionals, unions, choices, conditional fields and arrays of variable length
- * are left out. There the data decides: a value can end by taking another
- * variant, an empty array or a false condition, so linked lists, trees and the
- * like are fine. A back_reference takes no more than its offset on the wire, but
- * following one that leads to itself never reaches a value.
+ * Optionals, conditional fields and arrays of variable length are left out: a
+ * value can end there with nothing, an empty array or a false condition, so linked
+ * lists, trees and the like are fine. A back_reference takes no more than its
+ * offset on the wire, but following one that leads to itself never reaches a value.
  */
-function containedTypes(element: any, typeArg: string | undefined): string[] {
+function containedTypes(element: any, typeArg: string | undefined): string[][] {
   if (!element || element.conditional != null || element.if != null) return [];
-  const named = (name: unknown): string[] => {
+  const named = (name: unknown): string[][] => {
     if (typeof name !== "string") return containedTypes(name, typeArg);
     const type = typeArg === undefined ? name : name.replace(/\bT\b/g, typeArg);
-    return BUILT_IN_TYPES.includes(type) ? [] : [type];
+    return BUILT_IN_TYPES.includes(type) ? [] : [[type]];
+  };
+  const oneOf = (variants: { type: string }[] | undefined): string[][] => {
+    const alternatives = (variants ?? []).map((variant) => named(variant.type));
+    return alternatives.some((groups) => groups.length === 0) ? [] : [alternatives.flat(2)];
   };
   switch (element.type) {
     case "array":
@@ -1891,6 +1896,10 @@ function containedTypes(element: any, typeArg: string | undefined): string[] {
       return named(element.value_type);
     case "back_reference":
       return named(element.target_type);
+    case "discriminated_union":
+      return oneOf(element.variants);
+    case "choice":
+      return oneOf(element.choices);
     default:
       return typeof element.type === "string" ? named(element.type) : [];
   }
@@ -1898,30 +1907,58 @@ function containedTypes(element: any, typeArg: string | undefined): string[] {
 
 /**
  * The types that have no finite value because they always contain themselves, or
- * always contain a type that does. Maps each to the contained type at fault.
+ * always contain a type that does. Maps each to a contained type at fault.
+ *
+ * Starts from the types that need no other type, and goes from each type found to
+ * have a finite value to the types that were waiting for one.
  */
 function findEndlessTypes(schema: BinarySchema): Map<string, string> {
-  const endless = new Map<string, string>();
-  const state = new Map<string, "visiting" | "done">();
+  const groupsOf = new Map<string, string[][]>();
+  const names = Object.keys(schema.types);
+  // `names` grows with the instantiations of templates that turn up on the way
+  for (let i = 0; i < names.length; i++) {
+    if (groupsOf.has(names[i])) continue;
+    const resolved = resolveTypeName(names[i], schema);
+    const elements: any[] =
+      !resolved || isEnumType(resolved.typeDef) ? []
+      : isTypeAlias(resolved.typeDef) ? [resolved.typeDef]
+      : getTypeFields(resolved.typeDef);
+    const groups = elements.flatMap((element) => containedTypes(element, resolved!.typeArg));
+    groupsOf.set(names[i], groups);
+    for (const group of groups) names.push(...group);
+  }
 
-  const visit = (name: string): void => {
-    state.set(name, "visiting");
-    const resolved = resolveTypeName(name, schema);
-    if (resolved && !isEnumType(resolved.typeDef)) {
-      const { typeDef, typeArg } = resolved;
-      const elements: any[] = isTypeAlias(typeDef) ? [typeDef] : getTypeFields(typeDef);
-      for (const contained of elements.flatMap((element) => containedTypes(element, typeArg))) {
-        if (!state.has(contained)) visit(contained);
-        if (state.get(contained) === "visiting" || endless.has(contained)) {
-          endless.set(name, contained);
-          break;
-        }
+  type Group = { owner: string; met: boolean };
+  const waiting = new Map<string, Group[]>();
+  const unmet = new Map<string, number>();
+  const finite: string[] = [];
+  for (const [owner, groups] of groupsOf) {
+    unmet.set(owner, groups.length);
+    if (groups.length === 0) finite.push(owner);
+    for (const alternatives of groups) {
+      const group = { owner, met: false };
+      for (const type of alternatives) {
+        const groupsOfType = waiting.get(type);
+        if (groupsOfType) groupsOfType.push(group);
+        else waiting.set(type, [group]);
       }
     }
-    state.set(name, "done");
-  };
-  for (const name of Object.keys(schema.types)) {
-    if (!state.has(name)) visit(name);
+  }
+  for (let i = 0; i < finite.length; i++) {
+    for (const group of waiting.get(finite[i]) ?? []) {
+      if (group.met) continue;
+      group.met = true;
+      const left = unmet.get(group.owner)! - 1;
+      unmet.set(group.owner, left);
+      if (left === 0) finite.push(group.owner);
+    }
+  }
+
+  const ends = new Set(finite);
+  const endless = new Map<string, string>();
+  for (const [name, groups] of groupsOf) {
+    const atFault = groups.find((alternatives) => !alternatives.some((type) => ends.has(type)));
+    if (atFault) endless.set(name, atFault[0]);
   }
   return endless;
 }

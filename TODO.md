@@ -347,9 +347,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   share parts took exponential time. Covered by
   `tests/schema/type-reference-validation.test.ts`.
   Follow-ups:
-  - [ ] A union or choice of which every variant leads back to it has no finite
-    value either, but is still accepted; `discriminated-union-validation.test.ts`
-    says so on purpose.
+  - [x] A union or choice of which every variant leads back to it has no finite
+    value either, but was still accepted.
   - [x] `Optional<T>`-style templates could not use `T` (or a generic) as the
     `value_type` of an `optional`: the validator rejected it. (`2eabda2`)
 - [x] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**

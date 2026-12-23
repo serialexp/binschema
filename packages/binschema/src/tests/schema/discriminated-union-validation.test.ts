@@ -466,11 +466,9 @@ const DISCRIMINATED_UNION_VALIDATION_TESTS: DiscriminatedUnionTestCase[] = [
   },
 
   {
-    // Previously this was rejected as a hard cycle, but discriminated_union
-    // variants are data-controlled edges — at decode time the discriminator
-    // can select a different variant or the chain can be terminated by the
-    // data. The schema is structurally legal; whether the encoded stream
-    // actually terminates is the producer's responsibility. Generators
+    // Not a hard cycle: the discriminator can select the variant that ends the
+    // chain, so whether a value ends is up to the data. A union without such a
+    // variant is rejected, see type-reference-validation.test.ts. Generators
     // handle the type-size aspect via natural indirection (Box in Rust,
     // pointer-like references in Go/TS).
     description: "Discriminated union with self-referential variant is valid",
@@ -484,8 +482,10 @@ const DISCRIMINATED_UNION_VALIDATION_TESTS: DiscriminatedUnionTestCase[] = [
           },
           variants: [
             { when: "value == 0x01", type: "Recursive" }, // Self-reference allowed
+            { when: "value == 0x02", type: "Leaf" },
           ],
         } as any,
+        "Leaf": { sequence: [{ name: "value", type: "uint8" }] },
       },
     },
   },
@@ -507,8 +507,10 @@ const DISCRIMINATED_UNION_VALIDATION_TESTS: DiscriminatedUnionTestCase[] = [
           discriminator: { peek: "uint8" },
           variants: [
             { when: "value == 0x01", type: "A" }, // A → B → A is data-controlled
+            { when: "value == 0x02", type: "Leaf" },
           ],
         } as any,
+        "Leaf": { sequence: [{ name: "value", type: "uint8" }] },
       },
     },
   },
