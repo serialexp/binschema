@@ -6,13 +6,11 @@
 package runtime
 
 import (
-	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"math"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
 )
 
 // Endianness specifies byte order for multi-byte values
@@ -1548,38 +1546,4 @@ func (d *BitStreamDecoder) ReadVarlengthVLQ() (uint64, error) {
 // This matches the CRC32 implementation used by ZIP and other formats.
 func CRC32(data []byte) uint32 {
 	return crc32.ChecksumIEEE(data)
-}
-
-// StringSize returns the number of bytes s takes in an encoding of the schema
-// ("utf8", "ascii", "latin1" or "utf16"), without encoding it.
-func StringSize(s string, encoding string) int {
-	switch encoding {
-	case "utf16":
-		return UTF16Size(s)
-	case "latin1", "ascii":
-		return utf8.RuneCountInString(s)
-	}
-	return len(s)
-}
-
-// UTF16Size returns the number of bytes s takes in UTF-16, without encoding it.
-func UTF16Size(s string) int {
-	size := 0
-	for _, r := range s {
-		if r > 0xFFFF {
-			size += 4 // surrogate pair
-		} else {
-			size += 2
-		}
-	}
-	return size
-}
-
-// UntilZero returns what precedes the first zero byte of a fixed-length string.
-// The rest is padding, or left over.
-func UntilZero(data []byte) []byte {
-	if end := bytes.IndexByte(data, 0); end >= 0 {
-		return data[:end]
-	}
-	return data
 }

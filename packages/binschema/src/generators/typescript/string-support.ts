@@ -29,74 +29,32 @@ export function generateEncodeString(
   const encoding = field.encoding || "utf8";
   const endianness = resolveStringEndianness(field, globalEndianness);
   let kind = field.kind;
-  let code = "";
 
   // Auto-detect field_referenced: if kind is "fixed" but length_field exists, treat as field_referenced
   if (kind === "fixed" && field.length_field && !field.length) {
     kind = "field_referenced";
   }
 
-  // Sanitize variable name (replace dots with underscores)
-  const bytesVarName = valuePath.replace(/\./g, "_") + "_bytes";
-
-  // Convert string to bytes
-  if (encoding === "utf16") {
-    // UTF-16: convert to array of bytes (2 per code unit) with endianness
-    const unitsVarName = bytesVarName.replace(/_bytes$/, "_units");
-    code += `${indent}const ${unitsVarName}: number[] = [];\n`;
-    code += `${indent}for (let i = 0; i < ${valuePath}.length; i++) {\n`;
-    code += `${indent}  ${unitsVarName}.push(${valuePath}.charCodeAt(i));\n`;
-    code += `${indent}}\n`;
-    // Convert code units to bytes with endianness
-    code += `${indent}const ${bytesVarName}: number[] = [];\n`;
-    code += `${indent}for (const cu of ${unitsVarName}) {\n`;
-    if (endianness === "big_endian") {
-      code += `${indent}  ${bytesVarName}.push((cu >> 8) & 0xFF, cu & 0xFF);\n`;
-    } else {
-      code += `${indent}  ${bytesVarName}.push(cu & 0xFF, (cu >> 8) & 0xFF);\n`;
+  const how = `"${encoding}", "${endianness}"`;
+  switch (kind) {
+    case "length_prefixed": {
+      // Sanitize variable name (replace dots with underscores)
+      const bytes = valuePath.replace(/\./g, "_") + "_bytes";
+      return `${indent}const ${bytes} = this.encodeText(${valuePath}, ${how});\n`
+        // The length is always in bytes, even for UTF-16
+        + generateLengthWrite(field.length_type || "uint8", `${bytes}.length`, globalEndianness, indent, field.length_encoding)
+        + `${indent}this.writeBytes(${bytes});\n`;
     }
-    code += `${indent}}\n`;
-  } else if (encoding === "utf8") {
-    code += `${indent}const ${bytesVarName} = new globalThis.TextEncoder().encode(${valuePath});\n`;
-  } else if (encoding === "ascii" || encoding === "latin1") {
-    // ASCII and Latin-1 both use direct byte mapping (charCodeAt gives codepoint, which equals byte value for 0-255)
-    code += `${indent}const ${bytesVarName} = Array.from(${valuePath}, c => c.charCodeAt(0));\n`;
+    case "null_terminated":
+      return `${indent}this.writeTerminatedText(${valuePath}, ${how});\n`;
+    case "fixed":
+      return `${indent}this.writePaddedText(${valuePath}, ${field.length || 0}, ${how});\n`;
+    // Another field holds the length
+    case "field_referenced":
+      return `${indent}this.writeText(${valuePath}, ${how});\n`;
+    default:
+      throw new Error(`Unknown string kind: ${kind}`);
   }
-
-  if (kind === "length_prefixed") {
-    const lengthType = field.length_type || "uint8";
-    // Write length prefix (always byte count, even for UTF-16)
-    code += generateLengthWrite(lengthType, `${bytesVarName}.length`, globalEndianness, indent, field.length_encoding);
-    // Write bytes
-    code += `${indent}for (const byte of ${bytesVarName}) {\n`;
-    code += `${indent}  this.writeUint8(byte);\n`;
-    code += `${indent}}\n`;
-  } else if (kind === "null_terminated") {
-    // Write bytes
-    code += `${indent}for (const byte of ${bytesVarName}) {\n`;
-    code += `${indent}  this.writeUint8(byte);\n`;
-    code += `${indent}}\n`;
-    // Write null terminator (2 bytes for UTF-16, 1 byte for others)
-    if (encoding === "utf16") {
-      code += `${indent}this.writeUint8(0);\n`;
-      code += `${indent}this.writeUint8(0);\n`;
-    } else {
-      code += `${indent}this.writeUint8(0);\n`;
-    }
-  } else if (kind === "fixed") {
-    const fixedLength = field.length || 0;
-    // Write bytes (padded or truncated to fixed length)
-    code += `${indent}for (let i = 0; i < ${fixedLength}; i++) {\n`;
-    code += `${indent}  this.writeUint8(i < ${bytesVarName}.length ? ${bytesVarName}[i] : 0);\n`;
-    code += `${indent}}\n`;
-  } else if (kind === "field_referenced") {
-    // Length comes from another field, we just write the bytes (length was already written)
-    code += `${indent}for (const byte of ${bytesVarName}) {\n`;
-    code += `${indent}  this.writeUint8(byte);\n`;
-    code += `${indent}}\n`;
-  }
-
-  return code;
 }
 
 /**

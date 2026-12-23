@@ -3,8 +3,8 @@
 
 import type { BinarySchema } from "./binary-schema.js";
 import { isEnumType } from "./binary-schema.js";
-import { BitStreamDecoder, type TextEncoding } from "../runtime/bit-stream.js";
-import { OPTIONAL_TEMPLATE, asField, fieldEndianness, isLeftOut, plainFields, schemaEndianness, textBytes } from "./encoder.js";
+import { BitStreamDecoder, encodeText, type TextEncoding } from "../runtime/bit-stream.js";
+import { OPTIONAL_TEMPLATE, asField, fieldEndianness, isLeftOut, plainFields, schemaEndianness } from "./encoder.js";
 
 export interface Annotation {
   offset: number;
@@ -212,7 +212,7 @@ class Annotator {
         return this.annotate(() => this.skip(unit), () => `${name} terminator (uint${8 * unit}): 0`);
       }
       case "field_referenced":
-        return text(textBytes(value, encoding, fieldEndianness(field, this.schema)).length);
+        return text(encodeText(value, encoding, fieldEndianness(field, this.schema)).length);
       case "fixed":
         return text(field.length, `${label}[${field.length}]`);
     }

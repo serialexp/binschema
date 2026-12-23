@@ -447,13 +447,13 @@ fn main() {
 
             // Generate test case
             harness.push_str(&format!(
-                "        // Test: {}\n",
-                tc.description.replace("\"", "\\\"")
+                "        // Test: {:?}\n",
+                tc.description
             ));
             harness.push_str("        {\n");
             harness.push_str(&format!(
-                "            let mut result = TestResult {{ description: \"{}\".to_string(), pass: false, error: None }};\n",
-                tc.description.replace("\"", "\\\"")
+                "            let mut result = TestResult {{ description: {:?}.to_string(), pass: false, error: None }};\n",
+                tc.description
             ));
 
             if tc.should_error.unwrap_or(false) {

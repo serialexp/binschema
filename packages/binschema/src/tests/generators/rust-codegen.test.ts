@@ -203,7 +203,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const hasStringType = result.code.includes("pub text: std::string::String");
     const writesLength = result.code.includes("encoder.write_length(self.text.len() as u64, 1,");
     const readsLength = result.code.includes("let length = decoder.read_byte()? as usize");
-    const handlesUtf8 = result.code.includes("String::from_utf8");
+    const handlesUtf8 = result.code.includes("decoder.read_text(length, binschema_runtime::TextEncoding::Utf8)?");
 
     if (hasStringType && writesLength && readsLength && handlesUtf8) {
       passed++;

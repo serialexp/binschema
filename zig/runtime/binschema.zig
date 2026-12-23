@@ -60,23 +60,10 @@ pub const readCompressed = codecs.readCompressed;
 pub const setMaxDecompressedSize = codecs.setMaxDecompressedSize;
 pub const default_max_decompressed_size = codecs.default_max_decompressed_size;
 
-// ---- string transcoding (latin1 / utf16) ----
-pub const encodeLatin1Alloc = strenc.encodeLatin1Alloc;
-pub const decodeLatin1Alloc = strenc.decodeLatin1Alloc;
+// ---- text ----
+pub const TextEncoding = strenc.TextEncoding;
 pub const latin1Length = strenc.latin1Length;
 pub const utf16Length = strenc.utf16Length;
-pub const encodeUtf16Alloc = strenc.encodeUtf16Alloc;
-pub const decodeUtf16Alloc = strenc.decodeUtf16Alloc;
-pub const readUtf16Unit = strenc.readUtf16Unit;
-
-/// Validate that `data` is well-formed UTF-8, returning it unchanged or
-/// `error.InvalidUtf8`. Generated string decoders call this instead of trusting
-/// raw bytes, so consumers across languages can pattern-match on a stable code.
-/// Mirrors Python's `_decode_text`.
-pub fn validateUtf8(data: []const u8) Error![]const u8 {
-    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
-    return data;
-}
 
 test "runtime root re-exports are reachable" {
     var enc = BitStreamEncoder.init(std.testing.allocator, .msb_first);
@@ -89,8 +76,6 @@ test "runtime root re-exports are reachable" {
     var ctx = EncodeContext.init(std.testing.allocator);
     defer ctx.deinit();
 
-    try std.testing.expectEqualStrings("hi", try validateUtf8("hi"));
-    try std.testing.expectError(error.InvalidUtf8, validateUtf8(&[_]u8{ 0xFF, 0xFE }));
     try std.testing.expectEqual(@as(u32, 0xCBF43926), computeCrc32("123456789"));
 }
 

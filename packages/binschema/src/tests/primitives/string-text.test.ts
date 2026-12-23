@@ -20,50 +20,52 @@ function stringSchema(string: Record<string, unknown>) {
 }
 
 // A fixed-length string is a buffer that holds zero-terminated text, and what
-// follows the terminator is left over from whatever was in it before.
+// follows the terminator is left over from whatever was in it before. Encoders
+// write no leftovers, so these are read at a position, which is for decoding only.
 
-export const fixedStringZeroUtf8TestSuite = defineTestSuite({
-  name: "fixed_string_zero_utf8",
-  description: "A fixed-length string ends at its first zero, not at its last",
-  schema: stringSchema({ kind: "fixed", length: 4, encoding: "utf8" }),
-  test_type: "Message",
-  test_cases: [
-    { description: "leftovers", value: { text: "A\0B", after: 7 }, decoded_value: { text: "A", after: 7 }, bytes: [0x41, 0, 0x42, 0, 7] },
-    { description: "nothing but leftovers", value: { text: "\0AB", after: 7 }, decoded_value: { text: "", after: 7 }, bytes: [0, 0x41, 0x42, 0, 7] },
-    { description: "no zero", value: { text: "ABCD", after: 7 }, bytes: [0x41, 0x42, 0x43, 0x44, 7] },
-  ],
-});
+const leftovers = (name: string, description: string, encoding: string, length: number, cases: Record<string, [bytes: number[], text: string]>) =>
+  defineTestSuite({
+    name,
+    description,
+    schema: {
+      config: { endianness: "big_endian" },
+      types: {
+        "Buffer": { sequence: [{ name: "text", type: "string", kind: "fixed", length, encoding }, { name: "after", type: "uint8" }] },
+        "Message": { sequence: [{ name: "at", type: "uint8" }], instances: [{ name: "buffer", type: "Buffer", position: "at" }] },
+      },
+    } as any,
+    test_type: "Message",
+    test_cases: Object.entries(cases).map(([description, [bytes, text]]) => ({
+      description,
+      value: { at: 1, buffer: { text, after: 7 } },
+      bytes: [1, ...bytes, 7],
+    })),
+  });
 
-export const fixedStringZeroLatin1TestSuite = defineTestSuite({
-  name: "fixed_string_zero_latin1",
-  description: "The same in an encoding of one byte per character",
-  schema: stringSchema({ kind: "fixed", length: 4, encoding: "latin1" }),
-  test_type: "Message",
-  test_cases: [
-    { description: "leftovers", value: { text: "é\0B", after: 7 }, decoded_value: { text: "é", after: 7 }, bytes: [0xE9, 0, 0x42, 0, 7] },
-  ],
-});
+export const fixedStringZeroUtf8TestSuite = leftovers(
+  "fixed_string_zero_utf8", "A fixed-length string ends at its first zero, not at its last", "utf8", 4, {
+    "leftovers": [[0x41, 0, 0x42, 0], "A"],
+    "nothing but leftovers": [[0, 0x41, 0x42, 0], ""],
+    "leftovers that are not text": [[0x41, 0, 0xC3, 0xFF], "A"],
+    "no zero": [[0x41, 0x42, 0x43, 0x44], "ABCD"],
+  });
 
-export const fixedStringZeroUtf16TestSuite = defineTestSuite({
-  name: "fixed_string_zero_utf16",
-  description: "In UTF-16 the zero is a whole code unit",
-  schema: stringSchema({ kind: "fixed", length: 8, encoding: "utf16" }),
-  test_type: "Message",
-  test_cases: [
-    {
-      description: "leftovers",
-      value: { text: "A\0B", after: 7 },
-      decoded_value: { text: "A", after: 7 },
-      bytes: [0, 0x41, 0, 0, 0, 0x42, 0, 0, 7],
-    },
-    {
-      description: "zero bytes that are not a code unit",
-      value: { text: "Ā\u0001", after: 7 },
-      // 01 00 | 00 01
-      bytes: [1, 0, 0, 1, 0, 0, 0, 0, 7],
-    },
-  ],
-});
+export const fixedStringZeroAsciiTestSuite = leftovers(
+  "fixed_string_zero_ascii", "What is left over does not have to be ASCII", "ascii", 4, {
+    "leftovers": [[0x41, 0, 0xE9, 0], "A"],
+  });
+
+export const fixedStringZeroLatin1TestSuite = leftovers(
+  "fixed_string_zero_latin1", "The same in an encoding of one byte per character", "latin1", 4, {
+    "leftovers": [[0xE9, 0, 0x42, 0], "é"],
+  });
+
+export const fixedStringZeroUtf16TestSuite = leftovers(
+  "fixed_string_zero_utf16", "In UTF-16 the zero is a whole code unit", "utf16", 8, {
+    "leftovers": [[0, 0x41, 0, 0, 0, 0x42, 0, 0], "A"],
+    "leftovers that are not text": [[0, 0x41, 0, 0, 0xD8, 0x3D, 0, 0], "A"],
+    "zero bytes that are not a code unit": [[1, 0, 0, 1, 0, 0, 0, 0], "Ā\u0001"],
+  });
 
 // A byte order mark is a character like any other: dropping it would change the text.
 

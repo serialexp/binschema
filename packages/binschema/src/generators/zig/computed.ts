@@ -22,7 +22,7 @@
 import { translateConditional } from "./expression.js";
 import { RT, ENC, CTX, ERR } from "./context.js";
 import { zigFieldLocal, zigFieldName, uniqueVar } from "./naming.js";
-import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, isUtf16Encoding, varlengthWriteMethod } from "./types.js";
+import { zigEndianness, zigPrimitiveType, resolveAlias, classifyTypeDef, varlengthWriteMethod } from "./types.js";
 import { isRecursiveArray } from "./recursion.js";
 import { referencedTypes } from "../recursion.js";
 import { hasEncodedLength, isPathIntoSibling, measuredParentPaths, parentPath, parentTargetPaths, pathSteps, selectedItemPaths, summedPaths } from "../length-target.js";
@@ -388,7 +388,7 @@ export function valueLength(field: any, access: string, schema: any, textEncodin
   const definition = field?.type in schema.types ? resolveAlias(schema, field.type) : field;
   const encoding = definition?.type === "string" ? textEncoding ?? definition.encoding ?? "utf8" : "utf8";
   if (encoding === "latin1") return `(try ${RT}.latin1Length(${access}))`;
-  if (isUtf16Encoding(encoding)) return `(try ${RT}.utf16Length(${access}))`;
+  if (encoding === "utf16") return `(try ${RT}.utf16Length(${access}))`;
   return `${sliceOf(field, access, schema)}.len`;
 }
 

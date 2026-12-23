@@ -364,12 +364,10 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     not fit (`writeUint8(300)` wrote 44), and `bit`, `int` and bitfield writers did so
     in every target. All of them fail now. `int` fields had no suite: Go, Rust and
     Python did not extend the sign when decoding.
-  - [ ] Characters that an `ascii` or `latin1` string cannot hold: Rust writes the low
-    byte of the code point, TypeScript takes U+0080 to U+00FF in an `ascii` string,
-    Python raises a plain `UnicodeEncodeError`, and Zig writes the UTF-8 bytes of an
-    `ascii` string. Go was not checked.
-  - [ ] Text longer than its `fixed` string is cut off without an error, at least in
-    TypeScript and Rust.
+  - [x] Text that a string field cannot hold is an error in every language, both ways:
+    characters that its encoding does not have, unpaired surrogates, invalid UTF-8, an
+    odd number of UTF-16 bytes, text longer than its `fixed` string, and a zero in
+    `fixed` or `null_terminated` text. Suites `string_limits_*`.
 - [x] **C7 Cross-runtime varlength & bitstream edge-case parity bugs.** All of
   these are fixed. Rust's `write_bits` also ignored widths outside 1..64; it
   returns a `Result` now, and Go's `WriteBits` and `WriteVarlengthEBML` an error.

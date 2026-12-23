@@ -4,22 +4,10 @@
 import type { BinarySchema, Endianness } from "./binary-schema.js";
 import { isEnumType } from "./binary-schema.js";
 import { resolveAlias } from "./type-alias.js";
-import { BitStreamEncoder, type LengthType, type TextEncoding } from "../runtime/bit-stream.js";
+import { BitStreamEncoder, encodeText, type LengthType, type TextEncoding } from "../runtime/bit-stream.js";
 
 /** `T` of `Optional<T>`: a presence byte, then the value. */
 export const OPTIONAL_TEMPLATE = /^Optional<(.+)>$/;
-
-/** The bytes of `text`. The endianness matters for UTF-16 only. */
-export function textBytes(text: string, encoding: TextEncoding, endianness: Endianness): Uint8Array {
-  if (encoding === "utf8") return new TextEncoder().encode(text);
-  const out = new BitStreamEncoder();
-  for (let i = 0; i < text.length; i++) {
-    const unit = text.charCodeAt(i);
-    if (encoding === "utf16") out.writeUint16(unit, endianness);
-    else out.writeUint8(unit & (encoding === "ascii" ? 0x7f : 0xff));
-  }
-  return out.finish();
-}
 
 export function schemaEndianness(schema: BinarySchema): Endianness {
   return schema.config?.endianness ?? "big_endian";
@@ -209,25 +197,20 @@ function encodeArray(field: any, path: string, value: any, schema: BinarySchema,
 
 function encodeString(field: any, path: string, value: string, schema: BinarySchema, out: BitStreamEncoder): void {
   const encoding: TextEncoding = field.encoding ?? "utf8";
-  const bytes = textBytes(value, encoding, fieldEndianness(field, schema));
+  const endianness = fieldEndianness(field, schema);
 
   switch (field.kind) {
-    case "length_prefixed":
+    case "length_prefixed": {
+      const bytes = encodeText(value, encoding, endianness);
       writeLength(field, bytes.length, schema, out);
       return out.writeBytes(bytes);
+    }
     case "null_terminated":
-      out.writeBytes(bytes);
-      if (encoding === "utf16") out.writeUint8(0);
-      return out.writeUint8(0);
+      return out.writeTerminatedText(value, encoding, endianness);
     case "field_referenced":
-      return out.writeBytes(bytes);
+      return out.writeText(value, encoding, endianness);
     case "fixed":
-      if (bytes.length > field.length) {
-        throw new Error(`"${path}" takes ${bytes.length} bytes, but has ${field.length}`);
-      }
-      out.writeBytes(bytes);
-      for (let i = bytes.length; i < field.length; i++) out.writeUint8(0);
-      return;
+      return out.writePaddedText(value, field.length, encoding, endianness);
   }
   throw new Error(`Cannot encode "${path}": strings of kind "${field.kind}" are not supported in examples`);
 }

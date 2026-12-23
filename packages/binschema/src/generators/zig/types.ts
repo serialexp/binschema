@@ -261,34 +261,9 @@ export function enumReprZigTypeFor(typeDef: any): string {
   }
 }
 
-// ---------------------------------------------------------------------------
-// String encodings
-// ---------------------------------------------------------------------------
-
-/** Whether an encoding is a UTF-16 variant (plain or endianness-suffixed). */
-export function isUtf16Encoding(enc: string): boolean {
-  return enc === "utf16" || enc === "utf16_be" || enc === "utf16be" ||
-    enc === "utf16_le" || enc === "utf16le";
-}
-
-/**
- * utf8/ascii store wire bytes directly (logical text == wire bytes); latin1 and
- * utf16 require transcoding between the in-memory UTF-8 `[]const u8` and the wire
- * encoding via the runtime helpers.
- */
-export function stringNeedsTranscode(enc: string): boolean {
-  return enc === "latin1" || isUtf16Encoding(enc);
-}
-
-/**
- * The Zig runtime-enum literal for a UTF-16 field's byte order. An endianness
- * suffix on the encoding wins; otherwise the field's own `endianness`, else the
- * global fallback.
- */
-export function utf16EndiannessLiteral(field: any, enc: string, fallback: string): string {
-  if (enc === "utf16_be" || enc === "utf16be") return ".big_endian";
-  if (enc === "utf16_le" || enc === "utf16le") return ".little_endian";
-  return zigEndianness(field.endianness, fallback);
+/** The arguments that say how the text of a string field is encoded. */
+export function zigTextEncoding(field: any, endianness: string): string {
+  return `.${field.encoding ?? "utf8"}, ${zigEndianness(field.endianness, endianness)}`;
 }
 
 /** Zig type for an array `items` spec (string name or inline field object). */

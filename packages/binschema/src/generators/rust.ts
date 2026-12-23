@@ -16,7 +16,7 @@ import {
 } from "./rust-common.js";
 import {
   checksumAtPath, generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
-  generateStructEncoder, generateUnionEncoder, lengthAtPath, stringLengthCall,
+  generateStructEncoder, generateUnionEncoder, lengthAtPath, rustTextEncoding, stringLengthCall,
 } from "./rust-encode.js";
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
@@ -3024,144 +3024,30 @@ function generateDecodeOptional(field: any, varName: string, endianness: string,
 }
 
 /**
- * Generates the Rust expression to convert a Vec<u8> of bytes into a String based on encoding.
- * UTF-8: String::from_utf8 (validates UTF-8)
- * Latin-1/ASCII: direct char mapping (each byte maps to its Unicode code point)
- */
-function generateBytesToString(varName: string, bytesExpr: string, encoding: string, indent: string): string {
-  if (encoding === "utf16") {
-    // UTF-16: decode from u16 code units
-    return `${indent}let ${varName} = std::string::String::from_utf16(&${bytesExpr}).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;`;
-  }
-  if (encoding === "latin1" || encoding === "ascii") {
-    // Latin-1/ASCII: each byte maps directly to a Unicode code point (0x00-0xFF -> U+0000-U+00FF)
-    // Use fully qualified std::string::String to avoid prefix_type_names rewriting
-    return `${indent}let ${varName}: std::string::String = ${bytesExpr}.iter().map(|&b| b as char).collect();`;
-  }
-  // UTF-8: use standard conversion with validation
-  return `${indent}let ${varName} = std::string::String::from_utf8(${bytesExpr}).map_err(|_| binschema_runtime::BinSchemaError::InvalidUtf8)?;`;
-}
-
-/**
  * Generates decoding code for string field
  */
 function generateDecodeString(field: any, varName: string, endianness: string, indent: string, byteAligned?: boolean): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const rustEndianness = mapEndianness(endianness);
-  const encoding = field.encoding || "utf8";
-  const aligned = byteAligned === true;
-
-  // UTF-16: read code units (u16), then decode to string
-  if (encoding === "utf16") {
-    const stringEndianness = field.endianness || endianness;
-    const stringRustEndianness = mapEndianness(stringEndianness);
-
-    switch (kind) {
-      case "length_prefixed": {
-        // Read byte count, then read code_units = byte_count / 2
-        lines.push(`${indent}let byte_length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
-        lines.push(`${indent}let num_units = byte_length / 2;`);
-        lines.push(`${indent}let mut code_units = Vec::with_capacity(decoder.capacity_hint(num_units));`);
-        lines.push(`${indent}for _ in 0..num_units {`);
-        lines.push(`${indent}    code_units.push(${emitDecoderRead("uint16", stringRustEndianness, aligned)});`);
-        lines.push(`${indent}}`);
-        lines.push(generateBytesToString(varName, "code_units", encoding, indent));
-        break;
-      }
-      case "null_terminated": {
-        lines.push(`${indent}let mut code_units = Vec::new();`);
-        lines.push(`${indent}loop {`);
-        lines.push(`${indent}    let cu = ${emitDecoderRead("uint16", stringRustEndianness, aligned)};`);
-        lines.push(`${indent}    if cu == 0 {`);
-        lines.push(`${indent}        break;`);
-        lines.push(`${indent}    }`);
-        lines.push(`${indent}    code_units.push(cu);`);
-        lines.push(`${indent}}`);
-        lines.push(generateBytesToString(varName, "code_units", encoding, indent));
-        break;
-      }
-      case "fixed": {
-        const length = field.length || 0;
-        const numUnits = Math.floor(length / 2);
-        lines.push(`${indent}let mut code_units = Vec::with_capacity(${numUnits});`);
-        lines.push(`${indent}for i in 0..${numUnits}usize {`);
-        lines.push(`${indent}    let cu = ${emitDecoderRead("uint16", stringRustEndianness, aligned)};`);
-        lines.push(`${indent}    if cu == 0 {`);
-        // Read remaining padding code units
-        lines.push(`${indent}        for _ in (i + 1)..${numUnits} {`);
-        lines.push(`${indent}            let _ = ${emitDecoderRead("uint16", stringRustEndianness, aligned)};`);
-        lines.push(`${indent}        }`);
-        lines.push(`${indent}        break;`);
-        lines.push(`${indent}    }`);
-        lines.push(`${indent}    code_units.push(cu);`);
-        lines.push(`${indent}}`);
-        lines.push(generateBytesToString(varName, "code_units", encoding, indent));
-        break;
-      }
-      case "field_referenced": {
-        const lengthField = field.length_field;
-        lines.push(`${indent}let num_units = ${rustLength(lengthField)} / 2;`);
-        lines.push(`${indent}let mut code_units = Vec::with_capacity(decoder.capacity_hint(num_units));`);
-        lines.push(`${indent}for _ in 0..num_units {`);
-        lines.push(`${indent}    code_units.push(${emitDecoderRead("uint16", stringRustEndianness, aligned)});`);
-        lines.push(`${indent}}`);
-        lines.push(generateBytesToString(varName, "code_units", encoding, indent));
-        break;
-      }
-      default:
-        throw new Error(`Unknown string kind: ${kind}`);
-    }
-    return lines;
-  }
-
-  switch (kind) {
-    case "length_prefixed": {
-      // Read length prefix
-      lines.push(`${indent}let length = ${emitLengthPrefixRead(field, rustEndianness, aligned)} as usize;`);
-      // Read bytes (bulk read)
-      lines.push(`${indent}let bytes = decoder.read_bytes_vec(length)?;`);
-      lines.push(generateBytesToString(varName, "bytes", encoding, indent));
-      break;
-    }
-
-    case "null_terminated": {
-      const readByteExpr = aligned ? "decoder.read_byte()?" : "decoder.read_uint8()?";
-      lines.push(`${indent}let mut bytes = Vec::new();`);
-      lines.push(`${indent}loop {`);
-      lines.push(`${indent}    let b = ${readByteExpr};`);
-      lines.push(`${indent}    if b == 0 {`);
-      lines.push(`${indent}        break;`);
-      lines.push(`${indent}    }`);
-      lines.push(`${indent}    bytes.push(b);`);
-      lines.push(`${indent}}`);
-      lines.push(generateBytesToString(varName, "bytes", encoding, indent));
-      break;
-    }
-
-    case "fixed": {
-      const length = field.length || 0;
-      // Bulk read; the text ends at the first zero
-      lines.push(`${indent}let mut bytes = decoder.read_bytes_vec(${length})?;`);
-      lines.push(`${indent}bytes.truncate(bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len()));`);
-      lines.push(generateBytesToString(varName, "bytes", encoding, indent));
-      break;
-    }
-
-    case "field_referenced": {
-      // Length is determined by another field that was already decoded
-      const lengthField = field.length_field;
-      lines.push(`${indent}let length = ${rustLength(lengthField)};`);
-      lines.push(`${indent}let bytes = decoder.read_bytes_vec(length)?;`);
-      lines.push(generateBytesToString(varName, "bytes", encoding, indent));
-      break;
-    }
-
+  const how = rustTextEncoding(field, endianness);
+  const read = (call: string) => `${indent}let ${varName} = decoder.${call}?;`;
+  switch (field.kind) {
+    case "length_prefixed":
+      return [
+        `${indent}let length = ${emitLengthPrefixRead(field, mapEndianness(endianness), byteAligned === true)} as usize;`,
+        read(`read_text(length, ${how})`),
+      ];
+    case "null_terminated":
+      return [read(`read_terminated_text(${how})`)];
+    case "fixed":
+      return [read(`read_padded_text(${field.length || 0}, ${how})`)];
+    // Another field, read before this one, holds the length
+    case "field_referenced":
+      return [
+        `${indent}let length = ${rustLength(field.length_field)};`,
+        read(`read_text(length, ${how})`),
+      ];
     default:
-      throw new Error(`Unknown string kind: ${kind}`);
+      throw new Error(`Unknown string kind: ${field.kind}`);
   }
-
-  return lines;
 }
 
 /** The length that another field gives, as a usize: a decoded one of this struct, or one of the message. */

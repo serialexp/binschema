@@ -12,8 +12,7 @@ import {
   classifyTypeDef,
   varlengthWriteMethod,
   zigDeclaredType,
-  stringNeedsTranscode,
-  utf16EndiannessLiteral,
+  zigTextEncoding,
 } from "./types.js";
 import {
   emitComputedEncode,
@@ -313,92 +312,24 @@ function emitPrimitiveEncode(field: any, value: string, e: string, indent: strin
 // Strings
 // ---------------------------------------------------------------------------
 
-/**
- * The string `[]const u8` value carries the wire bytes directly for ascii/utf8
- * (logical text == wire bytes). utf16/latin1 transcoding lands in a later phase.
- */
-function assertSimpleEncoding(field: any): void {
-  const enc = field.encoding || "utf8";
-  if (enc !== "utf8" && enc !== "ascii") {
-    throw new ZigNotImplemented(`string encoding '${enc}' (utf16/latin1 later)`);
-  }
-}
-
 function emitStringEncode(field: any, value: string, ctx: EmitCtx, indent: string): string[] {
-  const enc = field.encoding || "utf8";
-  if (stringNeedsTranscode(enc)) {
-    return emitTranscodedStringEncode(field, value, ctx, indent, enc);
+  const how = zigTextEncoding(field, ctx.endianness);
+  switch (field.kind) {
+    case "length_prefixed":
+      return [
+        ...emitLengthPrefixEncode(field.length_type || "uint8", valueLength(field, value, ctx.schema), ctx, indent, field.length_encoding),
+        `${indent}try ${ENC}.writeText(${value}, ${how});`,
+      ];
+    case "null_terminated":
+      return [`${indent}try ${ENC}.writeTerminatedText(${value}, ${how});`];
+    case "fixed":
+      return [`${indent}try ${ENC}.writePaddedText(${value}, ${field.length}, ${how});`];
+    // Another field holds the length
+    case "field_referenced":
+      return [`${indent}try ${ENC}.writeText(${value}, ${how});`];
+    default:
+      throw new ZigNotImplemented(`string of kind '${field.kind}'`);
   }
-  assertSimpleEncoding(field);
-  const kind = field.kind;
-  const lines: string[] = [];
-
-  if (kind === "fixed" && field.length !== undefined) {
-    return emitFixedBlobEncode(value, field.length, indent);
-  }
-  if (kind === "null_terminated" || field.terminator !== undefined) {
-    const term = field.terminator !== undefined ? field.terminator : 0;
-    lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
-    lines.push(`${indent}try ${ENC}.writeUint8(${term});`);
-    return lines;
-  }
-  if (kind === "length_prefixed") {
-    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${value}.len`, ctx, indent, field.length_encoding));
-    lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
-    return lines;
-  }
-  if (kind === "field_referenced") {
-    lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
-    return lines;
-  }
-  if (field.length !== undefined) {
-    return emitFixedBlobEncode(value, field.length, indent);
-  }
-  // Raw / greedy string.
-  lines.push(`${indent}try ${ENC}.writeBytes(${value});`);
-  return lines;
-}
-
-/**
- * latin1 / utf16 string encode: transcode the in-memory UTF-8 `[]const u8` into
- * a wire-bytes buffer (owned, freed via defer), then frame it per `kind`. The
- * length prefix / fixed width always measures BYTES, never characters. For
- * utf16 the null terminator is a 2-byte 0x0000 code unit.
- */
-function emitTranscodedStringEncode(
-  field: any, value: string, ctx: EmitCtx, indent: string, enc: string,
-): string[] {
-  const isLatin1 = enc === "latin1";
-  const lines: string[] = [];
-  const wb = uniqueVar("_wb");
-  if (isLatin1) {
-    lines.push(`${indent}const ${wb} = try ${RT}.encodeLatin1Alloc(${ENC}.allocator, ${value});`);
-  } else {
-    const e = utf16EndiannessLiteral(field, enc, ctx.endianness);
-    lines.push(`${indent}const ${wb} = try ${RT}.encodeUtf16Alloc(${ENC}.allocator, ${value}, ${e});`);
-  }
-  lines.push(`${indent}defer ${ENC}.allocator.free(${wb});`);
-
-  const kind = field.kind;
-  if ((kind === "fixed" || (kind === undefined && field.length !== undefined)) && field.length !== undefined) {
-    lines.push(...emitFixedBlobEncode(wb, field.length, indent));
-    return lines;
-  }
-  if (kind === "length_prefixed") {
-    lines.push(...emitLengthPrefixEncode(field.length_type || "uint8", `${wb}.len`, ctx, indent, field.length_encoding));
-    lines.push(`${indent}try ${ENC}.writeBytes(${wb});`);
-    return lines;
-  }
-  if (kind === "null_terminated" || field.terminator !== undefined) {
-    const term = field.terminator !== undefined ? field.terminator : 0;
-    lines.push(`${indent}try ${ENC}.writeBytes(${wb});`);
-    lines.push(`${indent}try ${ENC}.writeUint8(${term});`);
-    if (!isLatin1) lines.push(`${indent}try ${ENC}.writeUint8(${term});`);
-    return lines;
-  }
-  // field_referenced / raw: the length lives in a sibling field (or is implicit).
-  lines.push(`${indent}try ${ENC}.writeBytes(${wb});`);
-  return lines;
 }
 
 // ---------------------------------------------------------------------------

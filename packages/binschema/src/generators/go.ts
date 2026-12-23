@@ -109,7 +109,7 @@ export function goFieldIsPointer(containingType: string | undefined, field: Fiel
 }
 
 /** Standard packages that generated code may call, by import path. */
-const GO_STANDARD_PACKAGES = ["fmt", "reflect", "unicode/utf16", "unicode/utf8"];
+const GO_STANDARD_PACKAGES = ["fmt", "reflect", "unicode/utf8"];
 
 /**
  * Import paths of the standard packages the generated code calls. Read off the code
@@ -2963,126 +2963,23 @@ function generateEncodeOptional(field: any, fieldName: string, endianness: strin
 /**
  * Generates encoding code for string field
  */
-function generateEncodeString(field: any, fieldName: string, endianness: string, indent: string): string[] {
-  const lines: string[] = [];
-  const kind = field.kind;
-  const encoding = field.encoding || "utf8";
-  // Strip leading * (dereference) for variable naming
-  const cleanFieldName = fieldName.replace(/^\*/, "");
-  const bytesVar = `${cleanFieldName.replace(/\./g, "_")}_bytes`;
-
-  // UTF-16: convert string to code units, write each as uint16
-  if (encoding === "utf16") {
-    const stringEndianness = field.endianness || endianness;
-    const runtimeEnd = mapEndianness(stringEndianness);
-    const unitsVar = `${cleanFieldName.replace(/\./g, "_")}_units`;
-    lines.push(`${indent}${unitsVar} := utf16.Encode([]rune(${fieldName}))`);
-
-    switch (kind) {
-      case "length_prefixed": {
-        // Length prefix is byte count (code units * 2)
-        lines.push(goLengthPrefixWrite(field, `len(${unitsVar}) * 2`, mapEndianness(endianness), indent));
-        // Write code units
-        lines.push(`${indent}for _, cu := range ${unitsVar} {`);
-        lines.push(`${indent}\tencoder.WriteUint16(cu, runtime.${runtimeEnd})`);
-        lines.push(`${indent}}`);
-        break;
-      }
-
-      case "null_terminated":
-        // Write code units then null terminator (0x0000)
-        lines.push(`${indent}for _, cu := range ${unitsVar} {`);
-        lines.push(`${indent}\tencoder.WriteUint16(cu, runtime.${runtimeEnd})`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}encoder.WriteUint16(0, runtime.${runtimeEnd})`);
-        break;
-
-      case "fixed": {
-        const length = field.length || 0;
-        const numUnits = Math.floor(length / 2);
-        // Write code units (padded or truncated to fixed byte length)
-        lines.push(`${indent}for i := 0; i < ${numUnits}; i++ {`);
-        lines.push(`${indent}\tif i < len(${unitsVar}) {`);
-        lines.push(`${indent}\t\tencoder.WriteUint16(${unitsVar}[i], runtime.${runtimeEnd})`);
-        lines.push(`${indent}\t} else {`);
-        lines.push(`${indent}\t\tencoder.WriteUint16(0, runtime.${runtimeEnd})`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}}`);
-        break;
-      }
-
-      case "field_referenced":
-        // Just write code units (length was already written by another field)
-        lines.push(`${indent}for _, cu := range ${unitsVar} {`);
-        lines.push(`${indent}\tencoder.WriteUint16(cu, runtime.${runtimeEnd})`);
-        lines.push(`${indent}}`);
-        break;
-
-      default:
-        throw new Error(`Unknown string kind: ${kind}`);
-    }
-
-    return lines;
-  }
-
-  // Convert string to bytes (encoding-dependent)
-  if (encoding === "latin1" || encoding === "ascii") {
-    // Latin-1/ASCII: convert each rune (Unicode code point) to its byte value
-    // This works because Latin-1 code points 0-255 map directly to byte values
-    lines.push(`${indent}${bytesVar} := make([]byte, 0, len(${fieldName}))`);
-    lines.push(`${indent}for _, r := range ${fieldName} {`);
-    lines.push(`${indent}\t${bytesVar} = append(${bytesVar}, byte(r))`);
-    lines.push(`${indent}}`);
-  } else {
-    // UTF-8: use Go's native string->byte conversion
-    lines.push(`${indent}${bytesVar} := []byte(${fieldName})`);
-  }
-
+function generateEncodeString(field: any, text: string, endianness: string, indent: string): string[] {
+  const { kind, encoding = "utf8" } = field;
+  const how = `"${encoding}", runtime.${mapEndianness(field.endianness || endianness)}`;
+  const write = (call: string) => `${indent}if err := encoder.${call}; err != nil { return nil, err }`;
   switch (kind) {
-    case "length_prefixed": {
-      // Write length prefix
-      lines.push(goLengthPrefixWrite(field, `len(${bytesVar})`, mapEndianness(endianness), indent));
-      // Write bytes
-      lines.push(`${indent}for _, b := range ${bytesVar} {`);
-      lines.push(`${indent}\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}}`);
-      break;
-    }
-
+    case "length_prefixed":
+      return [goLengthPrefixWrite(field, goStringBytesExpr(encoding, text), mapEndianness(endianness), indent), write(`WriteText(${text}, ${how})`)];
     case "null_terminated":
-      // Write bytes then null terminator
-      lines.push(`${indent}for _, b := range ${bytesVar} {`);
-      lines.push(`${indent}\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}encoder.WriteUint8(0)`);
-      break;
-
-    case "fixed": {
-      const length = field.length || 0;
-      // Write bytes (padded or truncated to fixed length)
-      lines.push(`${indent}for i := 0; i < ${length}; i++ {`);
-      lines.push(`${indent}\tif i < len(${bytesVar}) {`);
-      lines.push(`${indent}\t\tencoder.WriteUint8(${bytesVar}[i])`);
-      lines.push(`${indent}\t} else {`);
-      lines.push(`${indent}\t\tencoder.WriteUint8(0)`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}}`);
-      break;
-    }
-
+      return [write(`WriteTerminatedText(${text}, ${how})`)];
+    case "fixed":
+      return [write(`WritePaddedText(${text}, ${field.length || 0}, ${how})`)];
+    // Another field holds the length
     case "field_referenced":
-      // Length is determined by a separate field (already written)
-      // Just write the bytes
-      lines.push(`${indent}for _, b := range ${bytesVar} {`);
-      lines.push(`${indent}\tencoder.WriteUint8(b)`);
-      lines.push(`${indent}}`);
-      break;
-
+      return [write(`WriteText(${text}, ${how})`)];
     default:
       throw new Error(`Unknown string kind: ${kind}`);
   }
-
-  return lines;
 }
 
 /**
@@ -3957,199 +3854,44 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
  * Generates decoding code for string field
  */
 function generateDecodeString(field: any, fieldName: string, varName: string, endianness: string, indent: string): string[] {
+  const { kind, encoding = "utf8" } = field;
   const lines: string[] = [];
-  const kind = field.kind;
-  const encoding = field.encoding || "utf8";
-  const bytesVar = `${varName}Bytes`;
-
-  // UTF-16: read code units (uint16), then decode to string
-  if (encoding === "utf16") {
-    const stringEndianness = field.endianness || endianness;
-    const runtimeEnd = mapEndianness(stringEndianness);
-    const unitsVar = `${varName}Units`;
-
-    switch (kind) {
-      case "length_prefixed": {
-        const lengthVarName = `${varName}Length`;
-        // Read byte count
-        lines.push(`${indent}${lengthVarName}, err := ${goLengthPrefixReadCall(field, mapEndianness(endianness))}`);
-        lines.push(`${indent}if err != nil {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
-        lines.push(`${indent}}`);
-        // Read code units (byte count / 2)
-        const numUnitsVar = `${varName}NumUnits`;
-        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(${lengthVarName})/2, 16)`);
-        lines.push(`${indent}if err != nil {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${unitsVar} := make([]uint16, ${numUnitsVar})`);
-        lines.push(`${indent}for i := 0; i < ${numUnitsVar}; i++ {`);
-        lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
-        lines.push(`${indent}\tif err != nil {`);
-        lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\t${unitsVar}[i] = cu`);
-        lines.push(`${indent}}`);
-        break;
-      }
-
-      case "null_terminated":
-        // Read uint16 code units until 0x0000
-        lines.push(`${indent}${unitsVar} := []uint16{}`);
-        lines.push(`${indent}for {`);
-        lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
-        lines.push(`${indent}\tif err != nil {`);
-        lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\tif cu == 0 {`);
-        lines.push(`${indent}\t\tbreak`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\t${unitsVar} = append(${unitsVar}, cu)`);
-        lines.push(`${indent}}`);
-        break;
-
-      case "fixed": {
-        const length = field.length || 0;
-        const numUnits = Math.floor(length / 2);
-        // Read fixed number of code units, trim trailing null units
-        lines.push(`${indent}${unitsVar} := make([]uint16, 0, ${numUnits})`);
-        lines.push(`${indent}for i := 0; i < ${numUnits}; i++ {`);
-        lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
-        lines.push(`${indent}\tif err != nil {`);
-        lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\tif cu == 0 {`);
-        // Read remaining padding bytes
-        lines.push(`${indent}\t\tfor j := i + 1; j < ${numUnits}; j++ {`);
-        lines.push(`${indent}\t\t\tdecoder.ReadUint16(runtime.${runtimeEnd})`);
-        lines.push(`${indent}\t\t}`);
-        lines.push(`${indent}\t\tbreak`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\t${unitsVar} = append(${unitsVar}, cu)`);
-        lines.push(`${indent}}`);
-        break;
-      }
-
-      case "field_referenced": {
-        const lengthField = field.length_field;
-        const isRootRef = rootPath(lengthField) !== undefined;
-        if (isRootRef) lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
-        const length = isRootRef ? `${varName}Length` : `result.${toGoFieldPath(lengthField)}`;
-        const numUnitsVar = `${varName}NumUnits`;
-        lines.push(`${indent}${numUnitsVar}, err := decoder.CheckItemCount(uint64(${length})/2, 16)`);
-        lines.push(`${indent}if err != nil {`);
-        lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}}`);
-        lines.push(`${indent}${unitsVar} := make([]uint16, ${numUnitsVar})`);
-        lines.push(`${indent}for i := 0; i < ${numUnitsVar}; i++ {`);
-        lines.push(`${indent}\tcu, err := decoder.ReadUint16(runtime.${runtimeEnd})`);
-        lines.push(`${indent}\tif err != nil {`);
-        lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-        lines.push(`${indent}\t}`);
-        lines.push(`${indent}\t${unitsVar}[i] = cu`);
-        lines.push(`${indent}}`);
-        break;
-      }
-
-      default:
-        throw new Error(`Unknown string kind: ${kind}`);
-    }
-
-    // Convert code units to string
-    if (fieldName) {
-      lines.push(`${indent}result.${fieldName} = string(utf16.Decode(${unitsVar}))`);
-    } else {
-      lines.push(`${indent}${varName} := string(utf16.Decode(${unitsVar}))`);
-    }
-    lines.push(``);
-    return lines;
-  }
-
+  const how = `"${encoding}", runtime.${mapEndianness(field.endianness || endianness)}`;
+  const lengthVar = `${varName}Length`;
+  const checkError = (what: string) => [
+    `${indent}if err != nil {`,
+    `${indent}\treturn nil, fmt.Errorf("failed to decode ${what}: %w", err)`,
+    `${indent}}`,
+  ];
+  let read: string;
   switch (kind) {
-    case "length_prefixed": {
-      // Read length prefix - use unique variable name to avoid redeclaration
-      const lengthVarName = `${varName}Length`;
-      lines.push(`${indent}${lengthVarName}, err := ${goLengthPrefixReadCall(field, mapEndianness(endianness))}`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
-      lines.push(`${indent}}`);
-
-      // Read bytes (bulk read)
-      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(int(${lengthVarName}))`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-      lines.push(`${indent}}`);
+    case "length_prefixed":
+      lines.push(`${indent}${lengthVar}, err := ${goLengthPrefixReadCall(field, mapEndianness(endianness))}`, ...checkError(`${field.name} length`));
+      read = `ReadText(int(${lengthVar}), ${how})`;
       break;
-    }
-
     case "null_terminated":
-      // Read until null terminator
-      lines.push(`${indent}${bytesVar} := []byte{}`);
-      lines.push(`${indent}for {`);
-      lines.push(`${indent}\tb, err := decoder.ReadUint8()`);
-      lines.push(`${indent}\tif err != nil {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\tif b == 0 {`);
-      lines.push(`${indent}\t\tbreak`);
-      lines.push(`${indent}\t}`);
-      lines.push(`${indent}\t${bytesVar} = append(${bytesVar}, b)`);
-      lines.push(`${indent}}`);
+      read = `ReadTerminatedText(${how})`;
       break;
-
-    case "fixed": {
-      const length = field.length || 0;
-      // Read fixed number of bytes (bulk read); the text ends at the first zero
-      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(${length})`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-      lines.push(`${indent}}`);
-      lines.push(`${indent}${bytesVar} = runtime.UntilZero(${bytesVar})`);
+    case "fixed":
+      read = `ReadPaddedText(${field.length || 0}, ${how})`;
       break;
-    }
-
-    case "field_referenced": {
-      // Length is determined by a separate field (already read into result struct)
-      const lengthField = field.length_field;
-      const isRootRef = rootPath(lengthField) !== undefined;
-      if (isRootRef) lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
-      const length = isRootRef ? `${varName}Length` : `int(result.${toGoFieldPath(lengthField)})`;
-      lines.push(`${indent}${bytesVar}, err := decoder.ReadBytesSlice(${length})`);
-      lines.push(`${indent}if err != nil {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name}: %w", err)`);
-      lines.push(`${indent}}`);
+    // Another field, read before this one, holds the length
+    case "field_referenced":
+      if (rootPath(field.length_field) !== undefined) {
+        lines.push(...goRootCount(lengthVar, field.length_field, indent));
+        read = `ReadText(${lengthVar}, ${how})`;
+      } else {
+        read = `ReadText(int(result.${toGoFieldPath(field.length_field)}), ${how})`;
+      }
       break;
-    }
-
     default:
       throw new Error(`Unknown string kind: ${kind}`);
   }
-
-  // Convert bytes to string (encoding-dependent)
-  // If fieldName is empty (string is an array item), assign to varName instead of result
-  if (encoding === "latin1" || encoding === "ascii") {
-    // Latin-1/ASCII: convert each byte to its rune (Unicode code point) value
-    // This preserves the full Latin-1 character range (0-255)
-    const runesVar = `${bytesVar}Runes`;
-    lines.push(`${indent}${runesVar} := make([]rune, len(${bytesVar}))`);
-    lines.push(`${indent}for i, b := range ${bytesVar} {`);
-    lines.push(`${indent}\t${runesVar}[i] = rune(b)`);
-    lines.push(`${indent}}`);
-    if (fieldName) {
-      lines.push(`${indent}result.${fieldName} = string(${runesVar})`);
-    } else {
-      lines.push(`${indent}${varName} := string(${runesVar})`);
-    }
-  } else {
-    // UTF-8: use Go's native byte->string conversion
-    if (fieldName) {
-      lines.push(`${indent}result.${fieldName} = string(${bytesVar})`);
-    } else {
-      lines.push(`${indent}${varName} := string(${bytesVar})`);
-    }
-  }
+  // Without a field, for an array item, the text goes into the variable itself
+  const textVar = fieldName ? `${varName}Text` : varName;
+  lines.push(`${indent}${textVar}, err := decoder.${read}`, ...checkError(field.name));
+  if (fieldName) lines.push(`${indent}result.${fieldName} = ${textVar}`);
   lines.push(``);
-
   return lines;
 }
 

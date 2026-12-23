@@ -819,6 +819,13 @@ function stringConstProblem(field: any): string | undefined {
   return undefined;
 }
 
+/** Validate the size of a fixed-length string: UTF-16 cannot fill half a code unit. */
+function validateStringLength(string: any, path: string, errors: ValidationError[]): void {
+  if (string.type === "string" && string.kind === "fixed" && string.encoding === "utf16" && string.length % 2 !== 0) {
+    errors.push({ path, message: `A string of ${string.length} bytes is not a whole number of UTF-16 code units` });
+  }
+}
+
 /** The paths of the fields that a parsed expression names. */
 function expressionPaths(node: any): string[][] {
   if (node.kind === "path") return [node.path];
@@ -1491,6 +1498,8 @@ function validateField(
     validateExpressions(fieldAny, path, schema, errors, typeName, parentFields);
   }
 
+  validateStringLength(fieldAny, `${path} (${field.name})`, errors);
+
   // Check array fields have items defined
   if (fieldType === "array") {
     if (!("items" in field) || !field.items) {
@@ -1717,6 +1726,7 @@ function validateElementType(
   }
 
   const elementType = element.type;
+  validateStringLength(element, path, errors);
 
   // Check nested arrays
   if (elementType === "array") {

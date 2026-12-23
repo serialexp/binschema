@@ -40,7 +40,7 @@ def _logical_length(value: Any, encoding: str) -> int:
     if value is None:
         return 0
     if isinstance(value, str):
-        return len(value.encode(encoding))
+        return len(_encode_text(value, encoding))
     if isinstance(value, (list, bytes, bytearray)):
         return len(value)
     if isinstance(value, (int, float)):
@@ -69,18 +69,34 @@ def _until_zero(data: bytes | bytearray, unit: int) -> bytes | bytearray:
 
 
 def _decode_text(data: bytes | bytearray, encoding: str) -> str:
-    """Decode bytes to a string, converting Python's UnicodeDecodeError into
-    a BinSchemaError tagged with ErrorCode.INVALID_UTF8. Codegen calls this
-    instead of `bytes.decode(...)` so that consumers across languages can
-    pattern-match on a stable error code rather than catching language-
-    specific exception types."""
+    """Decode bytes to a string. Bytes that are no text in the encoding raise a
+    BinSchemaError, INVALID_UTF8 or INVALID_ENCODING, instead of Python's
+    UnicodeDecodeError, so that consumers across languages can match on the same
+    codes."""
     try:
         return data.decode(encoding)
     except UnicodeDecodeError as e:
         raise BinSchemaError(
-            ErrorCode.INVALID_UTF8,
+            ErrorCode.INVALID_UTF8 if encoding == "utf-8" else ErrorCode.INVALID_ENCODING,
             f"Invalid {encoding} bytes: {e.reason} at position {e.start}",
         ) from e
+
+
+def _encode_text(text: str, encoding: str) -> bytes:
+    """The bytes of a string. Fails if the encoding does not have all of its characters."""
+    try:
+        return text.encode(encoding)
+    except UnicodeEncodeError as e:
+        raise BinSchemaError(
+            ErrorCode.INVALID_VALUE,
+            f"Character {e.start} of {text!r} does not exist in {encoding}",
+        ) from e
+
+
+def _check_no_zero(text: str) -> None:
+    """Fail if text that is read up to the first zero contains one."""
+    if "\0" in text:
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"{text!r} contains a zero, where it would end")
 
 
 _MAX_LENGTH = {
@@ -819,6 +835,23 @@ class BitStreamEncoder:
         for b in data:
             self.write_uint8(b)
 
+    def write_terminated_text(self, text: str, encoding: str) -> None:
+        """Write text and the zero that ends it."""
+        _check_no_zero(text)
+        self.write_bytes(_encode_text(text, encoding))
+        self.write_bytes(b"\0\0" if encoding.startswith("utf-16") else b"\0")
+
+    def write_padded_text(self, text: str, byte_length: int, encoding: str) -> None:
+        """Write text that gets `byte_length` bytes, the rest of them zero."""
+        _check_no_zero(text)
+        data = _encode_text(text, encoding)
+        if len(data) > byte_length:
+            raise BinSchemaError(
+                ErrorCode.INVALID_VALUE,
+                f"{text!r} takes {len(data)} bytes in {encoding}, but there are {byte_length}",
+            )
+        self.write_bytes(data.ljust(byte_length, b"\0"))
+
     @property
     def byte_offset(self) -> int:
         return len(self._bytes)
@@ -1225,6 +1258,16 @@ class BitStreamDecoder:
         result = self._bytes[self._byte_offset:self._byte_offset + n]
         self._byte_offset += n
         return result
+
+    def read_terminated_bytes(self, unit: int) -> bytes:
+        """Read up to the first code unit of `unit` bytes that is zero, and skip that."""
+        data = bytearray()
+        while True:
+            data.append(self.read_uint8())
+            if unit == 2:
+                data.append(self.read_uint8())
+            if data[-1] == 0 and data[-unit] == 0:
+                return bytes(data[:-unit])
 
     def read_uint16(self, endianness: Endianness) -> int:
         if self._bit_offset == 0 and self._byte_offset + 2 <= self._end:

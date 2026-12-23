@@ -493,8 +493,9 @@ function decodedValueExpr(alias: string, suite: Suite, value: any, isStruct: boo
   }
 }
 
-function zigStr(s: string): string {
-  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, " ");
+/** The name of a test as a literal. Zig refuses a zero in a name, so control characters are spelled out. */
+function zigTestName(name: string): string {
+  return zigStrLit(name.replace(/[\x00-\x1f\x7f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
 }
 
 function byteArrayLiteral(bytes: number[]): string {
@@ -516,7 +517,7 @@ const EXPECT_REJECTED = [
 /** The bytes must not decode, and what was decoded before the error must be freed. */
 function decodeErrorTest(testName: string, decodeFn: string, bytes: number[]): string {
   return [
-    `test "${zigStr(testName)}" {`,
+    `test ${zigTestName(testName)} {`,
     `    const bytes = ${byteArrayLiteral(bytes)};`,
     `    if (${decodeFn}(std.testing.allocator, &bytes)) |_| {`,
     `        return error.ExpectedDecodeError;`,
@@ -528,7 +529,7 @@ function decodeErrorTest(testName: string, decodeFn: string, bytes: number[]): s
 /** The value must not encode. */
 function encodeErrorTest(testName: string, value: string, encodeCall: string): string {
   return [
-    `test "${zigStr(testName)}" {`,
+    `test ${zigTestName(testName)} {`,
     `    const a = std.testing.allocator;`,
     `    const v = ${value};`,
     `    if (${encodeCall}) |bytes| {`,
@@ -638,7 +639,7 @@ function main() {
     for (let ci = 0; ci < suite.test_cases.length; ci++) {
       const tc = suite.test_cases[ci];
       if (tc.should_error || tc.should_error_on_encode) {
-        const testName = `${suite.name}__${ci}: ${zigStr(tc.description ?? "")}`;
+        const testName = `${suite.name}__${ci}: ${tc.description ?? ""}`;
         if (tc.should_error) {
           const decodeCall = ttIsStruct ? `${alias}.${tn}.decode` : `${alias}.decode${tn}`;
           testBlocks.push(decodeErrorTest(testName, decodeCall, tc.bytes ?? []));
@@ -679,9 +680,9 @@ function main() {
           continue;
         }
         const expected = tc.bytes ?? [];
-        const testName = `${suite.name}__${ci}: ${zigStr(tc.description ?? "")}`;
+        const testName = `${suite.name}__${ci}: ${tc.description ?? ""}`;
         const block: string[] = [];
-        block.push(`test "${zigStr(testName)}" {`);
+        block.push(`test ${zigTestName(testName)} {`);
         block.push(`    const a = std.testing.allocator;`);
         block.push(`    const bytes = ${byteArrayLiteral(expected)};`);
         block.push(`    const result = try ${alias}.${tn}.decode(a, &bytes);`);
@@ -727,9 +728,9 @@ function main() {
         if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(decoded) ${suite.name}#${ci}: ${e?.message}`);
       }
       const expected = tc.bytes ?? [];
-      const testName = `${suite.name}__${ci}: ${zigStr(tc.description ?? "")}`;
+      const testName = `${suite.name}__${ci}: ${tc.description ?? ""}`;
       const block: string[] = [];
-      block.push(`test "${zigStr(testName)}" {`);
+      block.push(`test ${zigTestName(testName)} {`);
       block.push(`    const a = std.testing.allocator;`);
       block.push(`    const v = ${valueExprStr};`);
       block.push(`    const bytes = try ${encodeCall};`);

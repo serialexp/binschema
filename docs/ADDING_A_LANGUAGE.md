@@ -706,6 +706,14 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     counterpart that extends the sign when reading. Go, Rust and Python lacked the latter
     unnoticed, because no suite had an `int` field. Suites `signed_*`, `*_out_of_range`.
 
+35. **Put text behind one set of runtime functions, and let those refuse.** The standard
+    conversions of the languages differ in what they do with text an encoding does not
+    have: replace it, take the low byte, write UTF-8 anyway, or raise an error of their
+    own. The runtime therefore checks both ways: characters outside `ascii` or `latin1`,
+    invalid UTF-8, unpaired surrogates, an odd number of UTF-16 bytes, text longer than a
+    `fixed` string, and a zero in text that is read up to the first zero. For UTF-16 that
+    zero is a whole code unit, not a byte. Suites `string_limits_*`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

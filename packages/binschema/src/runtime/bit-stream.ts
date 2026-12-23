@@ -75,6 +75,59 @@ function stringFromCodeUnits(units: Uint8Array | Uint16Array): string {
   return text;
 }
 
+const utf8Encoder = new globalThis.TextEncoder();
+
+const UNPAIRED_SURROGATE = /\p{Surrogate}/u;
+
+/**
+ * Whether `text` has half of a surrogate pair without the other half: such a string is
+ * no text in any encoding. The built-in check costs next to nothing, the expression more
+ * than encoding the text does, so that is only for engines without the former.
+ */
+const hasUnpairedSurrogate: (text: string) => boolean =
+  "isWellFormed" in String.prototype
+    ? (text) => !(text as string & { isWellFormed(): boolean }).isWellFormed()
+    : (text) => UNPAIRED_SURROGATE.test(text);
+
+const MAX_CHARACTER = { ascii: 0x7f, latin1: 0xff };
+
+/**
+ * The bytes of `text` in an encoding. Fails if the encoding does not have all of its
+ * characters. The endianness matters for UTF-16 only.
+ */
+export function encodeText(text: string, encoding: TextEncoding, endianness: Endianness): Uint8Array {
+  if (encoding === "ascii" || encoding === "latin1") {
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) {
+      const character = text.charCodeAt(i);
+      if (character > MAX_CHARACTER[encoding]) {
+        throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Character ${i} of ${JSON.stringify(text)} does not exist in ${encoding}`);
+      }
+      bytes[i] = character;
+    }
+    return bytes;
+  }
+  if (hasUnpairedSurrogate(text)) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${JSON.stringify(text)} contains an unpaired surrogate`);
+  }
+  if (encoding === "utf8") return utf8Encoder.encode(text);
+  const bytes = new Uint8Array(2 * text.length);
+  const high = endianness === "big_endian" ? 0 : 1;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    bytes[2 * i + high] = unit >> 8;
+    bytes[2 * i + 1 - high] = unit & 0xff;
+  }
+  return bytes;
+}
+
+/** Fail if `text` contains a zero, for strings that are read up to the first one. */
+function checkNoZero(text: string): void {
+  if (text.includes("\0")) {
+    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${JSON.stringify(text)} contains a zero, where it would end`);
+  }
+}
+
 /**
  * BitStreamEncoder - Write bits to a byte stream
  */
@@ -476,6 +529,35 @@ export class BitStreamEncoder {
     for (const byte of bytes) {
       this.writeUint8(byte);
     }
+  }
+
+  /** The bytes of text, for a string whose length goes in front of it. */
+  encodeText(text: string, encoding: TextEncoding, endianness: Endianness): Uint8Array {
+    return encodeText(text, encoding, endianness);
+  }
+
+  /** Write text without anything that tells where it ends. */
+  writeText(text: string, encoding: TextEncoding, endianness: Endianness): void {
+    this.writeBytes(encodeText(text, encoding, endianness));
+  }
+
+  /** Write text and the zero that ends it. */
+  writeTerminatedText(text: string, encoding: TextEncoding, endianness: Endianness): void {
+    checkNoZero(text);
+    this.writeText(text, encoding, endianness);
+    if (encoding === "utf16") this.writeUint8(0);
+    this.writeUint8(0);
+  }
+
+  /** Write text that gets `byteLength` bytes, the rest of them zero. */
+  writePaddedText(text: string, byteLength: number, encoding: TextEncoding, endianness: Endianness): void {
+    checkNoZero(text);
+    const bytes = encodeText(text, encoding, endianness);
+    if (bytes.length > byteLength) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `${JSON.stringify(text)} takes ${bytes.length} bytes in ${encoding}, but there are ${byteLength}`);
+    }
+    this.writeBytes(bytes);
+    for (let i = bytes.length; i < byteLength; i++) this.writeUint8(0);
   }
 
   /**
@@ -1274,14 +1356,27 @@ export class BitStreamDecoder {
       }
     }
     if (encoding !== "utf16") {
+      if (encoding === "ascii") {
+        const wrong = bytes.findIndex((byte) => byte > MAX_CHARACTER.ascii);
+        if (wrong >= 0) {
+          throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `Byte ${bytes[wrong]} at ${wrong} in a string is not ASCII`);
+        }
+      }
       return stringFromCodeUnits(bytes);
+    }
+    if (bytes.length % 2 !== 0) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, `${bytes.length} bytes are not a whole number of UTF-16 code units`);
     }
     const units = new Uint16Array(bytes.length >> 1);
     const high = endianness === "big_endian" ? 0 : 1;
     for (let i = 0; i < units.length; i++) {
       units[i] = (bytes[2 * i + high] << 8) | bytes[2 * i + 1 - high];
     }
-    return stringFromCodeUnits(units);
+    const text = stringFromCodeUnits(units);
+    if (hasUnpairedSurrogate(text)) {
+      throw new BinSchemaError(ErrorCode.INVALID_ENCODING, "Unpaired surrogate in a UTF-16 string");
+    }
+    return text;
   }
 
   /** Read up to the first code unit that is zero, and skip that. */

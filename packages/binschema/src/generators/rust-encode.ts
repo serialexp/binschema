@@ -546,7 +546,7 @@ function encodeConst(field: Field, scope: EncodeScope, indent: string, aligned: 
     case "int8": case "int16": case "int32": case "int64":
       return [`${indent}${emitEncoderWrite(field.type, `${value}`, mapEndianness(endianness || scope.endianness), aligned)}`];
     case "string":
-      return encodeString(field, rustStringLiteral(value), endianness || scope.endianness, indent, aligned);
+      return encodeString(field, rustStringLiteral(value), endianness || scope.endianness, indent);
     case "array":
       return [
         `${indent}for v in [${rustConstItems(field)}] {`,
@@ -681,7 +681,7 @@ function encodeValue(field: any, place: string, scope: EncodeScope, indent: stri
     }
 
     case "string":
-      return encodeString(field, receiver(place), endianness, indent, aligned);
+      return encodeString(field, receiver(place), endianness, indent);
 
     case "bytes":
       return encodeArray({ ...field, type: "array", items: { type: "uint8" } }, place, scope, indent, aligned);
@@ -743,31 +743,34 @@ function stringLength(encoding: string | undefined, text: string): string {
   return `${text}.${stringLengthCall(encoding)}`;
 }
 
-/** `text` is what string methods are called on. */
-function encodeString(field: any, text: string, endianness: string, indent: string, aligned: boolean): string[] {
-  const { kind = "null_terminated", encoding } = field;
-  const rustEndianness = mapEndianness(endianness);
-  const unitType = encoding === "utf16" ? "uint16" : "uint8";
-  const units = encoding === "utf16" ? `${text}.encode_utf16()`
-    : encoding === "latin1" || encoding === "ascii" ? `${text}.chars().map(|c| c as u8)`
-    : `${text}.bytes()`;
-  const writeEach = (iterator: string) => [
-    `${indent}for unit in ${iterator} {`,
-    `${indent}    ${emitEncoderWrite(unitType, "unit", rustEndianness, aligned)}`,
-    `${indent}}`,
-  ];
-  const content = encoding === undefined || encoding === "utf8" ? [`${indent}encoder.write_slice(${text}.as_bytes());`] : writeEach(units);
+/** The runtime's name of the encoding of a string field. */
+export function rustTextEncoding(field: any, endianness: string): string {
+  const { encoding = "utf8" } = field;
+  const variants: Record<string, string> = {
+    utf8: "Utf8", ascii: "Ascii", latin1: "Latin1", utf16: `Utf16(Endianness::${mapEndianness(field.endianness || endianness)})`,
+  };
+  if (!(encoding in variants)) throw new Error(`Unknown string encoding: ${encoding}`);
+  return `binschema_runtime::TextEncoding::${variants[encoding]}`;
+}
 
+/** `text` is what string methods are called on. */
+function encodeString(field: any, text: string, endianness: string, indent: string): string[] {
+  const { kind = "null_terminated", encoding } = field;
+  const how = rustTextEncoding(field, endianness);
+  const slice = text.startsWith('"') ? text : `${text}.as_str()`;
   switch (kind) {
     case "length_prefixed":
-      return [`${indent}${emitLengthPrefixWrite(field, stringLength(encoding, text), rustEndianness)}`, ...content];
+      return [
+        `${indent}${emitLengthPrefixWrite(field, stringLength(encoding, text), mapEndianness(endianness))}`,
+        `${indent}encoder.write_text(${slice}, ${how})?;`,
+      ];
     case "null_terminated":
-      return [...content, `${indent}${emitEncoderWrite(unitType, "0", rustEndianness, aligned)}`];
+      return [`${indent}encoder.write_terminated_text(${slice}, ${how})?;`];
     case "fixed":
-      return writeEach(`${units}.chain(std::iter::repeat(0)).take(${Math.floor((field.length || 0) / FIXED_SIZES[unitType])})`);
+      return [`${indent}encoder.write_padded_text(${slice}, ${field.length || 0}, ${how})?;`];
     // Another field holds the length
     case "field_referenced":
-      return content;
+      return [`${indent}encoder.write_text(${slice}, ${how})?;`];
     default:
       throw new Error(`Unknown string kind: ${kind}`);
   }

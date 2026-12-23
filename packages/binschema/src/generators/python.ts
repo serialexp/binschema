@@ -417,20 +417,9 @@ function pyEncodingName(encoding: string, endianness: string): string {
     case "latin1": return "latin-1";
     case "utf16":
       return endianness === "little_endian" ? "utf-16-le" : "utf-16-be";
-    case "utf16_be":
-    case "utf16be":
-      return "utf-16-be";
-    case "utf16_le":
-    case "utf16le":
-      return "utf-16-le";
     default:
       return "utf-8";
   }
-}
-
-function isUtf16Encoding(encoding: string): boolean {
-  return encoding === "utf16" || encoding === "utf16_be" || encoding === "utf16be" ||
-         encoding === "utf16_le" || encoding === "utf16le";
 }
 
 function generateVarlengthEncode(field: any, fieldAccess: string, indent: string): string {
@@ -455,50 +444,22 @@ function generateVarlengthEncode(field: any, fieldAccess: string, indent: string
 }
 
 function generateStringEncode(field: any, fieldAccess: string, indent: string, endianness: string): string {
-  let code = '';
-  const encoding = field.encoding || "utf8";
-  const fieldEndianness = field.endianness || endianness;
-  const pyEncoding = pyEncodingName(encoding, fieldEndianness);
-  const isUtf16 = isUtf16Encoding(encoding);
-  const kind = field.kind;
-
-  if (kind === "fixed" && field.length !== undefined) {
-    code += `${indent}_str_bytes = ${fieldAccess}.encode("${pyEncoding}")\n`;
-    code += `${indent}encoder.write_bytes(_str_bytes[:${field.length}])\n`;
-    code += `${indent}for _ in range(${field.length} - len(_str_bytes)):\n`;
-    code += `${indent}    encoder.write_uint8(0)\n`;
-  } else if (kind === "null_terminated" || field.terminator !== undefined) {
-    const terminator = field.terminator !== undefined ? field.terminator : 0;
-    code += `${indent}encoder.write_bytes(${fieldAccess}.encode("${pyEncoding}"))\n`;
-    if (isUtf16) {
-      // UTF-16 null terminator is 2 bytes
-      code += `${indent}encoder.write_uint8(${terminator})\n`;
-      code += `${indent}encoder.write_uint8(${terminator})\n`;
-    } else {
-      code += `${indent}encoder.write_uint8(${terminator})\n`;
-    }
-  } else if (kind === "length_prefixed") {
-    const lengthType = pyLengthPrefixType(field);
-    code += `${indent}_str_bytes = ${fieldAccess}.encode("${pyEncoding}")\n`;
-    code += generateLengthPrefixEncode(lengthType, 'len(_str_bytes)', indent, endianness);
-    code += `${indent}encoder.write_bytes(_str_bytes)\n`;
-  } else if (kind === "field_referenced") {
-    // Length from another field - just write the raw bytes
-    code += `${indent}encoder.write_bytes(${fieldAccess}.encode("${pyEncoding}"))\n`;
-  } else if (field.length !== undefined) {
-    // Fixed-length (without explicit kind)
-    code += `${indent}_str_bytes = ${fieldAccess}.encode("${pyEncoding}")\n`;
-    code += `${indent}encoder.write_bytes(_str_bytes[:${field.length}])\n`;
-    code += `${indent}for _ in range(${field.length} - len(_str_bytes)):\n`;
-    code += `${indent}    encoder.write_uint8(0)\n`;
-  } else if (field.terminator !== undefined) {
-    code += `${indent}encoder.write_bytes(${fieldAccess}.encode("${pyEncoding}"))\n`;
-    code += `${indent}encoder.write_uint8(${field.terminator})\n`;
-  } else {
-    // Raw string
-    code += `${indent}encoder.write_bytes(${fieldAccess}.encode("${pyEncoding}"))\n`;
+  const encoding = pyEncodingName(field.encoding || "utf8", field.endianness || endianness);
+  switch (field.kind) {
+    case "length_prefixed":
+      return `${indent}_str_bytes = _encode_text(${fieldAccess}, "${encoding}")\n`
+        + generateLengthPrefixEncode(pyLengthPrefixType(field), "len(_str_bytes)", indent, endianness)
+        + `${indent}encoder.write_bytes(_str_bytes)\n`;
+    case "null_terminated":
+      return `${indent}encoder.write_terminated_text(${fieldAccess}, "${encoding}")\n`;
+    case "fixed":
+      return `${indent}encoder.write_padded_text(${fieldAccess}, ${field.length}, "${encoding}")\n`;
+    // Another field holds the length
+    case "field_referenced":
+      return `${indent}encoder.write_bytes(_encode_text(${fieldAccess}, "${encoding}"))\n`;
+    default:
+      throw new Error(`Unknown string kind: ${field.kind}`);
   }
-  return code;
 }
 
 /**
@@ -1820,61 +1781,24 @@ function generateVarlengthDecode(field: any, fieldAssign: string, indent: string
 }
 
 function generateStringDecode(field: any, fieldAssign: string, resultPath: string, indent: string, endianness: string): string {
-  let code = '';
-  const encoding = field.encoding || "utf8";
-  const fieldEndianness = field.endianness || endianness;
-  const pyEncoding = pyEncodingName(encoding, fieldEndianness);
-  const isUtf16 = isUtf16Encoding(encoding);
-  const kind = field.kind;
-
-  if (kind === "fixed" && field.length !== undefined) {
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(${field.length})\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_until_zero(_str_bytes, ${isUtf16 ? 2 : 1}), "${pyEncoding}")\n`;
-  } else if (kind === "null_terminated" || field.terminator !== undefined) {
-    const terminator = field.terminator !== undefined ? field.terminator : 0;
-    if (isUtf16) {
-      // UTF-16: read 2-byte code units until we see 0x0000
-      code += `${indent}_str_buf = bytearray()\n`;
-      code += `${indent}while True:\n`;
-      code += `${indent}    _b0 = decoder.read_uint8()\n`;
-      code += `${indent}    _b1 = decoder.read_uint8()\n`;
-      code += `${indent}    if _b0 == ${terminator} and _b1 == ${terminator}:\n`;
-      code += `${indent}        break\n`;
-      code += `${indent}    _str_buf.append(_b0)\n`;
-      code += `${indent}    _str_buf.append(_b1)\n`;
-      code += `${indent}${fieldAssign} = _decode_text(bytes(_str_buf), "${pyEncoding}")\n`;
-    } else {
-      code += `${indent}_str_buf = bytearray()\n`;
-      code += `${indent}while True:\n`;
-      code += `${indent}    _ch = decoder.read_uint8()\n`;
-      code += `${indent}    if _ch == ${terminator}:\n`;
-      code += `${indent}        break\n`;
-      code += `${indent}    _str_buf.append(_ch)\n`;
-      code += `${indent}${fieldAssign} = _decode_text(bytes(_str_buf), "${pyEncoding}")\n`;
-    }
-  } else if (kind === "length_prefixed") {
-    const lengthType = pyLengthPrefixType(field);
-    code += generateLengthPrefixDecode(lengthType, '_str_len', indent, endianness);
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
-  } else if (kind === "field_referenced" && field.length_field) {
-    code += `${indent}_str_len = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
-  } else if (field.length !== undefined) {
-    // Fallback fixed-length
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(${field.length})\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_until_zero(_str_bytes, ${isUtf16 ? 2 : 1}), "${pyEncoding}")\n`;
-  } else if (field.length_field) {
-    code += `${indent}_str_len = ${pyFieldAccessWithRootFallback(field.length_field)}\n`;
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(_str_len)\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
-  } else {
-    code += `${indent}_remaining = decoder.remaining_bytes\n`;
-    code += `${indent}_str_bytes = decoder.read_bytes_slice(_remaining)\n`;
-    code += `${indent}${fieldAssign} = _decode_text(_str_bytes, "${pyEncoding}")\n`;
+  const encoding = pyEncodingName(field.encoding || "utf8", field.endianness || endianness);
+  const isUtf16 = field.encoding === "utf16";
+  const decode = (bytes: string) => `${indent}${fieldAssign} = _decode_text(${bytes}, "${encoding}")\n`;
+  switch (field.kind) {
+    case "length_prefixed":
+      return generateLengthPrefixDecode(pyLengthPrefixType(field), "_str_len", indent, endianness)
+        + decode("decoder.read_bytes_slice(_str_len)");
+    case "null_terminated":
+      return decode(`decoder.read_terminated_bytes(${isUtf16 ? 2 : 1})`);
+    case "fixed":
+      return decode(`_until_zero(decoder.read_bytes_slice(${field.length}), ${isUtf16 ? 2 : 1})`);
+    // Another field, read before this one, holds the length
+    case "field_referenced":
+      return `${indent}_str_len = ${pyFieldAccessWithRootFallback(field.length_field)}\n`
+        + decode("decoder.read_bytes_slice(_str_len)");
+    default:
+      throw new Error(`Unknown string kind: ${field.kind}`);
   }
-  return code;
 }
 
 function generateBytesDecode(field: any, fieldAssign: string, resultPath: string, indent: string, endianness: string): string {
@@ -2409,7 +2333,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _as_bytes, _decode_text, _logical_length, _until_zero, _value_at${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _as_bytes, _decode_text, _encode_text, _logical_length, _until_zero, _value_at${codecImport}`);
   lines.push(``);
   lines.push(``);
 

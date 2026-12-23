@@ -18,6 +18,7 @@
 const std = @import("std");
 const err = @import("errors.zig");
 const expr = @import("expr.zig");
+const strenc = @import("strenc.zig");
 const Error = err.Error;
 
 pub const Endianness = enum { big_endian, little_endian };
@@ -176,6 +177,12 @@ pub const BitStreamEncoder = struct {
             for (data) |b| try self.writeUint8(b);
         }
     }
+
+    // ---- Text ----
+
+    pub const writeText = strenc.writeText;
+    pub const writeTerminatedText = strenc.writeTerminatedText;
+    pub const writePaddedText = strenc.writePaddedText;
 
     // ---- Variable-length integer encodings ----
 
@@ -739,6 +746,10 @@ pub const BitStreamDecoder = struct {
         self.byte_offset += n;
         return result;
     }
+
+    pub const readText = strenc.readText;
+    pub const readPaddedText = strenc.readPaddedText;
+    pub const readTerminatedText = strenc.readTerminatedText;
 
     /// Read the byte run up to (and consuming) the next `terminator` byte. The
     /// returned slice excludes the terminator. It aliases the input buffer, unless
