@@ -2443,7 +2443,9 @@ function generateInlineDiscriminatedUnionDecode(
   const fieldPath: string | undefined = discriminator.field?.replace(/^_root\./, "");
   const value = fieldPath ? `result.${toGoFieldPath(fieldPath)}` : "discriminator";
   const type = fieldPath ? discriminatorType(fieldPath, fields, schema) : peekedType(discriminator.peek);
+  const budget = goByteBudget(instance.type.byte_budget, `instance ${instance.name}`, indent);
   return [
+    ...budget.enter,
     ...(fieldPath ? [] : goPeekDiscriminator(discriminator, "decoder", defaultEndianness, indent)),
     ...goVariantChain(variants, value, type, indent, `instance ${instance.name}`, (variant, inner) => [
       `${inner}variantValue, err := ${decodeCall(variant.type)}`,
@@ -2453,6 +2455,7 @@ function generateInlineDiscriminatedUnionDecode(
       // Inline unions of an instance are stored as a tagged value
       `${inner}${target} = map[string]interface{}{"type": "${variant.type}", "value": variantValue}`,
     ]),
+    ...budget.leave,
   ];
 }
 
@@ -4865,6 +4868,24 @@ function generateDecodeInlineChoice(
 }
 
 /**
+ * The lines around the decode of a union with a `byte_budget`: the union, a peeked
+ * discriminator included, is decoded from exactly that many bytes, consumed whether
+ * or not it uses them all.
+ */
+function goByteBudget(budget: { field: string } | undefined, unionName: string, indent: string): { enter: string[]; leave: string[] } {
+  if (!budget) return { enter: [], leave: [] };
+  return {
+    enter: [
+      `${indent}budgetFrame, err := decoder.EnterFrame(uint64(result.${toGoFieldPath(budget.field)}))`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, fmt.Errorf("failed to read byte budget for ${unionName}: %w", err)`,
+      `${indent}}`,
+    ],
+    leave: [`${indent}decoder.SkipFrame(&budgetFrame)`],
+  };
+}
+
+/**
  * Generates decoding code for inline discriminated_union field, and for one of a
  * named union (Go type `goType`) that a field of the containing struct selects.
  */
@@ -4882,16 +4903,17 @@ function generateDecodeInlineDiscriminatedUnion(
   const lines: string[] = [];
   const discriminator = field.discriminator || {};
   const variants = field.variants || [];
-  const byteBudget = field.byte_budget;
-
-  // Determine which decoder variable to use in variant decode calls
-  const decoderVar = byteBudget ? "subDecoder" : "decoder";
 
   // An array item has no field of its own: the loop appends the variable it leaves
   const target = fieldName ? `result.${fieldName}` : varName;
   if (!fieldName) {
     lines.push(`${indent}var ${varName} ${goType}`);
   }
+
+  // A block of its own, as a struct may hold several unions
+  const outerIndent = indent;
+  lines.push(`${outerIndent}{`);
+  indent += "\t";
 
   // Helper to generate variant decode call - uses context if variant needs it
   function generateVariantDecodeCall(variant: any, innerIndent: string): string[] {
@@ -4921,9 +4943,9 @@ function generateDecodeInlineDiscriminatedUnion(
         }
       }
       result.push(`${innerIndent}}`);
-      result.push(`${innerIndent}variantValue, err := decode${variantTypeName}WithDecoderAndContext(${decoderVar}, variantCtx)`);
+      result.push(`${innerIndent}variantValue, err := decode${variantTypeName}WithDecoderAndContext(decoder, variantCtx)`);
     } else {
-      result.push(`${innerIndent}variantValue, err := decode${variantTypeName}WithDecoder(${decoderVar})`);
+      result.push(`${innerIndent}variantValue, err := decode${variantTypeName}WithDecoder(decoder)`);
     }
     result.push(`${innerIndent}if err != nil {`);
     result.push(`${innerIndent}\treturn nil, fmt.Errorf("failed to decode ${variant.type} variant: %w", err)`);
@@ -4932,22 +4954,12 @@ function generateDecodeInlineDiscriminatedUnion(
     return result;
   }
 
-  // If byte_budget, create a sub-decoder from a budget-sized slice
-  if (byteBudget) {
-    const budgetFieldName = toGoFieldName(byteBudget.field);
-    lines.push(`${indent}// byte_budget: read exactly result.${budgetFieldName} bytes for variant decoding`);
-    lines.push(`${indent}budgetSlice, err := decoder.ReadBytesSlice(int(result.${budgetFieldName}))`);
-    lines.push(`${indent}if err != nil {`);
-    lines.push(`${indent}\treturn nil, fmt.Errorf("failed to read byte budget for ${field.name || 'union'}: %w", err)`);
-    lines.push(`${indent}}`);
-    lines.push(`${indent}subDecoder := decoder.EnterRegion(budgetSlice, runtime.${mapBitOrder(schema?.config?.bit_order || "msb_first")})`);
-    lines.push(``);
-  }
-
   const unionName = field.name || "union";
+  const budget = goByteBudget(field.byte_budget, unionName, indent);
+  lines.push(...budget.enter);
   if (discriminator.peek) {
     // Peek-based discriminator (e.g., DNS compression)
-    lines.push(...goPeekDiscriminator(discriminator, decoderVar, endianness || "big_endian", indent));
+    lines.push(...goPeekDiscriminator(discriminator, "decoder", endianness || "big_endian", indent));
     lines.push(...goVariantChain(variants, "discriminator", peekedType(discriminator.peek), indent, unionName, generateVariantDecodeCall));
   } else if (discriminator.field) {
     // Field-based discriminator (use previously decoded field value)
@@ -4955,10 +4967,8 @@ function generateDecodeInlineDiscriminatedUnion(
   } else {
     throw new Error(`Go generator: union '${unionName}' has a discriminator without peek or field`);
   }
-  if (byteBudget) {
-    lines.push(`${indent}decoder.LeaveRegion(subDecoder)`);
-  }
-
+  lines.push(...budget.leave);
+  lines.push(`${outerIndent}}`);
   lines.push(``);
   return lines;
 }

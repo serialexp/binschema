@@ -295,22 +295,14 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
   const budget = field.byte_budget;
   const lines: string[] = [];
 
-  // byte_budget mode: decode the active variant from a sub-slice bounded to the
-  // budget field's byte count, then advance the parent decoder by the full
-  // budget regardless of how many bytes the variant actually consumed. This is
-  // what lets an `eof_terminated` variant (e.g. RIFF raw chunk body) stop at the
-  // chunk boundary instead of reading to the real end of input.
-  const parent = uniqueVar("_parent");
+  // With a byte_budget the union, a peeked discriminator included, is decoded
+  // from exactly that many bytes, consumed whether or not it uses them all. This
+  // is what lets an `eof_terminated` variant (e.g. RIFF raw chunk body) stop at
+  // the chunk boundary instead of reading to the real end of input.
+  const frame = uniqueVar("_budget");
   if (budget) {
     if (!budget.field) throw new ZigNotImplemented("byte_budget without a field reference");
-    const budgetVar = uniqueVar("_budget");
-    const bytes = uniqueVar("_bytes");
-    const lenRef = siblingDiscRef(budget.field, structVar);
-    lines.push(`${indent}const ${budgetVar}: usize = try ${RT}.checkedUsize(${lenRef});`);
-    lines.push(`${indent}const ${bytes} = try ${DEC}.readBytesSlice(${budgetVar});`);
-    // The same decoder for the whole variant, whatever that is, until the parent goes on.
-    lines.push(`${indent}const ${parent} = ${DEC}.*;`);
-    lines.push(`${indent}${DEC}.* = ${parent}.enterRegion(${bytes});`);
+    lines.push(`${indent}const ${frame} = try ${DEC}.enterFrame(try ${RT}.checkedUsize(${siblingDiscRef(budget.field, structVar)}));`);
   }
 
   // Resolve the discriminator expression (the value we branch on).
@@ -377,12 +369,7 @@ export function emitDuDecode(field: any, ctx: EmitCtx, lhs: string, structVar: s
   }
   lines.push(`${indent}}`);
 
-  if (budget) {
-    const region = uniqueVar("_region");
-    lines.push(`${indent}const ${region} = ${DEC}.*;`);
-    lines.push(`${indent}${DEC}.* = ${parent};`);
-    lines.push(`${indent}${DEC}.leaveRegion(&${region});`);
-  }
+  if (budget) lines.push(`${indent}${DEC}.skipFrame(${frame});`);
   return lines;
 }
 

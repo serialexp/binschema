@@ -2089,10 +2089,8 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
   // With a byte_budget the union, a peeked discriminator included, is decoded
   // from exactly that many bytes, consumed whether or not it uses them all.
   const budget = field.byte_budget?.field;
-  const dec = budget ? "_budget_region" : "decoder";
   if (budget) {
-    code += `${indent}${dec} = SeekableBitStreamDecoder(decoder.read_bytes_slice(${pyFieldAccessWithRootFallback(budget)}), "${bitOrder}")\n`;
-    code += `${indent}decoder.enter_region(${dec})\n`;
+    code += `${indent}_budget_frame = decoder.enter_frame(${pyFieldAccessWithRootFallback(budget)})\n`;
   }
 
   // Read discriminator
@@ -2115,13 +2113,13 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
     const e = field.discriminator.endianness || endianness;
     switch (peekType) {
       case "uint8":
-        code += `${indent}_disc_val = ${dec}.peek_uint8()\n`;
+        code += `${indent}_disc_val = decoder.peek_uint8()\n`;
         break;
       case "uint16":
-        code += `${indent}_disc_val = ${dec}.peek_uint16(${pyEndianness(e)})\n`;
+        code += `${indent}_disc_val = decoder.peek_uint16(${pyEndianness(e)})\n`;
         break;
       case "uint32":
-        code += `${indent}_disc_val = ${dec}.peek_uint32(${pyEndianness(e)})\n`;
+        code += `${indent}_disc_val = decoder.peek_uint32(${pyEndianness(e)})\n`;
         break;
     }
   } else if (field.discriminator?.field) {
@@ -2132,10 +2130,10 @@ function generateDiscriminatedUnionDecode(field: any, fieldAssign: string, inden
   }
 
   code += pyVariantChain(variants, "_disc_val", field.discriminator?.peek !== undefined, indent, (variant, inner) =>
-    `${inner}${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(${dec}, _root)}\n`,
+    `${inner}${fieldAssign} = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`,
     "Unknown discriminator value");
   if (budget) {
-    code += `${indent}decoder.leave_region(${dec})\n`;
+    code += `${indent}decoder.skip_frame(_budget_frame)\n`;
   }
 
   return code;
@@ -2590,6 +2588,9 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
   } else if (instType && typeof instType === 'object' && instType.discriminator && Array.isArray(instType.variants)) {
     // Inline discriminated union
     const union = instType;
+    if (union.byte_budget) {
+      lines.push(`${indent}_budget_frame = decoder.enter_frame(${pyPositionPath(union.byte_budget.field)})`);
+    }
     // Resolve discriminator value
     if (union.discriminator.field) {
       lines.push(`${indent}_disc = ${pyPositionPath(union.discriminator.field)}`);
@@ -2611,6 +2612,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
     lines.push(pyVariantChain(union.variants, "_disc", union.discriminator.peek !== undefined, indent, (variant, inner) =>
       `${inner}result["${name}"] = {"type": "${variant.type}", "value": decode_${toSnakeCase(variant.type)}(decoder, _root)}\n`,
       `Unknown discriminator value for instance '${name}'`).trimEnd());
+    if (union.byte_budget) lines.push(`${indent}decoder.skip_frame(_budget_frame)`);
   } else {
     throw new Error(`Unsupported instance type for '${name}': ${JSON.stringify(instType)}`);
   }

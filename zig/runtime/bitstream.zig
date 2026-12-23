@@ -667,6 +667,14 @@ pub const BitStreamDecoder = struct {
         self.in_frame = frame.outer_in_frame;
     }
 
+    /// End the frame whatever is left of it: decoding goes on behind it.
+    pub fn skipFrame(self: *BitStreamDecoder, frame: DecodeFrame) void {
+        self.byte_offset = frame.end_byte;
+        self.bit_offset = frame.end_bit;
+        self.bytes = frame.outer_bytes;
+        self.in_frame = frame.outer_in_frame;
+    }
+
     /// Validate an item count read from the input before allocating for it.
     /// `min_item_bits`, at least 1, is the least input one item can take: more
     /// items than the rest of the input can hold is an error.

@@ -665,12 +665,12 @@ impl<'a> BitStreamDecoder<'a> {
         }
     }
 
-    /// A decoder for part of the value whose bytes are all there: a decompressed
-    /// region, or a run of the input. As in a frame, running out of bytes inside
-    /// it means the data is malformed. It continues from what this decoder has
-    /// used of the limits that hold for a whole decode; `leave_region` hands the
-    /// result back, so that splitting up the input never gets it a fresh
-    /// allowance.
+    /// A decoder for a decompressed region. As in a frame, running out of bytes
+    /// inside it means the data is malformed. It continues from what this decoder
+    /// has used of the limits that hold for a whole decode; `leave_region` hands
+    /// the result back, so that a region never gets a fresh allowance. Positions
+    /// inside a region count from its start: for a run of the input itself, use
+    /// [`enter_frame`](Self::enter_frame).
     pub fn enter_region<'b>(&self, bytes: &'b [u8], bit_order: BitOrder) -> BitStreamDecoder<'b> {
         BitStreamDecoder {
             in_frame: true,
@@ -813,6 +813,13 @@ impl<'a> BitStreamDecoder<'a> {
         self.bytes = frame.outer_bytes;
         self.in_frame = frame.outer_in_frame;
         Ok(())
+    }
+
+    /// End the frame whatever is left of it: decoding goes on behind it.
+    pub fn skip_frame(&mut self, frame: DecodeFrame<'a>) {
+        (self.byte_offset, self.bit_offset) = frame.end;
+        self.bytes = frame.outer_bytes;
+        self.in_frame = frame.outer_in_frame;
     }
 
     /// Called before each item of an array whose items may take no input; `last`

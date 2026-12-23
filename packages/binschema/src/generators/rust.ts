@@ -2399,6 +2399,7 @@ function generateInstanceFieldDecoding(
         type: "discriminated_union",
         discriminator: instanceType.discriminator,
         variants: instanceType.variants,
+        byte_budget: instanceType.byte_budget,
       } as Field;
       lines.push(...generateDecodeField(unionField, defaultEndianness, indent, containingTypeName, schema, sequenceFields));
       lines.push(``);
@@ -2695,13 +2696,10 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       const typesNeedingContext = getTypesNeedingDecodeContext(schema);
       const needsCtx = variants.some((v: any) => typesNeedingContext.has(v.type));
 
-      // If byte_budget, create a sub-decoder from budget-sized slice
-      const decoderArgForVariants = byteBudget ? "&mut sub_decoder" : "decoder";
+      // With a byte_budget the union, a peeked discriminator included, is decoded from
+      // exactly that many bytes, consumed whether or not it uses them all
       if (byteBudget) {
-        const budgetFieldName = toRustLocalName(byteBudget.field);
-        lines.push(`${indent}// byte_budget: read exactly ${byteBudget.field} bytes for variant decoding`);
-        lines.push(`${indent}let budget_slice = decoder.read_bytes_slice(${budgetFieldName} as usize)?;`);
-        lines.push(`${indent}let mut sub_decoder = decoder.enter_region(budget_slice, BitOrder::${mapBitOrder(fieldAny.bit_order || schema.config?.bit_order || "msb_first")});`);
+        lines.push(`${indent}let budget_frame = decoder.enter_frame(${toRustLocalName(byteBudget.field)} as usize)?;`);
       }
 
       if (discriminator.field) {
@@ -2727,10 +2725,10 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
                 }
               }
             }
-            ctxLines.push(`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder_and_context(${decoderArgForVariants}, Some(&union_ctx))?)`);
+            ctxLines.push(`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder_and_context(decoder, Some(&union_ctx))?)`);
             return ctxLines;
           } else {
-            return [`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder(${decoderArgForVariants})?)`];
+            return [`${vi}${enumName}::${vTypeName}(${vDecodeTypeName}::decode_with_decoder(decoder)?)`];
           }
         }
 
@@ -2749,13 +2747,13 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
             }
           }
         }
-        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder_and_context(${decoderArgForVariants}, Some(&union_ctx))?;`);
+        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder_and_context(decoder, Some(&union_ctx))?;`);
       } else {
         // Peek-based without context - delegate to enum
-        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder(${decoderArgForVariants})?;`);
+        lines.push(`${indent}let ${varName} = ${enumName}::decode_with_decoder(decoder)?;`);
       }
       if (byteBudget) {
-        lines.push(`${indent}decoder.leave_region(&sub_decoder);`);
+        lines.push(`${indent}decoder.skip_frame(budget_frame);`);
       }
       break;
     }

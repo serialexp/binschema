@@ -836,6 +836,9 @@ export class BitStreamDecoder {
    * at the end of the run as they would at the end of the input.
    */
   enterFrame(byteLength: number): DecodeFrame {
+    if (!(byteLength >= 0)) {
+      throw new BinSchemaError(ErrorCode.INVALID_VALUE, `Invalid byte length: ${byteLength}`, { position: this.byteOffset });
+    }
     const available = this._bytes.length - this.byteOffset - (this.bitOffset > 0 ? 1 : 0);
     if (byteLength > available) {
       throw this.incomplete(
@@ -885,6 +888,40 @@ export class BitStreamDecoder {
       );
     }
     this._bytes = frame.outerBytes;
+  }
+
+  /**
+   * Decode part of the value from a run of `byteLength` bytes. All of them are
+   * consumed, whether or not `decode` uses them; it cannot read past them.
+   */
+  decodeWithin<T>(byteLength: number, decode: () => T): T {
+    const frame = this.enterFrame(byteLength);
+    try {
+      const value = decode();
+      this.byteOffset = frame.endByte;
+      this.bitOffset = frame.endBit;
+      return value;
+    } catch (error) {
+      throw this.frameError(error);
+    } finally {
+      this._bytes = frame.outerBytes;
+    }
+  }
+
+  /**
+   * Decode a value at an absolute position of the input, which may lie outside
+   * the current frame. Afterwards this decoder is where it was.
+   */
+  decodeAt<T>(position: number, decode: () => T): T {
+    const view = this.viewInput();
+    this.pushPosition();
+    try {
+      this.seek(position);
+      return decode();
+    } finally {
+      this.popPosition();
+      this.restoreView(view);
+    }
   }
 
   /**

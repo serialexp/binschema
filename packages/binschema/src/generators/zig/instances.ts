@@ -42,6 +42,7 @@ export function instanceFieldShape(inst: any): any {
       name: inst.name,
       discriminator: t.discriminator,
       variants: t.variants,
+      byte_budget: t.byte_budget,
       endianness: inst.endianness,
     };
   }

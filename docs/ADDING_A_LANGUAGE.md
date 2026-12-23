@@ -310,8 +310,8 @@ optional, `c3d4614` DU+choice+byte_budget+measured length_of). enum aliases
 presence byte; bit-presence later added in Phase 5), choice
 (peek each variant's first const field) / discriminated_union (`union(enum)` with
 explicit `{field}`/`{peek}` discriminator, `when`-less arm as `else`),
-`byte_budget` (decode active variant from a bounded sub-slice, advance parent by
-the full budget — RIFF), and **measured `length_of`** of a struct/union target
+`byte_budget` (decode active variant in a frame, go on behind the full budget
+whatever it used — RIFF), and **measured `length_of`** of a struct/union target
 (reserve u32, back-patch with the encoded byte span since unions have no `.len`).
 
 **Phase 4 follow-on (#24) — DONE** (commits `67e6a79` named unions + first/last,
@@ -523,8 +523,7 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     `untrusted_count_*` and `zero_width_*` suites.
 
 11. **A limit on the whole decode has to survive every sub-decoder.** Compressed
-    regions, `byte_budget` unions and framed items are decoded by a decoder of
-    their own. A fresh one starts its counts at zero, so nesting multiplies the
+    regions are decoded by a decoder of their own. A fresh one starts its counts at zero, so nesting multiplies the
     limit. Create them through the runtime (`enterRegion`) and hand the counts
     back (`leaveRegion`), and mark them as framed, so that running out of bytes is
     malformed data. Take the region's bytes with the ordinary checked slice read;
@@ -713,6 +712,15 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     invalid UTF-8, unpaired surrogates, an odd number of UTF-16 bytes, text longer than a
     `fixed` string, and a zero in text that is read up to the first zero. For UTF-16 that
     zero is a whole code unit, not a byte. Suites `string_limits_*`.
+
+36. **A limited run of the input is a frame, not a slice.** Every generator cut the bytes
+    of a `byte_budget` out and gave them to a decoder of their own. An absolute position
+    in the variant (an instance, a back reference like the ones in DNS RDATA) then counted
+    from the start of the slice. Limit the one decoder in place (`enterFrame`), peek inside
+    the frame, and go on at its end (`skipFrame`) whatever the variant left. Only a
+    decompressed region has positions of its own. An instance has the same options as a
+    field: the budget of its union was ignored everywhere. Suites `byte_budget_*`,
+    `instance_byte_budget*`.
 
 ### Zig-specific
 

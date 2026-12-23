@@ -416,7 +416,7 @@ function generateInstanceClass(
       // Numeric position
       if (position < 0) {
         // Negative position - from EOF
-        code += `          const position = this._decoder['bytes'].length + (${position});\n`;
+        code += `          const position = this._decoder.inputBytes.length + (${position});\n`;
       } else {
         // Positive position - absolute
         code += `          const position = ${position};\n`;
@@ -434,42 +434,33 @@ function generateInstanceClass(
       code += `          }\n`;
     }
 
-    // Seek to position
-    code += `\n          this._decoder.seek(position);\n\n`;
-
     // Decode the type at that position
-    // Pass root decoder so nested position fields can seek in the full file
+    const decodeValue = (type: string) =>
+      `this._decoder.decodeWith(new ${decoderClassName(type)}(this._decoder.inputBytes, this, this._root))`;
     if (isInlineDiscriminatedUnion(instance.type)) {
-      // Inline discriminated union - generate switch logic
-      const union = instance.type;
+      const { discriminator, variants, byte_budget: budget } = instance.type;
+      const discriminatorValue = discriminator.field
+        ? generateFieldAccessPath(discriminator.field)
+        : peekDiscriminatorExpr(discriminator as { peek: string }, "this._decoder", globalEndianness);
+      const union = (indent: string) =>
+        `${indent}const discriminatorValue = ${discriminatorValue};\n` +
+        generateVariantChain(variants, "discriminatorValue", discriminator.peek !== undefined, indent, (variant, inner) =>
+          `${inner}return { type: '${variant.type}', value: ${decodeValue(variant.type)} };\n`,
+          `Unknown discriminator value for instance '${instance.name}'`);
 
-      // Get discriminator value
-      if (union.discriminator.field) {
-        // Field-based discriminator
-        const fieldAccessPath = generateFieldAccessPath(union.discriminator.field);
-        code += `            const discriminatorValue = ${fieldAccessPath};\n`;
-      } else if (union.discriminator.peek) {
-        // Peek-based discriminator - read value at position without consuming
-        code += `            const discriminatorValue = ${peekDiscriminatorExpr(union.discriminator, "this._decoder", globalEndianness)};\n`;
+      code += `\n            const value = this._decoder.decodeAt(position, () => {\n`;
+      if (budget) {
+        code += `              return this._decoder.decodeWithin(Number(${generateFieldAccessPath(budget.field)}), () => {\n`;
+        code += union("                ");
+        code += `              });\n`;
+      } else {
+        code += union("              ");
       }
-
-      code += `            let value: any;\n`;
-      code += generateVariantChain(union.variants, "discriminatorValue", union.discriminator.peek !== undefined, "            ", (variant, indent) =>
-        `${indent}const decoder = new ${decoderClassName(variant.type)}(this._decoder['bytes'].subarray(position), { _rootDecoder: this._decoder }, this._root);\n` +
-        `${indent}decoder.adoptUsage(this._decoder);\n` +
-        `${indent}value = { type: '${variant.type}', value: decoder.decode() };\n` +
-        `${indent}this._decoder.adoptUsage(decoder);\n`,
-        `Unknown discriminator value for instance '${instance.name}'`);
-
-      code += `            this._lazyCache.set('${instance.name}', value);\n`;
+      code += `            });\n`;
     } else {
-      // Simple type reference
-      code += `            const decoder = new ${decoderClassName(instance.type)}(this._decoder['bytes'].subarray(position), { _rootDecoder: this._decoder }, this._root);\n`;
-      code += `            decoder.adoptUsage(this._decoder);\n`;
-      code += `            const value = decoder.decode();\n`;
-      code += `            this._decoder.adoptUsage(decoder);\n`;
-      code += `            this._lazyCache.set('${instance.name}', value);\n`;
+      code += `\n            const value = this._decoder.decodeAt(position, () => ${decodeValue(instance.type)});\n`;
     }
+    code += `            this._lazyCache.set('${instance.name}', value);\n`;
 
     code += `          } finally {\n`;
     code += `            this._evaluating.delete('${instance.name}');\n`;
@@ -1603,9 +1594,7 @@ function generateDecoderWithLazyFields(
 
   // Create class instance with lazy getters
   code += `\n${indent}// Create instance with lazy getters for position fields\n`;
-  code += `${indent}// Pass root decoder (if available from context) so nested position fields can seek in full byte array\n`;
-  code += `${indent}const decoder = this.context?._rootDecoder || this;\n`;
-  code += `${indent}const instance = new ${typeName}Instance(decoder, value, this.root);\n`;
+  code += `${indent}const instance = new ${typeName}Instance(this, value, this.root);\n`;
   code += `${indent}return instance as ${typeName};\n`;
 
   return code;
@@ -1886,41 +1875,30 @@ function generateDecodeDiscriminatedUnionBody(
     resultVar: string,
     vi: string // inner indent
   ): string {
-    let c = "";
-    const baseObject = getOwnerObjectPath(target);
-
-    if (byteBudget) {
-      // byte_budget mode: decode from the slice, which is already consumed
-      c += `${vi}const decoder = new ${decoderClassName(variant.type)}(_budgetSlice, ${baseObject}, _root);\n`;
-      c += `${vi}decoder.adoptUsage(this);\n`;
-      c += `${vi}const ${resultVar} = decoder.decode();\n`;
-      c += `${vi}this.adoptUsage(decoder);\n`;
-    } else {
-      c += `${vi}const ${resultVar} = ${decodeWithExpr(variant.type, baseObject)};\n`;
-    }
-    c += `${vi}${target} = { type: '${variant.type}', value: ${resultVar} };\n`;
-    return c;
+    return `${vi}const ${resultVar} = ${decodeWithExpr(variant.type, getOwnerObjectPath(target))};\n` +
+      `${vi}${target} = { type: '${variant.type}', value: ${resultVar} };\n`;
   }
 
-  // With a byte_budget the variant is decoded from exactly that many bytes,
-  // consumed whether or not it uses them all.
-  const readBudget = byteBudget
-    ? `${indent}const _budgetSlice = this.readBytesSlice(Number(${getOwnerObjectPath(target)}.${byteBudget.field}));\n`
-    : "";
+  // With a byte_budget the union, a peeked discriminator included, is decoded
+  // from exactly that many bytes, consumed whether or not it uses them all.
+  const outerIndent = indent;
+  if (byteBudget) {
+    code += `${indent}this.decodeWithin(Number(${getOwnerObjectPath(target)}.${byteBudget.field}), () => {\n`;
+    indent += "  ";
+  }
 
   // Determine how to read discriminator
   if (discriminator.peek) {
     // Peek-based discriminator (DNS compression pattern)
     code += `${indent}const discriminator = ${peekDiscriminatorExpr(discriminator, "this", globalEndianness)};\n`;
-    code += readBudget;
     code += generateVariantChain(variants, "discriminator", true, indent,
       (variant, vi) => generateVariantDecode(variant, "decodedValue", vi), "Unknown discriminator value");
   } else if (discriminator.field) {
     // Field-based discriminator (SuperChat pattern)
-    code += readBudget;
     code += generateVariantChain(variants, `${getOwnerObjectPath(target)}.${discriminator.field}`, false, indent,
       (variant, vi) => generateVariantDecode(variant, "payload", vi), "Unknown discriminator value");
   }
+  if (byteBudget) code += `${outerIndent}});\n`;
 
   return code;
 }
@@ -2064,10 +2042,7 @@ function generateDecodeTypeReference(
 
   // A type that contains itself cannot be inlined
   if (nestingTypes(schema).has(typeRef)) {
-    const context = typeDefAny.instances?.length > 0
-      ? "{ _rootDecoder: this.context?._rootDecoder || this }"
-      : getOwnerObjectPath(target);
-    return `${indent}${target} = ${decodeWithExpr(typeRef, context)};\n`;
+    return `${indent}${target} = ${decodeWithExpr(typeRef, getOwnerObjectPath(target))};\n`;
   }
 
   // Handle enum types - read repr value and validate
@@ -2154,9 +2129,7 @@ function generateDecodeTypeReference(
     }
 
     // Create instance using decoded data
-    // Pass the root decoder (with full bytes) so position fields can seek correctly
-    const rootDecoderExpr = "this.context?._rootDecoder || this";
-    code += `${indent}${target} = new ${typeRef}Instance(${rootDecoderExpr}, ${tempVar}, _root);\n`;
+    code += `${indent}${target} = new ${typeRef}Instance(this, ${tempVar}, _root);\n`;
 
     return code;
   }

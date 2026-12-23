@@ -9,6 +9,11 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
 
+- **An encoder writes a supplied `byte_budget` length as it is**, also when the variant
+  takes more or fewer bytes, and then no decoder reads the result. With
+  `computed: { type: "length_of" }` on that field it is always right. The same may hold
+  for a supplied length behind a `field_referenced` array (not checked).
+
 - **Go `CalculateSize()` swallows encode errors** and returns 0. No generated encoder
   uses it for a computed field.
 
@@ -215,8 +220,8 @@ cases). Work through in order; each item is one commit.
     and in TypeScript also between a gzip member's data and its trailer. Now an error.
   - [x] The vendored `fflate` did not verify a stored block's length complement
     (NLEN); the other runtimes do. Patched, see the header of `fflate.js`.
-  - [ ] Rust inline union *instances* with a field discriminator still try each
-    variant in turn.
+  - [x] Rust inline union *instances* with a field discriminator tried each
+    variant in turn. They go by the discriminator now, like a field.
   - [x] Go `length_prefixed_items` emitted only a comment for an unsupported
     primitive item type. Every item type generates now.
   - [x] Python raised a plain `ValueError`, not `BinSchemaError`, for an unknown
@@ -344,8 +349,8 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] A union or choice of which every variant leads back to it has no finite
     value either, but is still accepted; `discriminated-union-validation.test.ts`
     says so on purpose.
-  - [ ] `Optional<T>`-style templates cannot use `T` (or a generic) as the
-    `value_type` of an `optional`: the validator rejects it.
+  - [x] `Optional<T>`-style templates could not use `T` (or a generic) as the
+    `value_type` of an `optional`: the validator rejected it. (`2eabda2`)
 - [x] **C5 Codec registry concurrency & lifetime bugs (Zig, Go, Rust).**
   - Zig: replacing or unregistering a codec waits for the calls that use it, so
     its `ctx` can be freed afterwards. `resolveCodec`, which handed out the raw

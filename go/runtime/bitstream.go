@@ -373,6 +373,13 @@ func (d *BitStreamDecoder) LeaveFrame(frame *DecodeFrame) error {
 	return nil
 }
 
+// SkipFrame ends the frame whatever is left of it: decoding goes on behind it.
+func (d *BitStreamDecoder) SkipFrame(frame *DecodeFrame) {
+	d.byteOffset = frame.endByte
+	d.bitOffset = frame.endBit
+	d.RestoreView(frame.outer)
+}
+
 // MaxZeroWidthItems is how many array items that take no input one decode
 // accepts. Their count is not limited by the input's size, so without a limit a
 // few bytes could ask for billions of them.
@@ -476,11 +483,11 @@ func (d *BitStreamDecoder) RootCount(path string) (int, error) {
 	return Int{}.Count(path)
 }
 
-// EnterRegion returns a decoder for part of the value whose bytes are all there:
-// a decompressed region, or a run of the input. As in a frame, running out of
-// bytes inside it means the data is malformed. It continues from what d has used
-// of the limits that hold for a whole decode; LeaveRegion hands the result back,
-// so that splitting up the input never gets it a fresh allowance.
+// EnterRegion returns a decoder for a decompressed region. As in a frame, running
+// out of bytes inside it means the data is malformed. It continues from what d has
+// used of the limits that hold for a whole decode; LeaveRegion hands the result
+// back, so that a region never gets a fresh allowance. Positions inside a region
+// count from its start: for a run of the input itself, use EnterFrame.
 func (d *BitStreamDecoder) EnterRegion(bytes []byte, bitOrder BitOrder) *BitStreamDecoder {
 	return &BitStreamDecoder{
 		bytes:             bytes,

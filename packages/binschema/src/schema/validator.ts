@@ -717,7 +717,7 @@ function validatePositionField(
     }
   } else if (typeof instance.type === 'object' && instance.type !== null) {
     // Inline discriminated union - validate discriminator and variants
-    const inlineUnion = instance.type as { discriminator?: any; variants?: any[] };
+    const inlineUnion = instance.type as { discriminator?: any; variants?: any[]; byte_budget?: { field: string } };
 
     if (!inlineUnion.discriminator) {
       errors.push({
@@ -738,6 +738,18 @@ function validatePositionField(
         }
       }
       validatePeekDiscriminator(inlineUnion.discriminator, `${path} (${instance.name})`, errors);
+    }
+
+    if (inlineUnion.byte_budget) {
+      const budgetField = sequenceFields.find((f: any) => f.name === inlineUnion.byte_budget!.field);
+      if (budgetField) {
+        validateBudgetType(budgetField, `${path} (${instance.name})`, errors);
+      } else {
+        errors.push({
+          path: `${path} (${instance.name})`,
+          message: `byte_budget.field '${inlineUnion.byte_budget.field}' not found in sequence fields`
+        });
+      }
     }
 
     if (!inlineUnion.variants || !Array.isArray(inlineUnion.variants) || inlineUnion.variants.length === 0) {
@@ -766,6 +778,15 @@ function validatePositionField(
   }
 
   // Alignment is validated by Zod schema (must be power of 2)
+}
+
+/** The field that a `byte_budget` names has to hold a number of bytes. */
+function validateBudgetType(budgetField: any, path: string, errors: ValidationError[]): void {
+  if (["uint8", "uint16", "uint32", "uint64"].includes(budgetField.type)) return;
+  errors.push({
+    path,
+    message: `byte_budget.field '${budgetField.name}' must be a numeric type (uint8/uint16/uint32/uint64), got '${budgetField.type}'`
+  });
 }
 
 const INTEGER_BITS: Record<string, number> = {
@@ -1005,15 +1026,7 @@ function validateDiscriminatedUnion(
           message: `byte_budget.field '${budgetField}' comes after this union (forward reference not allowed)`
         });
       } else {
-        // Check the referenced field is numeric
-        const budgetFieldDef = parentFields[budgetFieldIndex] as any;
-        const numericTypes = ["uint8", "uint16", "uint32", "uint64"];
-        if (!numericTypes.includes(budgetFieldDef.type)) {
-          errors.push({
-            path: `${path} (${field.name})`,
-            message: `byte_budget.field '${budgetField}' must be a numeric type (uint8/uint16/uint32/uint64), got '${budgetFieldDef.type}'`
-          });
-        }
+        validateBudgetType(parentFields[budgetFieldIndex], `${path} (${field.name})`, errors);
       }
     }
   }

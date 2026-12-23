@@ -1121,14 +1121,20 @@ class BitStreamDecoder:
             raise BinSchemaError(ErrorCode.INVALID_VALUE, "Items do not fill the declared byte length", position=self._byte_offset)
         self.restore_view(frame.outer)
 
+    def skip_frame(self, frame: "DecodeFrame") -> None:
+        """End the frame whatever is left of it: decoding goes on behind it."""
+        self._byte_offset = frame.end_byte
+        self._bit_offset = frame.end_bit
+        self.restore_view(frame.outer)
+
     def enter_region(self, region: "BitStreamDecoder") -> None:
-        """Set up a decoder for part of the value whose bytes are all there: a
-        decompressed region, or a run of the input.
+        """Set up a decoder for a decompressed region.
 
         As in a frame, running out of bytes inside it means the data is
         malformed. It continues from what this decoder has used of the limits
         that hold for a whole decode; leave_region hands the result back, so that
-        splitting up the input never gets it a fresh allowance.
+        a region never gets a fresh allowance. Positions inside a region count
+        from its start: for a run of the input itself, use enter_frame.
         """
         region._in_frame = True
         region._zero_width_items = self._zero_width_items

@@ -1920,8 +1920,8 @@ const DiscriminatedUnionFieldSchema = z.strictObject({
     "Each variant has a **when** condition (e.g., `value == 0x01`) that determines if it matches",
     "Conditions support **string literals** (e.g., `value == 'SIZE'`) for matching ASCII chunk IDs",
     "The last variant may omit **when** to act as a **fallback/default** for unrecognized discriminator values",
-    "**byte_budget**: Limits variant decoding to N bytes from a referenced numeric field. Creates a sub-slice for the variant decoder; main decoder advances by the full budget. Essential for RIFF/IFF-style chunk formats.",
-    "byte_budget pairs naturally with **eof_terminated** arrays in fallback variants — the sub-slice EOF boundary becomes the byte budget boundary"
+    "**byte_budget**: Limits variant decoding to N bytes from a referenced numeric field. The variant cannot read past them, and decoding goes on behind them even if it does not use them all. Essential for RIFF/IFF-style chunk formats.",
+    "byte_budget pairs naturally with **eof_terminated** arrays in fallback variants — such an array ends where the budget does"
   ],
   examples: [
     {
