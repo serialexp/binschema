@@ -44,9 +44,9 @@ import {
   generateDecodeCompressed,
   schemaUsesCompression
 } from "./typescript/compressed-support.js";
-import { hasBackReferences, needsEncodeContext, pointsToLatest } from "./encode-context.js";
+import { isPointedTo, needsEncodeContext, pointsToLatest } from "./encode-context.js";
 import { mayMeasureItself, placedSizeFields } from "./length-target.js";
-import { fieldSizeVar, generateContextInterface, generateFieldSizes, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
+import { backReferenceKey, fieldSizeVar, generateContextInterface, generateFieldSizes, generateNestedContext, nestedContextArgument, nestedContextVar } from "./typescript/encode-context.js";
 import { generateInterfaces, getFieldTypeScriptType as getFieldTypeScriptTypeFromInterface } from "./typescript/interface-generation.js";
 import { generateStreamingWrappers } from "./typescript/streaming-codegen.js";
 
@@ -1391,10 +1391,12 @@ function generateEncodeDiscriminatedUnion(
 
     code += `${indent}${ifKeyword} (${valuePath}.type === '${payloadType}') {\n`;
 
-    // A string is something a later back_reference can point to
-    if (hasBackReferences(schema) && (schema.types[payloadType] as any)?.type === "string") {
-      const key = `JSON.stringify(${valuePath}.value)`;
-      code += `${indent}  if (this.bitPosition % 8 === 0${pointsToLatest(schema) ? "" : ` && !${contextVar}.compressionDict.has(${key})`}) ${contextVar}.compressionDict.set(${key}, ${contextVar}.byteOffset + this.byteOffset);\n`;
+    // A later back_reference may point here
+    if (isPointedTo(payloadType, schema)) {
+      code += `${indent}  if (${contextVar}.compressionDict && this.bitPosition % 8 === 0) {\n`;
+      code += `${indent}    const valueKey = ${backReferenceKey(payloadType, `${valuePath}.value`, contextVar, schema)};\n`;
+      code += `${indent}    ${pointsToLatest(schema) ? "" : `if (!${contextVar}.compressionDict.has(valueKey)) `}${contextVar}.compressionDict.set(valueKey, ${contextVar}.byteOffset + this.byteOffset);\n`;
+      code += `${indent}  }\n`;
     }
 
     code += generateEncodeTypeReference(payloadType, schema, globalEndianness, `${valuePath}.value`, indent + "  ", contextVar);

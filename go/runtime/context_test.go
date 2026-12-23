@@ -88,3 +88,39 @@ func TestPlacedFieldSize(t *testing.T) {
 	next = 2
 	expect("inside the field", size, ctx, 4)
 }
+
+func TestEncodeInFull(t *testing.T) {
+	encoder := NewBitStreamEncoder(MSBFirst)
+	encoder.WriteUint8(9)
+	ctx := NewEncodingContext()
+	ctx.RecordValue([]byte("abc"), encoder)
+
+	calls := 0
+	var encode func(depth int) func(ctx *EncodingContext) ([]byte, error)
+	encode = func(depth int) func(ctx *EncodingContext) ([]byte, error) {
+		return func(ctx *EncodingContext) ([]byte, error) {
+			calls++
+			if offset, ok := ctx.RecordedOffset([]byte("abc")); ok {
+				t.Errorf("a pointer to %d in a value that is written in full", offset)
+			}
+			ctx.RecordValue([]byte("inner"), encoder)
+			if depth == 0 {
+				return []byte("abc"), nil
+			}
+			if _, err := ctx.EncodeInFull(encode(depth - 1)); err != nil {
+				return nil, err
+			}
+			return encode(depth - 1)(ctx)
+		}
+	}
+	encoded, err := ctx.EncodeInFull(encode(40))
+	if err != nil || string(encoded) != "abc" || calls != 41 {
+		t.Errorf("%q, %v after %d calls", encoded, err, calls)
+	}
+	if offset, ok := ctx.RecordedOffset(encoded); !ok || offset != 1 {
+		t.Errorf("recorded at %d, %v", offset, ok)
+	}
+	if _, ok := ctx.RecordedOffset([]byte("inner")); ok {
+		t.Error("a value that was not written is recorded")
+	}
+}

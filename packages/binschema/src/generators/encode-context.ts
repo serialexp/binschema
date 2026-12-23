@@ -28,6 +28,8 @@ interface ContextAnalysis {
   selectedFields: ReadonlySet<string>;
   hasBackReferences: boolean;
   hasRelativeBackReferences: boolean;
+  /** The types that a back_reference points to. */
+  targets: ReadonlySet<string>;
 }
 
 const NONE: EncodeContextNeeds = { references: false, correlates: false, offsets: false };
@@ -92,9 +94,11 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   const selectedFields = new Set<string>();
   let hasBackReferences = false;
   let hasRelativeBackReferences = false;
+  const targets = new Set<string>();
   visitNodes(types, (node) => {
     if (node.type === "back_reference") {
       hasBackReferences = true;
+      targets.add(node.target_type);
       if (pointerLayout(node).relative) hasRelativeBackReferences = true;
     }
     for (const path of contextPaths(node)) {
@@ -111,7 +115,7 @@ function analyze(schema: BinarySchema): ContextAnalysis {
     }
   });
 
-  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences };
+  const analysis = { types, needs: new Map<string, EncodeContextNeeds>(), selectedArrays, positionedArrays, positionedFields, referencedNames, selectedFields, hasBackReferences, hasRelativeBackReferences, targets };
   const own = new Map<string, EncodeContextNeeds>();
   const users = new Map<string, string[]>(Object.keys(types).map((name) => [name, []]));
   for (const [name, typeDef] of Object.entries(types)) {
@@ -137,6 +141,10 @@ function analyze(schema: BinarySchema): ContextAnalysis {
   return analysis;
 }
 
+function canBePointedTo(typeName: string, { types, targets, hasBackReferences }: Omit<ContextAnalysis, "needs">): boolean {
+  return targets.has(typeName) || (hasBackReferences && types[typeName]?.type === "string");
+}
+
 function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<ContextAnalysis, "needs">): EncodeContextNeeds {
   let { references, correlates, offsets } = NONE;
   visitNodes(definition, (node) => {
@@ -144,11 +152,11 @@ function ownNeeds(definition: any, types: Record<string, any>, analysis: Omit<Co
     // The struct with the array records where its items are
     if (paths.length > 0 || (analysis.selectedArrays.has(node.name) && arrayDefinition(node, types))) references = true;
     if (paths.some((path) => path.includes("[corresponding<"))) correlates = true;
-    // A string next to a back_reference is something a later one can point to
     if (node.type === "back_reference") offsets = true;
     // Positions count from the start of the message
     if (node.computed?.type === "position_of" || analysis.positionedArrays.has(node.name) || analysis.positionedFields.has(node.name)) offsets = true;
-    if (analysis.hasBackReferences && [...(node.variants?.length ? node.variants : []), ...(node.choices ?? [])].some((variant: any) => types[variant.type]?.type === "string")) offsets = true;
+    // What a union holds is something a later back_reference can point to
+    if ([...(node.variants?.length ? node.variants : []), ...(node.choices ?? [])].some((variant: any) => canBePointedTo(variant.type, analysis))) offsets = true;
   });
   return { references, correlates, offsets };
 }
@@ -205,6 +213,14 @@ export function arraysNamed(names: ReadonlySet<string>, fields: readonly any[], 
 /** Whether the schema has a back_reference anywhere, and encoders have to remember what they wrote. */
 export function hasBackReferences(schema: BinarySchema): boolean {
   return analyze(schema).hasBackReferences;
+}
+
+/**
+ * Whether a union with a value of this type in it remembers where that is, for the
+ * back_references that follow. Those point to the same bytes, so to any text.
+ */
+export function isPointedTo(typeName: string, schema: BinarySchema): boolean {
+  return canBePointedTo(typeName, analyze(schema));
 }
 
 /**

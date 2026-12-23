@@ -110,6 +110,10 @@ pub const ContentStart = struct {
     patches: usize,
 };
 
+/// Where the bytes start that are only encoded to know a value by, and what the byte
+/// being written held by then.
+pub const KeyStart = struct { content: ContentStart, current_byte: u8 };
+
 /// An item in `TrackedArray.items`, which may move as more are added.
 const ItemRef = struct { array: *TrackedArray, item_type: []const u8, index: usize };
 
@@ -255,7 +259,12 @@ pub const EncodeContext = struct {
     /// hold a `corresponding<T>` selector.
     iterations: std.ArrayListUnmanaged(ArrayIteration) = .empty,
     deferred_patches: std.ArrayListUnmanaged(Patch) = .empty,
+    /// Where values were written, by their bytes, for the back references that follow.
     compression_dict: std.StringHashMapUnmanaged(usize) = .empty,
+    /// Whether back references are written, and values not all in full.
+    compressing: bool = true,
+    /// What the last `endKey` gave.
+    key: std.ArrayListUnmanaged(u8) = .empty,
     absolute_byte_offset: usize = 0,
 
     pub fn init(backing: std.mem.Allocator) EncodeContext {
@@ -488,15 +497,35 @@ pub const EncodeContext = struct {
 
     // ---- Back-reference compression dictionary ----
 
-    /// The key for a value other than text or bytes, which are their own keys.
-    /// Starts with a byte that no text contains.
-    pub fn compressionKey(self: *EncodeContext, value: anytype) Error![]const u8 {
-        return std.fmt.allocPrint(self.alloc(), "\xff{f}", .{std.json.fmt(value, .{})});
+    /// Before encoding a value only for the bytes that back references know it by. Until
+    /// `endKey` it is written in full, from the start of a byte.
+    pub fn startKey(self: *EncodeContext, encoder: *BitStreamEncoder) KeyStart {
+        const start: KeyStart = .{ .content = self.startContent(encoder), .current_byte = encoder.current_byte };
+        encoder.current_byte = 0;
+        encoder.bit_offset = 0;
+        self.compressing = false;
+        return start;
+    }
+
+    /// Take back what was encoded since `start`, and give its bytes. They are there until
+    /// the next `endKey`.
+    pub fn endKey(self: *EncodeContext, encoder: *BitStreamEncoder, start: KeyStart) Error![]const u8 {
+        // Shrinking the output makes the bytes behind its end undefined
+        self.key.clearRetainingCapacity();
+        try self.key.appendSlice(self.alloc(), (try encoder.view())[start.content.byte..]);
+        encoder.bytes.shrinkRetainingCapacity(start.content.byte);
+        encoder.current_byte = start.current_byte;
+        encoder.bit_offset = @intCast(start.content.bit);
+        self.all_frames.shrinkRetainingCapacity(start.content.frames);
+        self.all_items.shrinkRetainingCapacity(start.content.items);
+        self.deferred_patches.shrinkRetainingCapacity(start.content.patches);
+        self.compressing = true;
+        return self.key.items;
     }
 
     /// Where a value was written before, if `mask` has room for that offset.
-    pub fn compressionOffset(self: *const EncodeContext, key: []const u8, mask: usize) ?usize {
-        const offset = self.compression_dict.get(key) orelse return null;
+    pub fn compressionOffset(self: *const EncodeContext, key: ?[]const u8, mask: usize) ?usize {
+        const offset = self.compression_dict.get(key orelse return null) orelse return null;
         return if (offset & mask == offset) offset else null;
     }
 
@@ -505,24 +534,25 @@ pub const EncodeContext = struct {
     /// measured may seem to come before its target, which then counts as no distance.
     pub fn compressionDistance(
         self: *const EncodeContext,
-        key: []const u8,
+        key: ?[]const u8,
         encoder: *const BitStreamEncoder,
         size: usize,
         mask: usize,
     ) ?usize {
-        const offset = self.compression_dict.get(key) orelse return null;
+        const offset = self.compression_dict.get(key orelse return null) orelse return null;
         const distance = (self.absolute_byte_offset + encoder.byteOffset() + size) -| offset;
         return if (distance & mask == distance) distance else null;
     }
 
     /// Remember that a value is written next with `encoder`, unless it was before.
-    pub fn compressionInsert(self: *EncodeContext, key: []const u8, encoder: *const BitStreamEncoder) Error!void {
-        if (!self.compression_dict.contains(key)) try self.compressionInsertLatest(key, encoder);
+    pub fn compressionInsert(self: *EncodeContext, key: ?[]const u8, encoder: *const BitStreamEncoder) Error!void {
+        if (!self.compression_dict.contains(key orelse return)) try self.compressionInsertLatest(key, encoder);
     }
 
     /// Remember that a value is written next with `encoder`, for pointers to the latest
     /// place. One that starts in the middle of a byte has no offset to point to.
-    pub fn compressionInsertLatest(self: *EncodeContext, key: []const u8, encoder: *const BitStreamEncoder) Error!void {
+    pub fn compressionInsertLatest(self: *EncodeContext, value_key: ?[]const u8, encoder: *const BitStreamEncoder) Error!void {
+        const key = value_key orelse return;
         if (encoder.bit_offset % 8 != 0) return;
         const a = self.alloc();
         const entry = try self.compression_dict.getOrPut(a, key);
@@ -1024,4 +1054,32 @@ test "insertLength in the middle of a byte" {
             try testing.expectEqualSlices(u8, try expected.view(), try enc.view());
         }
     }
+}
+
+test "a key leaves no trace in the output, also in the middle of a byte" {
+    var ctx = EncodeContext.init(testing.allocator);
+    defer ctx.deinit();
+    var enc = BitStreamEncoder.init(testing.allocator, .msb_first);
+    defer enc.deinit();
+    try enc.writeUint8(9);
+    const first = ctx.startKey(&enc);
+    try testing.expect(!ctx.compressing);
+    try enc.writeBytes("abc");
+    try ctx.compressionInsert(try ctx.endKey(&enc, first), &enc);
+    try testing.expect(ctx.compressing);
+    try testing.expectEqual(@as(?usize, 1), ctx.compressionOffset("abc", 0x3FFF));
+
+    // Of the same length: what is behind the end of the output may not be read
+    const other = ctx.startKey(&enc);
+    try enc.writeBytes("xyz");
+    try testing.expectEqualStrings("xyz", try ctx.endKey(&enc, other));
+    try testing.expect(ctx.compressionOffset("xyz", 0x3FFF) == null);
+
+    try enc.writeBits(0b101, 3);
+    const within = ctx.startKey(&enc);
+    try enc.writeBits(0b1111, 4);
+    try enc.writeBits(0b0001, 4);
+    try testing.expectEqualSlices(u8, &.{0b1111_0001}, try ctx.endKey(&enc, within));
+    try enc.writeBits(0b00110, 5);
+    try testing.expectEqualSlices(u8, &.{ 9, 0b1010_0110 }, try enc.view());
 }

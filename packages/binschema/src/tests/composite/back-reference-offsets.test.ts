@@ -287,3 +287,187 @@ export const backReferenceToOtherUnionTestSuite = defineTestSuite({
     },
   ],
 });
+
+const pointerTo = (target_type: string) => ({
+  type: "back_reference", storage: "uint16", endianness: "big_endian", offset_mask: "0x3FFF", offset_from: "message_start", target_type,
+});
+const orPointer = (type: string, pointerType: string) => ({
+  type: "discriminated_union",
+  discriminator: { peek: "uint8" },
+  variants: [{ type, when: "value < 0xC0" }, { type: pointerType, when: "value >= 0xC0" }],
+});
+
+export const backReferenceEncodedValueTestSuite = defineTestSuite({
+  name: "back_reference_encoded_value",
+  description: "What a back reference can point to are the same bytes, whatever type wrote them",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      "Text": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "utf8" },
+      "Wide": { type: "string", kind: "length_prefixed", length_type: "uint16", encoding: "ascii" },
+      "LabelPointer": pointerTo("Label"),
+      "TextPointer": pointerTo("Text"),
+      "WidePointer": pointerTo("Wide"),
+      "LabelName": orPointer("Label", "LabelPointer"),
+      "TextName": orPointer("Text", "TextPointer"),
+      "WideName": orPointer("Wide", "WidePointer"),
+      "Message": {
+        sequence: [
+          { name: "label", type: "LabelName" },
+          { name: "text", type: "TextName" },
+          { name: "wide", type: "WideName" },
+          { name: "wide_again", type: "WideName" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The same text with another length prefix is not the same",
+      value: {
+        label: label("abc"), text: { type: "TextPointer", value: "abc" },
+        wide: { type: "WidePointer", value: "abc" }, wide_again: { type: "WidePointer", value: "abc" },
+      },
+      decoded_value: {
+        label: label("abc"), text: { type: "TextPointer", value: "abc" },
+        wide: { type: "Wide", value: "abc" }, wide_again: { type: "WidePointer", value: "abc" },
+      },
+      bytes: [...ABC, 0xc0, 0x00, 0, ...ABC, 0xc0, 0x06],
+    },
+  ],
+});
+
+const pair = (id: number, first: unknown, second: unknown) => ({ id, first, second });
+
+export const backReferenceInTargetTestSuite = defineTestSuite({
+  name: "back_reference_in_target",
+  description: "Back references to structs that hold back references themselves",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      ...nameTypes({ storage: "uint16", endianness: "big_endian", offset_mask: "0x3FFF" }),
+      "Pair": {
+        sequence: [{ name: "id", type: "uint8" }, { name: "first", type: "Name" }, { name: "second", type: "Name" }],
+      },
+      "PairPointer": pointerTo("Pair"),
+      "PairOrPointer": orPointer("Pair", "PairPointer"),
+      "Message": {
+        sequence: [
+          { name: "start", type: "uint8" },
+          { name: "first", type: "PairOrPointer" },
+          { name: "second", type: "PairOrPointer" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The offsets in the target count from the start of the message",
+      value: {
+        start: 9,
+        first: { type: "PairPointer", value: pair(1, label("abc"), pointer("abc")) },
+        second: { type: "PairPointer", value: pair(1, label("abc"), pointer("abc")) },
+      },
+      decoded_value: {
+        start: 9,
+        first: { type: "Pair", value: pair(1, label("abc"), pointer("abc")) },
+        second: { type: "PairPointer", value: pair(1, label("abc"), pointer("abc")) },
+      },
+      bytes: [9, 1, ...ABC, 0xc0, 0x02, 0xc0, 0x01],
+    },
+    {
+      description: "Another target with names from the first one",
+      value: {
+        start: 9,
+        first: { type: "PairPointer", value: pair(1, label("abc"), pointer("abc")) },
+        second: { type: "PairPointer", value: pair(2, pointer("abc"), pointer("abc")) },
+      },
+      decoded_value: {
+        start: 9,
+        first: { type: "Pair", value: pair(1, label("abc"), pointer("abc")) },
+        second: { type: "Pair", value: pair(2, pointer("abc"), pointer("abc")) },
+      },
+      bytes: [9, 1, ...ABC, 0xc0, 0x02, 2, 0xc0, 0x02, 0xc0, 0x02],
+    },
+  ],
+});
+
+/** Links with the numbers from 1 on, written in full: each one is a pointer in the value that has nothing to point to. */
+const chain = (depth: number, type: string): any =>
+  Array.from({ length: depth }, (_, i) => depth - i).reduce(
+    (next, id) => ({ type, value: { id, next } }), { type: "End", value: {} } as any);
+
+export const backReferenceDeepTargetTestSuite = defineTestSuite({
+  name: "back_reference_deep_target",
+  description: "A chain in which each link may be a pointer: encoding takes no 2^depth steps",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "End": { sequence: [{ name: "end", type: "uint8", const: 0 }] },
+      "Link": { sequence: [{ name: "id", type: "uint8" }, { name: "next", type: "LinkOrPointer" }] },
+      "LinkPointer": pointerTo("Link"),
+      "LinkOrPointer": {
+        type: "discriminated_union",
+        discriminator: { peek: "uint8" },
+        variants: [
+          { type: "End", when: "value == 0" },
+          { type: "Link", when: "value > 0 && value < 0xC0" },
+          { type: "LinkPointer", when: "value >= 0xC0" },
+        ],
+      },
+      "Message": { sequence: [{ name: "chain", type: "LinkOrPointer" }] },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "Forty links",
+      value: { chain: chain(40, "LinkPointer") },
+      decoded_value: {
+        chain: JSON.parse(JSON.stringify(chain(40, "Link")).replace('"End","value":{}', '"End","value":{"end":0}')),
+      },
+      bytes: [...Array.from({ length: 40 }, (_, i) => i + 1), 0],
+    },
+  ],
+});
+
+const nameAt = (value: unknown) => ({ type: "NamePointer", value });
+
+export const backReferenceToUnionTestSuite = defineTestSuite({
+  name: "back_reference_to_union",
+  description: "A back reference to a name that may be a pointer itself finds the plain text",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Label": { type: "string", kind: "length_prefixed", length_type: "uint8", encoding: "ascii" },
+      "NamePointer": pointerTo("Name"),
+      "Name": orPointer("Label", "NamePointer"),
+      "Message": {
+        sequence: [
+          { name: "start", type: "uint8" },
+          { name: "first", type: "Name" },
+          { name: "second", type: "Name" },
+          { name: "third", type: "Name" },
+        ],
+      },
+    },
+  } as BinarySchema,
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "A text, a pointer to it, and a pointer to such a pointer",
+      value: { start: 9, first: label("abc"), second: nameAt(label("abc")), third: nameAt(nameAt(label("abc"))) },
+      decoded_value: { start: 9, first: label("abc"), second: nameAt(label("abc")), third: nameAt(label("abc")) },
+      bytes: [9, ...ABC, 0xc0, 0x01, 0xc0, 0x01],
+    },
+    {
+      description: "Nothing to point to",
+      value: { start: 9, first: nameAt(label("abc")), second: nameAt(label("d")), third: nameAt(label("d")) },
+      decoded_value: { start: 9, first: label("abc"), second: label("d"), third: nameAt(label("d")) },
+      bytes: [9, ...ABC, 1, 0x64, 0xc0, 0x05],
+    },
+  ],
+});

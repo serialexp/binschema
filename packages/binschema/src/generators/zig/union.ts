@@ -9,12 +9,12 @@ import { translateWhen } from "./expression.js";
 import { RT, ENC, DEC, CTX, ALLOC, ROOT } from "./context.js";
 import { zigTypeName, zigFieldName, uniqueVar } from "./naming.js";
 import { zigDeclaredType, zigEndianness, resolveAlias, resolveAliasName, classifyTypeDef } from "./types.js";
-import { hasBackReferences } from "../encode-context.js";
+import { isPointedTo } from "../encode-context.js";
 import { nestingTypes } from "../recursion.js";
 import { emitNestingGuard } from "./recursion.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
-import { compressionInsert, emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.js";
+import { emitRecordValue, emitBackReferenceEncode, emitBackReferenceDecode } from "./compression.js";
 
 // ---------------------------------------------------------------------------
 // Shared: union type + variant resolution
@@ -254,16 +254,21 @@ export function emitDuEncode(field: any, value: string, ctx: EmitCtx, indent: st
   for (const n of names) {
     const info = classifyVariant(n, ctx.schema);
     const v = uniqueVar("_uv");
-    if (info.kind === "struct") {
+    if (info.kind === "struct" && isPointedTo(n, ctx.schema)) {
+      lines.push(
+        `${indent}    .${zigTypeName(n)} => |${v}| {`,
+        ...emitRecordValue(info.payload, v, ctx, indent + "        "),
+        `${indent}        try ${v}.encodeInto(${ENC}, ${CTX});`,
+        `${indent}    },`,
+      );
+    } else if (info.kind === "struct") {
       lines.push(`${indent}    .${zigTypeName(n)} => |${v}| try ${v}.encodeInto(${ENC}, ${CTX}),`);
     } else if (info.kind === "string") {
       // A literal label. When the schema has back references, register the
       // label's offset (the byte where its length prefix lands) so a later pointer
       // can compress to it, then encode the string with its normal framing.
       lines.push(`${indent}    .${zigTypeName(n)} => |${v}| {`);
-      if (hasBackReferences(ctx.schema)) {
-        lines.push(`${indent}        try ${CTX}.${compressionInsert(ctx.schema)}(${v}, ${ENC});`);
-      }
+      if (isPointedTo(n, ctx.schema)) lines.push(...emitRecordValue(info.payload, v, ctx, indent + "        "));
       lines.push(...emitEncodeValue(info.def, v, ctx, indent + "        "));
       lines.push(`${indent}    },`);
     } else {

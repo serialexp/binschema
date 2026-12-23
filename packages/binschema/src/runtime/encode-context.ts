@@ -7,6 +7,13 @@
 
 import { BinSchemaError, ErrorCode } from "./errors.js";
 
+/** What an encoded value is looked up by: a string with a character for each byte. */
+export function bytesKey(bytes: Uint8Array): string {
+  let key = "";
+  for (const byte of bytes) key += String.fromCharCode(byte);
+  return key;
+}
+
 /** An item of an array that a selector can pick. */
 export interface TrackedItem {
   readonly value: any;

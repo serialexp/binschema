@@ -659,7 +659,20 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     inside a byte has no offset at all. `generators/back-reference.ts` has the
     layout; suites `back_reference_*`.
 
+29. **Find back-reference targets by their bytes, encoded without any pointer in them.**
+    The JSON or text of a value is no key: another type may write it differently. Its
+    bytes as they would be written now are none either: they change with what came
+    before, and each nested pointer would be encoded for its own key and for that of
+    everything around it, 2^depth in all. So encode the key with the dictionary
+    switched off, which also stops nested values from making keys. Record every value
+    in a union that a pointer may target, structs too (`isPointedTo`).
+
 ### Zig-specific
+
+- **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**
+  (`0xAA` in safe builds). A slice taken before still has its length, so all keys of
+  one length looked equal. Copy first (`EncodeContext.endKey`).
+
 
 7. **Anonymous `union(enum){ … }` literals at two different source sites are
    DISTINCT types** — even when structurally identical. Assigning one where the

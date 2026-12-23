@@ -2,7 +2,7 @@
 // ABOUTME: and what an enclosing struct has to put in it for the types nested in it
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
-import { hasBackReferences } from "./encode-context.js";
+import { isPointedTo } from "./encode-context.js";
 
 // ===== Computed field targets =====
 
@@ -117,13 +117,12 @@ export function ownNeeds(fields: Field[], schema: BinarySchema): ContextNeeds {
   };
 }
 
-/** What the unions in this shape need themselves: a back reference can point to a text in one. */
+/** What the unions in this shape need themselves: a back reference can point to what is in one. */
 function unionNeeds(shape: any, schema: BinarySchema): ContextNeeds {
   if (shape?.type === "array") return unionNeeds(shape.items, schema);
   if (shape?.type === "optional") return unionNeeds(shape.value_type, schema);
-  if (!Array.isArray(shape?.variants ?? shape?.choices) || !hasBackReferences(schema)) return NO_NEEDS;
-  const holdsText = unionMembers(shape).some((member) => (schema.types[member] as any)?.type === "string");
-  return holdsText ? { ...NO_NEEDS, dictionary: true, offset: true } : NO_NEEDS;
+  if (!Array.isArray(shape?.variants ?? shape?.choices)) return NO_NEEDS;
+  return unionMembers(shape).some((member) => isPointedTo(member, schema)) ? { ...NO_NEEDS, dictionary: true, offset: true } : NO_NEEDS;
 }
 
 interface TypeNode {
@@ -140,7 +139,7 @@ function describeType(typeName: string, schema: BinarySchema): TypeNode {
     };
   }
   if (definition.type === "back_reference") {
-    return { own: { ...NO_NEEDS, dictionary: true, offset: true }, references: [] };
+    return { own: { ...NO_NEEDS, dictionary: true, offset: true }, references: referencedTypes(definition.target_type, schema) };
   }
   // The variants of an enum are numbers by name
   if (definition.variants && !Array.isArray(definition.variants)) return { own: NO_NEEDS, references: [] };

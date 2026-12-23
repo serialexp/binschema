@@ -6,7 +6,7 @@ import { RT, ENC, CTX, DEC, ALLOC, ROOT } from "./context.js";
 import { pointsToLatest } from "../encode-context.js";
 import { type PointerLayout, pointerLayout } from "../back-reference.js";
 import { zigTypeName, uniqueVar } from "./naming.js";
-import { zigDeclaredType, zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
+import { zigEndianness, resolveAlias, classifyTypeDef } from "./types.js";
 import { ZigNotImplemented, emitEncodeValue, type EmitCtx } from "./encode.js";
 import { emitDecodeValue } from "./decode.js";
 import { emitIntWrite } from "./computed.js";
@@ -123,8 +123,34 @@ export function emitCompressedDecode(field: any, ctx: EmitCtx, lhs: string, inde
 // ---------------------------------------------------------------------------
 
 /** The method that remembers where a value is written in full. */
-export function compressionInsert(schema: BinarySchema): string {
+function compressionInsert(schema: BinarySchema): string {
   return pointsToLatest(schema) ? "compressionInsertLatest" : "compressionInsert";
+}
+
+/**
+ * Set `key` to what back references know a value by: its bytes without any back
+ * reference in it, written where the value goes and taken back again. That is null
+ * while such bytes are being written.
+ */
+function emitValueKey(key: string, payload: any, value: string, ctx: EmitCtx, indent: string): string[] {
+  const block = uniqueVar("_bref_block");
+  const start = uniqueVar("_bref_start");
+  return [
+    `${indent}const ${key}: ?[]const u8 = if (!${CTX}.compressing) null else ${block}: {`,
+    `${indent}    const ${start} = ${CTX}.startKey(${ENC});`,
+    ...emitEncodeValue(payload, value, ctx, indent + "    "),
+    `${indent}    break :${block} try ${CTX}.endKey(${ENC}, ${start});`,
+    `${indent}};`,
+  ];
+}
+
+/** Remember where a value is that is written next, for the back references that follow. */
+export function emitRecordValue(payload: any, value: string, ctx: EmitCtx, indent: string): string[] {
+  const key = uniqueVar("_bref_key");
+  return [
+    ...emitValueKey(key, payload, value, ctx, indent),
+    `${indent}try ${CTX}.${compressionInsert(ctx.schema)}(${key}, ${ENC});`,
+  ];
 }
 
 /** The layout of a pointer to a named `target_type`, the only kind of target there is here. */
@@ -146,14 +172,9 @@ export function emitBackReferenceEncode(def: any, payload: any, value: string, c
   const br = parseBackRef(def);
   const e = zigEndianness(def.endianness, ctx.endianness);
   const off = uniqueVar("_bref_off");
-  const lines: string[] = [];
-  let key = value;
-  if (zigDeclaredType(payload, ctx.schema) !== "[]const u8") {
-    key = uniqueVar("_bref_key");
-    lines.push(`${indent}const ${key} = try ${CTX}.compressionKey(${value});`);
-  }
+  const key = uniqueVar("_bref_key");
   return [
-    ...lines,
+    ...emitValueKey(key, payload, value, ctx, indent),
     `${indent}if (${CTX}.${br.relative ? `compressionDistance(${key}, ${ENC}, ${br.size}, ${br.mask})` : `compressionOffset(${key}, ${br.mask})`}) |${off}| {`,
     ...emitIntWrite(br.storage, `(${br.marker} | ${off})`, e, indent + "    "),
     `${indent}} else {`,

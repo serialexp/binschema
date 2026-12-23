@@ -26,10 +26,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   current_position` pointer just out of reach. Zig writes the right length. In Rust the error also comes when a
   nested struct first writes such a name and then the length.
 
-- **The dictionary for back references goes by the JSON of the value** in Python and
-  TypeScript, and by its text in Zig. Two string types with another encoding or
-  prefix would share an offset. Go and Rust go by the encoded bytes.
-
 - **A `back_reference` outside a union** is written in full if there is nothing to
   point to, or nothing its offset can reach, but its decoder always reads a pointer.
   The validator could require a union, or encoding could fail.
@@ -244,8 +240,8 @@ cases). Work through in order; each item is one commit.
   `compressed` field.
   Follow-ups:
   - [ ] Encoding a very deep native value is not limited and can exhaust the stack.
-  - [ ] A back-reference whose target is a union never compresses against a plain
-    variant of that union: the dictionary keys differ. It is encoded in full.
+  - [x] A back-reference whose target is a union never compressed against a plain
+    variant of that union: the dictionary keys differed. They are the bytes now.
   - [x] Rust encoding cloned subtrees when it converted Output to Input at every
     level. Output types now encode themselves.
   - [ ] Rust code uses bare `Vec` and `Option`, which schema types of those names

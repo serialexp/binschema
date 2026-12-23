@@ -235,7 +235,9 @@ class EncodeContext:
         self.deferred_patches: list[dict[str, Any]] = []
         # Where the encoder that is written to starts in the message
         self.absolute_byte_offset = 0
-        self.compression_dict: dict[str, int] = {}
+        # Where values start that a back_reference can point to, by their bytes. Without it
+        # every value is written in full.
+        self.compression_dict: dict[bytes, int] | None = {}
         # Whether the output is only measured, possibly before all of it is known
         self.trial_mode = trial_mode
 
@@ -249,7 +251,7 @@ class EncodeContext:
         context.arrays = self.arrays.copy()
         context.current_array = self.current_array
         context.absolute_byte_offset = self.absolute_byte_offset
-        context.compression_dict = self.compression_dict.copy()
+        context.compression_dict = None if self.compression_dict is None else self.compression_dict.copy()
         return context
 
     def enter_struct(self, value: dict[str, Any], sizes: dict[str, _FieldSize] | None = None) -> None:
@@ -288,11 +290,27 @@ class EncodeContext:
             del stack[-levels:]
         return context
 
-    def record_value(self, key: str, encoder: "BitStreamEncoder", latest: bool = False) -> None:
+    def value_key(self, encoder: Any, value: Any) -> bytes | None:
+        """What a value is looked up by, given an encoder of its type: its bytes without
+        any back_reference in it. None if this writes every value in full anyway."""
+        if self.compression_dict is None:
+            return None
+        context = self.measuring()
+        context.absolute_byte_offset = 0
+        context.compression_dict = None
+        return encoder.encode(value, context)
+
+    def written_at(self, key: bytes | None) -> int | None:
+        """Where the value with this key was written before."""
+        return None if key is None or self.compression_dict is None else self.compression_dict.get(key)
+
+    def record_value(self, key: bytes | None, encoder: "BitStreamEncoder", latest: bool = False) -> None:
         """A value is about to be written with `encoder`, and a back_reference can point
         to it. It points to the first place where a value was written, or to the `latest`.
         One that starts in the middle of a byte has no offset to point to."""
-        if encoder.bit_position % 8 == 0 and (latest or key not in self.compression_dict):
+        if key is None or self.compression_dict is None or encoder.bit_position % 8 != 0:
+            return
+        if latest or key not in self.compression_dict:
             self.compression_dict[key] = self.absolute_byte_offset + encoder.byte_offset
 
     def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:

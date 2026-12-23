@@ -1547,7 +1547,12 @@ fn format_nested_struct_with_suffix(
     if let Some(TypeDef::BackReference { target_type, .. }) = type_def {
         let rust_type_name = format!("{}_{}", prefix, to_pascal_case(type_name));
         // Format the value as the target type first, then wrap in BackReference
-        let inner = format_nested_struct_with_suffix(value, target_type, schema, prefix, suffix);
+        let inner = if is_discriminated_union(schema, target_type) {
+            // Boxed if the union can hold the pointer
+            format!("({}).into()", format_discriminated_union_value(value, target_type, schema, prefix))
+        } else {
+            format_nested_struct_with_suffix(value, target_type, schema, prefix, suffix)
+        };
         return format!("{}({})", rust_type_name, inner);
     }
 

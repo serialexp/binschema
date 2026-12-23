@@ -2,7 +2,7 @@
 
 import unittest
 
-from runtime.bitstream import EncodeContext, _FieldSize
+from runtime.bitstream import BitStreamEncoder, EncodeContext, _FieldSize
 from runtime.errors import BinSchemaError
 
 
@@ -79,6 +79,34 @@ class PlacedFieldSizeTest(unittest.TestCase):
         self.size.starts(EncodeContext)
         self.next = 2
         self.assertEqual(self.get(), 4)
+
+
+class ValueKeyTest(unittest.TestCase):
+    def test_a_value_goes_by_its_bytes_in_full(self):
+        test = self
+
+        class Encoder:
+            def encode(self, value, context):
+                test.assertIsNone(context.value_key(self, value))
+                test.assertIsNone(context.written_at(b"abc"))
+                context.record_value(b"inner", BitStreamEncoder("msb_first"))
+                return value.encode()
+
+        encoder = BitStreamEncoder("msb_first")
+        encoder.write_uint8(9)
+        context = EncodeContext()
+        key = context.value_key(Encoder(), "abc")
+        self.assertEqual(key, b"abc")
+        self.assertIsNone(context.written_at(key))
+        context.record_value(key, encoder)
+        self.assertEqual(context.written_at(key), 1)
+        self.assertIsNone(context.written_at(b"inner"))
+
+        encoder.write_uint8(9)
+        context.record_value(key, encoder)
+        self.assertEqual(context.written_at(key), 1)
+        context.record_value(key, encoder, latest=True)
+        self.assertEqual(context.written_at(key), 2)
 
 
 if __name__ == "__main__":

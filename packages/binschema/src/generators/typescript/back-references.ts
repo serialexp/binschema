@@ -6,6 +6,7 @@
 import { BinarySchema, Endianness } from "../../schema/binary-schema.js";
 import { pointerLayout } from "../back-reference.js";
 import { pointsToLatest } from "../encode-context.js";
+import { backReferenceKey } from "./encode-context.js";
 
 /**
  * Capitalize first letter of a string
@@ -58,10 +59,10 @@ export function generateEncodeBackReference(
   const outerIndent = indent;
   indent += "  ";
 
-  // Serialize value for dictionary key (use JSON.stringify for structural equality)
-  code += `${indent}const valueKey = JSON.stringify(${valuePath});\n`;
+  code += `${indent}const written = ${contextVar}.compressionDict;\n`;
+  code += `${indent}const valueKey = written ? ${backReferenceKey(targetType, valuePath, contextVar, schema)} : "";\n`;
   code += `${indent}const start = ${contextVar}.byteOffset + this.byteOffset;\n`;
-  code += `${indent}const recorded = ${contextVar}.compressionDict.get(valueKey);\n`;
+  code += `${indent}const recorded = written?.get(valueKey);\n`;
   if (relative) {
     code += `${indent}// Not negative: a value that is only measured may seem to come before its target\n`;
     code += `${indent}const offset = recorded === undefined ? undefined : Math.max(0, start + ${size} - recorded);\n\n`;
@@ -76,7 +77,7 @@ export function generateEncodeBackReference(
 
   // A later value may be near enough to this one to point to, though this one is too far from its target
   code += `${indent}  // Written in full: later ones can point here, if this is at the start of a byte\n`;
-  code += `${indent}  if (${pointsToLatest(schema) ? "" : "recorded === undefined && "}this.bitPosition % 8 === 0) ${contextVar}.compressionDict.set(valueKey, start);\n`;
+  code += `${indent}  if (written && ${pointsToLatest(schema) ? "" : "recorded === undefined && "}this.bitPosition % 8 === 0) written.set(valueKey, start);\n`;
   code += generateEncodeTypeReference(targetType, schema, globalEndianness, valuePath, indent + "  ", contextVar);
   code += `${indent}}\n`;
   code += `${outerIndent}}\n`;

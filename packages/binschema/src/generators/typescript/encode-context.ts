@@ -93,7 +93,7 @@ export function generateContextInterface(schema: BinarySchema): string {
     empty.push("byteOffset: 0");
   }
   if (hasBackReferences(schema)) {
-    members.push("/** Where values start that a back_reference can point to, shared by all encoders of a message */", "compressionDict: Map<string, number>;");
+    members.push("/** Where values start that a back_reference can point to, by their bytes, shared by all encoders of a message. Without it every value is written in full */", "compressionDict: Map<string, number> | undefined;");
     empty.push("compressionDict: new Map()");
   }
 
@@ -119,6 +119,19 @@ export function nestedContextArgument(typeName: string, contextVar: string, sche
   return encodeContextNeeds(typeName, schema).offsets
     ? `, { ...${contextVar}, byteOffset: ${contextVar}.byteOffset + this.byteOffset }`
     : `, ${contextVar}`;
+}
+
+/**
+ * The key of a value of a named type for the back_references that can point to it: its
+ * bytes without any back reference in it. That a nested one is written in full makes
+ * this take as many steps as the value has bytes, and not twice as many for each level.
+ */
+export function backReferenceKey(typeName: string, valueExpr: string, contextVar: string, schema: BinarySchema): string {
+  const measuring = hasPlacedSizes(schema) ? ", measuring: true" : "";
+  const context = needsEncodeContext(typeName, schema)
+    ? `, { ...${contextVar}, byteOffset: 0, compressionDict: undefined${measuring} }`
+    : "";
+  return `__bs.bytesKey(new ${typeName}Encoder().encode(${valueExpr}${context}))`;
 }
 
 /**

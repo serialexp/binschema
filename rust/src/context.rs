@@ -306,6 +306,17 @@ impl EncodeContext {
         Self { measuring: true, dictionary, ..self.clone() }
     }
 
+    /// This context for encoding a value without any back reference in it, which gives the
+    /// bytes that `compression_offset` finds it by.
+    pub fn in_full(&self) -> Self {
+        Self { measuring: true, dictionary: None, ..self.clone() }
+    }
+
+    /// Whether back references can point to anything, and values are not all written in full.
+    pub fn has_compression(&self) -> bool {
+        self.dictionary.is_some()
+    }
+
     /// Whether this encode only measures; see the `measuring` field.
     pub fn is_measuring(&self) -> bool {
         self.measuring
@@ -665,6 +676,17 @@ mod tests {
         assert_eq!(ctx.compression_distance(b"name", &encoder_at(45), 2), Some(7));
         assert_eq!(ctx.compression_distance(b"name", &encoder_at(0), 2), Some(0));
         assert_eq!(ctx.compression_distance(b"other", &encoder_at(45), 2), None);
+    }
+
+    #[test]
+    fn nothing_to_point_to_in_a_value_in_full() {
+        let ctx = EncodeContext::new().with_compression();
+        ctx.record_compression(b"name", &encoder_at(12));
+        let in_full = ctx.in_full();
+        assert!(ctx.has_compression() && !in_full.has_compression());
+        in_full.record_compression(b"other", &encoder_at(3));
+        assert_eq!(in_full.compression_offset(b"name"), None);
+        assert_eq!(ctx.compression_offset(b"other"), None);
     }
 
     #[test]

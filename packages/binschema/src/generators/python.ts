@@ -13,7 +13,7 @@ import { pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, placedSizeFields } from "./length-target.js";
@@ -868,11 +868,9 @@ function generateDiscriminatedUnionEncode(field: any, fieldAccess: string, inden
     // Encode the variant value
     if (schema.types[variant.type]) {
       code += `${indent}    _variant_data = ${fieldAccess}["value"]\n`;
-      // A back_reference elsewhere can point to a string (a DNS label, say):
-      // record where this one starts
-      if (definitionContextNeeds(field, schema).offsets && (schema.types[variant.type] as any).type === "string") {
-        code += `${indent}    _cd_key = __import__("json").dumps(_variant_data, sort_keys=True, default=str)\n`;
-        code += `${indent}    _ctx.record_value(_cd_key, encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
+      // A later back_reference may point here
+      if (isPointedTo(variant.type, schema)) {
+        code += `${indent}    _ctx.record_value(_ctx.value_key(${toPascalCase(variant.type)}Encoder(), _variant_data), encoder${pointsToLatest(schema) ? ", latest=True" : ""})\n`;
       }
       code += generateNestedEncode(variant.type, "_variant_data", schema, indent + "    ");
     }
@@ -2919,7 +2917,7 @@ function generateArrayTypeCode(name: string, typeDef: any, schema: BinarySchema,
  * Generate encoder/decoder for a back_reference type (DNS-style label compression).
  *
  * Encode semantics:
- *   - If the value was written before (JSON-keyed in _ctx.compression_dict), at an
+ *   - If the value was written before (the same bytes are in _ctx.compression_dict), at an
  *     offset that fits, emit a pointer to it.
  *   - Otherwise record where this one is and encode the target_type value inline
  *     (via the target_type's encoder).
@@ -2948,8 +2946,8 @@ function generateBackReferenceTypeCode(
   lines.push(`        super().__init__("${bitOrder}")`);
   lines.push(``);
   lines.push(...encodeEntryPoint("Any", bitOrder, true));
-  lines.push(`        _key = __import__("json").dumps(value, sort_keys=True, default=str)`);
-  lines.push(`        _offset = _ctx.compression_dict.get(_key)`);
+  lines.push(`        _key = _ctx.value_key(${toPascalCase(targetType)}Encoder(), value)`);
+  lines.push(`        _offset = _ctx.written_at(_key)`);
   if (relative) {
     lines.push(`        if _offset is not None:`);
     lines.push(`            # Not negative: a value that is only measured may seem to come before its target`);

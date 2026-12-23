@@ -14,7 +14,7 @@ import { pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
 import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
-import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
+import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
 import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
@@ -3264,11 +3264,12 @@ function goNestedContext(definition: unknown, offset: string, schema?: BinarySch
   return references ? "childCtx" : "nil";
 }
 
-/** Tells where the string that comes next is, for the back references after it. */
-function goRecordText(value: string, schema: BinarySchema, indent: string, errorExpr: string): string[] {
+/** Tells where the value that comes next, a pointer to this type, is, for the back references after it. */
+function goRecordValue(value: string, typeName: string, schema: BinarySchema, indent: string, errorExpr: string): string[] {
+  const isText = (schema.types[typeName] as any)?.type === "string";
   return [
     `${indent}// A later back reference may point here`,
-    `${indent}encoded, err := ${value}.Encode()`,
+    `${indent}encoded, err := ${isText ? `${value}.Encode()` : `childCtx.EncodeInFull(${value}.EncodeWithContext)`}`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${errorExpr}`,
     `${indent}}`,
@@ -3287,13 +3288,13 @@ function generateNestedEncode(
   context: string = goNestedContext({ type: typeName }, "encoder.CompletedBytes()", schema),
 ): string[] {
   const union: any = schema?.types[typeName];
-  const texts = union?.type === "discriminated_union" && definitionContextNeeds(union, schema!).offsets && hasBackReferences(schema!)
-    ? [...new Set<string>(union.variants.map((variant: any) => variant.type))].filter((type) => (schema!.types[type] as any)?.type === "string")
+  const pointedTo = union?.type === "discriminated_union"
+    ? [...new Set<string>(union.variants.map((variant: any) => variant.type))].filter((type) => isPointedTo(type, schema!))
     : [];
   return [
-    ...texts.flatMap((type) => [
-      `${indent}if text, ok := ${valueExpr}.(*${toGoTypeName(type)}); ok {`,
-      ...goRecordText("text", schema!, `${indent}\t`, errorExpr),
+    ...pointedTo.flatMap((type) => [
+      `${indent}if target, ok := ${valueExpr}.(*${toGoTypeName(type)}); ok {`,
+      ...goRecordValue("target", type, schema!, `${indent}\t`, errorExpr),
       `${indent}}`,
     ]),
     `${indent}${nestedVar}, err := ${valueExpr}.encodeContent(encoder.BeginNested(), ${context})`,
@@ -5244,8 +5245,9 @@ function generateEncodeInlineDiscriminatedUnion(
   for (const variantType of new Set<string>(variants.map((variant: any) => variant.type))) {
     const error = `fmt.Errorf("failed to encode ${variantType} variant: %w", err)`;
     lines.push(`${indent}case *${toGoTypeName(variantType)}:`);
-    if (schema && definitionContextNeeds(field, schema).offsets && hasBackReferences(schema) && (schema.types[variantType] as any)?.type === "string") {
-      lines.push(...goRecordText("v", schema, `${indent}\t`, error), `${indent}\tencoder.WriteBytes(encoded)`);
+    if (schema && isPointedTo(variantType, schema)) lines.push(...goRecordValue("v", variantType, schema, `${indent}\t`, error));
+    if (schema && isPointedTo(variantType, schema) && (schema.types[variantType] as any).type === "string") {
+      lines.push(`${indent}\tencoder.WriteBytes(encoded)`);
     } else {
       lines.push(...generateNestedEncode(variantType, schema, "v", "variantNested", `${indent}\t`, error));
     }
@@ -5307,7 +5309,7 @@ function generateEncodeBackReferenceImpl(
   const encodeText = schema && isStringTypeAlias(targetType, schema) ? `Encode${toGoTypeName(targetType)}(${fieldName})` : `${fieldName}.Encode()`;
   return [
     `${indent}// What it would be without anything before it to point to`,
-    `${indent}target, err := ${isText ? encodeText : `${fieldName}.EncodeWithContext(childCtx.OnItsOwn())`}`,
+    `${indent}target, err := ${isText ? encodeText : `childCtx.EncodeInFull(${fieldName}.EncodeWithContext)`}`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, ${error}`,
     `${indent}}`,

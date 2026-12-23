@@ -41,6 +41,9 @@ type EncodingContext struct {
 	// back_references that follow. The contexts of one encode share it.
 	CompressionDict map[string]int
 
+	// inFull tells that no back_reference is written, and every value in full.
+	inFull bool
+
 	// measuring tells that the output is only measured, possibly before all that comes
 	// before it in the message is known.
 	measuring bool
@@ -409,7 +412,7 @@ func (ctx *EncodingContext) RecordValue(encoded []byte, encoder *BitStreamEncode
 // RecordLatestValue is RecordValue for back_references that point to the latest place.
 // A value that starts in the middle of a byte has no offset to point to.
 func (ctx *EncodingContext) RecordLatestValue(encoded []byte, encoder *BitStreamEncoder) {
-	if ctx == nil || encoder.bitOffset != 0 {
+	if ctx == nil || ctx.inFull || encoder.bitOffset != 0 {
 		return
 	}
 	if ctx.CompressionDict == nil {
@@ -418,13 +421,16 @@ func (ctx *EncodingContext) RecordLatestValue(encoded []byte, encoder *BitStream
 	ctx.CompressionDict[string(encoded)] = ctx.ByteOffset + encoder.CompletedBytes()
 }
 
-// OnItsOwn creates the context for encoding a value as if nothing were written yet.
-func (ctx *EncodingContext) OnItsOwn() *EncodingContext {
-	if ctx == nil {
-		return NewEncodingContext()
+// EncodeInFull gives what RecordValue and RecordedOffset know a value by: its bytes
+// without any back_reference in it. Those of a value inside such a value are not needed,
+// and there are none: that would take twice as many steps for every level.
+func (ctx *EncodingContext) EncodeInFull(encode func(*EncodingContext) ([]byte, error)) ([]byte, error) {
+	if ctx != nil && ctx.inFull {
+		return nil, nil
 	}
-	onItsOwn := *ctx
-	onItsOwn.CompressionDict = make(map[string]int)
-	onItsOwn.ByteOffset = 0
-	return &onItsOwn
+	inFull := ctx.Measuring()
+	inFull.CompressionDict = nil
+	inFull.ByteOffset = 0
+	inFull.inFull = true
+	return encode(inFull)
 }

@@ -1495,8 +1495,9 @@ func formatDiscriminatedUnionValue(val map[string]interface{}, unionDef map[stri
 	variantTypeDef, _ := types[variantType].(map[string]interface{})
 	goTypeName := typePrefix + "_" + capitalizeFirst(variantType)
 
-	// If variant value is a map (struct), format it as struct literal
-	if valMap, ok := variantValue.(map[string]interface{}); ok && variantTypeDef != nil {
+	// If variant value is a map (struct), format it as struct literal. A pointer holds
+	// that struct; see below
+	if valMap, ok := variantValue.(map[string]interface{}); ok && variantTypeDef != nil && variantTypeDef["type"] != "back_reference" {
 		return "&" + formatStructValue(valMap, variantTypeDef, types, typePrefix, variantType)
 	}
 
@@ -1527,7 +1528,10 @@ func formatDiscriminatedUnionValue(val map[string]interface{}, unionDef map[stri
 					}
 					// If target value is a map (struct), format it as nested struct
 					if valMap, ok := variantValue.(map[string]interface{}); ok {
-						innerValue := formatStructValue(valMap, targetTypeDef, types, typePrefix, targetType)
+						if targetTypeType == "discriminated_union" {
+						return fmt.Sprintf("&%s{Value: %s}", goTypeName, formatDiscriminatedUnionValue(valMap, targetTypeDef, types, typePrefix))
+					}
+					innerValue := formatStructValue(valMap, targetTypeDef, types, typePrefix, targetType)
 						return fmt.Sprintf("&%s{Value: %s}", goTypeName, innerValue)
 					}
 				}

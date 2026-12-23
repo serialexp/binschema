@@ -13,7 +13,7 @@ import {
   type Aspect, type ContextNeeds, type ItemReads, type SelectorTarget, aspectName, readName,
 } from "./rust-encode-context.js";
 import { pointerLayout } from "./back-reference.js";
-import { pointsToLatest } from "./encode-context.js";
+import { isPointedTo, pointsToLatest } from "./encode-context.js";
 import { measuredParentPaths, placedSizeFields } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
@@ -244,18 +244,45 @@ function recordCompression(schema: BinarySchema): string {
   return pointsToLatest(schema) ? "record_latest_compression" : "record_compression";
 }
 
+/** The bytes of a value without any back reference in it, by which back references find it. */
+function bytesInFull(value: string, typeName: string, schema: BinarySchema): string {
+  return takesContext(contextNeeds(typeName, schema)) ? `${value}.encode_with_context(&ctx.in_full())?` : `${value}.encode()?`;
+}
+
+function encodeCall(value: string, typeName: string, schema: BinarySchema): string {
+  return takesContext(contextNeeds(typeName, schema)) ? `${value}.encode_into_with_context(encoder, ctx)?;` : `${value}.encode_into(encoder)?;`;
+}
+
+function recordInFull(value: string, typeName: string, schema: BinarySchema, indent: string): string[] {
+  return [
+    `${indent}if ctx.has_compression() {`,
+    `${indent}    let bytes = ${bytesInFull(value, typeName, schema)};`,
+    `${indent}    ctx.${recordCompression(schema)}(&bytes, encoder);`,
+    `${indent}}`,
+  ];
+}
+
 /** The encoding functions of the enum `enumName` of a union, plus the name of the type it holds. */
 export function generateUnionEncoder(enumName: string, memberTypes: string[], schema: BinarySchema): string[] {
   const needs = contextNeeds({ type: "choice", choices: memberTypes.map((type) => ({ type })) }, schema);
   const arms = memberTypes.flatMap((type) => {
     const arm = `            ${enumName}::${toRustTypeName(type)}(v) =>`;
-    if (needs.dictionary && (schema.types[type] as any)?.type === "string") {
+    if (isPointedTo(type, schema) && (schema.types[type] as any).type === "string") {
       return [
         `${arm} {`,
         `                // A later back reference may point here`,
         `                let bytes = v.encode()?;`,
         `                ctx.${recordCompression(schema)}(&bytes, encoder);`,
         `                encoder.write_slice(&bytes);`,
+        `            }`,
+      ];
+    }
+    if (isPointedTo(type, schema)) {
+      return [
+        `${arm} {`,
+        `                // A later back reference may point here`,
+        ...recordInFull("v", type, schema, "                "),
+        `                ${encodeCall("v", type, schema)}`,
         `            }`,
       ];
     }
@@ -279,14 +306,17 @@ export function generateBackReferenceEncoder(definition: any, typeName: string, 
   const rustEndianness = mapEndianness(definition.endianness || schema.config?.endianness || "big_endian");
   const type = mapPrimitiveToRustType(storage);
   const offset = relative ? `ctx.compression_distance(&target_bytes, encoder, ${size})` : `ctx.compression_offset(&target_bytes)`;
+  const target = definition.target_type;
   return encodeFunctions(contextNeeds(typeName, schema), schema, [
-    `        let target_bytes = self.0.encode()?;`,
-    `        if let Some(offset) = ${offset}.filter(|offset| offset & ${mask} == *offset) {`,
-    `            ${emitEncoderWrite(storage, `${marker} | offset as ${type}`, rustEndianness, false)}`,
-    `            return Ok(());`,
+    `        if ctx.has_compression() {`,
+    `            let target_bytes = ${bytesInFull("self.0", target, schema)};`,
+    `            if let Some(offset) = ${offset}.filter(|offset| offset & ${mask} == *offset) {`,
+    `                ${emitEncoderWrite(storage, `${marker} | offset as ${type}`, rustEndianness, false)}`,
+    `                return Ok(());`,
+    `            }`,
+    `            ctx.${recordCompression(schema)}(&target_bytes, encoder);`,
     `        }`,
-    `        ctx.${recordCompression(schema)}(&target_bytes, encoder);`,
-    `        encoder.write_slice(&target_bytes);`,
+    `        ${encodeCall("self.0", target, schema)}`,
   ]);
 }
 

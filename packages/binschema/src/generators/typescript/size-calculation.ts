@@ -490,7 +490,7 @@ export function generateFieldsSize(
  */
 export function measuringContext(contextVar: string, schema: BinarySchema): string {
   const changes = [
-    ...(hasBackReferences(schema) ? [`compressionDict: new Map(${contextVar}.compressionDict)`] : []),
+    ...(hasBackReferences(schema) ? [`compressionDict: ${contextVar}.compressionDict && new Map(${contextVar}.compressionDict)`] : []),
     ...(hasPlacedSizes(schema) ? ["measuring: true"] : []),
   ];
   return changes.length > 0 ? `{ ...${contextVar}, ${changes.join(", ")} }` : contextVar;
