@@ -468,7 +468,10 @@ function generateSelectorEncoding(
 
   lines.push(...goSelectedItem(variable, selected, indent));
   const path = remainingPath.split(".").filter(Boolean);
-  const value = [`${variable}Item.Value.(*${toGoTypeName(filterType)})`, ...path.map(toGoFieldName)].join(".");
+  const item = `${variable}Item.Value.(*${toGoTypeName(filterType)})`;
+  const value = [item, ...path.map(toGoFieldName)].join(".");
+  // Nothing counts of a field that the item does not write
+  const written = goPathWritten(path.join("."), structFields(filterType, schema), filterType, schema, item);
 
   switch (computed.type) {
     case "length_of":
@@ -488,15 +491,18 @@ function generateSelectorEncoding(
       const measured = path.length > 0 ? fieldOfType(filterType, path.join("."), schema!) : { type: filterType };
       if (computed.type === "length_of" && !computed.encoding && measured && hasEncodedLength(measured, schema!)) {
         lines.push(`${indent}var ${variable} uint64`);
-        const written = path.length === 1 ? goWrittenCondition(measured as Field, filterType, schema, value.slice(0, value.lastIndexOf("."))) : undefined;
         lines.push(...goEncodedSizeLines(measured, value, `${variable} = `, written, "runtime.NewEncodingContext()", indent, schema!));
       } else {
-        lines.push(
-          `${indent}${variable}, err := runtime.LengthOf(${value}, "${computed.type === "length_of" ? lengthTargetEncoding(field, undefined, schema!) : "utf8"}")`,
-          `${indent}if err != nil {`,
-          `${indent}\treturn nil, fmt.Errorf("${computed.type} ${target}: %w", err)`,
-          `${indent}}`,
-        );
+        const length = `runtime.LengthOf(${value}, "${computed.type === "length_of" ? lengthTargetEncoding(field, undefined, schema!) : "utf8"}")`;
+        const inner = written ? `${indent}\t` : indent;
+        const check = [
+          `${inner}if err != nil {`,
+          `${inner}\treturn nil, fmt.Errorf("${computed.type} ${target}: %w", err)`,
+          `${inner}}`,
+        ];
+        lines.push(...(written
+          ? [`${indent}var ${variable} uint64`, `${indent}if ${written} {`, `${inner}length, err := ${length}`, ...check, `${inner}${variable} = length`, `${indent}}`]
+          : [`${indent}${variable}, err := ${length}`, ...check]));
       }
       if (computed.type === "length_of") lines.push(...goApplyLengthOffset(variable, computed.offset, indent));
       return [...lines, ...write()];
@@ -507,7 +513,11 @@ function generateSelectorEncoding(
       if (!isBytes && definition?.type !== "string") {
         throw new Error(`Go generator only supports crc32_of a byte array or string field of a selected item: ${target}`);
       }
-      return [...lines, `${indent}${variable} := uint64(runtime.CRC32(${isBytes ? value : `[]byte(${value})`}))`, ...write()];
+      const checksum = `uint64(runtime.CRC32(${isBytes ? value : `[]byte(${value})`}))`;
+      lines.push(...(written
+        ? [`${indent}var ${variable} uint64`, `${indent}if ${written} {`, `${indent}\t${variable} = ${checksum}`, `${indent}}`]
+        : [`${indent}${variable} := ${checksum}`]));
+      return [...lines, ...write()];
     }
 
     default:
@@ -529,10 +539,12 @@ function goWrittenCondition(
     : condition;
 }
 
-/** The condition under which the encoder writes the field that a path leads to from the struct `m`; undefined when it always does. */
-function goPathWritten(path: string, fields: readonly Field[] | undefined, containingTypeName: string | undefined, schema: BinarySchema | undefined): string | undefined {
+/** The condition under which the encoder writes the field that a path leads to from the struct at `value`; undefined when it always does. */
+function goPathWritten(
+  path: string, fields: readonly Field[] | undefined, containingTypeName: string | undefined, schema: BinarySchema | undefined, value = "m",
+): string | undefined {
   if (!schema) return undefined;
-  let struct = "m";
+  let struct = value;
   const conditions = pathSteps(path, fields ?? [], schema, containingTypeName).flatMap(({ field, typeName }) => {
     const condition = goWrittenCondition(field, typeName, schema, struct);
     struct += `.${toGoFieldName(field.name)}`;

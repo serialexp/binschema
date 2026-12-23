@@ -11,7 +11,7 @@ import {
   needsEncodeContext, positionedArrays, positionedFields, positionedPaths, selectedArrays,
 } from "../encode-context.js";
 import {
-  type MeasuredParentField, hasEncodedLength, hasParentSizes, hasPlacedSizes, holderOf, measuredParentFields, measuresItems,
+  type MeasuredParentField, fieldsOf, hasEncodedLength, hasParentSizes, hasPlacedSizes, measuredParentFields, measuresItems, parentTargetPaths, pathSteps,
   placedSizeFields,
 } from "../length-target.js";
 import { fieldsBeforeValue, fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
@@ -187,21 +187,24 @@ function generateMeasureFunction(
   { path, field, width, isOptional }: Omit<MeasuredParentField, "key">,
   fields: Field[], contextVar: string, schema: BinarySchema, indent: string, encodeField?: EncodeField,
 ): string {
-  const holder = holderOf(path, fields, schema);
-  const struct = holder.path === "" ? "value" : "struct";
   const inner = `${indent}  `;
-  const absent = holder.path === "" ? [] : ["struct === undefined"];
-  if (isFieldConditional(field)) {
-    absent.push(`!(${convertConditionalToTypeScript((field as any).conditional, struct, { fields: [...holder.fields], schema })})`);
-  }
+  const absent: string[] = [];
+  let struct = "value";
   let code = `() => {\n`;
-  if (holder.path !== "") code += `${inner}const struct = value.${holder.path.split(".").join("?.")};\n`;
+  pathSteps(path, fields, schema).forEach((step, index, { length }) => {
+    if (isFieldConditional(step.field)) {
+      absent.push(`!(${convertConditionalToTypeScript(step.field.conditional, struct, { fields: [...step.fields], schema })})`);
+    }
+    if (index === length - 1) return;
+    code += `${inner}${absent.length > 0 ? `if (${absent.pop()}) return 0;\n${inner}` : ""}const struct_${index} = ${struct}.${step.field.name};\n`;
+    struct = `struct_${index}`;
+    code += `${inner}if (${struct} === undefined) return 0;\n`;
+  });
   if (width !== undefined) {
     if (absent.length > 0) code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
     return code + `${inner}return ${width};\n${indent}}`;
   }
 
-  if (holder.path !== "") code += `${inner}if (${absent.shift()}) return 0;\n`;
   code += `${inner}const target = ${struct}.${field.name};\n`;
   absent.push("target === undefined", ...(isOptional ? ["target === null"] : []));
   code += `${inner}if (${absent.join(" || ")}) return 0;\n`;
@@ -229,6 +232,26 @@ export function generateFieldSizes(fields: Field[], contextVar: string, schema: 
   ).join("");
 }
 
+/**
+ * The value of a struct as its computed fields and those of the types inside it may see it: a
+ * field that one of these paths leads through is undefined if it is not written.
+ */
+function offeredValue(struct: string, fields: readonly any[], paths: readonly string[], schema: BinarySchema): string {
+  const offered = [...new Set(paths.map((path) => path.split(".")[0]))].flatMap((name) => {
+    const field = fields.find((candidate) => candidate.name === name);
+    if (!field || field.computed) return [];
+    const access = `${struct}.${name}`;
+    if (field.type === "optional") return [`${name}: ${access}`];
+    const further = paths.filter((path) => path.startsWith(`${name}.`)).map((path) => path.slice(name.length + 1));
+    const inside = offeredValue(access, fieldsOf(field.type, schema), further, schema);
+    if (!isFieldConditional(field)) return inside === access ? [] : [`${name}: ${inside}`];
+    const written = [`(${convertConditionalToTypeScript(field.conditional, struct, { fields: [...fields], schema })})`];
+    if (inside !== access) written.push(`${access} !== undefined`);
+    return [`${name}: ${written.join(" && ")} ? ${inside} : undefined`];
+  });
+  return offered.length > 0 ? `{ ...${struct}, ${offered.join(", ")} }` : struct;
+}
+
 export type EncodeField = (field: Field, contextVar: string, indent: string) => string;
 
 /**
@@ -244,7 +267,7 @@ export function generateNestedContext(typeName: string, fields: Field[], schema:
   const members = ["...context"];
   if (parents.size > 0) {
     const offers = fields.some((field) => parents.has(field.name) && !(field as any).computed);
-    members.push(`parents: [...context.parents, ${offers ? "value" : "{}"}]`);
+    members.push(`parents: [...context.parents, ${offers ? offeredValue("value", fields, [...parentTargetPaths(schema)], schema) : "{}"}]`);
   }
   if (hasParentSizes(schema)) {
     const placed = placedSizeFields(fields, schema);

@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, pathSteps, placedSizeFields } from "./length-target.js";
+import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -612,7 +612,7 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
   const sizes = measured.map(({ key, size }) => `"${key}": ${size}`).join(", ");
   return {
     enter: placedSizes + measured.map(({ code }) => code).join("") + measureItems
-      + `_ctx.enter_struct(${valueVar}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
+      + `_ctx.enter_struct(${offeredValue(valueVar, fields, [...parentTargetPaths(schema)], schema)}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
     leave: `_ctx.leave_struct()\n`,
   };
 }
@@ -649,6 +649,8 @@ function generateMeasureFunction(
   let struct = valueVar;
   let structFields = fields;
   for (const segment of path.split(".").slice(0, -1)) {
+    const conditional = structFields?.find((candidate) => candidate.name === segment)?.conditional;
+    if (conditional) code += `    if not (${convertConditionalToPython(conditional, struct, { fields: structFields!, schema })}):\n        return 0\n`;
     code += `    if ${struct}.get("${segment}") is None:\n        return 0\n`;
     struct += `["${segment}"]`;
     const type = structFields?.find((candidate) => candidate.name === segment)?.type;
@@ -1139,7 +1141,8 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
   } else if (computed.type === "count_of") {
     const target = computed.target;
     const counted = parentFields?.find((f: any) => f.name === target);
-    let countExpr = `len(${resolveComputedTarget(target, valuePath)})`;
+    const outer = target.startsWith("../") ? parentPath(target) : undefined;
+    let countExpr = outer ? `_ctx.parent_count(${outer.levelsUp}, "${outer.path}")` : `len(${valuePath}["${target}"])`;
     if (counted?.conditional) {
       // Nothing is written for a conditional target whose condition fails
       const written = convertConditionalToPython(counted.conditional, valuePath, { fields: parentFields!, schema });
@@ -1156,12 +1159,12 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     code += `${indent}# Computed: length_of ${target}\n`;
     code += target.startsWith("../") ? generateParentLength(field, indent, e, schema)
       : isPathIntoSibling(computed) ? generateSiblingPathLength(field, valuePath, indent, e, schema, parentFields!)
-      : generateLengthCalculation(field, target, resolveComputedTarget(target, valuePath), valuePath, indent, bitOrder, e, schema, parentFields);
+      : generateLengthCalculation(field, target, `${valuePath}["${target}"]`, valuePath, indent, bitOrder, e, schema, parentFields);
   } else if (computed.type === "crc32_of") {
     const target = computed.target;
     const selected = parseSelector(target);
     if (selected) {
-      code += generateSelectorCrc32(field, selected, indent, e);
+      code += generateSelectorCrc32(field, selected, indent, e, schema);
     } else {
       code += `${indent}# Computed: crc32_of ${target}\n`;
       code += generateComputedWrite(field, `compute_crc32(${checksummedBytes(target, valuePath, schema, parentFields)})`, indent, e);
@@ -1238,28 +1241,6 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
   return code;
 }
 
-function resolveComputedTarget(target: string, valuePath: string): string {
-  if (target.startsWith('../')) {
-    // Parent reference - count levels and resolve via the parents stack in _ctx.
-    // _ctx.parents[-1] is `value` (self); [-2] is the direct parent, etc.
-    let remaining = target;
-    let levels = 0;
-    while (remaining.startsWith('../')) {
-      levels++;
-      remaining = remaining.substring(3);
-    }
-    // Walk dotted path segments: foo.bar.baz → ["foo"]["bar"]["baz"]
-    const parts = remaining.split('.').filter(p => p);
-    const stackIdx = -(levels + 1);
-    let access = `_ctx.parents[${stackIdx}]`;
-    for (const p of parts) {
-      access += `["${p}"]`;
-    }
-    return access;
-  }
-  return `${valuePath}["${target}"]`;
-}
-
 /**
  * An expression for the bytes that a crc32_of covers: what its target holds, without prefix
  * or terminator, and nothing for a target that is not written.
@@ -1283,6 +1264,26 @@ function valueAtPath(path: string, valuePath: string, schema: BinarySchema, fiel
   });
   const value = path.includes(".") ? `_value_at(${valuePath}, "${path}")` : `${valuePath}.get("${path}")`;
   return conditions.length > 0 ? `${value} if ${conditions.join(" and ")} else None` : value;
+}
+
+/**
+ * The value of a struct as its computed fields and those of the types inside it may see it: a
+ * field that one of these paths leads through is None if it is not written.
+ */
+function offeredValue(struct: string, fields: readonly any[], paths: readonly string[], schema: BinarySchema): string {
+  const offered = [...new Set(paths.map((path) => path.split(".")[0]))].flatMap((name) => {
+    const field = fields.find((candidate) => candidate.name === name);
+    if (!field || field.computed) return [];
+    const value = `${struct}.get("${name}")`;
+    if (field.type === "optional") return [`"${name}": ${value}`];
+    const access = `${struct}["${name}"]`;
+    const further = paths.filter((path) => path.startsWith(`${name}.`)).map((path) => path.slice(name.length + 1));
+    const inside = offeredValue(access, (schema.types[field.type] as any)?.sequence ?? [], further, schema);
+    if (!field.conditional) return inside === access ? [] : [`"${name}": ${inside}`];
+    const written = `(${convertConditionalToPython(field.conditional, struct, { fields: [...fields], schema })})`;
+    return [`"${name}": ${inside === access ? `${value} if ${written}` : `${inside} if ${written} and ${value} is not None`} else None`];
+  });
+  return offered.length > 0 ? `{**${struct}, ${offered.join(", ")}}` : struct;
 }
 
 /** What the code for the fields of a struct has to know about that struct. */
@@ -1413,12 +1414,13 @@ function generateFromSelected(field: any, selected: SelectorTarget, resultVar: s
 }
 
 /** An expression for the value of a selected item, or of a field in it. */
-function selectedValue(field: any, { path }: SelectorTarget): string {
-  return `_selected_${field.name}.value` + path.map((name) => `["${name}"]`).join("");
+function selectedValue(field: any, { path, filterType }: SelectorTarget, schema: BinarySchema): string {
+  const item = `_selected_${field.name}.value`;
+  return path.length === 0 ? item : valueAtPath(path.join("."), item, schema, (schema.types[filterType] as any)?.sequence ?? []);
 }
 
-function encodedSelectedItem(field: any, selected: SelectorTarget): string {
-  return `${toPascalCase(selected.filterType)}Encoder().encode(${selectedValue(field, selected)}, EncodeContext(trial_mode=True))`;
+function encodedSelectedItem(field: any, selected: SelectorTarget, schema: BinarySchema): string {
+  return `${toPascalCase(selected.filterType)}Encoder().encode(${selectedValue(field, selected, schema)}, EncodeContext(trial_mode=True))`;
 }
 
 /** Python's name for the encoding in which a length_of field counts the bytes of a string. */
@@ -1438,14 +1440,14 @@ function generateSelectorLength(field: any, selected: SelectorTarget, indent: st
     const whileMeasuring = field.type === "varlength" ? "None" : Math.max(0, -(field.computed.offset ?? 0));
     length = `_ctx.item_size(_selected_${field.name}, while_measuring=${whileMeasuring})`;
   } else if (!path) {
-    length = `len(${encodedSelectedItem(field, selected)})`;
+    length = `len(${encodedSelectedItem(field, selected, schema)})`;
   } else if (target && hasEncodedLength(target, schema)) {
     const item = `_selected_${field.name}.value`;
     const fields = (schema.types[selected.filterType] as any).sequence;
     measure = indentLines(generateMeasureFunction(`_size_${field.name}`, path, target, fields, item, endianness, schema, bitOrder), indent);
     length = `_size_${field.name}(EncodeContext(trial_mode=True))`;
   } else {
-    length = `_logical_length(${selectedValue(field, selected)}, ${JSON.stringify(lengthTargetPyEncoding(field, undefined, schema))})`;
+    length = `_logical_length(${selectedValue(field, selected, schema)}, ${JSON.stringify(lengthTargetPyEncoding(field, undefined, schema))})`;
   }
   const { offset } = field.computed;
   return (
@@ -1456,9 +1458,9 @@ function generateSelectorLength(field: any, selected: SelectorTarget, indent: st
 }
 
 /** crc32_of a selected item, or of the bytes of a field in it. */
-function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: string, endianness: string): string {
+function generateSelectorCrc32(field: any, selected: SelectorTarget, indent: string, endianness: string, schema: BinarySchema): string {
   const crcVar = `_crc_val_${field.name}`;
-  const value = selected.path.length > 0 ? `_as_bytes(${selectedValue(field, selected)})` : encodedSelectedItem(field, selected);
+  const value = selected.path.length > 0 ? `_as_bytes(${selectedValue(field, selected, schema)})` : encodedSelectedItem(field, selected, schema);
   return (
     generateFromSelected(field, selected, crcVar, `compute_crc32(${value})`, indent) +
     generateComputedWrite(field, crcVar, indent, endianness)

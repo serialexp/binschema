@@ -414,8 +414,11 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
     for it, which cannot be decoded, and Zig panicked. It is an encode error now,
     except in Go: a conditional field is a plain value there, so a missing one is
     its zero value and gives valid bytes. Suites `conditional_missing_*`.
-  - [ ] `length_of ../field` with a conditional parent field still measures the value
-    and ignores the condition.
+  - [x] `length_of ../field` with a conditional parent field measured the value and
+    ignored the condition. So did `count_of`, `crc32_of` and fields of a selected
+    item, in Go, Python and TypeScript, and leaving the field out was an error in the
+    last two. A struct now offers the types inside it only what it writes. Suites
+    `unwritten_field_*`.
   - [ ] A second `encode()` on one generated TS encoder appends to the first output.
   - [ ] Generated TS names contain a timestamp and a random suffix
     (`makeUniqueComputedVar`), so the output differs on every run.

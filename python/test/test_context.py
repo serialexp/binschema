@@ -21,7 +21,7 @@ class ParentLengthTest(unittest.TestCase):
             return 4
 
         context = EncodeContext()
-        outer = {"text": "hé", "name": "hé", "head": {"text": "abc"}}
+        outer = {"text": "hé", "name": "hé", "head": {"text": "abc"}, "unwritten": None}
         context.enter_struct(outer, {"name": _FieldSize(size_of_name)})
         context.track_array("outer", [])
         context.enter_struct({})
@@ -36,9 +36,13 @@ class ParentLengthTest(unittest.TestCase):
         self.assertEqual(context.parent_length(1, "text", "utf-8"), 3)
         self.assertEqual(context.parent_length(1, "name", "latin-1", text=True), 2)
         self.assertEqual(context.parent_length(1, "head.text", "utf-8"), 3)
-        self.assertEqual(context.parent_length(1, "absent", "utf-8"), 0)
-        with self.assertRaises(BinSchemaError):
-            context.parent_length(1, "head", "utf-8")
+        self.assertEqual(context.parent_length(1, "unwritten", "utf-8"), 0)
+        self.assertEqual(context.parent_length(1, "unwritten.text", "utf-8"), 0)
+        self.assertEqual(context.parent_count(1, "unwritten"), 0)
+        self.assertEqual(context.parent_bytes(1, "unwritten"), b"")
+        for path in ("head", "absent", "absent.text"):
+            with self.assertRaises(BinSchemaError):
+                context.parent_length(1, path, "utf-8")
 
         context.leave_struct()
         self.assertEqual([array.name for array in context.arrays], ["outer"])

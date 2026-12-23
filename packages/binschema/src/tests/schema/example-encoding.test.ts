@@ -139,9 +139,10 @@ async function corpus(directory = TESTS_DIR): Promise<any[]> {
 /** What this encoder leaves to generated code, by the message it gives. */
 const LEFT_OUT = /not supported in examples|^No value for/;
 
-/** The fields of `decoded`, in it and in the structs inside it, with the values that `given` has for them. */
+/** The fields of `decoded`, in it and in the structs and arrays inside it, with the values that `given` has for them. */
 function asGiven(given: any, decoded: any): any {
   const isStruct = (value: any) => value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+  if (Array.isArray(given) && Array.isArray(decoded) && given.length === decoded.length) return given.map((item, index) => asGiven(item, decoded[index]));
   if (!isStruct(given) || !isStruct(decoded)) return given;
   return Object.fromEntries(Object.entries(decoded).map(([name, value]) => [name, name in given ? asGiven(given[name], value) : value]));
 }

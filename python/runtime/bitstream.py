@@ -401,7 +401,15 @@ class EncodeContext:
         """What a crc32_of field covers for a field of the struct `levels` levels up."""
         return _as_bytes(self._parent_value(levels, path))
 
+    def parent_count(self, levels: int, path: str) -> int:
+        """The number of items of an array in the struct `levels` levels up."""
+        return len(self._parent_value(levels, path) or ())
+
     def _parent_value(self, levels: int, path: str) -> Any:
+        """What a path leads to from the struct `levels` levels up: None if that is not written."""
+        name = path.split(".")[0]
+        if levels >= len(self.parents) or name not in self.parents[-(levels + 1)]:
+            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"The struct {levels} levels up has no field '{name}'")
         return _value_at(self.parents[-(levels + 1)], path)
 
     def summed_size(self, levels: int, path: str) -> int:

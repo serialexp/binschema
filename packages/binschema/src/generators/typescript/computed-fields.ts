@@ -10,7 +10,7 @@ import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-con
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
+import { fieldOfType, fieldsOf, hasEncodedLength, hasPlacedSizes, isPathIntoSibling, isPlacedItem, lengthTargetEncoding, measuredParentPaths, parentPath, pathSteps, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -27,7 +27,7 @@ function makeUniqueComputedVar(fieldName: string): string {
  * When `target` is a conditional field next to the computed one, or is in one: the
  * condition under which the encoder writes it. Undefined for any other target.
  */
-function writtenCondition(target: string, basePath: string, containingFields: Field[] | undefined, schema: BinarySchema): string | undefined {
+function writtenCondition(target: string, basePath: string, containingFields: readonly Field[] | undefined, schema: BinarySchema): string | undefined {
   let struct = basePath;
   const conditions = pathSteps(target, containingFields ?? [], schema).flatMap(({ field, fields }) => {
     const condition = isFieldConditional(field)
@@ -47,7 +47,7 @@ function parentAccessCheck(targetPath: string, indent: string): string {
   return `${indent}if (context.parents.length < ${levelsUp}) {\n`
     + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent navigation exceeds available levels (need ${levelsUp}, have \${context.parents.length})\`);\n`
     + `${indent}}\n`
-    + `${indent}if (!${targetPath.split('.').slice(0, -1).join('.')}) {\n`
+    + `${indent}if (!("${parentFieldName}" in context.parents[context.parents.length - ${levelsUp}])) {\n`
     + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent not found in context\`);\n`
     + `${indent}}\n`;
 }
@@ -199,8 +199,8 @@ export function resolveComputedFieldPath(target: string, baseObjectPath: string 
   // If we need to go beyond the root, use context.parents
   // Count from the end of parents array to get the most recent parent
   if (parentsNeeded > 0) {
-    // parentAccessCheck() tells whether that is there; `!` is for the compiler
-    return `context.parents[context.parents.length - ${parentsNeeded}].${remainingPath.split('.').join('!.')}!`;
+    // parentAccessCheck() tells whether that struct has such a field. It is undefined if it is not written.
+    return `context.parents[context.parents.length - ${parentsNeeded}].${remainingPath.split('.').join('?.')}`;
   }
 
   return `${currentPath}.${remainingPath}`;
@@ -330,7 +330,9 @@ export function generateEncodeComputedField(
     const target: string = computed.target;
     const targetPath = resolveComputedFieldPath(target, baseObjectPath);
     const written = writtenCondition(target, baseObjectPath, containingFields, schema);
-    const count = written ? `(${written}) ? ${targetPath}.length : 0` : `${targetPath}.length`;
+    const count = written ? `(${written}) ? ${targetPath}.length : 0`
+      : target.startsWith("../") ? `${targetPath}?.length ?? 0`
+      : `${targetPath}.length`;
     const computedVar = makeUniqueComputedVar(fieldName);
 
     code += `${indent}// Computed field '${fieldName}': auto-compute count_of '${target}'\n`;
@@ -355,7 +357,7 @@ export function generateEncodeComputedField(
       targetPath = `${itemVar}.value${selector.rest}`;
       // The length of the item itself is its encoded size.
       targetFieldDef = selector.rest === "" ? { type: selector.itemType } : fieldOfType(selector.itemType, selector.rest.slice(1), schema);
-      if (targetFieldDef && isFieldConditional(targetFieldDef)) written = `${targetPath} !== undefined`;
+      written = writtenCondition(selector.rest.slice(1), `${itemVar}.value`, fieldsOf(selector.itemType, schema), schema);
     } else {
       targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
       code += parentAccessCheck(targetPath, indent);
@@ -389,7 +391,9 @@ export function generateEncodeComputedField(
       if (offset !== 0) code += `${indent}${computedVar} += ${offset};\n`;
     } else {
       const encoding = lengthTargetEncoding(field, containingFields, schema);
-      const contentLength = `__bs.lengthOf(${targetPath}, "${encoding}"${offset !== 0 ? `, ${offset}` : ""})`;
+      // What a struct further out does not write has no length
+      const content = targetField.startsWith("../") && !selector ? `${targetPath} ?? 0` : targetPath;
+      const contentLength = `__bs.lengthOf(${content}, "${encoding}"${offset !== 0 ? `, ${offset}` : ""})`;
       const [, levelsUp] = targetPath.match(/^context\.parents\[context\.parents\.length - (\d+)\]/) ?? [];
       const parentPath = targetField.replace(/^(\.\.\/)+/, "");
       if (levelsUp && !computed.encoding && measuredParentPaths(schema).has(parentPath)) {
@@ -420,12 +424,13 @@ export function generateEncodeComputedField(
     if (selector) {
       const itemVar = `${fieldName}_item`;
       code += generateRequiredItem(itemVar, selector, contextVar, indent);
-      code += `${indent}const ${computedVar} = crc32(${itemVar}.value${selector.rest});\n`;
+      const written = writtenCondition(selector.rest.slice(1), `${itemVar}.value`, fieldsOf(selector.itemType, schema), schema);
+      const checksum = `crc32(${itemVar}.value${selector.rest})`;
+      code += `${indent}const ${computedVar} = ${written ? `${written} ? ${checksum} : 0` : checksum};\n`;
     } else {
       const targetPath = resolveComputedFieldPath(targetField, baseObjectPath);
-      // Only the struct that the path starts from has to be there: without the rest there are no bytes
-      code += parentAccessCheck(targetPath.split("!.")[0], indent);
-      const checksum = `crc32(${targetPath.split("!.").join("?.")})`;
+      code += parentAccessCheck(targetPath, indent);
+      const checksum = targetField.startsWith("../") ? `crc32(${targetPath} ?? [])` : `crc32(${targetPath})`;
       const written = writtenCondition(targetField, baseObjectPath, containingFields, schema);
       code += `${indent}const ${computedVar} = ${written ? `${written} ? ${checksum} : 0` : checksum};\n`;
     }

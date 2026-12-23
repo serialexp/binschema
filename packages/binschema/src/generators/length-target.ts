@@ -168,14 +168,6 @@ export function measuredParentFields(fields: readonly any[], schema: BinarySchem
   return [...measured, ...summed];
 }
 
-/** The fields of the struct that holds what a path leads to, and the path to that struct: "" for the first one. */
-export function holderOf(path: string, fields: readonly Field[], schema: BinarySchema): { fields: readonly Field[]; path: string } {
-  const outer = path.split(".").slice(0, -1);
-  if (outer.length === 0) return { fields, path: "" };
-  const [struct] = fieldAt(outer, fields, schema);
-  return { fields: fieldsOf(struct.type, schema), path: outer.join(".") };
-}
-
 /**
  * The fields of a struct that a `length_of` or `sum_of_sizes` measures, in the struct or in the types inside
  * it, and whose size depends on where they are: with a back reference in it, on the names
