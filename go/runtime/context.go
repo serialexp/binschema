@@ -78,7 +78,7 @@ func (f *FieldSize) Get(ctx *EncodingContext, whileMeasuring int) (uint64, error
 	if !f.measured || f.provisional && !trial {
 		if f.measuring {
 			if whileMeasuring == NotMeasurable {
-				return 0, NewErrorf(ErrorInvalidValue, "a length of variable width measures something that it is a part of")
+				return 0, errMeasuresItself()
 			}
 			return uint64(whileMeasuring), nil
 		}
@@ -112,7 +112,7 @@ func (f *FieldSize) Starts(ctx *EncodingContext) error {
 func (f *FieldSize) Written(bits int) error {
 	size := uint64(bits+7) / 8
 	if f.used && f.size != size {
-		return NewErrorf(ErrorInvalidValue, "a length says that a field takes %d bytes, but with what is written in between it takes %d", f.size, size)
+		return errSizeChanged("a field", f.size, size)
 	}
 	f.size, f.measured, f.provisional = size, true, false
 	return nil
@@ -150,6 +150,107 @@ func (a *ArrayIteration) NextItem(item interface{}) {
 type TrackedItem struct {
 	Position int         // Where it starts, if a position_of can ask for that
 	Value    interface{} // A pointer to it
+	array    *TrackedArray
+	index    int
+}
+
+// Size tells the encoded size of an item of an array with MeasureItems, for a length that
+// is encoded with the context ctx. The value whileMeasuring is as for FieldSize.Get.
+func (item TrackedItem) Size(ctx *EncodingContext, whileMeasuring int) (uint64, error) {
+	return item.array.sizes.get(item.index, ctx.IsMeasuring(), whileMeasuring)
+}
+
+// itemSizes has the encoded sizes of the items of an array, for items whose size depends on
+// where they are. They are measured together, in order, when something asks for the first
+// one. What counts is the size that an item is written with.
+type itemSizes struct {
+	measure     func() (*BitStreamEncoder, error)
+	sizes       []uint64 // Of the first items, as many as are known
+	used        []bool   // Of which items a length in the message has the size
+	written     int      // How many of the items are in the message
+	provisional bool     // Whether the sizes of the others are of a trial run
+	measuring   bool
+}
+
+func (s *itemSizes) isKnown(index int, trial bool) bool {
+	return index < s.written || index < len(s.sizes) && (trial || !s.provisional)
+}
+
+func (s *itemSizes) get(index int, trial bool, whileMeasuring int) (uint64, error) {
+	if !s.isKnown(index, trial) {
+		if s.measuring {
+			if whileMeasuring == NotMeasurable {
+				return 0, errMeasuresItself()
+			}
+			return uint64(whileMeasuring), nil
+		}
+		if err := s.measureAll(trial); err != nil {
+			return 0, err
+		}
+		if index >= len(s.sizes) {
+			return 0, NewErrorf(ErrorInvalidValue, "an array ends before item %d, which a length measures", index)
+		}
+	}
+	if !trial {
+		for len(s.used) <= index {
+			s.used = append(s.used, false)
+		}
+		s.used[index] = true
+	}
+	return s.sizes[index], nil
+}
+
+func (s *itemSizes) measureAll(trial bool) error {
+	s.sizes = s.sizes[:s.written]
+	s.measuring = true
+	_, err := s.measure()
+	s.measuring = false
+	s.provisional = trial
+	return err
+}
+
+// ItemsStart tells that the items come next, and may hold the size of one behind something
+// that they write.
+func (ctx *EncodingContext) ItemsStart() error {
+	array := ctx.CurrentArray.array
+	if array == nil || array.sizes == nil || ctx.measuring || array.sizes.isKnown(0, false) {
+		return nil
+	}
+	return array.sizes.measureAll(false)
+}
+
+// ItemWritten tells that the current item is written, with this many bits. It fails when a
+// length before it says otherwise.
+func (ctx *EncodingContext) ItemWritten(bits int) error {
+	array := ctx.CurrentArray.array
+	if array == nil || array.sizes == nil {
+		return nil
+	}
+	s, index, size := array.sizes, ctx.CurrentArray.index, uint64(bits+7)/8
+	if ctx.measuring {
+		if s.measuring && index >= s.written {
+			s.sizes = append(s.sizes[:index], size)
+		}
+		return nil
+	}
+	if index < len(s.used) && s.used[index] && s.sizes[index] != size {
+		return errSizeChanged("an item of an array", s.sizes[index], size)
+	}
+	if index < len(s.sizes) {
+		s.sizes[index] = size
+	} else {
+		s.sizes = append(s.sizes, size)
+	}
+	s.written = index + 1
+	return nil
+}
+
+func errMeasuresItself() error {
+	return NewErrorf(ErrorInvalidValue, "a length of variable width measures something that it is a part of")
+}
+
+func errSizeChanged(what string, expected, actual uint64) error {
+	return NewErrorf(ErrorInvalidValue, "a length says that %s takes %d bytes, but with what is written in between it takes %d", what, expected, actual)
 }
 
 // TrackedArray lists the items of an array by their type.
@@ -157,11 +258,20 @@ type TrackedArray struct {
 	name  string
 	items map[string][]TrackedItem
 	outer *TrackedArray
+	count int
+	sizes *itemSizes // Nil if nothing asks for a size that depends on where an item is
+}
+
+// MeasureItems makes the array tell the sizes of its items. The function encodes the array
+// with a context for measuring.
+func (a *TrackedArray) MeasureItems(encode func() (*BitStreamEncoder, error)) {
+	a.sizes = &itemSizes{measure: encode}
 }
 
 // Add lists the next item, which is of type itemType.
 func (a *TrackedArray) Add(itemType string, position int, value interface{}) {
-	a.items[itemType] = append(a.items[itemType], TrackedItem{Position: position, Value: value})
+	a.items[itemType] = append(a.items[itemType], TrackedItem{Position: position, Value: value, array: a, index: a.count})
+	a.count++
 }
 
 // NewEncodingContext creates an empty encoding context.

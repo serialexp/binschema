@@ -10,10 +10,10 @@ import {
   arrayDefinition, arraysNamed, contextReferencedNames, encodeContextNeeds, hasBackReferences, hasRequiredPointers,
   needsEncodeContext, positionedArrays, positionedFields, selectedArrays,
 } from "../encode-context.js";
-import { hasPlacedSizes, measuredParentFields, measuredParentPaths, placedSizeFields } from "../length-target.js";
+import { hasPlacedSizes, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields } from "../length-target.js";
 import { fixedWidthOf, mustEncodeToMeasure } from "../measurable-size.js";
 import { convertConditionalToTypeScript, isFieldConditional } from "./conditional.js";
-import { generateArrayHeaderSize, generateFieldsSize, generateValueSize } from "./size-calculation.js";
+import { generateArrayHeaderSize, generateFieldsSize, generateValueSize, measuringContext } from "./size-calculation.js";
 import { encoderClassName, getTypeFields, sanitizeTypeName, unionPayloadTypes, valueTypeName } from "./type-utils.js";
 
 /** The local that holds the context for what is inside a struct. */
@@ -199,11 +199,14 @@ export function generateFieldSizes(fields: Field[], contextVar: string, schema: 
   ).join("");
 }
 
+export type EncodeField = (field: Field, contextVar: string, indent: string) => string;
+
 /**
  * Code that declares the context for what is inside a struct. It goes in front of the
- * code for the fields, which may refer to an array or a field after them.
+ * code for the fields, which may refer to an array or a field after them. `encodeField`
+ * gives the code for a field, with the name of a context for what is inside the struct.
  */
-export function generateNestedContext(typeName: string, fields: Field[], schema: BinarySchema, indent: string): string {
+export function generateNestedContext(typeName: string, fields: Field[], schema: BinarySchema, indent: string, encodeField: EncodeField): string {
   const parents = contextReferencedNames(schema);
   const positioned = fields.filter((field) => positionedFields(schema).has(field.name));
 
@@ -230,12 +233,12 @@ export function generateNestedContext(typeName: string, fields: Field[], schema:
   }
   code += `${indent}// For what is inside this struct\n`;
   code += `${indent}const ${NESTED_CONTEXT}: EncodingContext = { ${members.join(", ")} };\n`;
-  for (let i = 0; i < fields.length; i++) code += generateTrackedArray(typeName, fields, i, schema, indent);
+  for (let i = 0; i < fields.length; i++) code += generateTrackedArray(typeName, fields, i, schema, indent, encodeField);
   return code + "\n";
 }
 
 /** Code that lists the items of the array field at `index`, if there is a selector that may pick one. */
-function generateTrackedArray(typeName: string, fields: Field[], index: number, schema: BinarySchema, indent: string): string {
+function generateTrackedArray(typeName: string, fields: Field[], index: number, schema: BinarySchema, indent: string, encodeField: EncodeField): string {
   const field = fields[index];
   if (arraysNamed(selectedArrays(schema), [field], schema).length === 0) return "";
   const array = arrayDefinition(field, schema.types);
@@ -279,5 +282,12 @@ function generateTrackedArray(typeName: string, fields: Field[], index: number, 
   else if (hasPositions) code += generateValueSize(items, "item", "item", schema, body + "  ", "position");
   code += `${body}}\n`;
   if (body !== inner) code += `${inner}}\n`;
+  if (measuresItems(name, items, schema)) {
+    code += `${inner}tracked.sizes = new __bs.ItemSizes(() => {\n`;
+    code += `${inner}  const measuring: EncodingContext = ${measuringContext(NESTED_CONTEXT, schema)};\n`;
+    code += `${inner}  const content = this.newContent();\n`;
+    code += encodeField(field, "measuring", `${inner}  `).replace(/\bthis\./g, "content.");
+    code += `${inner}});\n`;
+  }
   return code + `${indent}}\n`;
 }

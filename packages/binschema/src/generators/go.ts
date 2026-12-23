@@ -18,7 +18,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
+import { fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, parentTargetPaths, placedSizeFields } from "./length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, dependsOnSurroundings, measurableFields, mustEncodeToMeasure } from "./measurable-size.js";
 
 /**
@@ -476,6 +476,18 @@ function generateSelectorEncoding(
   switch (computed.type) {
     case "length_of":
     case "count_of":
+      if (computed.type === "length_of" && !computed.encoding && path.length === 0 && isPlacedItem(arrayPath, filterType, schema!)) {
+        const whileMeasuring = field.type === "varlength" ? "runtime.NotMeasurable" : String(Math.max(0, -(computed.offset ?? 0)));
+        return [
+          ...lines,
+          `${indent}${variable}, err := ${variable}Item.Size(ctx, ${whileMeasuring})`,
+          `${indent}if err != nil {`,
+          `${indent}\treturn nil, fmt.Errorf("length_of ${target}: %w", err)`,
+          `${indent}}`,
+          ...goApplyLengthOffset(variable, computed.offset, indent),
+          ...write(),
+        ];
+      }
       const measured = path.length > 0 ? fieldOfType(filterType, path.join("."), schema!) : { type: filterType };
       if (computed.type === "length_of" && !computed.encoding && measured && hasEncodedLength(measured, schema!)) {
         lines.push(`${indent}var ${variable} uint64`);
@@ -759,7 +771,13 @@ function generateComputedFieldEncoding(
       `${indent}\treturn nil, err`,
       `${indent}}`,
       `${indent}for _, item := range ${items} {`,
-      `${indent}\t${computedVarName} += ${goType}(item.Value.(*${goElementType}).CalculateSize())`,
+      ...(isPlacedItem(arrayParentRef.fieldName, elementType, schema!) ? [
+        `${indent}\tsize, err := item.Size(ctx, ${field.type === "varlength" ? "runtime.NotMeasurable" : "0"})`,
+        `${indent}\tif err != nil {`,
+        `${indent}\t\treturn nil, fmt.Errorf("sum_of_type_sizes ${target}: %w", err)`,
+        `${indent}\t}`,
+        `${indent}\t${computedVarName} += size`,
+      ] : [`${indent}\t${computedVarName} += ${goType}(item.Value.(*${goElementType}).CalculateSize())`]),
       `${indent}}`,
     );
 
@@ -1632,7 +1650,7 @@ function goUnionTypes(items: any, schema: BinarySchema): string[] | undefined {
  * Code that lists the items of the array field at `index` in `childCtx`, by type and
  * with where they start if anything asks for that, for the selectors that pick one.
  */
-function goTrackItems(fields: Field[], index: number, containingTypeName: string, schema: BinarySchema, indent: string): string[] {
+function goTrackItems(fields: Field[], index: number, containingTypeName: string, defaultEndianness: string, schema: BinarySchema, indent: string): string[] {
   if (arraysNamed(selectedArrays(schema), [fields[index]], schema).length === 0) return [];
   const array = { ...arrayDefinition(fields[index], schema.types), name: fields[index].name, conditional: (fields[index] as any).conditional };
   const { items } = array;
@@ -1685,6 +1703,13 @@ function goTrackItems(fields: Field[], index: number, containingTypeName: string
     ...(hasPositions ? [`${loop}offset += item.CalculateSize()`] : []),
     `${body}}`,
     ...(written ? [`${body}}`] : []),
+    ...(measuresItems(array.name, items, schema) ? [
+      `${body}tracked.MeasureItems(func() (*runtime.BitStreamEncoder, error) {`,
+      `${loop}childCtx, encoder := childCtx.Measuring(), encoder.NewContent()`,
+      ...generateEncodeField(fields[index], defaultEndianness, loop, fields, schema, containingTypeName),
+      `${loop}return encoder, nil`,
+      `${body}})`,
+    ] : []),
     `${indent}}`,
     ``,
   ];
@@ -1707,7 +1732,7 @@ function generateEncodeMethod(
 
   if (schema) {
     for (let i = 0; i < fields.length; i++) {
-      if (!isAlias) lines.push(...goTrackItems(fields, i, name, schema, "\t"));
+      if (!isAlias) lines.push(...goTrackItems(fields, i, name, defaultEndianness, schema, "\t"));
       if (!isAlias && positionedFields(schema).has(fields[i].name)) {
         const variable = goPositionVar(fields[i].name);
         lines.push(
@@ -3002,15 +3027,22 @@ function generateEncodeArray(field: any, fieldName: string, endianness: string, 
   const { items, name } = field;
   const isFrame = field.kind === "byte_length_prefixed";
   // The items of a frame are encoded by a call of this function for the array inside it
-  if (isFrame || !schema || !name || !definitionContextNeeds(items, schema).correlates) {
-    return generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent, [], schema);
+  const arrayName = field.aliasOf ? undefined : name;
+  const keepsSizes = !isFrame && schema !== undefined && name && measuresItems(arrayName, items, schema);
+  if (isFrame || !schema || !name || (!definitionContextNeeds(items, schema).correlates && !keepsSizes)) {
+    return generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent, [], false, schema);
   }
   return [
-    `${indent}{ // corresponding<T> selectors in the items need to know which one they are in`,
-    `${indent}\tchildCtx := childCtx.EnterArray(${field.aliasOf ? "childCtx.ArrayName" : `"${name}"`})`,
+    `${indent}{ // Selectors need to know which item is being encoded`,
+    `${indent}\tchildCtx := childCtx.EnterArray(${arrayName === undefined ? "childCtx.ArrayName" : `"${name}"`})`,
+    ...(keepsSizes && itemsMayMeasure(arrayName, items, schema) ? [
+      `${indent}\tif err := childCtx.ItemsStart(); err != nil {`,
+      `${indent}\t\treturn nil, err`,
+      `${indent}\t}`,
+    ] : []),
     ...generateEncodeArrayItems(field, fieldName, endianness, runtimeEndianness, indent + "\t", [
       `childCtx.CurrentArray.NextItem(${goUnionTypes(items, schema) ? goItemVar(fieldName) : "nil"})`,
-    ], schema),
+    ], !!keepsSizes, schema),
     `${indent}}`,
   ];
 }
@@ -3054,7 +3086,10 @@ function goFramedContent(
   return lines;
 }
 
-/** The array, with the lines `nextItem` at the start of the loop over its items. */
+/**
+ * The array, with the lines `nextItem` at the start of the loop over its items. If it
+ * `keepsSizes`, it tells the context what each item takes.
+ */
 function generateEncodeArrayItems(
   field: any,
   fieldName: string,
@@ -3062,6 +3097,7 @@ function generateEncodeArrayItems(
   runtimeEndianness: string,
   indent: string,
   nextItem: string[],
+  keepsSizes: boolean,
   schema?: BinarySchema
 ): string[] {
   const lines: string[] = [];
@@ -3128,6 +3164,12 @@ function generateEncodeArrayItems(
     `${indent}\t${deltaPrevVar} = int64(${itemVar})`,
   ] : [];
 
+  const keepSize = (bits: string) => keepsSizes ? [
+    `${indent}\tif err := childCtx.ItemWritten(${bits}); err != nil {`,
+    `${indent}\t\treturn nil, err`,
+    `${indent}\t}`,
+  ] : [];
+
   const encodeItem = (itemIndent: string): string[] => items.type === "optional"
     ? generateEncodeOptional(itemField, encodeItemVar, endianness, runtimeEndianness, itemIndent, schema)
     : generateEncodeFieldImpl(itemField, encodeItemVar, endianness, runtimeEndianness, itemIndent, schema);
@@ -3151,6 +3193,7 @@ function generateEncodeArrayItems(
       lines.push(...goFramedContent({ definition: items, name: field.name, lengthType: itemLengthType }, `${itemVar}_content`, encodeItem(inner + "\t"), inner, schema));
       lines.push(goLengthWrite(itemLengthType, undefined, `${itemVar}_content.CompletedBytes()`, runtimeEndianness, inner));
       lines.push(`${inner}encoder.AppendContent(${itemVar}_content)`);
+      lines.push(...keepSize(`${itemVar}_content.CompletedBytes() * 8`));
     }
 
     lines.push(`${indent}}`);
@@ -3177,7 +3220,8 @@ function generateEncodeArrayItems(
     }
     lines.push(...nextItem.map((line) => `${indent}\t${line}`));
 
-    lines.push(...computeDelta, ...encodeItem(indent + "\t"));
+    if (keepsSizes) lines.push(`${indent}\t${itemVar}_start := encoder.BitPosition()`);
+    lines.push(...computeDelta, ...encodeItem(indent + "\t"), ...keepSize(`encoder.BitPosition() - ${itemVar}_start`));
 
     // Check for terminal variants and break if encountered
     if ((kind === "null_terminated" || kind === "variant_terminated") && hasTerminalVariants) {
@@ -3306,7 +3350,8 @@ function generateEncodeNestedStruct(field: Field, fieldName: string, indent: str
   const encodeTarget = fieldName.startsWith("*") ? `(${fieldName})` : fieldName;
   let context = goNestedContext({ type: field.type }, "encoder.CompletedBytes()", schema);
   // The items of an array with a type of its own are encoded by a method that does not know the field
-  if (schema && definitionContextNeeds({ type: field.type }, schema).correlates && arraysNamed(selectedArrays(schema), [field], schema).length > 0) {
+  if (schema && arraysNamed(selectedArrays(schema), [field], schema).length > 0
+    && (definitionContextNeeds({ type: field.type }, schema).correlates || measuresItems(field.name, arrayDefinition(field, schema.types).items, schema))) {
     context += `.WithArrayName("${field.name}")`;
   }
   return generateNestedEncode(field.type, schema, encodeTarget, nestedVar, indent, "err", context);

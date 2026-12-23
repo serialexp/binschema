@@ -937,7 +937,8 @@ function generateEncoder(
   const sizesCode = generateFieldSizes(fields, contextVar, schema, "    ");
   code += sizesCode;
   if (contextVar !== "context" && (fieldsCode.includes(contextVar) || sizesCode.includes(contextVar))) {
-    code += generateNestedContext(typeName, fields, schema, "    ");
+    code += generateNestedContext(typeName, fields, schema, "    ", (field, itemsContext, indent) =>
+      generateEncodeField(field, schema, globalEndianness, indent, typeName, fields, itemsContext));
   }
   code += fieldsCode;
   code += `  }\n`;

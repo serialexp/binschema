@@ -84,9 +84,10 @@ impl FieldValue {
         }
     }
 
-    /// The encoded sizes of the items of type `type_name`, added up.
-    pub fn size_of_type(&self, type_name: &str) -> usize {
-        self.items_of_type(type_name).iter().map(Item::encoded_size).sum()
+    /// The encoded sizes of the items of type `type_name`, added up, for a value that is
+    /// encoded with the context `ctx`. None as long as one of them is not known.
+    pub fn size_of_type(&self, type_name: &str, ctx: &EncodeContext) -> Option<usize> {
+        self.items_of_type(type_name).iter().map(|item| item.encoded_size(ctx)).sum()
     }
 }
 
@@ -131,16 +132,76 @@ impl FieldSize {
     pub fn written(&self, bits: usize) -> Result<()> {
         let size = bits.div_ceil(8);
         if self.used.get() && self.size.get() != size {
-            return Err(BinSchemaError::InvalidValue(format!(
-                "a length says that a field takes {} bytes, but with what is written in between it takes {}",
-                self.size.get(),
-                size
-            )));
+            return Err(size_changed("a field", self.size.get(), size));
         }
         self.size.set(size);
         self.written.set(true);
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KnownSize {
+    size: usize,
+    /// Whether a length in the message has this size.
+    used: bool,
+}
+
+/// The encoded sizes of the items of an array, for items whose size depends on where they
+/// are. They are measured together, in order, by a trial run over the array; see
+/// [`EncodeContext::measure_items`]. What counts is the size that an item is written with.
+#[derive(Debug, Default)]
+pub struct ItemSizes {
+    /// Those of the first items, as many as are known.
+    known: RefCell<Vec<KnownSize>>,
+    /// How many of the items are in the message.
+    written: Cell<usize>,
+    measuring: Cell<bool>,
+}
+
+impl ItemSizes {
+    pub fn new() -> Rc<Self> {
+        Rc::default()
+    }
+
+    fn get(&self, index: usize, ctx: &EncodeContext) -> Option<usize> {
+        let mut known = self.known.borrow_mut();
+        let item = known.get_mut(index)?;
+        item.used |= !ctx.measuring;
+        Some(item.size)
+    }
+
+    /// A trial run is past the item. Not every trial run is there to measure the items.
+    fn measured(&self, index: usize, size: usize) {
+        if !self.measuring.get() || index < self.written.get() {
+            return;
+        }
+        let mut known = self.known.borrow_mut();
+        match known.get_mut(index) {
+            Some(item) if item.used => {}
+            Some(item) => item.size = size,
+            None => known.push(KnownSize { size, used: false }),
+        }
+    }
+
+    /// The item is in the message. Fails when a length before it says otherwise.
+    fn written(&self, index: usize, size: usize) -> Result<()> {
+        let mut known = self.known.borrow_mut();
+        match known.get_mut(index) {
+            Some(item) if item.used && item.size != size => return Err(size_changed("an item of an array", item.size, size)),
+            Some(item) => item.size = size,
+            None => known.push(KnownSize { size, used: false }),
+        }
+        self.written.set(index + 1);
+        Ok(())
+    }
+}
+
+fn size_changed(what: &str, expected: usize, actual: usize) -> BinSchemaError {
+    BinSchemaError::InvalidValue(format!(
+        "a length says that {} takes {} bytes, but with what is written in between it takes {}",
+        what, expected, actual
+    ))
 }
 
 /// Values that belong to the items of an array, grouped by the type of the item.
@@ -188,17 +249,34 @@ impl<T> ByType<T> {
 /// An array item, as far as a selector such as `../items[first<T>].payload` reads it.
 #[derive(Debug, Clone)]
 pub struct Item {
-    encoded_size: usize,
+    encoded_size: EncodedSize,
     fields: Vec<(&'static str, FieldValue)>,
+}
+
+#[derive(Debug, Clone)]
+enum EncodedSize {
+    Known(usize),
+    /// It depends on where the item is, which is this one of the array.
+    Placed(Rc<ItemSizes>, usize),
 }
 
 impl Item {
     pub fn new(encoded_size: usize, fields: Vec<(&'static str, FieldValue)>) -> Self {
-        Self { encoded_size, fields }
+        Self { encoded_size: EncodedSize::Known(encoded_size), fields }
     }
 
-    pub fn encoded_size(&self) -> usize {
-        self.encoded_size
+    /// The item at `index` of an array with these sizes, which are measured later.
+    pub fn placed(sizes: &Rc<ItemSizes>, index: usize, fields: Vec<(&'static str, FieldValue)>) -> Self {
+        Self { encoded_size: EncodedSize::Placed(Rc::clone(sizes), index), fields }
+    }
+
+    /// The encoded size, for a length that is encoded with the context `ctx`. None as long as
+    /// it is not known, which may be since this is asked to measure it.
+    pub fn encoded_size(&self, ctx: &EncodeContext) -> Option<usize> {
+        match &self.encoded_size {
+            EncodedSize::Known(size) => Some(*size),
+            EncodedSize::Placed(sizes, index) => sizes.get(*index, ctx),
+        }
     }
 
     pub fn field(&self, name: &str) -> Option<&FieldValue> {
@@ -433,7 +511,28 @@ impl EncodeContext {
 
     /// Start encoding the items of the array `array` of the innermost struct.
     pub fn iterate(&self, array: &'static str) -> ArrayContext {
-        ArrayContext { context: self.with_array_name(""), array, index: 0, seen: Vec::new() }
+        ArrayContext { context: self.with_array_name(""), array, index: 0, seen: Vec::new(), sizes: self.item_sizes(array).cloned() }
+    }
+
+    /// Where the array `array` of the innermost struct keeps the sizes of its items. None if
+    /// nothing asks for them, or they do not depend on where the items are.
+    fn item_sizes(&self, array: &str) -> Option<&Rc<ItemSizes>> {
+        let (_, value) = self.parents.as_ref()?.fields.iter().find(|(name, _)| *name == array)?;
+        let FieldValue::Items(items) = value else { return None };
+        match &items.groups.first()?.1.first()?.encoded_size {
+            EncodedSize::Placed(sizes, _) => Some(sizes),
+            EncodedSize::Known(_) => None,
+        }
+    }
+
+    /// Before something that may ask for the sizes of the items of the array `array` of the
+    /// innermost struct. `encode` makes a trial run over the array.
+    pub fn measure_items(&self, array: &str, encode: impl FnOnce() -> Result<()>) -> Result<()> {
+        let Some(sizes) = self.item_sizes(array) else { return Ok(()) };
+        sizes.measuring.set(true);
+        let result = encode();
+        sizes.measuring.set(false);
+        result
     }
 
     /// Which item of its type a corresponding<Type> selector picks from the field `array` of
@@ -495,6 +594,7 @@ pub struct ArrayContext {
     index: usize,
     /// The number of items of each type so far.
     seen: Vec<(&'static str, usize)>,
+    sizes: Option<Rc<ItemSizes>>,
 }
 
 impl ArrayContext {
@@ -517,6 +617,18 @@ impl ArrayContext {
         self.seen[group].1 += 1;
         self.index += 1;
         &self.context
+    }
+
+    /// The item that `next_item` started is written, with this many bits. Fails when a length
+    /// before it says otherwise.
+    pub fn item_written(&self, bits: usize) -> Result<()> {
+        let Some(sizes) = &self.sizes else { return Ok(()) };
+        let (index, size) = (self.index - 1, bits.div_ceil(8));
+        if self.context.measuring {
+            sizes.measured(index, size);
+            return Ok(());
+        }
+        sizes.written(index, size)
     }
 }
 
@@ -561,8 +673,9 @@ mod tests {
         let value = FieldValue::Items(items);
 
         assert_eq!(value.length(), 3);
-        assert_eq!(value.size_of_type("A"), 7);
-        assert_eq!(value.size_of_type("C"), 0);
+        let ctx = EncodeContext::new();
+        assert_eq!(value.size_of_type("A", &ctx), Some(7));
+        assert_eq!(value.size_of_type("C", &ctx), Some(0));
         assert_eq!(value.items_of_type("A").last().unwrap().field("payload").unwrap().length(), 2);
         assert!(value.items_of_type("B")[0].field("payload").is_none());
     }
@@ -727,6 +840,56 @@ mod tests {
         size.measure(|| Ok(2)).unwrap();
         assert_eq!(ctx.get_parent_field(1, "name").unwrap().length(), 2);
         assert!(size.written(32).is_err());
+    }
+
+    /// A context with an array `items` of two items, whose sizes are not known.
+    fn with_placed_items() -> EncodeContext {
+        let sizes = ItemSizes::new();
+        let mut items = ByType::new();
+        items.push("A", Item::placed(&sizes, 0, vec![]));
+        items.push("B", Item::placed(&sizes, 1, vec![]));
+        EncodeContext::new().extend_with_parent(vec![("items", FieldValue::Items(items))])
+    }
+
+    fn write_items(ctx: &EncodeContext, bits: [usize; 2]) -> Result<()> {
+        let mut items = ctx.iterate("items");
+        items.next_item("A");
+        items.item_written(bits[0])?;
+        items.next_item("B");
+        items.item_written(bits[1])
+    }
+
+    fn size_of(ctx: &EncodeContext, type_name: &str) -> Option<usize> {
+        ctx.get_parent_field(1, "items").unwrap().size_of_type(type_name, ctx)
+    }
+
+    #[test]
+    fn items_are_measured_by_the_trial_run_for_that() {
+        let ctx = with_placed_items();
+        let trial = ctx.as_measuring();
+        write_items(&trial, [8, 8]).unwrap();
+        assert_eq!(size_of(&trial, "A"), None);
+
+        ctx.measure_items("items", || write_items(&trial, [16, 17])).unwrap();
+        assert_eq!((size_of(&trial, "A"), size_of(&trial, "B")), (Some(2), Some(3)));
+        write_items(&trial, [8, 8]).unwrap();
+        assert_eq!(size_of(&trial, "A"), Some(2));
+
+        // Nothing in the message has those sizes yet
+        write_items(&ctx, [24, 32]).unwrap();
+        assert_eq!((size_of(&ctx, "A"), size_of(&ctx, "B")), (Some(3), Some(4)));
+    }
+
+    #[test]
+    fn a_wrong_size_in_front_of_an_item_is_an_error() {
+        let ctx = with_placed_items();
+        ctx.measure_items("items", || write_items(&ctx.as_measuring(), [16, 24])).unwrap();
+        assert_eq!(size_of(&ctx, "B"), Some(3));
+        // By now the message has the size of B, but not that of A
+        ctx.measure_items("items", || write_items(&ctx.as_measuring(), [8, 8])).unwrap();
+        assert_eq!((size_of(&ctx.as_measuring(), "A"), size_of(&ctx, "B")), (Some(1), Some(3)));
+        assert!(write_items(&ctx, [8, 8]).is_err());
+        assert!(write_items(&ctx, [32, 24]).is_ok());
     }
 
     #[test]

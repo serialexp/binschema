@@ -81,6 +81,83 @@ class PlacedFieldSizeTest(unittest.TestCase):
         self.assertEqual(self.get(), 4)
 
 
+class ItemSizesTest(unittest.TestCase):
+    def setUp(self):
+        self.next = [4, 2]
+        self.contexts = []
+        self.context = EncodeContext()
+        self.outer = {}
+        self.context.enter_struct(self.outer)
+        self.context.track_array("items", [("Entry", 1), ("Entry", 2)], self.measure)
+        self.context.enter_struct({})
+        self.context.track_array("other", [])
+
+    def measure(self, context):
+        self.contexts.append(context)
+        self.write(context, self.next)
+        return 0
+
+    def write(self, context, sizes):
+        outer = context.enter_array(context.tracked_array("items"))
+        for index, size in enumerate(sizes):
+            context.current_array.index = index
+            context.current_array.start_item("Entry", index)
+            context.current_array.item_written(size * 8)
+        context.leave_array(outer)
+
+    def sizes(self, context=None):
+        context = context or self.context
+        return [context.item_size(context.select("items", selector, "Entry")) for selector in ("first", "last")]
+
+    def test_the_items_are_measured_together_where_they_are(self):
+        self.assertEqual(self.sizes(), [4, 2])
+        self.assertEqual(self.context.item_sizes("items", "Entry"), 6)
+        self.assertEqual(self.context.item_sizes("items", "Else"), 0)
+        self.assertEqual(len(self.contexts), 1)
+        self.assertEqual(self.contexts[0].parents, [self.outer])
+        self.assertEqual([array.name for array in self.contexts[0].arrays], ["items"])
+
+    def test_a_wrong_size_in_front_of_an_item_is_an_error(self):
+        self.context.item_size(self.context.select("items", "last", "Entry"))
+        with self.assertRaises(BinSchemaError):
+            self.write(self.context, [9, 9])
+
+    def test_what_a_trial_run_measured_does_not_count(self):
+        self.assertEqual(self.sizes(self.context.measuring()), [4, 2])
+        self.next = [3, 5]
+        self.assertEqual(self.sizes(), [3, 5])
+
+    def test_a_written_item_keeps_its_size(self):
+        self.write(self.context.measuring(), [9, 9])
+        self.write(self.context, [7])
+        self.assertEqual(self.sizes(), [7, 2])
+
+    def test_a_trial_run_leaves_no_positions(self):
+        self.write(self.context.measuring(), [4, 2])
+        array = self.context.tracked_array("items")
+        self.assertIsNone(array.position("Entry", 0))
+        self.write(self.context, [4, 2])
+        self.assertEqual(array.position("Entry", 1), 1)
+
+    def test_a_size_in_what_is_being_measured(self):
+        seen = []
+
+        def measure(context):
+            item = context.select("items", "first", "Entry")
+            seen.append(context.item_size(item, 7))
+            with self.assertRaises(BinSchemaError):
+                context.item_size(item, None)
+            self.write(context, [4])
+            seen.append(context.item_size(item, 7))
+            return 0
+
+        context = EncodeContext()
+        context.enter_struct({})
+        context.track_array("items", [("Entry", 1)], measure)
+        self.assertEqual(context.item_sizes("items", "Entry"), 4)
+        self.assertEqual(seen, [7, 4])
+
+
 class ValueKeyTest(unittest.TestCase):
     def test_a_value_goes_by_its_bytes_in_full(self):
         test = self

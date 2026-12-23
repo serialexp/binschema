@@ -15,6 +15,7 @@ import { definitionContextNeeds } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
 import { unionItems } from "./encode-context.js";
 import { measuringContext } from "./size-calculation.js";
+import { itemsMayMeasure, measuresItems } from "../length-target.js";
 
 /**
  * Calculate the size of a fixed-size primitive type item for length_prefixed_items.
@@ -163,13 +164,20 @@ export function generateEncodeArray(
   const itemVar = valuePath.replace(/[.\[\]]/g, "_") + ARRAY_ITER_SUFFIX;
 
   // For corresponding<T>: which item is being encoded
-  const iterationVar = itemNeeds.correlates ? `${itemVar}_iteration` : undefined;
+  const keepsSizes = measuresItems(fieldName, field.items, schema);
+  const iterationVar = itemNeeds.correlates || keepsSizes ? `${itemVar}_iteration` : undefined;
   let itemContext = contextVar;
   if (iterationVar) {
     itemContext = `${itemVar}_context`;
     code += `${indent}const ${iterationVar} = new __bs.ArrayIteration(${contextVar}.arrays, "${fieldName}");\n`;
     code += `${indent}const ${itemContext}: EncodingContext = { ...${contextVar}, currentItem: ${iterationVar} };\n`;
   }
+  if (keepsSizes && itemsMayMeasure(fieldName, field.items, schema)) {
+    code += `${indent}${iterationVar}.array?.sizes?.starts(${contextVar}.measuring);\n`;
+  }
+  // A size that something may ask for is the one that the item is written with
+  const keepSize = (bits: string) => keepsSizes
+    ? `${indent}  ${iterationVar}.array?.sizes?.itemWritten(${itemVar}_index, ${bits}, ${contextVar}.measuring);\n` : "";
 
   // Track if we encounter a terminal variant (to skip null terminator for null_terminated, or to break for variant_terminated)
   const hasTerminalVariants = (field.kind === "null_terminated" || field.kind === "variant_terminated") && field.terminal_variants && Array.isArray(field.terminal_variants) && field.terminal_variants.length > 0;
@@ -214,12 +222,15 @@ export function generateEncodeArray(
       .replace(/\bthis\./g, `${framedVar}.`);
     code += generateLengthWrite(field.item_length_type, `${framedVar}.wholeByteLength()`, globalEndianness, indent + "  ");
     code += `${indent}  this.appendContent(${framedVar});\n`;
+    code += keepSize(`${framedVar}.wholeByteLength() * 8`);
   } else {
     if (framesItems) {
       const itemSize = getItemSize(field.items, schema, globalEndianness);
       code += generateLengthWrite(field.item_length_type, `${itemSize}`, globalEndianness, indent + "  ");
     }
+    if (keepsSizes) code += `${indent}  const ${itemVar}_start = this.bitPosition;\n`;
     code += generateEncodeFieldCoreImpl(field.items as Field, schema, globalEndianness, encodeValueVar, indent + "  ", itemContext);
+    code += keepSize(`this.bitPosition - ${itemVar}_start`);
   }
 
   // Check if this is a terminal variant (for null_terminated or variant_terminated arrays with discriminated unions)

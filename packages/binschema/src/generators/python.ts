@@ -16,7 +16,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, finalType, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
-import { fieldOfType, hasEncodedLength, lengthTargetEncoding, mayMeasureItself, measuredParentFields, placedSizeFields } from "./length-target.js";
+import { fieldOfType, hasEncodedLength, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
   code: string;
@@ -533,7 +533,8 @@ function arrayItemTypeExpr(items: any, itemVar: string, schema: BinarySchema): s
 /**
  * What an array does for the selectors (`first<T>`, `last<T>`, `corresponding<T>`)
  * in the types around it and inside its items: it records where its items start if
- * one looks them up, and which item it is at if one needs to know. All empty for
+ * one looks them up, and which item it is at if one needs to know. Behind an item
+ * (`written`) it keeps the size of that, if a computed field needs it. All empty for
  * other arrays, and those without a name, which no selector can point to.
  * `encoder` is what the items are written to, which starts where the context says.
  */
@@ -544,16 +545,21 @@ function arrayTracking(
   uid: number,
   schema: BinarySchema,
   encoder = "encoder"
-): { enter: string; item: string; leave: string } {
+): { enter: string; item: string; written: string; leave: string } {
   const selected = selectedArrays(schema).has(field.name);
-  if (!field.name || !(selected || definitionContextNeeds(field.items, schema).correlates)) return { enter: "", item: "", leave: "" };
+  if (!field.name || !(selected || definitionContextNeeds(field.items, schema).correlates)) return { enter: "", item: "", written: "", leave: "" };
+  const keepsSizes = measuresItems(field.name, field.items, schema);
+  const start = `_item_start_${uid}`;
   const outer = `_outer_array_${uid}`;
   const array = `_array_${uid}`;
   return {
-    enter: `${outer} = _ctx.enter_array(${selected ? `_ctx.tracked_array("${field.name}")` : ""})\n${array} = _ctx.current_array\n`,
+    enter: `${outer} = _ctx.enter_array(${selected ? `_ctx.tracked_array("${field.name}")` : ""})\n${array} = _ctx.current_array\n`
+      + (keepsSizes && itemsMayMeasure(field.name, field.items, schema) ? `_ctx.items_start()\n` : ""),
     item:
       `${array}.index = ${indexVar}\n` +
-      (selected ? `${array}.start_item(${arrayItemTypeExpr(field.items, itemVar, schema)}, _ctx.absolute_byte_offset + ${encoder}.byte_offset)\n` : ""),
+      (selected ? `${array}.start_item(${arrayItemTypeExpr(field.items, itemVar, schema)}, _ctx.absolute_byte_offset + ${encoder}.byte_offset)\n` : "") +
+      (keepsSizes ? `${start} = ${encoder}.bit_position\n` : ""),
+    written: keepsSizes ? `${array}.item_written(${encoder}.bit_position - ${start})\n` : "",
     leave: `_ctx.leave_array(${outer})\n`,
   };
 }
@@ -571,6 +577,8 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
   }).join("");
   if (!encodeContextNeeds(name, schema).references) return { enter: placedSizes, leave: "" };
   const arrays = arraysNamed(selectedArrays(schema), fields, schema);
+  const uid = _varCounter++;
+  let measureItems = "";
   const tracked = arrays.map((array) => {
     const field = fields.find((candidate) => candidate.name === array);
     const { items } = arrayDefinition(field, schema.types);
@@ -579,9 +587,14 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
     while (schema.types[definition.type]) definition = schema.types[definition.type];
     const item = definition.type === "discriminated_union" ? `_i["value"]` : "_i";
     const written = field.conditional ? ` if ${convertConditionalToPython(field.conditional, valueVar, { fields, schema })} else []` : "";
-    return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written})\n`;
+    let measure = "";
+    if (measuresItems(array, items, schema)) {
+      const name = `_measure_items_${uid}_${array}`;
+      measureItems += generateMeasureFunction(name, array, field, fields, valueVar, endianness, schema, bitOrder);
+      measure = `, ${name}`;
+    }
+    return `_ctx.track_array("${array}", [(${arrayItemTypeExpr(items, "_i", schema)}, ${item}) for _i in ${valueVar}["${array}"]]${written}${measure})\n`;
   });
-  const uid = _varCounter++;
   const measured = measuredParentFields(fields, schema).map(({ path, field }, index) => {
     if (placed.includes(field)) return { path, size: placedSizeVar(field, schema), code: "" };
     const name = `_size_${uid}_${index}`;
@@ -589,7 +602,7 @@ function structScope(name: string, fields: any[], valueVar: string, schema: Bina
   });
   const sizes = measured.map(({ path, size }) => `"${path}": ${size}`).join(", ");
   return {
-    enter: placedSizes + measured.map(({ code }) => code).join("")
+    enter: placedSizes + measured.map(({ code }) => code).join("") + measureItems
       + `_ctx.enter_struct(${valueVar}${sizes ? `, {${sizes}}` : ""})\n` + tracked.join(""),
     leave: `_ctx.leave_struct()\n`,
   };
@@ -699,7 +712,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
       ? `${indent}for ${framedIndex}, ${framedItem} in enumerate(${fieldAccess}):\n` + indentLines(tracking.item, indent + '    ')
       : `${indent}for ${framedItem} in ${fieldAccess}:\n`;
     const itemCode = generateArrayItemEncode(items, isDelta ? `(${wrapToItem(items, `${framedItem} - ${framedPrev}`)})` : framedItem, indent + '    ', endianness, schema, bitOrder);
-    code += itemCode.replace(/\bencoder\b/g, framedEncoder);
+    code += itemCode.replace(/\bencoder\b/g, framedEncoder) + indentLines(tracking.written, indent + '    ');
     if (isDelta) {
       code += `${indent}    ${framedPrev} = ${framedItem}\n`;
     }
@@ -734,6 +747,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     code += indentLines(tracking.item, inner);
     const itemValue = isDelta ? `(${wrapToItem(items, `${item} - ${previous}`)})` : item;
     code += generateArrayItemEncode(items, itemValue, inner, endianness, schema, bitOrder).replace(/\bencoder\b/g, itemEncoder);
+    code += indentLines(tracking.written, inner);
     if (isDelta) {
       code += `${inner}${previous} = ${item}\n`;
     }
@@ -776,6 +790,7 @@ function generateArrayEncode(field: any, fieldAccess: string, indent: string, en
     encItemForItem = deltaVar;
   }
   code += generateArrayItemEncode(items, encItemForItem, indent + '    ', endianness, schema, bitOrder);
+  code += indentLines(tracking.written, indent + '    ');
 
   // Null-terminated arrays write a terminator after all items
   if (kind === "null_terminated") {
@@ -1218,10 +1233,15 @@ function generateComputedFieldEncode(field: any, valuePath: string, indent: stri
     if (!schema.types[elementType]) {
       throw new Error(`Python generator: sum_of_type_sizes of unknown element_type '${elementType}' on field '${field.name}'`);
     }
-    code += `${indent}${sumVar} = 0\n`;
-    code += `${indent}_array_${field.name} = _ctx.tracked_array("${arrayName}")\n`;
-    code += `${indent}for _item in _array_${field.name}.of_type("${elementType}") if _array_${field.name} else ():\n`;
-    code += `${indent}    ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_item, EncodeContext(trial_mode=True)))\n`;
+    if (isPlacedItem(arrayName, elementType, schema)) {
+      const whileMeasuring = field.type === "varlength" ? ", while_measuring=None" : "";
+      code += `${indent}${sumVar} = _ctx.item_sizes("${arrayName}", "${elementType}"${whileMeasuring})\n`;
+    } else {
+      code += `${indent}${sumVar} = 0\n`;
+      code += `${indent}_array_${field.name} = _ctx.tracked_array("${arrayName}")\n`;
+      code += `${indent}for _item in _array_${field.name}.of_type("${elementType}") if _array_${field.name} else ():\n`;
+      code += `${indent}    ${sumVar} += len(${toPascalCase(elementType)}Encoder().encode(_item, EncodeContext(trial_mode=True)))\n`;
+    }
     const offset = computed.offset || 0;
     if (offset) code += `${indent}${sumVar} += ${offset}\n`;
     code += generateComputedWrite(field, sumVar, indent, e);
@@ -1408,7 +1428,10 @@ function generateSelectorLength(field: any, selected: SelectorTarget, indent: st
   const target: any = path && !field.computed.encoding ? fieldOfType(selected.filterType, path, schema) : undefined;
   let measure = "";
   let length: string;
-  if (!path) {
+  if (!path && isPlacedItem(selected.arrayPath, selected.filterType, schema)) {
+    const whileMeasuring = field.type === "varlength" ? "None" : Math.max(0, -(field.computed.offset ?? 0));
+    length = `_ctx.item_size(_selected_${field.name}, while_measuring=${whileMeasuring})`;
+  } else if (!path) {
     length = `len(${encodedSelectedItem(field, selected)})`;
   } else if (target && hasEncodedLength(target, schema)) {
     const item = `_selected_${field.name}.value`;

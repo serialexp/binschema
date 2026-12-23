@@ -7,6 +7,7 @@
 import { type BinarySchema, type Field, isEnumType } from "../schema/binary-schema.js";
 
 import { dependsOnSurroundings } from "./measurable-size.js";
+import { isBuiltinFieldType } from "../schema/field-types.js";
 import { referencedTypes } from "./recursion.js";
 
 type StringEncoding = "ascii" | "utf8" | "utf16" | "latin1";
@@ -92,23 +93,99 @@ export function placedSizeFields(fields: readonly any[], schema: BinarySchema): 
  * to be known before the first name in the field is written.
  */
 export function mayMeasureItself(field: any, schema: BinarySchema): boolean {
-  const seen = new Set<string>();
-  const pending = [...referencedTypes(field, schema)];
-  while (pending.length > 0) {
-    const name = pending.pop()!;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    const isOwnLength = ({ computed }: any) => computed?.type === "length_of" && typeof computed.target === "string"
-      && computed.target.startsWith("../") && computed.target.replace(/^(\.\.\/)+/, "") === field.name;
-    if (fieldsOf(name, schema).some(isOwnLength)) return true;
-    pending.push(...referencedTypes(schema.types[name], schema));
+  return someFieldInside(referencedTypes(field, schema), schema, ({ computed }) =>
+    computed?.type === "length_of" && typeof computed.target === "string"
+      && computed.target.startsWith("../") && computed.target.replace(/^(\.\.\/)+/, "") === field.name);
+}
+
+/** Whether this holds for a field of one of these types, or of a type inside them. */
+function someFieldInside(types: Iterable<string>, schema: BinarySchema, holds: (field: any) => boolean): boolean {
+  // A set is iterated over in order, including what is added meanwhile
+  const names = new Set(types);
+  for (const name of names) {
+    if (fieldsOf(name, schema).some(holds)) return true;
+    for (const inside of referencedTypes(schema.types[name], schema)) names.add(inside);
   }
   return false;
 }
 
-/** Whether a struct in the schema has fields whose size depends on where they are. */
+const measuredItems = new WeakMap<BinarySchema, ReadonlyMap<string, ReadonlySet<string>>>();
+
+/** The array and the item type of which a computed field takes the encoded size, of one item or of all. */
+function measuredItemsOf(computed: any): { array: string; itemType: string } | undefined {
+  if (typeof computed?.target !== "string") return undefined;
+  if (computed.type === "sum_of_type_sizes") {
+    return { array: computed.target.replace(/^(\.\.\/)+/, ""), itemType: computed.element_type };
+  }
+  const [, array, itemType] = computed.target.match(/^(?:\.\.\/)*([^[/]+)\[\w+<(\w+)>\]$/) ?? [];
+  return array && computed.type === "length_of" && !computed.encoding ? { array, itemType } : undefined;
+}
+
+/**
+ * By the name of an array, the types of items of which a computed field takes the encoded
+ * size, if that depends on where the item is. Only the array itself can measure those.
+ */
+function placedItemTypes(schema: BinarySchema): ReadonlyMap<string, ReadonlySet<string>> {
+  const known = measuredItems.get(schema);
+  if (known) return known;
+
+  const placed = new Map<string, Set<string>>();
+  for (const { computed } of Object.keys(schema.types).flatMap((name) => fieldsOf(name, schema))) {
+    refusePlacedFieldOfItem(computed, schema);
+    const measured = measuredItemsOf(computed);
+    if (!measured || !dependsOnSurroundings({ type: measured.itemType }, schema)) continue;
+    placed.set(measured.array, (placed.get(measured.array) ?? new Set()).add(measured.itemType));
+  }
+  measuredItems.set(schema, placed);
+  return placed;
+}
+
+/** An array measures whole items, which does not tell the size of a field in one. */
+function refusePlacedFieldOfItem(computed: any, schema: BinarySchema): void {
+  if (computed?.type !== "length_of" || computed.encoding || typeof computed.target !== "string") return;
+  const [, itemType, path] = computed.target.match(/\[\w+<(\w+)>\]\.(.+)$/) ?? [];
+  const field = itemType && fieldOfType(itemType, path, schema);
+  if (field && hasEncodedLength(field, schema) && dependsOnSurroundings(field, schema)) {
+    throw new Error(`Cannot tell the length of '${computed.target}': the size of a '${field.type}' depends on where it is`);
+  }
+}
+
+/** Whether the size of items of this type in an array of this name is what the array measured. */
+export function isPlacedItem(array: string, itemType: string, schema: BinarySchema): boolean {
+  return placedItemTypes(schema).get(array)?.has(itemType) ?? false;
+}
+
+/** The types that the items of an array may be of: more than one if they are of a union. */
+export function itemTypesOf(items: any, schema: BinarySchema): string[] {
+  const union: any = isBuiltinFieldType(items.type) ? items : schema.types[items.type];
+  const members = union?.type === "choice" ? union.choices : union?.type === "discriminated_union" ? union.variants : undefined;
+  return members ? [...new Set<string>(members.map((member: any) => member.type))] : [items.type];
+}
+
+/**
+ * Whether an array with these items has to measure them. The code for an array with a type
+ * of its own does not know the name, which is then undefined: some array may have to.
+ */
+export function measuresItems(array: string | undefined, items: any, schema: BinarySchema): boolean {
+  const names = array === undefined ? [...placedItemTypes(schema).keys()] : [array];
+  return names.some((name) => itemTypesOf(items, schema).some((type) => isPlacedItem(name, type, schema)));
+}
+
+/**
+ * Whether an item of an array may ask for the size of an item of that array, like its own.
+ * The sizes then have to be known before the first name in the array is written.
+ */
+export function itemsMayMeasure(array: string | undefined, items: any, schema: BinarySchema): boolean {
+  return someFieldInside(itemTypesOf(items, schema), schema, ({ computed }) => {
+    const measured = measuredItemsOf(computed);
+    return measured !== undefined && (array === undefined || measured.array === array);
+  });
+}
+
+/** Whether the size of something in the schema is that of the place where it is, see placedSizeFields() and isPlacedItem(). */
 export function hasPlacedSizes(schema: BinarySchema): boolean {
-  return Object.keys(schema.types).some((name) => placedSizeFields(fieldsOf(name, schema), schema).length > 0);
+  return placedItemTypes(schema).size > 0
+    || Object.keys(schema.types).some((name) => placedSizeFields(fieldsOf(name, schema), schema).length > 0);
 }
 
 /** The field that a path leads to from a value of a type. */

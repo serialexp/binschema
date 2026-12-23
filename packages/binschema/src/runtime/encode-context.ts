@@ -19,13 +19,19 @@ export interface TrackedItem {
   readonly value: any;
   /** Where it starts in the message; 0 if no `position_of` asks for that. */
   readonly position: number;
+  /** The array that it is in, and which item of that it is. */
+  readonly array: TrackedArray;
+  readonly index: number;
 }
 
 /** The items of an array by their type, and the next array further out. */
 export class TrackedArray {
   readonly name: string;
   readonly outer: TrackedArray | undefined;
+  /** The sizes of the items, if those depend on where the items are and something asks for one. */
+  sizes: ItemSizes | undefined;
   private readonly items = new Map<string, TrackedItem[]>();
+  private count = 0;
 
   constructor(name: string, outer: TrackedArray | undefined) {
     this.name = name;
@@ -34,9 +40,10 @@ export class TrackedArray {
 
   /** List the next item. */
   add(type: string, value: unknown, position = 0): void {
+    const item = { value, position, array: this, index: this.count++ };
     const items = this.items.get(type);
-    if (items) items.push({ value, position });
-    else this.items.set(type, [{ value, position }]);
+    if (items) items.push(item);
+    else this.items.set(type, [item]);
   }
 
   itemsOf(type: string): readonly TrackedItem[] {
@@ -74,6 +81,72 @@ export class ArrayIteration {
     this.occurrence = this.seen.get(type) ?? 0;
     this.seen.set(type, this.occurrence + 1);
   }
+}
+
+/**
+ * The encoded sizes of the items of an array, for items whose size depends on where they are.
+ * They are measured together, in order, when something asks for the first one. What counts
+ * is the size that an item is written with.
+ */
+export class ItemSizes {
+  private readonly sizes: (number | undefined)[] = [];
+  /** How many of them are of items that are in the message. */
+  private written = 0;
+  /** Whether the others are of a trial run, which may know less of the message. */
+  private isProvisional = false;
+  private isMeasuring = false;
+  /** Of which items a length in the message has the size. */
+  private readonly isUsed: (true | undefined)[] = [];
+
+  /** `measure` encodes the array in a trial run, which tells the sizes to itemWritten(). */
+  constructor(private readonly measure: () => void) {}
+
+  /** The size of an item, see FieldSize.get(). */
+  get(index: number, whileMeasuring: boolean, standIn?: number): number {
+    if (!this.isKnown(index, whileMeasuring)) {
+      if (this.isMeasuring) {
+        if (standIn !== undefined) return standIn;
+        throw measuresItself();
+      }
+      this.measureAll(whileMeasuring);
+    }
+    if (!whileMeasuring) this.isUsed[index] = true;
+    return this.sizes[index] ?? 0;
+  }
+
+  /** The items come next, and may hold the size of one behind something that they write. */
+  starts(whileMeasuring: boolean): void {
+    if (!whileMeasuring && !this.isKnown(0, false)) this.measureAll(false);
+  }
+
+  /** An item is written, with this many bits. Fails when a length before it says otherwise. */
+  itemWritten(index: number, bits: number, whileMeasuring: boolean): void {
+    const size = Math.ceil(bits / 8);
+    if (whileMeasuring) {
+      if (this.isMeasuring && index >= this.written) this.sizes[index] = size;
+      return;
+    }
+    if (this.isUsed[index] && this.sizes[index] !== size) throw sizeChanged("an item of an array", this.sizes[index], size);
+    this.sizes[index] = size;
+    this.written = index + 1;
+  }
+
+  private isKnown(index: number, whileMeasuring: boolean): boolean {
+    return index < this.written || (this.sizes[index] !== undefined && (whileMeasuring || !this.isProvisional));
+  }
+
+  private measureAll(whileMeasuring: boolean): void {
+    this.sizes.length = this.written;
+    this.isMeasuring = true;
+    this.measure();
+    this.isMeasuring = false;
+    this.isProvisional = whileMeasuring;
+  }
+}
+
+/** The encoded size of an item of an array that keeps those, see FieldSize.get(). */
+export function itemSize({ array, index }: TrackedItem, whileMeasuring: boolean, standIn?: number): number {
+  return array.sizes!.get(index, whileMeasuring, standIn);
 }
 
 /** The items of a type in the closest array with this name. */
@@ -145,6 +218,17 @@ export function parentPosition(
   return position;
 }
 
+function measuresItself(): BinSchemaError {
+  return new BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of");
+}
+
+function sizeChanged(what: string, expected: number | undefined, actual: number): BinSchemaError {
+  return new BinSchemaError(
+    ErrorCode.INVALID_VALUE,
+    `A length says that ${what} takes ${expected} bytes, but with what is written in between it takes ${actual}`,
+  );
+}
+
 /**
  * The encoded size of a field, for the length_of fields that ask for it. It is measured
  * when the first one does. The size of a field that is `placed` depends on what comes
@@ -168,7 +252,7 @@ export class FieldSize {
     if (this.size === undefined || (this.isProvisional && !whileMeasuring)) {
       if (this.isMeasuring) {
         if (standIn !== undefined) return standIn;
-        throw new BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of");
+        throw measuresItself();
       }
       this.isMeasuring = true;
       this.size = this.measure();
@@ -190,10 +274,7 @@ export class FieldSize {
   written(bits: number): void {
     const size = Math.ceil(bits / 8);
     if (this.isUsed && this.size !== size) {
-      throw new BinSchemaError(
-        ErrorCode.INVALID_VALUE,
-        `A length says that a field takes ${this.size} bytes, but with what is written in between it takes ${size}`,
-      );
+      throw sizeChanged("a field", this.size, size);
     }
     this.size = size;
     this.isProvisional = false;

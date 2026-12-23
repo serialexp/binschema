@@ -10,7 +10,7 @@ import { contextArgument, fieldSizeVar, generateEncodedSize } from "./encode-con
 import { generateFieldsSize, measuringContext } from "./size-calculation.js";
 import { needsEncodeContext } from "../encode-context.js";
 import { fixedWidthOf } from "../measurable-size.js";
-import { fieldOfType, hasEncodedLength, hasPlacedSizes, lengthTargetEncoding, measuredParentPaths, placedSizeFields } from "../length-target.js";
+import { fieldOfType, hasEncodedLength, hasPlacedSizes, isPlacedItem, lengthTargetEncoding, measuredParentPaths, placedSizeFields } from "../length-target.js";
 
 /**
  * Generate a unique variable name for a computed field.
@@ -346,11 +346,15 @@ export function generateEncodeComputedField(
     code += `${indent}let ${computedVar} = 0;\n`;
 
     const itemsContext = target.startsWith("../") ? "context" : contextVar;
+    const arrayName = target.replace(/^(\.\.\/)+/, "");
+    const isPlaced = isPlacedItem(arrayName, elementType, schema);
     const itemContext = needsEncodeContext(elementType, schema) ? `, ${measuringContext(itemsContext, schema)}` : "";
     const encoder = `encoder_${fieldName}`;
-    code += `${indent}const ${encoder} = new ${encoderClassName(elementType)}();\n`;
-    code += `${indent}for (const item of __bs.itemsOf(${itemsContext}.arrays, "${target.replace(/^(\.\.\/)+/, "")}", "${elementType}")) {\n`;
-    code += `${indent}  ${computedVar} += ${encoder}.calculateSize(item.value${itemContext});\n`;
+    if (!isPlaced) code += `${indent}const ${encoder} = new ${encoderClassName(elementType)}();\n`;
+    code += `${indent}for (const item of __bs.itemsOf(${itemsContext}.arrays, "${arrayName}", "${elementType}")) {\n`;
+    code += `${indent}  ${computedVar} += ${isPlaced
+      ? `__bs.itemSize(item, ${contextVar}.measuring${field.type === "varlength" ? "" : ", 0"})`
+      : `${encoder}.calculateSize(item.value${itemContext})`};\n`;
     code += `${indent}}\n`;
 
     // Write the computed sum
@@ -427,7 +431,10 @@ export function generateEncodeComputedField(
       indent += "  ";
     }
 
-    if (isPlaced) {
+    if (selector && selector.rest === "" && !computed.encoding && isPlacedItem(selector.array, selector.itemType, schema)) {
+      const standIn = field.type === "varlength" ? "" : `, ${Math.max(0, -offset)}`;
+      code += `${indent}${computedVar} = __bs.itemSize(${fieldName}_item, ${contextVar}.measuring${standIn})${plusOffset};\n`;
+    } else if (isPlaced) {
       code += `${indent}${computedVar} = ${fieldSizeVar(targetFieldDef)}.get(${contextVar}.measuring)${plusOffset};\n`;
     } else if (!computed.encoding && targetFieldDef && hasEncodedLength(targetFieldDef, schema)) {
       code += generateEncodedSize(targetFieldDef, targetPath, computedVar, indent, contextVar, schema);

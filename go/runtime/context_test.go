@@ -89,6 +89,60 @@ func TestPlacedFieldSize(t *testing.T) {
 	expect("inside the field", size, ctx, 4)
 }
 
+func TestItemSizes(t *testing.T) {
+	ctx := NewEncodingContext().ExtendWithParent(nil)
+	next := []int{4, 2}
+	write := func(ctx *EncodingContext, sizes []int) error {
+		items := ctx.EnterArray("items")
+		for _, size := range sizes {
+			items.CurrentArray.NextItem(nil)
+			if err := items.ItemWritten(size * 8); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	start := func() {
+		ctx = NewEncodingContext().ExtendWithParent(nil)
+		array := ctx.TrackArray("items")
+		array.Add("Entry", 0, nil)
+		array.Add("Entry", 0, nil)
+		array.MeasureItems(func() (*BitStreamEncoder, error) { return nil, write(ctx.Measuring(), next) })
+	}
+	expect := func(what string, ctx *EncodingContext, want ...uint64) {
+		t.Helper()
+		items, err := ctx.ItemsOf("items", "Entry")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, item := range items {
+			if size, err := item.Size(ctx, 0); err != nil || size != want[i] {
+				t.Errorf("%s, item %d: %d, %v", what, i, size, err)
+			}
+		}
+	}
+
+	start()
+	expect("in front of the items", ctx, 4, 2)
+	if err := write(ctx, []int{4, 1}); err == nil {
+		t.Error("a length says that the second item takes two bytes")
+	}
+
+	start()
+	expect("in a trial run", ctx.Measuring(), 4, 2)
+	next = []int{3, 5}
+	expect("in the message after that", ctx, 3, 5)
+
+	start()
+	if err := write(ctx.Measuring(), []int{9, 9}); err != nil {
+		t.Error(err)
+	}
+	if err := write(ctx, []int{7}); err != nil {
+		t.Error(err)
+	}
+	expect("behind the first item", ctx, 7, 5)
+}
+
 func TestEncodeInFull(t *testing.T) {
 	encoder := NewBitStreamEncoder(MSBFirst)
 	encoder.WriteUint8(9)

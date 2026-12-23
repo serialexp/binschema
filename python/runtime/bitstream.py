@@ -99,34 +99,62 @@ def _not_found_position(length_type: str) -> int:
 
 
 class TrackedArray:
-    """An array whose items selectors pick, or one that is being encoded whose items
-    can hold a corresponding<T> selector."""
+    """An array whose items selectors pick. `measure` encodes the array in the context that
+    it is called with, if something asks for sizes of items that depend on where they are."""
 
-    __slots__ = ("name", "index", "occurrence", "_items", "_positions")
+    __slots__ = ("name", "sizes", "_items", "_indices", "_positions")
 
-    def __init__(self, name: str = "", items: Iterable[tuple[str, Any]] = ()):
+    def __init__(self, name: str, items: Iterable[tuple[str, Any]], measure: Callable[["EncodeContext"], int] | None = None):
         self.name = name
-        # The current item, and how many of its type come before it
-        self.index = 0
-        self.occurrence = 0
+        self.sizes = None if measure is None else _ItemSizes(measure)
+        # By type: the items, which ones of the array they are, and where those written start
         self._items: dict[str, list[Any]] = {}
+        self._indices: dict[str, list[int]] = {}
         self._positions: dict[str, list[int]] = {}
-        for item_type, item in items:
+        for index, (item_type, item) in enumerate(items):
             self._items.setdefault(item_type, []).append(item)
-
-    def start_item(self, item_type: str, position: int) -> None:
-        """The next item is about to be written."""
-        positions = self._positions.setdefault(item_type, [])
-        self.occurrence = len(positions)
-        positions.append(position)
+            self._indices.setdefault(item_type, []).append(index)
 
     def of_type(self, item_type: str) -> list[Any]:
         return self._items.get(item_type, [])
+
+    def indices(self, item_type: str) -> list[int]:
+        return self._indices.get(item_type, [])
+
+    def add_position(self, item_type: str, position: int) -> None:
+        self._positions.setdefault(item_type, []).append(position)
 
     def position(self, item_type: str, nth: int) -> int | None:
         """Where the nth item of a type starts, once it is written."""
         positions = self._positions.get(item_type, [])
         return positions[nth] if nth < len(positions) else None
+
+
+class ArrayIteration:
+    """How far the encoding of an array is, of which `array` lists the items if selectors
+    look into it. A `trial` run leaves no positions in that."""
+
+    __slots__ = ("array", "trial", "index", "occurrence", "_counts")
+
+    def __init__(self, array: TrackedArray | None, trial: bool):
+        self.array = array
+        self.trial = trial
+        # The current item, and how many of its type come before it
+        self.index = 0
+        self.occurrence = 0
+        self._counts: dict[str, int] = {}
+
+    def start_item(self, item_type: str, position: int) -> None:
+        """The current item is about to be written."""
+        self.occurrence = self._counts.get(item_type, 0)
+        self._counts[item_type] = self.occurrence + 1
+        if self.array is not None and not self.trial:
+            self.array.add_position(item_type, position)
+
+    def item_written(self, bits: int) -> None:
+        """The current item is written, with this many bits."""
+        if self.array is not None and self.array.sizes is not None:
+            self.array.sizes.written(self.index, bits, self.trial)
 
 
 class SelectedItem(NamedTuple):
@@ -136,6 +164,83 @@ class SelectedItem(NamedTuple):
     item_type: str
     nth: int
     value: Any
+
+
+def _measures_itself() -> BinSchemaError:
+    return BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of")
+
+
+def _size_changed(what: str, expected: int | None, actual: int) -> BinSchemaError:
+    return BinSchemaError(
+        ErrorCode.INVALID_VALUE,
+        f"A length says that {what} takes {expected} bytes, but with what is written in between it takes {actual}",
+    )
+
+
+class _ItemSizes:
+    """The encoded sizes of the items of an array, for items whose size depends on where
+    they are. They are measured together, in order, when something asks for the first one.
+    What counts is the size that an item is written with."""
+
+    __slots__ = ("measure", "sizes", "used", "written_count", "provisional", "measuring")
+
+    def __init__(self, measure: Callable[["EncodeContext"], int]):
+        self.measure = measure
+        # Of the first items, as many as are known
+        self.sizes: list[int] = []
+        # The items of which a length in the message has the size
+        self.used: set[int] = set()
+        # How many of the items are in the message
+        self.written_count = 0
+        # Whether the sizes of the others are of a trial run
+        self.provisional = False
+        self.measuring = False
+
+    def _is_known(self, index: int, trial: bool) -> bool:
+        return index < self.written_count or (index < len(self.sizes) and (trial or not self.provisional))
+
+    def get(self, index: int, trial: bool, context: Callable[[], "EncodeContext"], while_measuring: int | None = 0) -> int:
+        """The size of an item; the rest is as for _FieldSize.get."""
+        if not self._is_known(index, trial):
+            if self.measuring:
+                if while_measuring is None:
+                    raise _measures_itself()
+                return while_measuring
+            self._measure_all(trial, context)
+            if index >= len(self.sizes):
+                raise BinSchemaError(ErrorCode.INVALID_VALUE, f"An array ends before item {index}, which a length measures")
+        if not trial:
+            self.used.add(index)
+        return self.sizes[index]
+
+    def _measure_all(self, trial: bool, context: Callable[[], "EncodeContext"]) -> None:
+        del self.sizes[self.written_count:]
+        self.measuring = True
+        self.measure(context())
+        self.measuring = False
+        self.provisional = trial
+
+    def starts(self, context: Callable[[], "EncodeContext"]) -> None:
+        """The items come next, and may hold the size of one behind something that they
+        write."""
+        if not self._is_known(0, False):
+            self._measure_all(False, context)
+
+    def written(self, index: int, bits: int, trial: bool) -> None:
+        """An item is written, with this many bits. Fails when a length before it says
+        otherwise."""
+        size = (bits + 7) // 8
+        if trial:
+            if self.measuring and index >= self.written_count:
+                self.sizes[index:] = [size]
+            return
+        if index in self.used and self.sizes[index] != size:
+            raise _size_changed("an item of an array", self.sizes[index], size)
+        if index < len(self.sizes):
+            self.sizes[index] = size
+        else:
+            self.sizes.append(size)
+        self.written_count = index + 1
 
 
 class _FieldSize:
@@ -163,7 +268,7 @@ class _FieldSize:
         if self.size is None or (self.provisional and not trial):
             if self.measuring:
                 if while_measuring is None:
-                    raise BinSchemaError(ErrorCode.INVALID_VALUE, "A length of variable width measures something that it is a part of")
+                    raise _measures_itself()
                 return while_measuring
             self.measuring = True
             self.size = self.measure(context())
@@ -186,10 +291,7 @@ class _FieldSize:
         otherwise."""
         size = (bits + 7) // 8
         if self.used and self.size != size:
-            raise BinSchemaError(
-                ErrorCode.INVALID_VALUE,
-                f"A length says that a field takes {self.size} bytes, but with what is written in between it takes {size}",
-            )
+            raise _size_changed("a field", self.size, size)
         self.size = size
         self.provisional = False
 
@@ -199,7 +301,7 @@ class _StructFrame:
 
     __slots__ = ("sizes", "array_count", "current_array")
 
-    def __init__(self, sizes: dict[str, _FieldSize], array_count: int, current_array: TrackedArray | None):
+    def __init__(self, sizes: dict[str, _FieldSize], array_count: int, current_array: ArrayIteration | None):
         # The encoded sizes of the fields that a length_of with a `../` path measures
         self.sizes = sizes
         # The context when the encoder of the struct began
@@ -231,7 +333,7 @@ class EncodeContext:
         # The arrays in those structs that selectors look into, outermost first
         self.arrays: list[TrackedArray] = []
         # The innermost array whose items can hold a corresponding<T> selector
-        self.current_array: TrackedArray | None = None
+        self.current_array: ArrayIteration | None = None
         self.deferred_patches: list[dict[str, Any]] = []
         # Where the encoder that is written to starts in the message
         self.absolute_byte_offset = 0
@@ -282,13 +384,42 @@ class EncodeContext:
     def _measuring_parent(self, levels: int) -> "EncodeContext":
         """The context for measuring a field of the struct `levels` levels up: where that
         is, with only the structs around it."""
+        return self._measuring_in(len(self.frames) - 1 - levels)
+
+    def _measuring_in(self, struct: int) -> "EncodeContext":
+        """The context for measuring a field of one of the structs being encoded."""
         context = self.measuring()
-        inner = context.frames[-levels]
-        del context.arrays[inner.array_count:]
-        context.current_array = self.frames[-(levels + 1)].current_array
-        for stack in (context.parents, context.field_offset_stacks, context.frames):
-            del stack[-levels:]
+        context.current_array = self.frames[struct].current_array
+        if struct + 1 < len(self.frames):
+            del context.arrays[self.frames[struct + 1].array_count:]
+            for stack in (context.parents, context.field_offset_stacks, context.frames):
+                del stack[struct + 1:]
         return context
+
+    def _measuring_items(self, array: TrackedArray) -> "EncodeContext":
+        """The context for measuring the items of an array: that of the struct it is in."""
+        index = next(i for i, tracked in enumerate(self.arrays) if tracked is array)
+        return self._measuring_in(max(i for i, frame in enumerate(self.frames) if frame.array_count <= index))
+
+    def item_size(self, item: SelectedItem, while_measuring: int | None = 0) -> int:
+        """The encoded size of an item of an array that measures its items."""
+        return self._size_at(item.array, item.array.indices(item.item_type)[item.nth], while_measuring)
+
+    def item_sizes(self, array_name: str, item_type: str, while_measuring: int | None = 0) -> int:
+        """The encoded sizes of all items of a type together, in an array that measures its
+        items."""
+        array = self.tracked_array(array_name)
+        return 0 if array is None else sum(self._size_at(array, index, while_measuring) for index in array.indices(item_type))
+
+    def _size_at(self, array: TrackedArray, index: int, while_measuring: int | None) -> int:
+        assert array.sizes is not None
+        return array.sizes.get(index, self.trial_mode, lambda: self._measuring_items(array), while_measuring)
+
+    def items_start(self) -> None:
+        """The items of the current array come next, and may ask for the sizes of each other."""
+        array = None if self.current_array is None else self.current_array.array
+        if array is not None and array.sizes is not None and not self.trial_mode:
+            array.sizes.starts(lambda: self._measuring_items(array))
 
     def value_key(self, encoder: Any, value: Any) -> bytes | None:
         """What a value is looked up by, given an encoder of its type: its bytes without
@@ -313,10 +444,10 @@ class EncodeContext:
         if latest or key not in self.compression_dict:
             self.compression_dict[key] = self.absolute_byte_offset + encoder.byte_offset
 
-    def track_array(self, name: str, items: Iterable[tuple[str, Any]]) -> None:
+    def track_array(self, name: str, items: Iterable[tuple[str, Any]], measure: Callable[["EncodeContext"], int] | None = None) -> None:
         """Before a struct with an array that selectors look into, given the type and
         value of its items: whatever comes before the array can refer to it already."""
-        self.arrays.append(TrackedArray(name, items))
+        self.arrays.append(TrackedArray(name, items, measure))
 
     def tracked_array(self, name: str) -> TrackedArray | None:
         """The array of that name in the closest struct that has one."""
@@ -327,13 +458,13 @@ class EncodeContext:
             return None
         raise BinSchemaError(ErrorCode.INVALID_VALUE, f"No struct around this one has an array '{name}'")
 
-    def enter_array(self, array: TrackedArray | None = None) -> TrackedArray | None:
+    def enter_array(self, array: TrackedArray | None = None) -> ArrayIteration | None:
         """Start on the items of an array. Returns what leave_array needs."""
         outer = self.current_array
-        self.current_array = TrackedArray() if array is None else array
+        self.current_array = ArrayIteration(array, self.trial_mode)
         return outer
 
-    def leave_array(self, outer: TrackedArray | None) -> None:
+    def leave_array(self, outer: ArrayIteration | None) -> None:
         self.current_array = outer
 
     def select(self, array_name: str, selector: str, item_type: str) -> SelectedItem | None:
@@ -352,7 +483,7 @@ class EncodeContext:
         elif self.current_array is None:
             return None
         else:
-            nth = self.current_array.occurrence if self.current_array is array else self.current_array.index
+            nth = self.current_array.occurrence if self.current_array.array is array else self.current_array.index
         return SelectedItem(array, item_type, nth, items[nth]) if 0 <= nth < len(items) else None
 
     def move_patches(self, first: int, encoder: "BitStreamEncoder", offset: int) -> None:

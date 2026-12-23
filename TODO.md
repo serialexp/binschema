@@ -9,9 +9,9 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
 
-- **Go `CalculateSize()` swallows encode errors** and returns 0. `length_of` a value
-  whose size depends on its surroundings no longer uses it; `sum_of_sizes`,
-  `sum_of_type_sizes` and selectors still do.
+- **Go `CalculateSize()` swallows encode errors** and returns 0. Of the computed
+  fields only `sum_of_sizes` still uses it for values whose size depends on their
+  surroundings.
 
 - **Zig varlength `length_of` a selected item** works only for a whole item of an
   array that comes earlier. Varlength `sum_of_sizes` and `position_of`, and a
@@ -20,8 +20,10 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
 - **A `length_of` in front of a field with back references, with other names written
   in between**, is an encode error in Go, Python, Rust and TypeScript if those names
   change the size. So it is if the length in between puts an `offset_from:
-  current_position` pointer just out of reach. Zig writes the right length. In Rust the error also comes when a
-  nested struct first writes such a name and then the length.
+  current_position` pointer just out of reach. The same goes for the size of an
+  array item (`sum_of_type_sizes`, `length_of ../items[first<T>]`). Zig writes the
+  right length. In Rust the error also comes when a nested struct first writes such
+  a name and then the length.
 
 - **Encoders write strings and byte arrays that start in the middle of a byte, but
   no decoder reads them**: a read of a run of bytes fails there with
@@ -34,15 +36,16 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   harness compares such cases by re-encoding and lists them. Belongs with the API
   decision in T5.
 
-- **A length of a selected item whose own size depends on its place** (a varlength
-  computed from `../` in it, or a back reference) is measured in the wrong context
-  in Go, Python, Rust and TypeScript. For a path like `../head.name` that is a
-  generation error.
+- **A length of a field inside another struct** (`../head.name`,
+  `../items[first<T>].name`) whose size depends on its place (a varlength computed
+  from `../` in it, or a back reference) is a generation error in Go, Python, Rust
+  and TypeScript. The `crc32_of` a whole selected item in Python is still taken of
+  the item as encoded on its own.
 
 - **A varlength `length_of ../field` of a named type or union** works in every
   language if the field comes first. In front of it, Zig refuses at run time.
-  Rust measures such fields one by one, and refuses a varlength in one of them
-  that measures another one.
+  Rust measures such fields one by one, and arrays whose items have to be measured
+  after them. It refuses a varlength in one of them that measures a later one.
 
 - **`from_after_field` content does not know its absolute offset** in Go, Python
   and TypeScript when the length before it is a `varlength`. A position inside

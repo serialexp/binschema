@@ -14,7 +14,7 @@ import {
 } from "./rust-encode-context.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { isPointedTo, isRequiredPointer, pointsToLatest } from "./encode-context.js";
-import { measuredParentPaths, placedSizeFields } from "./length-target.js";
+import { isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, placedSizeFields } from "./length-target.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
 import {
@@ -36,6 +36,7 @@ import {
 const BY_TYPE = "binschema_runtime::context::ByType";
 const ITEM = "binschema_runtime::context::Item";
 const FIELD_SIZE = "binschema_runtime::context::FieldSize";
+const ITEM_SIZES = "binschema_runtime::context::ItemSizes";
 
 const receiver = (place: string) => place.replace(/^\*/, "");
 const borrow = (place: string) => (place.startsWith("*") ? place.slice(1) : `&${place}`);
@@ -400,6 +401,27 @@ function measurePlaced(field: Field, scope: EncodeScope, indent: string, context
   return `${sizeVariable(field)}.measure(|| Ok((${value}).length()))?;`;
 }
 
+/** Whether something asks this struct for sizes of the items of this field that depend on where they are. */
+function hasPlacedItems(field: Field, scope: EncodeScope): boolean {
+  if (scope.context === "ctx" || !isInput(field) || !holdsArray(field, scope.schema)) return false;
+  return measuresItems(field.name, arrayAt(field, "", scope).field.items, scope.schema);
+}
+
+/** The statements that measure those items, with `child_ctx`. */
+function measurePlacedItems(field: Field, scope: EncodeScope, indent: string): string[] {
+  const inner = deeper(indent);
+  const lines = encodeField(field, false, scope, inner);
+  return [
+    `${indent}child_ctx.measure_items("${field.name}", || {`,
+    ...measuringContexts(lines, scope, inner),
+    `${inner}let mut scratch = encoder.continued();`,
+    `${inner}let encoder = &mut scratch;`,
+    ...lines,
+    `${inner}Ok(())`,
+    `${indent}})?;`,
+  ];
+}
+
 /** The statements that write the field at `index`, and that keep the sizes that lengths ask for. */
 function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, indent: string): string[] {
   const { fields, schema } = scope;
@@ -408,8 +430,12 @@ function encodeStructField(index: number, aligned: boolean, scope: EncodeScope, 
   const lines = encodeField(field, aligned, scope, indent);
   // A type in this field may ask for the size of it, or of a field after it. By now more names are written.
   const isLater = fieldNeeds(fields.slice(0, index), schema).records && contextNeeds(field, schema).parents;
-  const stale = isLater ? placed.filter((other) => fields.indexOf(other) >= index && measuredParentPaths(schema).has(other.name)) : [];
-  const measure = stale.map((other) => `${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()")}`);
+  const stale = isLater ? fields.slice(index) : [];
+  const measure = [
+    ...stale.filter((other) => placed.includes(other) && measuredParentPaths(schema).has(other.name))
+      .map((other) => `${indent}${measurePlaced(other, scope, indent, "&child_ctx.as_measuring()")}`),
+    ...stale.filter((other) => hasPlacedItems(other, scope)).flatMap((other) => measurePlacedItems(other, scope, indent)),
+  ];
   if (!placed.includes(field)) return [...measure, ...lines];
   return [
     ...measure,
@@ -484,8 +510,10 @@ function onValue(field: Field, scope: EncodeScope, indent: string, emit: (place:
 }
 
 /** The context for the value of a field, as an argument. A named array is told which field it is. */
-function contextFor(field: Field, { schema, context, arrayName }: EncodeScope): string {
-  if (arrayName !== undefined || arrayAliasDepth(field.type, schema) === 0 || !contextNeeds(field, schema).correlation) return context;
+function contextFor(field: Field, scope: EncodeScope): string {
+  const { schema, context, arrayName } = scope;
+  if (arrayName !== undefined || arrayAliasDepth(field.type, schema) === 0) return context;
+  if (!contextNeeds(field, schema).correlation && !hasPlacedItems(field, scope)) return context;
   return `&${context.replace(/^&/, "")}.with_array_name("${field.name}")`;
 }
 
@@ -828,6 +856,14 @@ function arrayStatements(field: any, place: string, scope: EncodeScope, indent: 
   ];
 }
 
+/** Whether to keep the sizes of the items of this array while it is written, which is up to the struct with the array. */
+function keepsItemSizes(field: any, { schema, context, arrayName }: EncodeScope): boolean {
+  // The code for an array with a type of its own is the same whichever field it is in
+  if (arrayName === "ctx.array_name()") return measuresItems(undefined, field.items, schema);
+  const name = arrayName === undefined ? field.name : JSON.parse(arrayName);
+  return context !== "ctx" && name !== undefined && measuresItems(name, field.items, schema);
+}
+
 function encodeItems(field: any, place: string, scope: EncodeScope, indent: string, aligned: boolean): string[] {
   const { schema } = scope;
   const items = itemField(field);
@@ -848,7 +884,8 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
     if (field.kind !== "byte_length_prefixed") perItem.push(`${inner}encoder.forget_written();`);
     perItem.push(`${inner}positions.push(${itemTypeName(items, "item", schema)}, encoder.byte_offset()${prefix ? ` + ${prefix}` : ""});`);
   }
-  if (contextNeeds(items, schema).correlation) {
+  const keepsSizes = keepsItemSizes(field, scope);
+  if (keepsSizes || contextNeeds(items, schema).correlation) {
     before.push(`${indent}let mut array_ctx = ${scope.context.replace(/^&/, "")}.iterate(${scope.arrayName ?? `"${field.name}"`});`);
     perItem.push(`${inner}let item_ctx = array_ctx.next_item(${itemTypeName(items, "item", schema)});`);
     itemScope = { ...itemScope, context: "item_ctx" };
@@ -882,6 +919,7 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
       ...encodeValue(items, itemPlace, itemScope, deeper(inner), aligned),
       `${inner}}`,
       `${inner}let item_length = item_encoder.whole_byte_length()?;`,
+      ...(keepsSizes ? [`${inner}array_ctx.item_written(item_length * 8)?;`] : []),
       `${inner}${emitLengthWrite(itemLengthType, undefined, "item_length", rustEndianness)}`,
       `${inner}encoder.append_content(&item_encoder);`,
       `${indent}}`,
@@ -891,7 +929,9 @@ function encodeItems(field: any, place: string, scope: EncodeScope, indent: stri
     ...before,
     `${indent}for item in ${receiver(place)}.iter() {`,
     ...perItem,
+    ...(keepsSizes ? [`${inner}let start_of_item = encoder.bit_offset();`] : []),
     ...encodeValue(items, itemPlace, itemScope, inner, aligned && itemsAligned(field, schema)),
+    ...(keepsSizes ? [`${inner}array_ctx.item_written(encoder.bit_offset() - start_of_item)?;`] : []),
     `${indent}}`,
   ];
 }
@@ -906,9 +946,17 @@ function onTarget(target: Field, scope: EncodeScope, absent: string, emit: (plac
   return `match &${path} { Some(target) if ${conditionOf(target, scope)} => ${emit("*target")}, _ => ${absent} }`;
 }
 
+/** What a length in a measuring encode is as long as the size that it holds is not known. Its own width may not depend on that. */
+function whileMeasuring(field: Field): string {
+  const { computed } = field as any;
+  return field.type === "varlength"
+    ? `return Err(BinSchemaError::InvalidValue("The width of the length '${field.name}' depends on the size of '${computed.target}', which is not known yet".to_string()))`
+    : String(Math.max(0, -(computed.offset ?? 0)));
+}
+
 /** What to do about a target that is not there. A measuring encode goes on: its context may lack what the real one has. */
-function missingTarget(message: string, whileMeasuring = "0"): string {
-  return `if ctx.is_measuring() { ${whileMeasuring} } else { return Err(BinSchemaError::InvalidValue("${message}".to_string())) }`;
+function missingTarget(message: string, standIn = "0"): string {
+  return `if ctx.is_measuring() { ${standIn} } else { return Err(BinSchemaError::InvalidValue("${message}".to_string())) }`;
 }
 
 function encodeComputed(field: Field, scope: EncodeScope, indent: string): string[] {
@@ -939,10 +987,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     if (!parent) throw new Error(`${computed.type} target '${target}' must be a parent reference (../)`);
     const { levelsUp, fieldName } = parent;
     // It may be what is being measured, with this field in it
-    const whileMeasuring = computed.type !== "length_of" ? "0"
-      : field.type === "varlength" ? `return Err(BinSchemaError::InvalidValue("The width of the length '${field.name}' depends on the size of '${target}', which is not known yet".to_string()))`
-      : String(Math.max(0, -(computed.offset ?? 0)));
-    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, whileMeasuring);
+    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, computed.type === "length_of" ? whileMeasuring(field) : "0");
     return `match ctx.get_parent_field(${levelsUp}, "${readName(fieldName, computed)}") { Some(field) => field.${call}, None => ${missing} }`;
   };
   if (computed.type === "sum_of_sizes") {
@@ -951,7 +996,18 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
       ...computed.targets.map((target: string) => `${indent}${variable} += ${parentValue(target, "length()")};`),
     ];
   }
-  if (computed.type === "sum_of_type_sizes") return bind(parentValue(computed.target, `size_of_type("${computed.element_type}")`));
+  if (computed.type === "sum_of_type_sizes") {
+    const { target, element_type: elementType } = computed;
+    const parent = parseParentPath(target);
+    if (!parent) throw new Error(`sum_of_type_sizes target '${target}' must be a parent reference (../)`);
+    const standIn = isPlacedItem(parent.fieldName, elementType, scope.schema) ? whileMeasuring(field) : "0";
+    return [
+      `${indent}let ${variable} = match ctx.get_parent_field(${parent.levelsUp}, "${parent.fieldName}").and_then(|array| array.size_of_type("${elementType}", ctx)) {`,
+      `${indent}    Some(size) => size,`,
+      `${indent}    None => ${missingTarget(`The sizes of the ${elementType} items in '${target}' are not known`, standIn)},`,
+      `${indent}};`,
+    ];
+  }
 
   const target = computed.target as string;
   const selector = parseSelector(target);
@@ -962,7 +1018,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     throw new Error(`Rust generator does not yet support computed type '${computed.type}' (field: ${field.name})`);
   }
   const call = computed.type === "crc32_of" ? "crc32()?" : "length()";
-  if (selector) return selectedValue(computed, selector, call, variable, indent);
+  if (selector) return selectedValue(field, selector, call, variable, scope.schema, indent);
   if (parseParentPath(target)) return bind(parentValue(target, call));
 
   const targetField = scope.fields.find((f) => f.name === target);
@@ -1037,22 +1093,24 @@ function checksummedBytes(target: any, place: string, scope: EncodeScope): strin
 }
 
 /** Binds `variable` to the length or checksum of what a selector picks. */
-function selectedValue(computed: any, selector: SelectorTarget, call: string, variable: string, indent: string): string[] {
+function selectedValue(field: Field, selector: SelectorTarget, call: string, variable: string, schema: BinarySchema, indent: string): string[] {
+  const { computed } = field as any;
   const { levelsUp, arrayPath, filterType, itemField: subField } = selector;
   if (computed.type === "crc32_of" && !subField) {
     throw new Error(`Rust generator does not support crc32_of a whole ${selector.selector}<${filterType}> item, only of one of its fields`);
   }
   const corresponding = selector.selector === "corresponding";
   const pick = corresponding ? `get(${variable}_index)` : `${selector.selector}()`;
-  const missing = missingTarget(`${selector.selector}<${filterType}> selector found no item in '${arrayPath}'`);
+  const isPlaced = !subField && isPlacedItem(arrayPath, filterType, schema);
+  const missing = missingTarget(`${selector.selector}<${filterType}> selector found no item in '${arrayPath}'`, isPlaced ? whileMeasuring(field) : "0");
   return [
     ...(corresponding ? [`${indent}let ${variable}_index = ctx.correlation_index(${levelsUp}, "${arrayPath}")?;`] : []),
     `${indent}let ${variable} = match ctx`,
     `${indent}    .get_parent_field(${levelsUp}, "${arrayPath}")`,
     `${indent}    .and_then(|array| array.items_of_type("${filterType}").${pick})`,
-    ...(subField ? [`${indent}    .and_then(|item| item.field("${readName(subField, computed)}"))`] : []),
+    `${indent}    .and_then(|item| item.${subField ? `field("${readName(subField, computed)}")` : "encoded_size(ctx)"})`,
     `${indent}{`,
-    `${indent}    Some(selected) => selected.${subField ? call : "encoded_size()"},`,
+    `${indent}    Some(selected) => ${subField ? `selected.${call}` : "selected"},`,
     `${indent}    None => ${missing},`,
     `${indent}};`,
   ];
@@ -1153,7 +1211,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     if (itemReads) {
       add("value", (place, inner) => {
         const array = arrayAt(field, place, scope);
-        return arrayItems(array.field, array.place, itemReads, "&measuring_ctx", array.scope, inner);
+        return arrayItems(array.field, array.place, itemReads, hasPlacedItems(field, scope), "&measuring_ctx", array.scope, inner);
       });
     }
     for (const aspect of reads.fields.get(name) ?? []) {
@@ -1166,6 +1224,8 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
       add(aspect, (place, inner) => fieldValue(field, place, aspect, "&measuring_ctx", scope, inner));
     }
   }
+  // Fails for a path to a field that `measuring_ctx` would give the wrong size of
+  measuredParentFields(fields, schema);
   for (const [path, aspects] of reads.fields) {
     if (!path.includes(".")) continue;
     for (const aspect of aspects) {
@@ -1177,7 +1237,9 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
   const list = (entries: string[]) => (entries.length === 0
     ? "vec![]"
     : ["vec![", ...entries.map((entry) => `${deeper(indent)}${entry},`), `${indent}]`].join("\n"));
-  if (measured.length === 0) return [`${indent}let child_ctx = ctx.extend_with_parent(${list(known)});`];
+  // These may depend on all fields
+  const measureItems = fields.filter((field) => hasPlacedItems(field, scope)).flatMap((field) => measurePlacedItems(field, scope, indent));
+  if (measured.length === 0) return [`${indent}let child_ctx = ctx.extend_with_parent(${list(known)});`, ...measureItems];
   return [
     `${indent}let mut parent_fields: Vec<(&'static str, FieldValue)> = ${list(known)};`,
     ...(mentions(measured, "measuring_ctx") ? [
@@ -1186,6 +1248,7 @@ function parentFrame(scope: EncodeScope, indent: string): string[] {
     ] : []),
     ...measured.map((entry) => `${indent}parent_fields.push(${entry});`),
     `${indent}let child_ctx = ctx.extend_with_parent(parent_fields);`,
+    ...measureItems,
   ];
 }
 
@@ -1298,13 +1361,13 @@ function encodedLength(field: any, place: string, context: string, scope: Encode
   return `${receiver(place)}.encode_with_context(${needs.parents ? context : "&ctx.as_measuring()"})?.len()`;
 }
 
-/** The `FieldValue::Items` of an array, with what selectors and size sums read of the items. */
-function arrayItems(field: any, place: string, read: ItemReads, context: string, scope: EncodeScope, indent: string): string {
+/** The `FieldValue::Items` of an array, with what selectors and size sums read of the items. The sizes are for later if they are `placed`. */
+function arrayItems(field: any, place: string, read: ItemReads, placed: boolean, context: string, scope: EncodeScope, indent: string): string {
   const { schema } = scope;
   const items = itemField(field);
   const inner = deeper(indent);
   const innermost = deeper(inner);
-  const size = read.size ? encodedLength(items, "*item", context, scope, innermost) : "0";
+  const size = read.size && !placed ? encodedLength(items, "*item", context, scope, innermost) : "0";
 
   /** The fields of the item bound to `base` that something reads, or null if it has none of them. */
   const readFields = (typeName: string, base: string, at: string): string | null => {
@@ -1334,10 +1397,17 @@ function arrayItems(field: any, place: string, read: ItemReads, context: string,
   return [
     `{`,
     `${inner}let mut items = ${BY_TYPE}::new();`,
-    `${inner}for item in ${receiver(place)}.iter() {`,
-    `${innermost}let size = ${size};`,
-    `${innermost}let fields = ${fields};`,
-    `${innermost}items.push(${itemTypeName(items, "item", schema)}, ${ITEM}::new(size, fields));`,
+    ...(placed ? [
+      `${inner}let sizes = ${ITEM_SIZES}::new();`,
+      `${inner}for (index, item) in ${receiver(place)}.iter().enumerate() {`,
+      `${innermost}let fields = ${fields};`,
+      `${innermost}items.push(${itemTypeName(items, "item", schema)}, ${ITEM}::placed(&sizes, index, fields));`,
+    ] : [
+      `${inner}for item in ${receiver(place)}.iter() {`,
+      `${innermost}let size = ${size};`,
+      `${innermost}let fields = ${fields};`,
+      `${innermost}items.push(${itemTypeName(items, "item", schema)}, ${ITEM}::new(size, fields));`,
+    ]),
     `${inner}}`,
     `${inner}FieldValue::Items(items)`,
     `${indent}}`,
