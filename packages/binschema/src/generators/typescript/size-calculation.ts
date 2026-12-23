@@ -20,6 +20,7 @@ import { missingConditionalMessage, needsConditionalValue } from "../conditional
 import { deltaBetween, deltaOperand, deltaZero } from "./delta.js";
 import { hasBackReferences } from "../encode-context.js";
 import { tracksMeasuring } from "./encode-context.js";
+import { lengthTargetEncoding } from "../length-target.js";
 import { bitWidthOf, fixedWidthOf, joinBitRuns, measurableFields, measuredSibling, mustEncodeToMeasure } from "../measurable-size.js";
 import { assertNever, isBuiltinFieldType } from "../../schema/field-types.js";
 
@@ -94,11 +95,11 @@ function generateUnconditionalFieldSize(
     let length: string;
     if (field.computed.type === "count_of") {
       length = `${targetExpr}.length`;
-    } else if (field.computed.encoding) {
-      length = `new globalThis.TextEncoder().encode(${targetExpr}).length`;
+    } else if (field.computed.encoding || sibling.type === "string") {
+      length = `Number(__bs.lengthOf(${targetExpr}, "${lengthTargetEncoding(field, containingFields, schema)}"))`;
     } else if (schema.types[sibling.type]) {
       length = `new ${encoderClassName(sibling.type)}().calculateSize(${targetExpr})`;
-    } else if (["string", "array", "bytes"].includes(sibling.type)) {
+    } else if (["array", "bytes"].includes(sibling.type)) {
       length = `${targetExpr}.length`;
     } else {
       length = `Number(${targetExpr})`;

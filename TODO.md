@@ -44,9 +44,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   Rust measures such fields one by one, and refuses a varlength in one of them
   that measures another one.
 
-- **`computed.encoding` on a `length_of` a named string** next to it counts the text
-  in TypeScript, and is ignored by the other generators.
-
 - **`from_after_field` content does not know its absolute offset** in Go, Python
   and TypeScript when the length before it is a `varlength`. A position inside
   it is a generation error or refused at run time. Zig moves the positions after

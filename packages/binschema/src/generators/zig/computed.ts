@@ -255,15 +255,16 @@ export function schemaHasAncestorFieldRefs(schema: any): boolean {
  * reference generator's "int target → use the value" rule). Returns null for
  * fields that can't be a plain synchronous length target (structs, bool/float,
  * sub-byte) — a child referencing one will fault at runtime rather than silently
- * miscompute.
+ * miscompute. With an `encoding`, it is the length of the text in that.
  */
-function frameLengthCall(field: any, ctx: EmitCtx, frameVar: string): string | null {
+function frameLengthCall(field: any, ctx: EmitCtx, frameVar: string, encoding?: string): string | null {
   if (!field.name || field.computed || field.const !== undefined) return null;
+  const name = textName(field.name, encoding);
   const { schema } = ctx;
   const access = `${ctx.selfPath}.${zigFieldName(field.name)}`;
-  const setLen = `setLength(${frameVar}, "${field.name}", ${lengthOf(field, access, ctx)})`;
+  const setLen = `setLength(${frameVar}, "${name}", ${lengthOf(field, access, ctx, encoding)})`;
   if (INT_FIELD_TYPES.has(field.type)) {
-    return `setScalarLength(${frameVar}, "${field.name}", ${field.conditional ? `(${access} orelse 0)` : access})`;
+    return `setScalarLength(${frameVar}, "${name}", ${field.conditional ? `(${access} orelse 0)` : access})`;
   }
   if (field.type === "string" || field.type === "bytes" || field.type === "array") {
     return setLen;
@@ -282,20 +283,46 @@ function sliceOf(field: any, access: string, schema: any): string {
   return typeof field?.type === "string" && isRecursiveArray(field.type, schema) ? `${access}.value` : access;
 }
 
-/** The number of items of an array or bytes value, or of bytes that a string takes in its encoding. */
-function valueLength(field: any, access: string, schema: any): string {
+/** The name in a frame of a field, or of its text in an encoding that a length_of states. */
+function textName(name: string, encoding: string | undefined): string {
+  return encoding ? `${name}:${encoding}` : name;
+}
+
+const textEncodingsCache = new WeakMap<object, ReadonlyMap<string, ReadonlySet<string>>>();
+
+/** The encodings in which a `length_of` in another struct counts the text of a field, by the name of the field. */
+function textEncodings(schema: any): ReadonlyMap<string, ReadonlySet<string>> {
+  const known = textEncodingsCache.get(schema);
+  if (known) return known;
+  const encodings = new Map<string, Set<string>>();
+  for (const { sequence } of Object.values(schema.types) as any[]) {
+    for (const { computed } of sequence ?? []) {
+      if (computed?.type !== "length_of" || !computed.encoding || !(isParentRef(computed.target) || isSelector(computed.target))) continue;
+      const [name] = computed.target.match(/\w+$/) ?? [];
+      if (name) encodings.set(name, (encodings.get(name) ?? new Set()).add(computed.encoding));
+    }
+  }
+  textEncodingsCache.set(schema, encodings);
+  return encodings;
+}
+
+/**
+ * The number of items of an array or bytes value, or of bytes that a string takes in
+ * `textEncoding`, which is its own if not given.
+ */
+function valueLength(field: any, access: string, schema: any, textEncoding?: string): string {
   const definition = field?.type in schema.types ? resolveAlias(schema, field.type) : field;
-  const encoding = definition?.type === "string" ? definition.encoding ?? "utf8" : "utf8";
+  const encoding = definition?.type === "string" ? textEncoding ?? definition.encoding ?? "utf8" : "utf8";
   if (encoding === "latin1") return `(try ${RT}.latin1Length(${access}))`;
   if (isUtf16Encoding(encoding)) return `(try ${RT}.utf16Length(${access}))`;
   return `${sliceOf(field, access, schema)}.len`;
 }
 
 /** The length of a string, bytes or array field; 0 for a conditional one that is not written. */
-function lengthOf(field: any, access: string, ctx: EmitCtx): string {
-  if (!field?.conditional) return valueLength(field, access, ctx.schema);
+function lengthOf(field: any, access: string, ctx: EmitCtx, encoding?: string): string {
+  if (!field?.conditional) return valueLength(field, access, ctx.schema, encoding);
   const condition = translateConditional(field.conditional, ctx.selfPath, ctx.fields, ctx.schema);
-  const length = `if (${access}) |present| ${valueLength(field, "present", ctx.schema)} else 0`;
+  const length = `if (${access}) |present| ${valueLength(field, "present", ctx.schema, encoding)} else 0`;
   return `(if (${condition}) (${length}) else 0)`;
 }
 
@@ -312,8 +339,10 @@ export function emitFrameLengthRegistration(
 ): string[] {
   const lines: string[] = [];
   for (const f of fields) {
-    const call = frameLengthCall(f, ctx, frameVar);
-    if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
+    for (const encoding of [undefined, ...(textEncodings(ctx.schema).get(f.name) ?? [])]) {
+      const call = frameLengthCall(f, ctx, frameVar, encoding);
+      if (call !== null) lines.push(`${indent}try ${CTX}.${call};`);
+    }
     if (hasEncodedLength(f, ctx.schema)) lines.push(`${indent}try ${CTX}.setMeasured(${frameVar}, "${f.name}");`);
   }
   return lines;
@@ -355,14 +384,15 @@ export function fieldEndVar(name: string): string {
 }
 
 /**
- * Does a same-struct `length_of <target>` need a measure-then-patch (a u32
+ * Does this same-struct `length_of` need a measure-then-patch (a u32
  * placeholder back-patched with the target's encoded byte span) rather than the
  * synchronous `.len` write? True when the target has a named type, whose length is
  * its encoded size, or is an inline discriminated_union / choice. Inline strings,
- * bytes and arrays are measured by their content, which is known up front.
+ * bytes and arrays are measured by their content, which is known up front, and so is any
+ * text in an encoding that the length states.
  */
-export function lengthOfNeedsMeasure(target: string, schema: any, fields: any[] | undefined): boolean {
-  if (!fields) return false;
+export function lengthOfNeedsMeasure({ target, encoding }: any, schema: any, fields: any[] | undefined): boolean {
+  if (!fields || encoding) return false;
   const tf = fields.find((f) => f.name === target);
   if (!tf) return false;
   if (tf.type === "discriminated_union" || tf.type === "choice") return true;
@@ -427,7 +457,7 @@ export function isBackpatched(field: any, ctx: EmitCtx): boolean {
   if (c?.from_after_field) return true;
   if (!c?.target || isParentRef(c.target) || isSelector(c.target)) return false;
   return c.type === "position_of" || c.type === "crc32_of"
-    || (c.type === "length_of" && lengthOfNeedsMeasure(c.target, ctx.schema, ctx.fields));
+    || (c.type === "length_of" && lengthOfNeedsMeasure(c, ctx.schema, ctx.fields));
 }
 
 /** The placeholder of a back-patched field, null when its condition fails. */
@@ -503,15 +533,17 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       if (sel.subPath?.includes(".")) {
         throw new ZigNotImplemented(`${t} selector nested sub-path '.${sel.subPath}'`);
       }
-      return emitSelectorFramePatch(field, intType, sel, e, "selector_length", indent, offset, t === "count_of" || computed.encoding !== undefined);
+      const text = { ...sel, subPath: sel.subPath && textName(sel.subPath, computed.encoding) };
+      return emitSelectorFramePatch(field, intType, text, e, "selector_length", indent, offset, t === "count_of" || computed.encoding !== undefined);
     }
     const [, up, path] = target.match(/^((?:\.\.\/)+)(\w+(?:\.\w+)*)$/) ?? [];
-    if (t === "length_of" && path && !computed.encoding && (path.includes(".") || measuredParentPaths(ctx.schema).has(path))) {
+    if (t === "length_of" && path && (path.includes(".") || (!computed.encoding && measuredParentPaths(ctx.schema).has(path)))) {
+      const name = textName(path, computed.encoding);
       // The encoded size of a field may only be known later: that needs a slot
       const length = uniqueVar("_length");
       const frame = uniqueVar("_frame");
       const lines = [
-        `${indent}switch (try ${CTX}.lengthOfParent(${up.length / 3}, "${path}")) {`,
+        `${indent}switch (try ${CTX}.lengthOfParent(${up.length / 3}, "${name}")) {`,
         `${indent}    .known => |${length}| {`,
         ...writeValue(length).map((line) => `        ${line}`),
         `${indent}    },`,
@@ -523,7 +555,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
         lines.push(
           `${indent}    .later => |${frame}| try ${CTX}.addDeferredPatch(.{ .parent_length = .{ ` +
             `.slot = try ${ENC}.placeholder${PLACEHOLDER_SUFFIX[intType]}(), .endianness = ${e}, ` +
-            `.frame = ${frame}, .path = "${path}", .offset = ${offset} } }),`,
+            `.frame = ${frame}, .path = "${name}", .offset = ${offset} } }),`,
         );
       }
       return [...lines, `${indent}}`];
@@ -534,7 +566,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       // length_of value into its frame before encoding children (array/string
       // element-or-byte count, or a scalar's value), so it is available
       // synchronously here. See `emitFrameLengthRegistration`.
-      const read = `(${CTX}.parentLength(${parent.levels}, "${parent.name}") orelse return ${ERR}.SchemaMismatch)`;
+      const read = `(${CTX}.parentLength(${parent.levels}, "${textName(parent.name, computed.encoding)}") orelse return ${ERR}.SchemaMismatch)`;
       return writeValue(read);
     }
     if (isParentRef(target)) {
@@ -543,7 +575,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     // length_of a struct / discriminated_union / choice has no synchronous `.len`:
     // reserve a fixed-width slot now and back-patch it with the target's encoded
     // byte span once it has been written (emitComputedBackpatch).
-    if (t === "length_of" && lengthOfNeedsMeasure(target, ctx.schema, ctx.fields)) {
+    if (t === "length_of" && lengthOfNeedsMeasure(computed, ctx.schema, ctx.fields)) {
       // Measuring a struct/DU/choice byte span needs a back-patchable fixed slot;
       // a varlength prefix has no fixed width, so this shape isn't expressible.
       if (isVarlen) {
@@ -554,7 +586,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
     // Same-struct: string/bytes -> byte length; array -> element count. Both map
     // to the Zig slice `.len`, and the value is known from the input directly.
     const targetField = ctx.fields?.find((f) => f.name === target);
-    return writeValue(lengthOf(targetField, `${ctx.selfPath}.${zigFieldName(target)}`, ctx));
+    return writeValue(lengthOf(targetField, `${ctx.selfPath}.${zigFieldName(target)}`, ctx, computed.encoding));
   }
 
   if (t === "position_of") {
@@ -761,7 +793,7 @@ export function computedTargets(fields: any[], schema?: any): ComputedTargets {
     if (!c || !c.target || isParentRef(c.target) || isSelector(c.target)) continue;
     if (c.type === "position_of") posTargets.add(c.target);
     if (c.type === "crc32_of") crcTargets.add(c.target);
-    if (c.type === "length_of" && lengthOfNeedsMeasure(c.target, schema, fields)) lenTargets.add(c.target);
+    if (c.type === "length_of" && lengthOfNeedsMeasure(c, schema, fields)) lenTargets.add(c.target);
   }
   return { posTargets, crcTargets, lenTargets };
 }

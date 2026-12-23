@@ -201,18 +201,19 @@ export function takesContext(needs: ContextNeeds): boolean {
 
 /**
  * What a computed field can read of a field that another struct holds: its number or count
- * of items ("value"), what a length_of it gives, its encoded size, or its encoded content.
+ * of items ("value"), what a length_of it gives, its encoded size, its encoded content, or
+ * the size of its text in an encoding that the length_of states.
  */
-export type Aspect = "value" | "length" | "size" | "content";
+export type Aspect = "value" | "length" | "size" | "content" | `text_${string}`;
 
 /** What the computed fields of a schema read of a field that another struct holds. */
 export type FieldReads = Set<Aspect>;
 
-function aspectOf(computedType: string): Aspect {
-  switch (computedType) {
+function aspectOf({ type, encoding }: any): Aspect {
+  switch (type) {
     case "crc32_of": return "content";
     case "sum_of_sizes": return "size";
-    case "length_of": return "length";
+    case "length_of": return encoding ? `text_${encoding}` : "length";
     default: return "value";
   }
 }
@@ -222,9 +223,9 @@ export function aspectName(name: string, aspect: Aspect): string {
   return aspect === "value" ? name : `${name}.${aspect}`;
 }
 
-/** The name in the context of what a computed field of this type reads of the field `name`. */
-export function readName(name: string, computedType: string): string {
-  return aspectName(name, aspectOf(computedType));
+/** The name in the context of what a computed field reads of the field `name`. */
+export function readName(name: string, computed: any): string {
+  return aspectName(name, aspectOf(computed));
 }
 
 /** What they read of an array item. */
@@ -263,8 +264,8 @@ export function outerReads(schema: BinarySchema): OuterReads {
   if (cached) return cached;
 
   const reads: OuterReads = { fields: new Map(), items: new Map(), positions: new Set(), fieldPositions: new Set(), positionsVaryInSize: false };
-  const readField = (fields: Map<string, FieldReads>, name: string, computedType: string) => {
-    entry(fields, name, () => new Set()).add(aspectOf(computedType));
+  const readField = (fields: Map<string, FieldReads>, name: string, computed: any) => {
+    entry(fields, name, () => new Set()).add(aspectOf(computed));
   };
   const itemReads = (array: string) => entry(reads.items, array, () => ({ size: false, fields: new Map() }));
 
@@ -278,13 +279,13 @@ export function outerReads(schema: BinarySchema): OuterReads {
           const { arrayPath, itemField } = selector;
           if (computed.type === "position_of") reads.positions.add(arrayPath);
           else if (computed.type === "sum_of_type_sizes" || !itemField) itemReads(arrayPath).size = true;
-          else readField(itemReads(arrayPath).fields, itemField, computed.type);
+          else readField(itemReads(arrayPath).fields, itemField, computed);
         } else if (parent && computed.type === "sum_of_type_sizes") {
           itemReads(parent.fieldName).size = true;
         } else if (parent && computed.type === "position_of") {
           reads.fieldPositions.add(parent.fieldName);
         } else if (parent) {
-          readField(reads.fields, parent.fieldName, computed.type);
+          readField(reads.fields, parent.fieldName, computed);
         }
       }
     }

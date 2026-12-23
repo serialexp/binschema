@@ -2,7 +2,7 @@
 // ABOUTME: Conditional fields, length prefix sizes, array items and inline optional values
 
 import type { BinarySchema, Field } from "../schema/binary-schema.js";
-import { arrayAliasDepth } from "../schema/type-alias.js";
+import { aliasDepth, arrayAliasDepth } from "../schema/type-alias.js";
 import { convertConditionalToRust, isFieldConditional } from "./rust-expression.js";
 
 /**
@@ -51,6 +51,12 @@ export function callOnTarget(target: Field | undefined, path: string, call: stri
 /** The number of elements of the array that a `count_of` field counts. An alias is a struct around what it stands for. */
 export function countOfTarget(target: Field | undefined, path: string, allFields: Field[], schema: BinarySchema): string {
   return callOnTarget(target, path, `${"value.".repeat(arrayAliasDepth((target as any)?.type, schema))}len()`, "0", allFields, schema);
+}
+
+/** What leads from a field of this type to its text: a type that names a string is a tuple struct, an alias of that a struct around it. */
+export function textPath(typeName: string, schema: BinarySchema): string {
+  const depth = aliasDepth(typeName, "string", schema);
+  return depth === 0 ? "" : `${".value".repeat(depth - 1)}.0`;
 }
 
 /** The field that the value of an optional is coded as: named after the optional, with its endianness unless it has its own. */

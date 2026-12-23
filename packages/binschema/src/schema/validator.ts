@@ -12,6 +12,7 @@
 import { BinarySchema, Field, TypeDef, isEnumType, isSignedVarlengthEncoding } from "./binary-schema.js";
 import { ARRAY_ITER_SUFFIX } from "../generators/typescript/shared.js";
 import { pointerUses } from "../generators/encode-context.js";
+import { targetFields } from "../generators/length-target.js";
 import { rootFields, rootPath } from "../generators/root-values.js";
 import { fieldIdBits } from "./field-id.js";
 import { BUILTIN_FIELD_TYPES } from "./field-types.js";
@@ -515,6 +516,16 @@ function validateComputedField(
   // Handle cross-struct references
   const targetRef = computed.target!;
 
+  if ((computed as any).encoding) {
+    const targets = targetFields(targetRef, parentFields, schema);
+    if (computed.type !== "length_of" || (targets.length > 0 && !targets.some((target) => resolveAlias(target, schema)?.type === "string"))) {
+      errors.push({
+        path: `${path} (${field.name})`,
+        message: `'encoding' is for the length of a string: ${computed.type} '${targetRef}' is not one`
+      });
+    }
+  }
+
   // Check for parent reference (../)
   if (targetRef.startsWith('../')) {
     // Parent field reference - cannot validate at schema level
@@ -561,24 +572,8 @@ function validateComputedField(
       return;
     }
 
-    // Validate target type based on computation type
-    if (computed.type === "length_of") {
-      const targetType = (targetField as any).type;
-
-      // length_of computes byte length of any type (arrays, strings, composite types)
-      // No type restriction needed - all encoded values have a byte length
-
-      // If target is a string and encoding is specified, validate encoding
-      if (targetType === "string" && computed.encoding) {
-        const targetEncoding = (targetField as any).encoding;
-        if (!targetEncoding) {
-          errors.push({
-            path: `${path} (${field.name})`,
-            message: `Computed field specifies encoding '${computed.encoding}' but target string '${targetRef}' has no encoding`
-          });
-        }
-      }
-    } else if (computed.type === "crc32_of") {
+    // Validate target type based on computation type. Anything has a length.
+    if (computed.type === "crc32_of") {
       const targetType = (targetField as any).type;
 
       // Target must be array of uint8 (byte array)

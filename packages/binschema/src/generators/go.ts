@@ -7,7 +7,7 @@ import { fieldIdBits } from "../schema/field-id.js";
 import { inlineNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
-import { arrayAliasDepth } from "../schema/type-alias.js";
+import { aliasDepth, arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
@@ -316,6 +316,7 @@ function generateComputedValue(
       const targetField = containingFields?.find(f => f.name === target) as any;
       const targetType = targetField?.type;
       const targetTypeDef = schema?.types[targetType] as any;
+      if (computed.encoding) return goStringBytesExpr(computed.encoding, `m.${goFieldName}${goTextPath(targetType, schema!)}`);
       if (targetTypeDef) {
         return isStringTypeAlias(targetType, schema!)
           ? goStringSizeExpr(targetTypeDef, `m.${goFieldName}`)
@@ -2115,6 +2116,14 @@ function goStringBytesExpr(encoding: string | undefined, valueExpr: string): str
     case "ascii": return `utf8.RuneCountInString(${valueExpr})`;
     default: return `len(${valueExpr})`;
   }
+}
+
+/** What leads from a value of this type to its text: an alias is a struct around it, except where it is a Go string. */
+function goTextPath(typeName: string, schema: BinarySchema): string {
+  const depth = aliasDepth(typeName, "string", schema);
+  let innermost = typeName;
+  for (let i = 1; i < depth; i++) innermost = (schema.types[innermost] as any).type;
+  return ".Value".repeat(depth > 0 && isStringTypeAlias(innermost, schema) ? depth - 1 : depth);
 }
 
 /** Go int expression for the encoded size of a string, with its prefix or terminator. */

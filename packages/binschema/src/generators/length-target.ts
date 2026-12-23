@@ -135,19 +135,7 @@ export function lengthTargetEncoding(field: Field, fields: readonly Field[] | un
   if (encoding) return encoding;
   if (typeof target !== "string") return "utf8";
 
-  const [, itemType, itemPath] = target.match(/\[\w+<(\w+)>\]\.(.+)$/) ?? [];
-  let candidates: any[];
-  if (itemType) {
-    candidates = fieldAt(itemPath.split("."), fieldsOf(itemType, schema), schema);
-  } else if (target.startsWith("../")) {
-    // Which struct is meant depends on where this one is used
-    const path = target.replace(/^(\.\.\/)+/, "").split(".");
-    candidates = Object.keys(schema.types).flatMap((name) => fieldAt(path, fieldsOf(name, schema), schema));
-  } else {
-    candidates = fieldAt(target.split("."), fields ?? [], schema);
-  }
-
-  const encodings = new Set(candidates.map(stringEncoding).filter((found) => found !== undefined));
+  const encodings = new Set(targetFields(target, fields, schema).map(stringEncoding).filter((found) => found !== undefined));
   if (encodings.size > 1) {
     throw new Error(
       `length_of '${target}' in field '${field.name}': fields of that name have different encodings (${[...encodings].join(", ")}). `
@@ -155,6 +143,18 @@ export function lengthTargetEncoding(field: Field, fields: readonly Field[] | un
     );
   }
   return [...encodings][0] ?? "utf8";
+}
+
+/** The fields that the target of a computed field in a struct with these `fields` may be. */
+export function targetFields(target: string, fields: readonly Field[] | undefined, schema: BinarySchema): any[] {
+  const [, itemType, itemPath] = target.match(/\[\w+<(\w+)>\]\.(.+)$/) ?? [];
+  if (itemType) return fieldAt(itemPath.split("."), fieldsOf(itemType, schema), schema);
+  if (target.startsWith("../")) {
+    // Which struct is meant depends on where this one is used
+    const path = target.replace(/^(\.\.\/)+/, "").split(".");
+    return Object.keys(schema.types).flatMap((name) => fieldAt(path, fieldsOf(name, schema), schema));
+  }
+  return fieldAt(target.split("."), fields ?? [], schema);
 }
 
 /** The field at the end of a path of field names, as a list of one or none. */

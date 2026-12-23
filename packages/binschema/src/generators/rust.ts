@@ -11,7 +11,7 @@ import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import {
   countOfTarget, callOnTarget, itemField, optionalValue,
-  rustLengthPrefixSizeExpr,
+  rustLengthPrefixSizeExpr, textPath,
 } from "./rust-common.js";
 import {
   generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
@@ -1806,7 +1806,10 @@ function generateComputeComputedValue(
     const targetPath = `${selfRef}.${targetRust}`;
     const lines: string[] = [];
 
-    if (["choice", "discriminated_union"].includes(targetField.type as string)) {
+    if (computed.encoding) {
+      const text = `${textPath(targetField.type, schema)}.${stringLengthCall(computed.encoding)}`.slice(1);
+      lines.push(`${indent}let ${computedVarName}: usize = ${callOnTarget(targetField, targetPath, text, "0", allFields, schema)};`);
+    } else if (["choice", "discriminated_union"].includes(targetField.type as string)) {
       // Union — needs encoding to measure. Use unwrap_or_default
       // so the From<Input> for Output path is infallible. If encoding fails,
       // the Output's len field will be 0 — which is wrong, but the subsequent

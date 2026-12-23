@@ -1516,7 +1516,9 @@ function generateLengthCalculation(field: any, target: string, targetAccess: str
     targetFieldDef.type === 'choice'
   );
 
-  if (resolvedType && schema.types[resolvedType]) {
+  if (field.computed.encoding) {
+    code += `${indent}${lengthVar} = _logical_length(_target_val_${field.name}, ${encoding})\n`;
+  } else if (resolvedType && schema.types[resolvedType]) {
     // Schema-typed target — trial-encode via the dedicated encoder.
     const encClass = `${toPascalCase(resolvedType)}Encoder`;
     const context = needsEncodeContext(resolvedType, schema) ? ", _ctx.measuring()" : "";

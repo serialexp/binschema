@@ -403,7 +403,7 @@ function measuredLengths(fields: any[], schema: any): MeasuredLength[] {
     if (c?.type !== "length_of" || field.type !== "varlength") return [];
     if (c.from_after_field) return [{ index, first: index + 1, last: fields.length - 1 }];
     // The content of a string, bytes or array has a length that is known up front
-    if (!c.target || isParentRef(c.target) || isSelector(c.target) || !lengthOfNeedsMeasure(c.target, schema, fields)) return [];
+    if (!c.target || isParentRef(c.target) || isSelector(c.target) || !lengthOfNeedsMeasure(c, schema, fields)) return [];
     const target = fields.findIndex((f: any) => f.name === c.target);
     if (target < index) throw new ZigNotImplemented(`varlength length_of target '${c.target}' in front of its length`);
     return [{ index, first: target, last: target }];

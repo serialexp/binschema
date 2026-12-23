@@ -115,7 +115,7 @@ const ComputedFieldSchema = z.strictObject({
     description: "Type name of array elements to sum sizes of. Used by sum_of_type_sizes"
   }),
   encoding: StringEncodingSchema.optional().meta({
-    description: "For length_of with string targets: encoding to use for byte length calculation (defaults to field's encoding)"
+    description: "For length_of a string: count the bytes of its text in this encoding, without prefix or terminator, also if the string has a type of its own. By default an inline string counts in its own encoding, and one of a named type as its encoded size"
   }),
   offset: z.number().int().optional().meta({
     description: "For length_of: add this value to the computed length. Used for ASN.1 BIT STRING where length includes unused_bits byte (offset: 1)"

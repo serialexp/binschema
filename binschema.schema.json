@@ -1921,7 +1921,7 @@
           "type": "string"
         },
         "encoding": {
-          "description": "For length_of with string targets: encoding to use for byte length calculation (defaults to field's encoding)",
+          "description": "For length_of a string: count the bytes of its text in this encoding, without prefix or terminator, also if the string has a type of its own. By default an inline string counts in its own encoding, and one of a named type as its encoded size",
           "allOf": [
             {
               "$ref": "#/definitions/__schema4"

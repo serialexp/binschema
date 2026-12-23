@@ -4,9 +4,9 @@
 import { type BinarySchema, type Field, isSignedVarlengthEncoding } from "../schema/binary-schema.js";
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { missingConditionalMessage } from "./conditional-value.js";
-import { arrayAliasDepth } from "../schema/type-alias.js";
+import { arrayAliasDepth, resolveAlias } from "../schema/type-alias.js";
 import {
-  itemField, optionalValue,
+  itemField, optionalValue, textPath,
 } from "./rust-common.js";
 import {
   combineNeeds, contextNeeds, encoderNeeds, outerReads, ownNeeds, parseParentPath, parseSelector, takesContext, typeContextNeeds, unionMembers, usesCompression,
@@ -943,7 +943,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
       : field.type === "varlength" ? `return Err(BinSchemaError::InvalidValue("The width of the length '${field.name}' depends on the size of '${target}', which is not known yet".to_string()))`
       : String(Math.max(0, -(computed.offset ?? 0)));
     const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, whileMeasuring);
-    return `match ctx.get_parent_field(${levelsUp}, "${readName(fieldName, computed.type)}") { Some(field) => field.${call}, None => ${missing} }`;
+    return `match ctx.get_parent_field(${levelsUp}, "${readName(fieldName, computed)}") { Some(field) => field.${call}, None => ${missing} }`;
   };
   if (computed.type === "sum_of_sizes") {
     return [
@@ -962,7 +962,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     throw new Error(`Rust generator does not yet support computed type '${computed.type}' (field: ${field.name})`);
   }
   const call = computed.type === "crc32_of" ? "crc32()?" : "length()";
-  if (selector) return selectedValue(computed.type, selector, call, variable, indent);
+  if (selector) return selectedValue(computed, selector, call, variable, indent);
   if (parseParentPath(target)) return bind(parentValue(target, call));
 
   const targetField = scope.fields.find((f) => f.name === target);
@@ -973,7 +973,8 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
   }
   return bind(onTarget(targetField, scope, "0", (place) => {
     switch (computed.type) {
-      case "length_of": return targetLength(targetField, place, scope);
+      case "length_of":
+        return computed.encoding ? textLength(targetField, computed.encoding, place, scope) : targetLength(targetField, place, scope);
       case "count_of": return itemCount(targetField, place, scope);
       default: return targetChecksum(targetField, place, scope);
     }
@@ -1001,6 +1002,11 @@ function arrayAt(field: any, place: string, scope: EncodeScope): { field: any; p
 /** The number of elements of an array. An alias is a struct around what it stands for. */
 function itemCount(array: any, place: string, { schema }: EncodeScope): string {
   return `${receiver(place)}.${"value.".repeat(arrayAliasDepth(array.type, schema))}len()`;
+}
+
+/** The bytes of the text of a field in an encoding. */
+function textLength(field: any, encoding: string, place: string, { schema }: EncodeScope): string {
+  return stringLength(encoding, receiver(place) + textPath(field.type, schema));
 }
 
 /** What a length_of a field of the same struct gives: the items of an array, or the bytes of anything else. */
@@ -1031,9 +1037,9 @@ function checksummedBytes(target: any, place: string, scope: EncodeScope): strin
 }
 
 /** Binds `variable` to the length or checksum of what a selector picks. */
-function selectedValue(computedType: string, selector: SelectorTarget, call: string, variable: string, indent: string): string[] {
+function selectedValue(computed: any, selector: SelectorTarget, call: string, variable: string, indent: string): string[] {
   const { levelsUp, arrayPath, filterType, itemField: subField } = selector;
-  if (computedType === "crc32_of" && !subField) {
+  if (computed.type === "crc32_of" && !subField) {
     throw new Error(`Rust generator does not support crc32_of a whole ${selector.selector}<${filterType}> item, only of one of its fields`);
   }
   const corresponding = selector.selector === "corresponding";
@@ -1044,7 +1050,7 @@ function selectedValue(computedType: string, selector: SelectorTarget, call: str
     `${indent}let ${variable} = match ctx`,
     `${indent}    .get_parent_field(${levelsUp}, "${arrayPath}")`,
     `${indent}    .and_then(|array| array.items_of_type("${filterType}").${pick})`,
-    ...(subField ? [`${indent}    .and_then(|item| item.field("${readName(subField, computedType)}"))`] : []),
+    ...(subField ? [`${indent}    .and_then(|item| item.field("${readName(subField, computed)}"))`] : []),
     `${indent}{`,
     `${indent}    Some(selected) => selected.${subField ? call : "encoded_size()"},`,
     `${indent}    None => ${missing},`,
@@ -1230,6 +1236,11 @@ function fieldValue(field: any, place: string, aspect: Aspect, context: string, 
       `${indent}    None => ${noValue(aspect)},`,
       `${indent}}`,
     ].join("\n");
+  }
+  if (aspect.startsWith("text_")) {
+    // Another struct may have something else in a field of this name
+    if (resolveAlias(field, scope.schema)?.type !== "string") return noValue(aspect);
+    return `FieldValue::Count(${textLength(field, aspect.slice("text_".length), place, scope)})`;
   }
   const isBytes = type === "bytes" || (type === "array" && field.items.type === "uint8" && field.transform !== "delta");
   // The content only: not the prefix or terminator that goes with it
