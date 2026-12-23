@@ -338,13 +338,7 @@ export function generateOutputInterface(typeName: string, typeDef: TypeDef, sche
         : resolveTypeReference(instance.type, schema, false);
 
       // Add JSDoc for instance field
-      const instanceDoc: any = {
-        summary: instance.description || `Position-based field at ${typeof instance.position === 'number' ? instance.position : instance.position}`
-      };
-      const instanceDocString = generateJSDoc(instanceDoc, "  ");
-      if (instanceDocString) {
-        code += instanceDocString;
-      }
+      code += generateJSDoc(instance.description || `Position-based field at ${instance.position}`, "  ");
       code += `  readonly ${instance.name}: ${instanceType};\n`;
     }
   }

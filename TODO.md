@@ -312,16 +312,17 @@ all five code generators, schema/CLI/packaging, test harnesses, CI, and docs
   - [ ] Nested `byte_length_prefixed` arrays are encoded twice per level (once to
     measure) in TS, and for struct items in Go, so cost is exponential
     in nesting depth. Encode once and splice, or reserve and patch as Zig does.
-  - [ ] TS sub-decoders (`choice`/union arms) drop the child's bit offset when
-    control returns to the parent.
+  - [x] TS sub-decoders (`choice`/union arms) dropped the child's bit offset when
+    control returned to the parent.
   - [x] Zig and Python fixed-width placeholders assumed a byte-aligned encoder: after
     a bit field, `patch` overwrote whole bytes at the wrong bit position.
     (`computed_inside_byte`, `parent_reference_inside_byte`)
   - [x] Rust struct items of a `byte_length_prefixed` array were measured without
     the compression context, so back-references inside them could mis-size it.
-  - [ ] TS instance classes do not declare their lazy fields (TS2420/TS2352), so
-    every schema with `instances` fails strict `tsc`; and a string
-    `description` on an instance is emitted one character per JSDoc line.
+  - [x] TS instance classes did not declare their lazy fields (TS2420/TS2352), so
+    every schema with `instances` failed strict `tsc`; and a string
+    `description` on an instance was emitted one character per JSDoc line. A
+    description with `*/` in it ended the comment.
 - [x] **C3 Quadratic copying & re-decoding in TypeScript's streaming decoder.**
   The buffer grows geometrically, a retry waits for the bytes the failed read
   asked for (`BinSchemaError.needed`), and an item that keeps failing collects
@@ -850,12 +851,3 @@ exercised across the corpus. Remaining phases:
 - [ ] Standing performance benchmarks
 - [ ] Streaming support
 - [ ] Complete documentation pass
-
-## Pre-existing: calculateSize array-item encoder name bug (noticed during size-calc fold work)
-For a `field_referenced` array of a primitive (`items: "uint8"`), the TS
-calculateSize emits `new undefinedEncoder()` for the item — the item type isn't
-resolved to a primitive size in the array branch of `generateFieldSizeCalculation`
-(typescript/size-calculation.ts). Likely only latent because such schemas don't
-hit a `from_after_field` calculateSize path in the test corpus. Unrelated to the
-fold change; left as-is. Worth a real fix + a TestSuite that calls calculateSize
-on a primitive-item array.

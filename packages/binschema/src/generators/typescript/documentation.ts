@@ -443,8 +443,9 @@ export function generateJSDoc(doc: DocInput | DocBlock, indent: string = ""): st
 
   if (lines.length === 0) return "";
 
+  // A description may not end the comment
   const formatted = lines
-    .map((line) => (line.length > 0 ? `${indent} * ${line}` : `${indent} *`))
+    .map((line) => (line.length > 0 ? `${indent} * ${line.replaceAll("*/", "*\\/")}` : `${indent} *`))
     .join("\n");
 
   return `${indent}/**\n${formatted}\n${indent} */\n`;
