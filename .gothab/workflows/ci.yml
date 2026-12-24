@@ -153,12 +153,26 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
+      # Runs do not finish in the order of their commits. An older one would put the
+      # PR back on its own commit, without what came after.
+      - name: Check that this is still the newest commit of main
+        id: newest
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          echo "this run: $head, main: $main"
+          if [ "$head" = "$main" ]; then newest=true; else newest=false; fi
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
+
       - name: Install dependencies
+        if: steps.newest.outputs.newest == 'true'
         run: |
           npm install --global pnpm@10
           pnpm install --frozen-lockfile
 
       - name: Open or update the release PR
+        if: steps.newest.outputs.newest == 'true'
         env:
           CI: 1
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
