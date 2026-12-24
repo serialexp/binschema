@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 (2026-12-24)
+
+### BREAKING CHANGES
+
+- feat(zig)!: give decoded values an arena
+- feat(generators)!: encoders compute the lengths that other fields name
+- feat(generators)!: encoders refuse a length that contradicts the data
+- feat!: publish on Gothab, as @serialexp/binschema
+
 ## 0.8.0 (2026-09-26)
 
 ### Documentation
