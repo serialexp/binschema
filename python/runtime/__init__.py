@@ -10,6 +10,7 @@ from .bitstream import (
     _HeldField,
     _as_bytes,
     _logical_length,
+    _referenced,
     _until_zero,
     _value_at,
     set_max_nesting_depth,

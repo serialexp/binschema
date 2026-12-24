@@ -50,6 +50,7 @@ export const userProvidesComputedLengthFieldTestSuite = defineTestSuite({
         data: [1, 2, 3, 4, 5]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len' is computed and cannot be set manually"
     },
     {
@@ -59,6 +60,7 @@ export const userProvidesComputedLengthFieldTestSuite = defineTestSuite({
         data: [1, 2, 3]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len' is computed and cannot be set manually"
     }
   ]
@@ -109,6 +111,7 @@ export const userProvidesComputedStringLengthTestSuite = defineTestSuite({
         text: "Hello"
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len_text' is computed and cannot be set manually"
     }
   ]
@@ -174,6 +177,7 @@ export const userProvidesMultipleComputedFieldsTestSuite = defineTestSuite({
         data: [1, 2, 3]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len_name' is computed and cannot be set manually"
     },
     {
@@ -184,6 +188,7 @@ export const userProvidesMultipleComputedFieldsTestSuite = defineTestSuite({
         data: [1, 2, 3, 4, 5]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len_data' is computed and cannot be set manually"
     },
     {
@@ -195,6 +200,7 @@ export const userProvidesMultipleComputedFieldsTestSuite = defineTestSuite({
         data: [10, 20]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "computed and cannot be set manually"  // Should match either field
     }
   ]
@@ -259,6 +265,7 @@ export const userProvidesNestedComputedFieldTestSuite = defineTestSuite({
         footer: 0x12345678
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "Field 'len_body' is computed and cannot be set manually"
     }
   ]

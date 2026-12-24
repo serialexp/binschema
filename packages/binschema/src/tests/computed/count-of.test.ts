@@ -263,7 +263,7 @@ export const countOfOverflowTestSuite = defineTestSuite({
       decoded_value: { count: 255, values: fill(255, 9) },
       bytes: [255, ...fill(255, 9)],
     },
-    { description: "256 elements do not", value: { values: fill(256, 9) }, bytes: [], should_error_on_encode: true },
+    { description: "256 elements do not", value: { values: fill(256, 9) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 

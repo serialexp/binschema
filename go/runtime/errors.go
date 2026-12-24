@@ -1,6 +1,9 @@
 package runtime
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Error codes for cross-language compatibility.
 // These match the TypeScript and Rust implementations exactly.
@@ -50,10 +53,10 @@ const NoPosition = -1
 // Its Code field aligns 1:1 with the TypeScript ErrorCode union and the Rust
 // BinSchemaError variants.
 //
-// Callers can pattern-match on Code to decide between retry (INCOMPLETE_DATA),
-// fatal propagation, and protocol-level recovery:
+// Every error of generated code is one of these or wraps one. Callers can use the code
+// to decide between retry (INCOMPLETE_DATA), fatal propagation, and protocol-level recovery:
 //
-//	if be, ok := err.(*BinSchemaError); ok && be.Code == ErrorIncompleteData {
+//	if ErrorCode(err) == ErrorIncompleteData {
 //	    // pull another chunk and retry
 //	}
 type BinSchemaError struct {
@@ -69,6 +72,15 @@ func (e *BinSchemaError) Error() string {
 		return fmt.Sprintf("[%s] %s (at byte %d)", e.Code, e.Message, e.Position)
 	}
 	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
+}
+
+// ErrorCode gives the code of the BinSchemaError that err is or wraps, or "" if there is none.
+func ErrorCode(err error) string {
+	var known *BinSchemaError
+	if errors.As(err, &known) {
+		return known.Code
+	}
+	return ""
 }
 
 // NewError constructs a BinSchemaError with no positional information.

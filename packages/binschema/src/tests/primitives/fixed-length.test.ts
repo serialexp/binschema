@@ -65,8 +65,8 @@ export const fixedLengthMismatchTestSuite = defineTestSuite({
       { description: "an optional array", few: { perhaps: [15] }, many: { perhaps: [15, 16, 17] } },
       { description: "an array of differences", few: { steps: [17] }, many: { steps: [17, 19, 21] } },
     ].flatMap(({ description, few, many }) => [
-      { description: `${description}: too few`, value: { ...FITTING, ...few }, bytes: [], should_error_on_encode: true, error_message: "must have exactly 2" },
-      { description: `${description}: too many`, value: { ...FITTING, ...many }, bytes: [], should_error_on_encode: true, error_message: "must have exactly 2" },
+      { description: `${description}: too few`, value: { ...FITTING, ...few }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" as const, error_message: "must have exactly 2" },
+      { description: `${description}: too many`, value: { ...FITTING, ...many }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" as const, error_message: "must have exactly 2" },
     ]),
   ],
 });

@@ -61,6 +61,7 @@ export const missingArrayContextErrorTestSuite = defineTestSuite({
         // data_position would need blocks array context
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "corresponding correlation which requires encoding within an array context"
     }
   ]
@@ -109,6 +110,7 @@ export const missingParentFieldErrorTestSuite = defineTestSuite({
       description: "Encoding Header standalone should error (needs parent.body)",
       value: {},
       should_error_on_encode: true,
+      error_code: "SCHEMA_MISMATCH",
       error_message: "parent field 'body'"
     }
   ]
@@ -176,6 +178,7 @@ export const arrayIndexOutOfBoundsErrorTestSuite = defineTestSuite({
         ]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "index out of bounds"
     }
   ]
@@ -249,6 +252,7 @@ export const typeMismatchAtSameIndexErrorTestSuite = defineTestSuite({
         ]
       },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
       error_message: "index out of bounds"  // Same-array correlation uses type-occurrence, not array index
     }
   ]
@@ -472,6 +476,7 @@ export const tooManyParentLevelsErrorTestSuite = defineTestSuite({
         nested: {}
       },
       should_error_on_encode: true,
+      error_code: "SCHEMA_MISMATCH",
       error_message: "parent navigation exceeds available levels"
     }
   ]

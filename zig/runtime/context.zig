@@ -360,10 +360,12 @@ pub const EncodeContext = struct {
     }
 
     /// Record an integer field's value as the length `length_of ../field` reads.
-    /// A negative value is no length, so it is left unrecorded: only a child
-    /// that asks for it fails.
+    /// A negative value is no length: the field is recorded without one, so that
+    /// only a child that asks for it fails.
     pub fn setScalarLength(self: *EncodeContext, frame: *Frame, name: []const u8, value: anytype) Error!void {
-        if (std.math.cast(u64, value)) |length| try self.setLength(frame, name, length);
+        const gop = try frame.fields.getOrPut(self.alloc(), name);
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        gop.value_ptr.length = std.math.cast(u64, value);
     }
 
     pub fn setRange(self: *EncodeContext, frame: *Frame, name: []const u8, start: usize, end: usize) Error!void {
@@ -418,10 +420,11 @@ pub const EncodeContext = struct {
     }
 
     /// Number of items, or of bytes in a string, of `../field` `levels_up` frames up.
-    pub fn parentLength(self: *EncodeContext, levels_up: usize, name: []const u8) ?u64 {
-        const f = self.frameAtLevel(levels_up) orelse return null;
-        const info = f.fields.get(name) orelse return null;
-        return info.length;
+    /// Fails without such a field, and for a negative number, which is no length.
+    pub fn parentLength(self: *EncodeContext, levels_up: usize, name: []const u8) Error!u64 {
+        const f = self.frameAtLevel(levels_up) orelse return error.SchemaMismatch;
+        const info = f.fields.get(name) orelse return error.SchemaMismatch;
+        return info.length orelse error.InvalidValue;
     }
 
     // ---- Arrays and their items (selectors) ----
@@ -729,14 +732,14 @@ test "parent frames resolve ../field length at depth" {
     const inner = try ctx.pushParent();
     try ctx.setLength(inner, "blob", 7);
 
-    try testing.expectEqual(@as(u64, 7), ctx.parentLength(0, "blob").?);
-    try testing.expectEqual(@as(u64, 100), ctx.parentLength(1, "payload").?);
-    try testing.expect(ctx.parentLength(0, "missing") == null);
+    try testing.expectEqual(@as(u64, 7), try ctx.parentLength(0, "blob"));
+    try testing.expectEqual(@as(u64, 100), try ctx.parentLength(1, "payload"));
+    try testing.expectError(error.SchemaMismatch, ctx.parentLength(0, "missing"));
 
     ctx.popParent();
     // Popped frame storage survives in the arena, but it leaves the active stack.
-    try testing.expect(ctx.parentLength(0, "blob") == null);
-    try testing.expectEqual(@as(u64, 100), ctx.parentLength(0, "payload").?);
+    try testing.expectError(error.SchemaMismatch, ctx.parentLength(0, "blob"));
+    try testing.expectEqual(@as(u64, 100), try ctx.parentLength(0, "payload"));
 }
 
 test "the length of a measured field is its encoded size, once that is known" {
@@ -767,7 +770,7 @@ test "the length of a measured field is its encoded size, once that is known" {
 
     try testing.expectEqual(@as(u64, 5), (try ctx.lengthOfParent(0, "items")).known);
     try testing.expectEqual(@as(u64, 7), (try ctx.lengthOfParent(0, "head.name")).known);
-    try testing.expectEqual(@as(u64, 2), ctx.parentLength(0, "items").?);
+    try testing.expectEqual(@as(u64, 2), try ctx.parentLength(0, "items"));
     try ctx.resolveDeferredPatches(&enc);
     try testing.expectEqualSlices(u8, &.{ 6, 8, 1 }, try enc.view());
 }
@@ -881,8 +884,8 @@ test "a negative scalar is not recorded as a length" {
     const f = try ctx.pushParent();
     try ctx.setScalarLength(f, "ok", @as(i32, 7));
     try ctx.setScalarLength(f, "negative", @as(i32, -1));
-    try testing.expectEqual(@as(u64, 7), ctx.parentLength(0, "ok").?);
-    try testing.expect(ctx.parentLength(0, "negative") == null);
+    try testing.expectEqual(@as(u64, 7), try ctx.parentLength(0, "ok"));
+    try testing.expectError(error.InvalidValue, ctx.parentLength(0, "negative"));
 }
 
 test "a selector picks from the closest array of that name" {

@@ -398,14 +398,17 @@ const maxLazyCapacity = 1024
 // allocated for it. minItemBits is the least input one item can take: more items
 // than the rest of the input can hold is an error. With minItemBits 0 there is
 // no such bound; size the slice with ItemCapacity and call NextItem per item.
-func (d *BitStreamDecoder) CheckItemCount(count uint64, minItemBits int) (int, error) {
-	if count > math.MaxInt {
-		return 0, NewErrorAt(ErrorInvalidValue, "item count is negative or too large", d.byteOffset)
+func (d *BitStreamDecoder) CheckItemCount(count Int, minItemBits int) (int, error) {
+	if !count.valid || count.negative {
+		return 0, NewErrorAt(ErrorInvalidValue, "item count is not there or negative", d.byteOffset)
 	}
-	if minItemBits > 0 && count > uint64(len(d.bytes)-d.byteOffset)*8/uint64(minItemBits) {
+	if minItemBits > 0 && count.magnitude > uint64(len(d.bytes)-d.byteOffset)*8/uint64(minItemBits) {
 		return 0, d.endOfInput()
 	}
-	return int(count), nil
+	if count.magnitude > math.MaxInt {
+		return 0, NewErrorAt(ErrorInvalidValue, "item count is too large", d.byteOffset)
+	}
+	return int(count.magnitude), nil
 }
 
 // ItemCapacity is how much room to reserve for count items that may take no
@@ -478,15 +481,15 @@ func (d *BitStreamDecoder) SetRootValue(path string, value Int) {
 	d.rootValues = append(d.rootValues, rootValue{path, value})
 }
 
-// RootCount returns the length that the message's field at path holds. It fails
-// if the message has no such value, or has not decoded it yet.
-func (d *BitStreamDecoder) RootCount(path string) (int, error) {
+// RootValue returns the number that the message's field at path holds, or an Int
+// without a value if the message has no such field, or has not decoded it yet.
+func (d *BitStreamDecoder) RootValue(path string) Int {
 	for _, published := range d.rootValues {
 		if published.path == path {
-			return published.value.Count(path)
+			return published.value
 		}
 	}
-	return Int{}.Count(path)
+	return Int{}
 }
 
 // EnterRegion returns a decoder for a decompressed region. As in a frame, running

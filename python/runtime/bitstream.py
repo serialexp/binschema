@@ -33,6 +33,15 @@ def _value_at(value: Any, path: str) -> Any:
     return value
 
 
+def _referenced(scope: dict[str, Any], path: str) -> Any:
+    """The number that a field refers to by the path from a decoded struct, for its length or
+    position."""
+    value = _value_at(scope, path)
+    if value is None:
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"'{path}' is not there")
+    return value
+
+
 def _logical_length(value: Any, encoding: str) -> int:
     """What a length_of field holds for a value that is not encoded for it: the
     number of items, or of bytes in a string of that encoding, or a number itself,
@@ -440,7 +449,7 @@ class EncodeContext:
         encoded size if it has a type of its own or is a union, unless only its `text`
         counts. Asked by something inside the field that is being measured, this gives
         `while_measuring`, or fails if the width of the length depends on it."""
-        size = None if text else self.frames[-(levels + 1)].sizes.get(path)
+        size = None if text or levels >= len(self.frames) else self.frames[-(levels + 1)].sizes.get(path)
         if size is None:
             return _logical_length(self._parent_value(levels, path), encoding)
         return size.get(self.trial_mode, lambda: self._measuring_parent(levels), while_measuring)
@@ -457,7 +466,7 @@ class EncodeContext:
         """What a path leads to from the struct `levels` levels up: None if that is not written."""
         name = path.split(".")[0]
         if levels >= len(self.parents) or name not in self.parents[-(levels + 1)]:
-            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"The struct {levels} levels up has no field '{name}'")
+            raise BinSchemaError(ErrorCode.SCHEMA_MISMATCH, f"The struct {levels} levels up has no field '{name}'")
         return _value_at(self.parents[-(levels + 1)], path)
 
     def summed_size(self, levels: int, path: str) -> int:
@@ -466,7 +475,7 @@ class EncodeContext:
         sizes = self.frames[-(levels + 1)].sizes if levels < len(self.frames) else {}
         size = sizes.get(f"{path}:content") or sizes.get(path)
         if size is None:
-            raise BinSchemaError(ErrorCode.INVALID_VALUE, f"The struct {levels} levels up has no field '{path}'")
+            raise BinSchemaError(ErrorCode.SCHEMA_MISMATCH, f"The struct {levels} levels up has no field '{path}'")
         return size.get(self.trial_mode, lambda: self._measuring_parent(levels))
 
     def _measuring_parent(self, levels: int) -> "EncodeContext":
@@ -1505,21 +1514,21 @@ class BitStreamDecoder:
 
     def pop_position(self) -> None:
         if not self._saved_positions:
-            raise BinSchemaError(ErrorCode.INVALID_VALUE, "Position stack underflow: attempted to pop from empty stack")
+            raise BinSchemaError(ErrorCode.STACK_OVERFLOW, "Position stack underflow: attempted to pop from empty stack")
         self._byte_offset, self._bit_offset = self._saved_positions.pop()
 
     def peek_uint8(self) -> int:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         if self._byte_offset >= self._end:
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
+            raise self._end_of_input()
         return self._bytes[self._byte_offset]
 
     def peek_uint16(self, endianness: Endianness) -> int:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         if self._byte_offset + 2 > self._end:
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
+            raise self._end_of_input()
         b0 = self._bytes[self._byte_offset]
         b1 = self._bytes[self._byte_offset + 1]
         if endianness == "big_endian":
@@ -1531,7 +1540,7 @@ class BitStreamDecoder:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         if self._byte_offset + 4 > self._end:
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {self._byte_offset} (buffer size: {self._end})", position=self._byte_offset)
+            raise self._end_of_input()
         b = self._bytes[self._byte_offset:self._byte_offset + 4]
         if endianness == "big_endian":
             return (b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]
@@ -1545,8 +1554,10 @@ class BitStreamDecoder:
         if self._bit_offset != 0:
             raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Peek not byte-aligned: bit offset is {self._bit_offset} (must be 0)")
         idx = self._byte_offset + offset
-        if idx < 0 or idx >= self._end:
-            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek out of bounds at offset {idx} (buffer size: {self._end})", position=idx)
+        if idx < 0:
+            raise BinSchemaError(ErrorCode.OUT_OF_BOUNDS, f"Peek before the start of the input: {idx}", position=idx)
+        if idx >= self._end:
+            raise self._end_of_input()
         return self._bytes[idx]
 
     def has_more(self) -> bool:

@@ -26,7 +26,7 @@ export const countTruncationTestSuite = defineTestSuite({
   test_cases: [
     { description: "(1 - 4) / 2 + 3 = 2", value: { a: 1, b: 4, c: 3, items: [7, 8] }, bytes: [1, 4, 3, 7, 8] },
     { description: "(4 - 1) / 2 + 0 = 1", value: { a: 4, b: 1, c: 0, items: [7] }, bytes: [4, 1, 0, 7] },
-    { description: "(0 - 4) / 2 + 1 = -1 is an error", value: undefined, bytes: [0, 4, 1, 7, 8, 9], should_error: true, error_message: "count" },
+    { description: "(0 - 4) / 2 + 1 = -1 is an error", value: undefined, bytes: [0, 4, 1, 7, 8, 9], should_error: true, error_code: "INVALID_VALUE", error_message: "count" },
   ],
 });
 
@@ -70,7 +70,7 @@ export const countDivisionByZeroTestSuite = defineTestSuite({
   test_type: "Counted",
   test_cases: [
     { description: "7 / 3 = 2", value: { total: 7, per: 3, items: [1, 2] }, bytes: [7, 3, 1, 2] },
-    { description: "7 / 0 is an error", value: undefined, bytes: [7, 0, 1, 2], should_error: true, error_message: "count" },
+    { description: "7 / 0 is an error", value: undefined, bytes: [7, 0, 1, 2], should_error: true, error_code: "INVALID_VALUE", error_message: "count" },
   ],
 });
 
@@ -102,6 +102,7 @@ export const countWideTestSuite = defineTestSuite({
       value: undefined,
       bytes: [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 5, 6],
       should_error: true,
+      error_code: "INVALID_VALUE",
       error_message: "count",
     },
   ],
@@ -403,7 +404,7 @@ export const whenExpressionTestSuite = defineTestSuite({
     { description: "0x2F / 16 == 2", value: { body: { type: "Two", value: { tag: 0x2F, two: 9 } } }, bytes: [0x2F, 9] },
     { description: "0x31 is odd", value: { body: { type: "Odd", value: { tag: 0x31, odd: 9 } } }, bytes: [0x31, 9] },
     { description: "0x32 is even", value: { body: { type: "Even", value: { tag: 0x32, even: 9 } } }, bytes: [0x32, 9] },
-    { description: "0 is no variant", value: undefined, bytes: [0, 9], should_error: true },
+    { description: "0 is no variant", value: undefined, bytes: [0, 9], should_error: true, error_code: "INVALID_VARIANT" },
   ],
 });
 
@@ -435,6 +436,6 @@ export const whenStringTestSuite = defineTestSuite({
   test_cases: [
     { description: "S2", value: { tag: "S2", body: { type: "Short", value: { short: 9 } } }, bytes: [0x53, 0x32, 9] },
     { description: "LL", value: { tag: "LL", body: { type: "Long", value: { long: 9 } } }, bytes: [0x4C, 0x4C, 0, 9] },
-    { description: "XX is no variant", value: undefined, bytes: [0x58, 0x58, 0, 9], should_error: true },
+    { description: "XX is no variant", value: undefined, bytes: [0x58, 0x58, 0, 9], should_error: true, error_code: "INVALID_VARIANT" },
   ],
 });

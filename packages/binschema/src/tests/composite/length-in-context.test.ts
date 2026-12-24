@@ -90,6 +90,7 @@ export const lengthInContextSelectorTestSuite = defineTestSuite({
       description: "An entry without a chunk",
       value: { chunks: [{ data: [1] }], index: { entries: [{}, {}] } },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

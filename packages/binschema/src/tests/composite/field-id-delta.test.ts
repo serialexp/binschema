@@ -120,6 +120,7 @@ export const fieldIdDeltaBitsTestSuite = defineTestSuite({
       description: "Only the second: a delta of 20 does not fit",
       value: { p1: 0, p2: 1, t2: 6, v2: 8 },
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -178,7 +179,7 @@ export const fieldIdDeltaOverflowTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "The largest id", value: {}, decoded_value: { d1: 1, d2: 255 }, bytes: [1, 254] },
-    { description: "One too large", value: undefined, bytes: [1, 255], should_error: true },
+    { description: "One too large", value: undefined, bytes: [1, 255], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -207,8 +208,8 @@ export const fieldIdDeltaBackwardsTestSuite = defineTestSuite({
       decoded_value: { p1: 0, p2: 1, d2: 3n, d3: 4 },
       bytes: [0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 1],
     },
-    { description: "5, then 3 in a uint64", value: { p1: 1, p2: 1 }, should_error_on_encode: true },
-    { description: "5, then 4 in a varlength", value: { p1: 1, p2: 0 }, should_error_on_encode: true },
+    { description: "5, then 3 in a uint64", value: { p1: 1, p2: 1 }, should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "5, then 4 in a varlength", value: { p1: 1, p2: 0 }, should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -230,7 +231,7 @@ export const fieldIdDeltaWideOverflowTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Up to 255", value: { rest: 1 }, decoded_value: { d1: 250n, d2: 255, rest: 1 }, bytes: [0, 0, 0, 0, 0, 0, 0, 250, 0x51] },
-    { description: "256 in 8 bits", value: undefined, bytes: [0, 0, 0, 0, 0, 0, 0, 250, 0x61], should_error: true },
-    { description: "2^64 and more", value: undefined, bytes: [255, 255, 255, 255, 255, 255, 255, 255, 0x11], should_error: true },
+    { description: "256 in 8 bits", value: undefined, bytes: [0, 0, 0, 0, 0, 0, 0, 250, 0x61], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "2^64 and more", value: undefined, bytes: [255, 255, 255, 255, 255, 255, 255, 255, 0x11], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });

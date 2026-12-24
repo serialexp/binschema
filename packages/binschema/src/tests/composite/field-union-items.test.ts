@@ -1,14 +1,14 @@
 // ABOUTME: Tests arrays of unions that a field of the struct around the array selects
 // ABOUTME: Rust tried the variants in order and took the first that decoded, whatever the field said
 
-import { defineTestSuite } from "../../schema/test-schema.js";
+import { defineTestSuite, type TestCase } from "../../schema/test-schema.js";
 
 const variantTypes = {
   "A": { sequence: [{ name: "a", type: "uint8" }] },
   "B": { sequence: [{ name: "b", type: "uint16" }] },
 } as const;
 
-const testCases = [
+const testCases: TestCase[] = [
   {
     description: "Two items of the first variant",
     value: { kind: 1, items: [{ type: "A", value: { a: 5 } }, { type: "A", value: { a: 6 } }] },
@@ -24,6 +24,7 @@ const testCases = [
     value: undefined,
     bytes: [3, 1, 1, 2],
     should_error: true,
+    error_code: "INVALID_VARIANT",
   },
 ];
 

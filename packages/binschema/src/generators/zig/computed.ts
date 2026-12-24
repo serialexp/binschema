@@ -650,7 +650,7 @@ export function emitComputedEncode(field: any, ctx: EmitCtx, indent: string): st
       // length_of value into its frame before encoding children (array/string
       // element-or-byte count, or a scalar's value), so it is available
       // synchronously here. See `emitFrameLengthRegistration`.
-      const read = `(${CTX}.parentLength(${parent.levels}, "${textName(parent.name, computed.encoding)}") orelse return ${ERR}.SchemaMismatch)`;
+      const read = `(try ${CTX}.parentLength(${parent.levels}, "${textName(parent.name, computed.encoding)}"))`;
       return writeValue(read);
     }
     if (isParentRef(target)) {

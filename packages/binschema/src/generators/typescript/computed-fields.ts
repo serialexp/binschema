@@ -43,10 +43,10 @@ function parentAccessCheck(targetPath: string, indent: string): string {
   if (!parentAccess) return "";
   const [, levelsUp, parentFieldName] = parentAccess;
   return `${indent}if (context.parents.length < ${levelsUp}) {\n`
-    + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent navigation exceeds available levels (need ${levelsUp}, have \${context.parents.length})\`);\n`
+    + `${indent}  throw new BinSchemaError(ErrorCode.SCHEMA_MISMATCH, \`Cannot access parent field '${parentFieldName}': parent navigation exceeds available levels (need ${levelsUp}, have \${context.parents.length})\`);\n`
     + `${indent}}\n`
     + `${indent}if (!("${parentFieldName}" in context.parents[context.parents.length - ${levelsUp}])) {\n`
-    + `${indent}  throw new Error(\`Cannot access parent field '${parentFieldName}': parent not found in context\`);\n`
+    + `${indent}  throw new BinSchemaError(ErrorCode.SCHEMA_MISMATCH, \`Cannot access parent field '${parentFieldName}': parent not found in context\`);\n`
     + `${indent}}\n`;
 }
 

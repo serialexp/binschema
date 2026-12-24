@@ -350,6 +350,22 @@ async function runStreamingTestCase(
   };
 }
 
+/** What is wrong with the error that a case expects, if anything. */
+function checkError(testCase: TestCase, error: unknown): TestFailure[] {
+  const actual = String(error);
+  const code = (error as { code?: unknown } | null)?.code;
+  const failure = (expected: string, message: string): TestFailure =>
+    ({ description: testCase.description, type: "validation", expected, actual, message });
+  return [
+    ...(code === testCase.error_code
+      ? []
+      : [failure(`Error with code ${testCase.error_code}`, `Error was thrown with code ${code ?? "(none)"}, not ${testCase.error_code}`)]),
+    ...(actual.includes(testCase.error_message ?? "")
+      ? []
+      : [failure(`Error containing: ${testCase.error_message}`, "Error was thrown but message doesn't match expected")]),
+  ];
+}
+
 /**
  * Run a single test case
  */
@@ -376,23 +392,7 @@ async function runTestCase(
         message: "Expected encode to throw an error, but it succeeded",
       });
     } catch (error) {
-      // Error was thrown - check if message matches (if error_message specified)
-      if (testCase.error_message) {
-        const errorStr = String(error);
-        if (!errorStr.includes(testCase.error_message)) {
-          logger.debug(`Error message mismatch for "${testCase.description}":`);
-          logger.debug(`  Expected substring: "${testCase.error_message}"`);
-          logger.debug(`  Actual error: "${errorStr}"`);
-          failures.push({
-            description: testCase.description,
-            type: "validation",
-            expected: `Error containing: ${testCase.error_message}`,
-            actual: errorStr,
-            message: "Error was thrown but message doesn't match expected",
-          });
-        }
-      }
-      // Otherwise, any error is success
+      failures.push(...checkError(testCase, error));
     }
 
     return {
@@ -408,7 +408,7 @@ async function runTestCase(
         const decoder = new DecoderClass(new Uint8Array(testCase.bytes));
         const decoded = decoder.decode();
 
-        // If we got here, decode didn't throw - that's a failure
+        // Decoding goes on in here for instance fields. If that does not throw either, that's a failure
         failures.push({
           description: testCase.description,
           type: "validation",
@@ -418,23 +418,7 @@ async function runTestCase(
         });
       }
     } catch (error) {
-      // Error was thrown - check if message matches (if error_message specified)
-      if (testCase.error_message) {
-        const errorStr = String(error);
-        if (!errorStr.includes(testCase.error_message)) {
-          logger.debug(`Error message mismatch for "${testCase.description}":`);
-          logger.debug(`  Expected substring: "${testCase.error_message}"`);
-          logger.debug(`  Actual error: "${errorStr}"`);
-          failures.push({
-            description: testCase.description,
-            type: "validation",
-            expected: `Error containing: ${testCase.error_message}`,
-            actual: errorStr,
-            message: "Error was thrown but message doesn't match expected",
-          });
-        }
-      }
-      // Otherwise, any error is success
+      failures.push(...checkError(testCase, error));
     }
 
     return {

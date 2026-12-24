@@ -217,7 +217,7 @@ function generateTypeCode(
   // Generate instance class if type has position fields
   const typeDefWithInstances = typeDef as any;
   if (typeDefWithInstances.instances && Array.isArray(typeDefWithInstances.instances) && typeDefWithInstances.instances.length > 0) {
-    const instanceClassCode = generateInstanceClass(typeName, typeDef, schema, globalEndianness, globalBitOrder);
+    const instanceClassCode = generateInstanceClass(schemaName, typeDef, schema, globalEndianness, globalBitOrder);
     sections.push(instanceClassCode);
   }
 
@@ -349,7 +349,7 @@ function generateFieldAccessPath(path: string): string {
  * Generate instance class with lazy getters for position fields
  */
 function generateInstanceClass(
-  typeName: string,
+  schemaName: string,
   typeDef: TypeDef,
   schema: BinarySchema,
   globalEndianness: Endianness,
@@ -358,6 +358,10 @@ function generateInstanceClass(
   const typeDefAny = typeDef as any;
   const instances = typeDefAny.instances || [];
   const fields = getTypeFields(typeDef);
+
+  // What a lazy field holds is one level deeper than this struct, also when it is decoded later
+  const nested = nestingTypes(schema).has(schemaName);
+  const typeName = sanitizeTypeName(schemaName);
 
   let code = `class ${typeName}Instance implements ${typeName} {\n`;
   code += `  private _decoder!: BitStreamDecoder;\n`;
@@ -403,9 +407,10 @@ function generateInstanceClass(
     code += `      get: () => {\n`;
     code += `        // Check for circular reference\n`;
     code += `        if (this._evaluating.has('${instance.name}')) {\n`;
-    code += `          throw new Error(\`Circular reference detected: field '${instance.name}' references itself during evaluation\`);\n`;
+    code += `          throw new BinSchemaError(ErrorCode.CIRCULAR_REFERENCE, \`Circular reference detected: field '${instance.name}' references itself during evaluation\`);\n`;
     code += `        }\n\n`;
     code += `        if (!this._lazyCache.has('${instance.name}')) {\n`;
+    if (nested) code += `          this._decoder.enterNested();\n`;
     code += `          this._evaluating.add('${instance.name}');\n`;
     code += `          try {\n`;
 
@@ -429,7 +434,7 @@ function generateInstanceClass(
     if (instance.alignment) {
       code += `\n          // Validate alignment\n`;
       code += `          if (position % ${instance.alignment} !== 0) {\n`;
-      code += `            throw new Error(\`Position \${position} is not aligned to ${instance.alignment} bytes (\${position} % ${instance.alignment} = \${position % ${instance.alignment}})\`);\n`;
+      code += `            throw new BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, \`Position \${position} is not aligned to ${instance.alignment} bytes (\${position} % ${instance.alignment} = \${position % ${instance.alignment}})\`);\n`;
       code += `          }\n`;
     }
 
@@ -463,6 +468,7 @@ function generateInstanceClass(
 
     code += `          } finally {\n`;
     code += `            this._evaluating.delete('${instance.name}');\n`;
+    if (nested) code += `            this._decoder.leaveNested();\n`;
     code += `          }\n`;
     code += `        }\n`;
     code += `        return this._lazyCache.get('${instance.name}')!;\n`;
@@ -883,7 +889,7 @@ function generateEncoder(
     code += `    // Validate: error if user bypassed TypeScript and provided computed fields\n`;
     for (const field of computedFields) {
       code += `    if ((value as any).${field.name} !== undefined) {\n`;
-      code += `      throw new Error("Field '${field.name}' is computed and cannot be set manually");\n`;
+      code += `      throw new BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${field.name}' is computed and cannot be set manually");\n`;
       code += `    }\n`;
     }
     code += `\n`;

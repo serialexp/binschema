@@ -18,7 +18,7 @@ function withFlag(field: any): any {
   };
 }
 
-const missing = { description: "Condition holds, value missing", value: { flag: 1, after: 9 }, should_error_on_encode: true, needs_absent_value: true, error_message: "Field 'value' is required when flag == 1", bytes: [] };
+const missing = { description: "Condition holds, value missing", value: { flag: 1, after: 9 }, should_error_on_encode: true, error_code: "INVALID_VALUE", needs_absent_value: true, error_message: "Field 'value' is required when flag == 1", bytes: [] };
 const absent = { description: "Condition does not hold", value: { flag: 0, after: 9 }, bytes: [0, 9] };
 
 export const conditionalMissingNumberTestSuite = defineTestSuite({
@@ -61,7 +61,7 @@ export const conditionalMissingNestedTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Both kinds", value: { items: [{ flag: 1, value: 4, after: 5 }, { flag: 0, after: 6 }] }, bytes: [2, 1, 4, 5, 0, 6] },
-    { description: "Missing in the second", value: { items: [{ flag: 0, after: 6 }, { flag: 1, after: 5 }] }, should_error_on_encode: true, needs_absent_value: true, bytes: [] },
+    { description: "Missing in the second", value: { items: [{ flag: 0, after: 6 }, { flag: 1, after: 5 }] }, should_error_on_encode: true, error_code: "INVALID_VALUE", needs_absent_value: true, bytes: [] },
   ],
 });
 

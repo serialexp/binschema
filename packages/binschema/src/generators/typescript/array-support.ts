@@ -370,7 +370,7 @@ export function generateDecodeArray(
       const rootPath = lengthField.substring(6); // Remove "_root."
       code += `${indent}const ${lengthVarName} = _root?.${rootPath.split(".").join("?.")};\n`;
       code += `${indent}if (${lengthVarName} === undefined) {\n`;
-      code += `${indent}  throw new Error('Field-referenced array length field "${lengthField}" not found in the message');\n`;
+      code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, 'Field-referenced array length field "${lengthField}" not found in the message');\n`;
       code += `${indent}}\n`;
     } else {
       // Regular field reference - need to account for inline type decoding and array items
@@ -388,7 +388,7 @@ export function generateDecodeArray(
         code += `${indent}const ${lengthVarName} = value.${fullLengthPath} ?? this.context?.${lengthField};\n`;
       }
       code += `${indent}if (${lengthVarName} === undefined) {\n`;
-      code += `${indent}  throw new Error('Field-referenced array length field "${lengthField}" not found in value or context');\n`;
+      code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, 'Field-referenced array length field "${lengthField}" not found in value or context');\n`;
       code += `${indent}}\n`;
     }
     code += countedLoop(lengthVarName);

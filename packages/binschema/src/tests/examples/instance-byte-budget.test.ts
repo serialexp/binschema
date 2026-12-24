@@ -46,8 +46,8 @@ export const instanceByteBudgetTestSuite = defineTestSuite({
       value: { tag: 2, at: 3, size: 2, body: { type: "Word", value: { word: 0x0506 } } },
       bytes: [2, 3, 2, 5, 6, 9],
     },
-    { description: "A variant larger than its budget", value: undefined, bytes: [2, 3, 1, 5, 6, 9], should_error: true },
-    { description: "A budget past the end of the input", value: undefined, bytes: [1, 4, 4, 0xee, 5, 6, 9], should_error: true },
+    { description: "A variant larger than its budget", value: undefined, bytes: [2, 3, 1, 5, 6, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "A budget past the end of the input", value: undefined, bytes: [1, 4, 4, 0xee, 5, 6, 9], should_error: true, error_code: "INCOMPLETE_DATA" },
   ],
 });
 
@@ -82,8 +82,8 @@ export const instanceByteBudgetPeekTestSuite = defineTestSuite({
       value: { size: 3, body: { type: "Rest", value: { tag: 1, data: [5, 6] } } },
       bytes: [3, 1, 5, 6, 9],
     },
-    { description: "A variant larger than its budget", value: undefined, bytes: [2, 2, 5, 6, 9], should_error: true },
-    { description: "No room to peek", value: undefined, bytes: [0, 1, 5, 6, 9], should_error: true },
+    { description: "A variant larger than its budget", value: undefined, bytes: [2, 2, 5, 6, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "No room to peek", value: undefined, bytes: [0, 1, 5, 6, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -110,7 +110,6 @@ const budgetFieldProblem = (name: string, sequence: any[], error_message: string
       },
     },
     test_type: "Container",
-    test_cases: [{ description: "Refused", value: undefined, bytes: [1], should_error: true }],
   });
 
 export const instanceByteBudgetMissingTestSuite = budgetFieldProblem(

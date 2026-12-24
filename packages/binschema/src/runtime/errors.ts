@@ -3,8 +3,13 @@
  *
  * Provides cross-language error parity:
  * - TypeScript throws BinSchemaError instances with .code
- * - Go sets BitStreamDecoder.LastErrorCode to the same string
- * - Rust maps these codes onto BinSchemaError enum variants
+ * - Go errors wrap a *BinSchemaError; runtime.ErrorCode(err) gives the same string
+ * - Rust has a BinSchemaError variant per code; err.code() gives the string
+ * - Python raises BinSchemaError with .code
+ * - Zig has a member of its error set per code, like error.InvalidValue
+ *
+ * The corpus states the `error_code` of every case that has to fail, and each harness
+ * checks it.
  *
  * Streaming layers (Phase 3+) use the code to distinguish recoverable
  * "need more bytes" (INCOMPLETE_DATA) from fatal decoding failures.
@@ -14,9 +19,10 @@
  * Canonical error codes shared across all language runtimes.
  *
  * Keep this list in sync with:
- *   - go/runtime/bitstream.go (LastErrorCode string values)
- *   - rust/src/lib.rs (BinSchemaError variants)
- *   - python/runtime/bitstream.py (BinSchemaError.code)
+ *   - go/runtime/errors.go
+ *   - rust/src/lib.rs
+ *   - python/runtime/errors.py
+ *   - zig/runtime/errors.zig
  */
 export const ErrorCode = {
   /** End of stream / insufficient bytes to satisfy a read. */

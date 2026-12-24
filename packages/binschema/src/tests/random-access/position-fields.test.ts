@@ -618,6 +618,7 @@ export const instancePositionRootTestSuite = defineTestSuite({
       bytes: [13, 0, 15, 0, 0, 0, 0, 0, 0, 0, 200, 1, 1, 0x12, 0x34, 2, 0x68, 0x69],
       value: undefined,
       should_error: true,
+      error_code: "OUT_OF_BOUNDS",
     },
   ],
 });
@@ -653,6 +654,7 @@ export const instancePositionConditionalTestSuite = defineTestSuite({
       bytes: [1, 0, 4, 0, 0xab],
       value: undefined,
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

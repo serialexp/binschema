@@ -128,7 +128,7 @@ export function generateDecodeString(
       const rootPath = lengthField.substring(6); // Remove "_root."
       code += `${indent}const ${lengthVarName} = _root?.${rootPath.split(".").join("?.")};\n`;
       code += `${indent}if (${lengthVarName} === undefined) {\n`;
-      code += `${indent}  throw new Error('Field-referenced string length field "${lengthField}" not found in the message');\n`;
+      code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, 'Field-referenced string length field "${lengthField}" not found in the message');\n`;
       code += `${indent}}\n`;
     } else {
       // Regular field reference - need to account for inline type decoding and array items
@@ -146,7 +146,7 @@ export function generateDecodeString(
         code += `${indent}const ${lengthVarName} = value.${fullLengthPath} ?? this.context?.${lengthField};\n`;
       }
       code += `${indent}if (${lengthVarName} === undefined) {\n`;
-      code += `${indent}  throw new Error('Field-referenced string length field "${lengthField}" not found in value or context');\n`;
+      code += `${indent}  throw new BinSchemaError(ErrorCode.INVALID_VALUE, 'Field-referenced string length field "${lengthField}" not found in value or context');\n`;
       code += `${indent}}\n`;
     }
 

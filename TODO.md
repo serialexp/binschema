@@ -160,9 +160,12 @@ cases). Work through in order; each item is one commit.
     of one struct that has a field called `type` never matches a selector. (C16)
   - [x] The nine new suites are baselined in `typecheck-baseline.json`, for the
     same strict-tsc errors as the existing selector suites. (C16)
-- [ ] **T8 Error kind is not checked outside TS.** Corpus `error_message` is
-  read only by the TS runner; Go loads it unused; Python, Rust and Zig ignore it.
-  Needs a cross-language error identity in the corpus (decision pending).
+- [x] **T8 Error kind is not checked outside TS.** Every case that has to fail states
+  its `error_code`, one of the ten codes that all runtimes share, and each harness
+  checks it. `error_message` stays a TypeScript detail. That turned up errors without
+  a code in every generator, negative counts reported as INCOMPLETE_DATA (Rust), and
+  a length field left out by its own condition that decoded as 0 (Go) or did not
+  compile (Rust).
 - [x] **T9 Gates omit languages.** `just test` now runs every language harness
   and every runtime's unit tests; Zig is in CI (via `R8`).
 - [x] **T10 Root `bun test` is red and scans `dist/`.** `just test-ts` now runs

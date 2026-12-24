@@ -93,13 +93,14 @@ export const derMinimalTestSuite = defineTestSuite({
   test_cases: [
     { description: "128 needs the long form", value: { value: 128 }, bytes: [0x81, 0x80] },
     { description: "256 needs two bytes", value: { value: 256 }, bytes: [0x82, 0x01, 0x00] },
-    { description: "Long form of 127", bytes: [0x81, 0x7f], should_error: true, error_message: "not minimal" },
-    { description: "Long form of 0", bytes: [0x81, 0x00], should_error: true, error_message: "not minimal" },
-    { description: "Leading zero byte", bytes: [0x82, 0x00, 0x80], should_error: true, error_message: "not minimal" },
+    { description: "Long form of 127", bytes: [0x81, 0x7f], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
+    { description: "Long form of 0", bytes: [0x81, 0x00], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
+    { description: "Leading zero byte", bytes: [0x82, 0x00, 0x80], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
     {
       description: "Leading zero in eight bytes",
       bytes: [0x88, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
       should_error: true,
+      error_code: "INVALID_ENCODING",
       error_message: "not minimal",
     },
   ],
@@ -116,7 +117,7 @@ export const ebmlRangeTestSuite = defineTestSuite({
       value: { value: 72057594037927934n },
       bytes: [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe],
     },
-    { description: "2^56 - 1 is reserved", value: { value: 72057594037927935n }, bytes: [], should_error_on_encode: true },
-    { description: "2^56 would overwrite the marker", value: { value: 72057594037927936n }, bytes: [], should_error_on_encode: true },
+    { description: "2^56 - 1 is reserved", value: { value: 72057594037927935n }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "2^56 would overwrite the marker", value: { value: 72057594037927936n }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });

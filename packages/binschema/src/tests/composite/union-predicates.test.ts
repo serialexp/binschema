@@ -112,6 +112,7 @@ export const unionPredicatesArrayTestSuite = defineTestSuite({
       description: "No condition matches",
       bytes: [0x01, 0x04],
       should_error: true,
+      error_code: "INVALID_VARIANT",
       value: undefined,
     },
   ],

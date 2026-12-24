@@ -231,6 +231,9 @@ pub struct TestCase {
     pub bits: Option<Vec<u8>>,
     #[serde(default)]
     pub should_error_on_encode: Option<bool>,
+    /// The code of the error that a `should_error` or `should_error_on_encode` case expects.
+    #[serde(default)]
+    pub error_code: Option<String>,
     #[serde(default)]
     pub decode_only: bool,  // Only decode the bytes
     #[serde(default)]

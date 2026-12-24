@@ -30,7 +30,7 @@ const suites = Object.fromEntries(SIGNED.map((type) => [type, defineTestSuite({
       decoded_value: { level: number(type, 5), tail: { size: 5n } },
       bytes: [...zeros(width[type] - 1), 5, ...zeros(7), 5],
     },
-    { description: "A negative value", value: { level: number(type, -3), tail: {} }, bytes: [], should_error_on_encode: true },
+    { description: "A negative value", value: { level: number(type, -3), tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 })]));
 export const lengthOfInt8TestSuite = suites.int8;
@@ -45,7 +45,7 @@ export const lengthOfNumberSignedVarlengthTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "A positive value", value: { level: 5, tail: {} }, decoded_value: { level: 5, tail: { size: 5 } }, bytes: [0, 5, 10] },
-    { description: "A negative value", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true },
+    { description: "A negative value", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -56,7 +56,7 @@ export const lengthOfNumberOffsetTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "With the offset", value: { level: 3, tail: {} }, decoded_value: { level: 3, tail: { size: 7n } }, bytes: [0, 3, ...zeros(7), 7] },
-    { description: "Negative, but not with the offset", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true },
+    { description: "Negative, but not with the offset", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -70,7 +70,7 @@ export const lengthOfSiblingNumberTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "A positive value", value: { level: 5 }, decoded_value: { size: 5n, level: 5 }, bytes: [...zeros(7), 5, 0, 5] },
-    { description: "A negative value", value: { level: -3 }, bytes: [], should_error_on_encode: true },
+    { description: "A negative value", value: { level: -3 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -93,7 +93,7 @@ export const lengthOfConditionalNumberTestSuite = defineTestSuite({
   test_cases: [
     { description: "Written", value: { has_level: 1, level: 5 }, decoded_value: { has_level: 1, size: 5, level: 5 }, bytes: [1, 5, 5] },
     { description: "Left out", value: { has_level: 0 }, decoded_value: { has_level: 0, size: 0 }, bytes: [0, 0] },
-    { description: "Written and negative", value: { has_level: 1, level: -1 }, bytes: [], should_error_on_encode: true },
+    { description: "Written and negative", value: { has_level: 1, level: -1 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -132,8 +132,8 @@ export const lengthOfNumberKindsTestSuite = defineTestSuite({
       decoded_value: { high: 5, low: 12, change: 7, high_size: 5, low_size: 12, change_size: 7, tail: { high_size: 5, low_size: 12, change_size: 7 } },
       bytes: [0x5C, 14, 5, 12, 7, 5, 12, 7],
     },
-    { description: "A negative bit field", value: { high: -1, low: 12, change: 7, tail: {} }, bytes: [], should_error_on_encode: true },
-    { description: "A negative varlength", value: { high: 5, low: 12, change: -7, tail: {} }, bytes: [], should_error_on_encode: true },
+    { description: "A negative bit field", value: { high: -1, low: 12, change: 7, tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "A negative varlength", value: { high: 5, low: 12, change: -7, tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -151,7 +151,7 @@ export const lengthOfParentBitsTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "A positive value", value: { level: 5, tail: {} }, decoded_value: { level: 5, tail: { size: 5n } }, bytes: [5, ...zeros(7), 5] },
-    { description: "A negative value", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true },
+    { description: "A negative value", value: { level: -3, tail: {} }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -165,5 +165,4 @@ export const lengthOfFloatTestSuite = defineTestSuite({
   test_type: "Message",
   schema_validation_error: true,
   error_message: "has no length",
-  test_cases: [{ description: "Rejected by the validator", value: undefined, bytes: [1], should_error: true }],
 });

@@ -54,6 +54,7 @@ export const fourByteAlignmentTestSuite = defineTestSuite({
         0x12, 0x34, 0x56, 0x78   // data.value
       ],
       should_error: true,
+      error_code: "ALIGNMENT_REQUIRED",
       error_message: "Position 6 is not aligned to 4 bytes (6 % 4 = 2)"
     }
   ]
@@ -113,6 +114,7 @@ export const eightByteAlignmentTestSuite = defineTestSuite({
         0x00, 0x00, 0x04, 0xD2
       ],
       should_error: true,
+      error_code: "ALIGNMENT_REQUIRED",
       error_message: "Position 12 is not aligned to 8 bytes (12 % 8 = 4)"
     }
   ]

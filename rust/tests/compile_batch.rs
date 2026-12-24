@@ -309,10 +309,7 @@ fn main() {
                         harness.push_str("                    result.error = Some(\"expected decode error but got a value\".to_string());\n");
                         harness.push_str("                    results.push(result);\n");
                         harness.push_str("                }\n");
-                        harness.push_str("                Err(_e) => {\n");
-                        harness.push_str("                    result.pass = true;\n");
-                        harness.push_str("                    results.push(result);\n");
-                        harness.push_str("                }\n");
+                        harness.push_str(&expected_error_arm(tc));
                         harness.push_str("            }\n");
                     }
                     None => {
@@ -413,10 +410,7 @@ fn main() {
                     harness.push_str("                    result.error = Some(\"expected encode error, got Ok\".to_string());\n");
                     harness.push_str("                    results.push(result);\n");
                     harness.push_str("                }\n");
-                    harness.push_str("                Err(_e) => {\n");
-                    harness.push_str("                    result.pass = true;\n");
-                    harness.push_str("                    results.push(result);\n");
-                    harness.push_str("                }\n");
+                    harness.push_str(&expected_error_arm(tc));
                 } else {
                     harness.push_str("                Ok(encoded) => {\n");
 
@@ -578,6 +572,22 @@ fn main() {
         println!("  not generated: {}", name);
     }
     harness
+}
+
+/// The match arm for the error that `tc` expects, which must have its code.
+fn expected_error_arm(tc: &TestCase) -> String {
+    let code = tc.error_code.as_deref().expect("a case that expects an error has an error_code");
+    format!(
+        r#"                Err(e) => {{
+                    if e.code() == {code:?} {{
+                        result.pass = true;
+                    }} else {{
+                        result.error = Some(format!("expected an error with code {code}, got {{}}", e));
+                    }}
+                    results.push(result);
+                }}
+"#
+    )
 }
 
 /// Generate Rust code to construct a value from JSON

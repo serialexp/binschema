@@ -208,13 +208,13 @@ export function parentPosition(
 ): number {
   if (positions.length < levelsUp) {
     throw new BinSchemaError(
-      ErrorCode.INVALID_VALUE,
+      ErrorCode.SCHEMA_MISMATCH,
       `Cannot access parent field '${name}': parent navigation exceeds available levels (need ${levelsUp}, have ${positions.length})`,
     );
   }
   const position = positions[positions.length - levelsUp][name];
   if (position === undefined) {
-    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `The struct ${levelsUp} levels up has no field '${name}'`);
+    throw new BinSchemaError(ErrorCode.SCHEMA_MISMATCH, `The struct ${levelsUp} levels up has no field '${name}'`);
   }
   return position;
 }
@@ -316,7 +316,7 @@ export function summedSize(
   const struct = sizes[sizes.length - levelsUp];
   const size = struct?.[`${path}:content`] ?? struct?.[path];
   if (size === undefined) {
-    throw new BinSchemaError(ErrorCode.INVALID_VALUE, `The struct ${levelsUp} levels up has no field '${path}'`);
+    throw new BinSchemaError(ErrorCode.SCHEMA_MISMATCH, `The struct ${levelsUp} levels up has no field '${path}'`);
   }
   return size;
 }

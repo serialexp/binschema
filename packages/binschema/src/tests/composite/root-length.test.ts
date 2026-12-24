@@ -242,6 +242,7 @@ export const rootLengthOwnTestSuite = defineTestSuite({
       value: undefined,
       bytes: [0, 0, 0x68],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -272,5 +273,29 @@ export const rootLengthCompressedTestSuite = defineTestSuite({
       value: { width: 2, packed: { data: [8, 9] } },
       bytes: [2, 2, 2, 8, 9],
     },
+  ],
+});
+
+/** The length and what it counts have different conditions, so the bytes can lack the length. */
+export const conditionalLengthMissingTestSuite = defineTestSuite({
+  name: "conditional_length_missing",
+  description: "A text whose length field its own condition leaves out",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Note": {
+        sequence: [
+          { name: "has_size", type: "uint8" },
+          { name: "size", type: "uint8", conditional: "has_size == 1" },
+          { name: "text", type: "string", kind: "field_referenced", length_field: "size", encoding: "utf8" },
+          { name: "items", type: "array", kind: "field_referenced", length_field: "size", items: { type: "uint16" } },
+        ],
+      },
+    },
+  },
+  test_type: "Note",
+  test_cases: [
+    { description: "Two of each", value: { has_size: 1, size: 2, text: "hi", items: [7, 8] }, bytes: [1, 2, 0x68, 0x69, 0, 7, 0, 8] },
+    { description: "The length is not there", value: undefined, bytes: [0, 0x68, 0x69], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });

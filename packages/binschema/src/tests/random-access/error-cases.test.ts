@@ -39,6 +39,7 @@ export const positionBeyondEOFTestSuite = defineTestSuite({
         0x00, 0x00, 0x00, 0xFF  // bad_offset = 255 (but file is only 4 bytes)
       ],
       should_error: true,
+      error_code: "OUT_OF_BOUNDS",
       error_message: "Seek offset 255 out of bounds (valid range: 0-4)"
     }
   ]
@@ -83,6 +84,7 @@ export const positionPlusSizeExceedsEOFTestSuite = defineTestSuite({
         0x12, 0x34              // Only 2 bytes available (need 12)
       ],
       should_error: true,
+      error_code: "INCOMPLETE_DATA",
       error_message: "Unexpected end of stream"
     }
   ]
@@ -125,6 +127,7 @@ export const negativePositionBeyondStartTestSuite = defineTestSuite({
         0x12, 0x34  // File is only 2 bytes
       ],
       should_error: true,
+      error_code: "OUT_OF_BOUNDS",
       error_message: "Seek offset -98 out of bounds (valid range: 0-2)"
     }
   ]
@@ -196,7 +199,8 @@ export const circularPositionReferencesTestSuite = defineTestSuite({
     {
       description: "Two blocks that point at each other",
       bytes: [0x01, 0x00],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 });
@@ -264,7 +268,8 @@ export const linkedListPositionsTestSuite = defineTestSuite({
     {
       description: "A node that is its own successor",
       bytes: [0x0A, 0x01, 0x00],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 });

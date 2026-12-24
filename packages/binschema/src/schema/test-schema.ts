@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { BinarySchemaSchema } from "./binary-schema.js";
+import { ErrorCode } from "../runtime/errors.js";
 
 /**
  * Test Case Schema
@@ -57,9 +58,15 @@ export const TestCaseSchema = z.object({
   // well, so the Go harness reports the case instead of running it.
   needs_absent_value: z.boolean().optional(),
 
-  // Optional: expected error message (partial match)
+  // The code of the expected error, which is the same in every language
+  error_code: z.enum(ErrorCode).optional(),
+
+  // Optional: expected error message (partial match). Only TypeScript has these messages.
   error_message: z.string().optional(),
 }).refine(
+  (data) => (data.error_code !== undefined) === Boolean(data.should_error || data.should_error_on_encode),
+  { message: "A test that expects an error needs the error_code of it, and no other test has one" },
+).refine(
   (data) => {
     // Encoding error tests need value (to try encoding) but not bytes
     if (data.should_error_on_encode) {

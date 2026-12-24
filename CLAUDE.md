@@ -287,6 +287,12 @@ When a type has computed fields (like `length_of` with `from_after_field`), the 
 encoding is not the same everywhere (a real deflate). Each harness then checks that it reads its own
 output, and `just test-interop` has every language decode what all the others wrote.
 
+**Cases that have to fail:** `should_error: true` (decoding `bytes`) or `should_error_on_encode: true`
+(encoding `value`), always with the `error_code` that every language has to report, for example
+`error_code: "INVALID_VALUE"`. The codes are in `src/runtime/errors.ts`; pitfall 40 in
+`docs/ADDING_A_LANGUAGE.md` says what they stand for. `error_message` is optional and only checked in
+TypeScript.
+
 **When NOT to use `decoded_value`:**
 - Simple types without computed fields - decoder output matches encoder input
 - If omitted, test framework uses `value` as expected decoded output

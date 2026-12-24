@@ -12,9 +12,9 @@ const fixed = (encoding: string, length: number): Shape => ({ kind: "fixed", len
 const holds = (text: string, bytes: number[]): TestCase =>
   ({ description: `holds ${JSON.stringify(text)}`, value: { text, after: 7 }, bytes: [...bytes, 7] });
 const refuses = (text: string, why: string): TestCase =>
-  ({ description: why, value: { text, after: 7 }, bytes: [], should_error_on_encode: true });
-const rejects = (bytes: number[], why: string): TestCase =>
-  ({ description: why, value: undefined, bytes: [...bytes, 7], should_error: true });
+  ({ description: why, value: { text, after: 7 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" });
+const rejects = (bytes: number[], why: string, error_code: TestCase["error_code"] = "INVALID_ENCODING"): TestCase =>
+  ({ description: why, value: undefined, bytes: [...bytes, 7], should_error: true, error_code });
 
 /** A struct with a string, and a byte after it that has to be found. */
 function suite(name: string, description: string, string: Shape, test_cases: TestCase[]) {
@@ -51,9 +51,9 @@ export const latin1LimitsTestSuite = suite("string_limits_latin1", "Latin-1 has 
 
 export const utf8LimitsTestSuite = suite("string_limits_utf8", "Bytes that are not UTF-8", byLength("utf8"), [
   holds("a\0é", [4, 0x61, 0, 0xC3, 0xA9]),
-  rejects([2, 0xC3, 0x28], "a sequence that does not go on"),
-  rejects([1, 0xC3], "a sequence that is cut off"),
-  rejects([3, 0xED, 0xA0, 0xBD], "a surrogate"),
+  rejects([2, 0xC3, 0x28], "a sequence that does not go on", "INVALID_UTF8"),
+  rejects([1, 0xC3], "a sequence that is cut off", "INVALID_UTF8"),
+  rejects([3, 0xED, 0xA0, 0xBD], "a surrogate", "INVALID_UTF8"),
 ]);
 
 export const utf16LimitsTestSuite = suite("string_limits_utf16", "Bytes that are not UTF-16", byLength("utf16"), [
@@ -82,7 +82,7 @@ export const latin1TerminatedLimitsTestSuite = suite("string_limits_latin1_termi
 export const utf8TerminatedLimitsTestSuite = suite("string_limits_utf8_terminated", "UTF-8 that ends at a zero", terminated("utf8"), [
   holds("é", [0xC3, 0xA9, 0]),
   refuses("\0é", "a zero at the start of the text"),
-  rejects([0xC3, 0], "a sequence that is cut off"),
+  rejects([0xC3, 0], "a sequence that is cut off", "INVALID_UTF8"),
 ]);
 
 export const utf16TerminatedLimitsTestSuite = suite("string_limits_utf16_terminated", "UTF-16 that ends at a zero", terminated("utf16"), [
@@ -111,7 +111,7 @@ export const utf8FixedLimitsTestSuite = suite("string_limits_utf8_fixed", "Four 
   holds("abé", [0x61, 0x62, 0xC3, 0xA9]),
   refuses("abcé", "four characters that take five bytes"),
   refuses("abc\0", "a zero, where the text would end"),
-  rejects([0x61, 0xC3, 0, 0], "a sequence that is cut off"),
+  rejects([0x61, 0xC3, 0, 0], "a sequence that is cut off", "INVALID_UTF8"),
 ]);
 
 export const utf16FixedLimitsTestSuite = suite("string_limits_utf16_fixed", "Four bytes of UTF-16", fixed("utf16", 4), [
@@ -162,11 +162,11 @@ export const stringPlacesLimitsTestSuite = defineTestSuite({
       decoded_value: { tags: ["ab", "c"], names: ["é", ""], note: "é!", size: 2, text: "ok" },
       bytes: [2, 0x61, 0x62, 0x63, 0, 2, 0xE9, 0, 0, 1, 0xC3, 0xA9, 0x21, 2, 0x6F, 0x6B],
     },
-    { description: "an item of a named type that is too long", value: { tags: ["ab", "abc"], names: [], note: "", text: "" }, bytes: [], should_error_on_encode: true },
-    { description: "an item with a zero", value: { tags: [], names: ["a\0"], note: "", text: "" }, bytes: [], should_error_on_encode: true },
-    { description: "an optional that is too long", value: { tags: [], names: [], note: "éé", text: "" }, bytes: [], should_error_on_encode: true },
-    { description: "text behind its length that is not ASCII", value: { tags: [], names: [], note: "", text: "é" }, bytes: [], should_error_on_encode: true },
-    { description: "bytes behind their length that are not ASCII", value: undefined, bytes: [0, 0, 0, 1, 0xE9], should_error: true },
+    { description: "an item of a named type that is too long", value: { tags: ["ab", "abc"], names: [], note: "", text: "" }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "an item with a zero", value: { tags: [], names: ["a\0"], note: "", text: "" }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "an optional that is too long", value: { tags: [], names: [], note: "éé", text: "" }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "text behind its length that is not ASCII", value: { tags: [], names: [], note: "", text: "é" }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "bytes behind their length that are not ASCII", value: undefined, bytes: [0, 0, 0, 1, 0xE9], should_error: true, error_code: "INVALID_ENCODING" },
   ],
 });
 

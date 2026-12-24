@@ -22,10 +22,10 @@ export const bitsOutOfRangeTestSuite = defineTestSuite({
     // 101 01001
     { description: "Values that fit", value: { a: 5, b: 9, c: 1, d: 2 }, bytes: [0xa9, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02] },
     { description: "Highest values", value: { a: 7, b: 31, c: 4095, d: 2 ** 36 - 1 }, bytes: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff] },
-    { description: "3 bits", value: { a: 8, b: 0, c: 0, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "5 bits", value: { a: 0, b: 32, c: 0, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "12 bits", value: { a: 0, b: 0, c: 4096, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "36 bits", value: { a: 0, b: 0, c: 0, d: 2 ** 36 }, bytes: [], should_error_on_encode: true },
+    { description: "3 bits", value: { a: 8, b: 0, c: 0, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "5 bits", value: { a: 0, b: 32, c: 0, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "12 bits", value: { a: 0, b: 0, c: 4096, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "36 bits", value: { a: 0, b: 0, c: 0, d: 2 ** 36 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -55,7 +55,7 @@ export const bitfieldOutOfRangeTestSuite = defineTestSuite({
     // 5 | 1 << 3
     { description: "Values that fit", value: { flags: { low: 5, high: 1 } }, bytes: [0x0d, 0x00] },
     { description: "Highest values", value: { flags: { low: 7, high: 8191 } }, bytes: [0xff, 0xff] },
-    { description: "3 bits", value: { flags: { low: 8, high: 0 } }, bytes: [], should_error_on_encode: true },
-    { description: "13 bits", value: { flags: { low: 0, high: 8192 } }, bytes: [], should_error_on_encode: true },
+    { description: "3 bits", value: { flags: { low: 8, high: 0 } }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "13 bits", value: { flags: { low: 0, high: 8192 } }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });

@@ -42,7 +42,7 @@ export const byteBudgetInstanceTestSuite = defineTestSuite({
       value: { tag: 1, size: 2, body: { type: "Elsewhere", value: { at: 0, rest: [7], target: { word: 0x0102 } } }, after: 0x0506 },
       bytes: [1, 2, 0, 7, 5, 6],
     },
-    { description: "Past the end of the message", value: undefined, bytes: [1, 2, 5, 7, 5, 6], should_error: true },
+    { description: "Past the end of the message", value: undefined, bytes: [1, 2, 5, 7, 5, 6], should_error: true, error_code: "INCOMPLETE_DATA" },
   ],
 });
 
@@ -139,7 +139,7 @@ export const byteBudgetNestedTestSuite = defineTestSuite({
       },
       bytes: [2, 6, 1, 2, 7, 8, 8, 0xee, 1, 3, 3, 5, 6],
     },
-    { description: "A budget larger than the one around it", value: undefined, bytes: [2, 4, 1, 3, 7, 8, 9, 1, 0], should_error: true },
+    { description: "A budget larger than the one around it", value: undefined, bytes: [2, 4, 1, 3, 7, 8, 9, 1, 0], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 

@@ -100,7 +100,7 @@ export function generateEncodeBackReference(
 
 /**
  * Generate decoding code for back reference (class-based style).
- * Handles back-reference following with circular reference detection.
+ * A pointer that leads back to itself runs into the nesting limit, as in every language.
  */
 export function generateDecodeBackReference(
   field: any,
@@ -121,11 +121,6 @@ export function generateDecodeBackReference(
   const outerIndent = indent;
   indent += "  ";
 
-  // Initialize visitedOffsets set (shared across all back_reference decoders)
-  code += `${indent}if (!this.visitedOffsets) {\n`;
-  code += `${indent}  this.visitedOffsets = new Set<number>();\n`;
-  code += `${indent}}\n\n`;
-
   // Read back_reference storage value
   if (storage === "uint8") {
     code += `${indent}const referenceValue = this.read${capitalize(storage)}();\n`;
@@ -135,12 +130,6 @@ export function generateDecodeBackReference(
 
   const stored = `((referenceValue & ${mask}) >>> 0)`;
   code += `${indent}const offset = ${relative ? `this.position - ${stored}` : stored};\n\n`;
-
-  // Check for circular reference
-  code += `${indent}if (this.visitedOffsets.has(offset)) {\n`;
-  code += `${indent}  throw new Error(\`Circular back_reference detected at offset \${offset}\`);\n`;
-  code += `${indent}}\n`;
-  code += `${indent}this.visitedOffsets.add(offset);\n\n`;
 
   code += `${indent}this.pushPosition();\n`;
   code += `${indent}const outerView = this.viewInput();\n`;
@@ -152,10 +141,7 @@ export function generateDecodeBackReference(
 
   // Restore position
   code += `${indent}this.restoreView(outerView);\n`;
-  code += `${indent}this.popPosition();\n\n`;
-
-  // Remove from visited set (allow same offset from different paths)
-  code += `${indent}this.visitedOffsets.delete(offset);\n`;
+  code += `${indent}this.popPosition();\n`;
   code += `${outerIndent}}\n`;
 
   return code;

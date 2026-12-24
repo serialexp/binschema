@@ -17,6 +17,7 @@ import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf, hasPadding } from "./measurable-size.js";
 import { nestingTypes } from "./recursion.js";
+import { rootPath } from "./root-values.js";
 import { type MeasuredParentField, fieldByPath, fieldOfType, hasEncodedLength, heldFields, holdsEncodedSize, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuredParentFields, measuresItems, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields } from "./length-target.js";
 
 export interface GeneratedPythonCode {
@@ -99,16 +100,12 @@ function pyFieldAccess(basePath: string, fieldPath: string): string {
 function pyFieldAccessWithRootFallback(fieldPath: string): string {
   const parts = fieldPath.split('.');
   if (parts[0] === '_root') {
-    let access = '_root';
-    for (const part of parts.slice(1)) access += `[${JSON.stringify(part)}]`;
-    return access;
+    return `_referenced(_root, "${parts.slice(1).join(".")}")`;
   }
   const firstKey = JSON.stringify(parts[0]);
-  const suffix = parts.map(p => `[${JSON.stringify(p)}]`).join('');
-  // (result if "X" in result else _root)["X"]...
   // Relies on _root being initialized at the top of decode_X to `result` when
   // no caller passed one in (top-level decode case), so this is always safe.
-  return `(result if ${firstKey} in result else _root)${suffix}`;
+  return `_referenced(result if ${firstKey} in result else _root, "${fieldPath}")`;
 }
 
 /**
@@ -2452,7 +2449,7 @@ export function generatePython(
   lines.push(`import math`);
   lines.push(`import struct`);
   const codecImport = schemaUsesCompression(schema) ? ", resolve_codec, decompress_region" : "";
-  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _HeldField, _as_bytes, _decode_text, _encode_text, _logical_length, _until_zero, _value_at${codecImport}`);
+  lines.push(`from ${runtimeModule} import BitStreamEncoder, BitStreamDecoder, SeekableBitStreamDecoder, compute_crc32, EncodeContext, BinSchemaError, ErrorCode, _FieldSize, _HeldField, _as_bytes, _decode_text, _encode_text, _logical_length, _referenced, _until_zero, _value_at${codecImport}`);
   lines.push(``);
   lines.push(``);
 
@@ -2514,7 +2511,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   if (computedFields.length > 0) {
     for (const cf of computedFields) {
       lines.push(`        if "${cf.name}" in value:`);
-      lines.push(`            raise ValueError("Field '${cf.name}' is computed and cannot be set manually")`);
+      lines.push(`            raise BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${cf.name}' is computed and cannot be set manually")`);
     }
   }
 
@@ -2660,7 +2657,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
   } else if (typeof position === 'string') {
     lines.push(`${indent}_pos = ${pyPositionPath(position)}`);
     lines.push(`${indent}if not isinstance(_pos, int):`);
-    lines.push(`${indent}    raise RuntimeError(f"Instance '${name}' position field '${position}' is not numeric (got {type(_pos).__name__})")`);
+    lines.push(`${indent}    raise BinSchemaError(ErrorCode.SCHEMA_MISMATCH, f"Instance '${name}' position field '${position}' is not numeric (got {type(_pos).__name__})")`);
   } else {
     throw new Error(`Unsupported instance position type for '${name}': ${JSON.stringify(position)}`);
   }
@@ -2668,7 +2665,7 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
   // 2. Alignment validation
   if (alignment && alignment > 1) {
     lines.push(`${indent}if _pos % ${alignment} != 0:`);
-    lines.push(`${indent}    raise RuntimeError(f"Instance '${name}' position {_pos} not aligned to ${alignment} bytes")`);
+    lines.push(`${indent}    raise BinSchemaError(ErrorCode.ALIGNMENT_REQUIRED, f"Instance '${name}' position {_pos} not aligned to ${alignment} bytes")`);
   }
 
   // 3. Seek and decode
@@ -2736,17 +2733,8 @@ function generateInstanceDecode(inst: any, schema: BinarySchema, indent: string,
  * either `result` (local fields) or `_root` (top-level fields).
  */
 function pyPositionPath(path: string): string {
-  const parts = path.split('.');
-  let root: string;
-  let rest: string[];
-  if (parts[0] === '_root') {
-    root = '_root';
-    rest = parts.slice(1);
-  } else {
-    root = 'result';
-    rest = parts;
-  }
-  return root + rest.map(p => `[${JSON.stringify(p)}]`).join('');
+  const inMessage = rootPath(path);
+  return inMessage === undefined ? `_referenced(result, "${path}")` : `_referenced(_root, "${inMessage}")`;
 }
 
 function generateEnumCode(name: string, typeDef: any, schema: BinarySchema, endianness: string): string[] {
@@ -2967,18 +2955,12 @@ function generateBackReferenceDecode(definition: any, fieldAssign: string, inden
   const lines = [
     `_ref_val = decoder.read_${storage}(${storage === "uint8" ? "" : `"${definition.endianness || endianness}"`})`,
     `_offset = ${relative ? "decoder.position - " : ""}(_ref_val & ${mask})`,
-    `if not hasattr(decoder, "_visited_offsets"):`,
-    `    decoder._visited_offsets = set()`,
-    `if _offset in decoder._visited_offsets:`,
-    `    raise RuntimeError(f"Circular back_reference detected at offset {_offset}")`,
-    `decoder._visited_offsets.add(_offset)`,
     `_saved_pos = decoder.position`,
     `_saved_view = decoder.view_input()`,
     `decoder.seek(_offset)`,
     `${fieldAssign} = decode_${toSnakeCase(pointerTarget(definition, schema))}(decoder, _root)`,
     `decoder.seek(_saved_pos)`,
     `decoder.restore_view(_saved_view)`,
-    `decoder._visited_offsets.discard(_offset)`,
   ];
   return lines.map((line) => `${indent}${line}\n`).join("");
 }

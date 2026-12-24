@@ -30,10 +30,10 @@ export const signedBitFieldsTestSuite = defineTestSuite({
     { description: "Highest of 12 and 20 bits", value: { a: -1, b: -2, c: 2047, d: 524287 }, bytes: [0xfe, 0x7f, 0xf7, 0xff, 0xff] },
     // 5, 16 - 3 = d, 4096 - 1234 = b2e, 1048576 - 100000 = e7960
     { description: "Values in between", value: { a: 5, b: -3, c: -1234, d: -100000 }, bytes: [0x5d, 0xb2, 0xee, 0x79, 0x60] },
-    { description: "One above the highest of 4 bits", value: { a: 8, b: 0, c: 0, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "One below the lowest of 4 bits", value: { a: 0, b: -9, c: 0, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "One above the highest of 12 bits", value: { a: 0, b: 0, c: 2048, d: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "One below the lowest of 20 bits", value: { a: 0, b: 0, c: 0, d: -524289 }, bytes: [], should_error_on_encode: true },
+    { description: "One above the highest of 4 bits", value: { a: 8, b: 0, c: 0, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "One below the lowest of 4 bits", value: { a: 0, b: -9, c: 0, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "One above the highest of 12 bits", value: { a: 0, b: 0, c: 2048, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "One below the lowest of 20 bits", value: { a: 0, b: 0, c: 0, d: -524289 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -58,7 +58,7 @@ export const signedBitFieldsLsbTestSuite = defineTestSuite({
     // a | b << 4, then c | d << 12 in four bytes: ffe | 1000
     { description: "Negative and positive values", value: { a: -8, b: 7, c: -2, d: 1 }, bytes: [0x78, 0xfe, 0x1f, 0x00, 0x00] },
     { description: "All bits set", value: { a: -1, b: -1, c: -1, d: -1 }, bytes: [0xff, 0xff, 0xff, 0xff, 0xff] },
-    { description: "Too large", value: { a: 0, b: 8, c: 0, d: 0 }, bytes: [], should_error_on_encode: true },
+    { description: "Too large", value: { a: 0, b: 8, c: 0, d: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -94,8 +94,8 @@ export const signedWideBitFieldsTestSuite = defineTestSuite({
       value: { wide: 2n ** 59n - 1n, small: 0, whole: 2n ** 63n - 1n },
       bytes: [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
     },
-    { description: "One above the highest of 60 bits", value: { wide: 2n ** 59n, small: 0, whole: 0n }, bytes: [], should_error_on_encode: true },
-    { description: "One below the lowest of 60 bits", value: { wide: -(2n ** 59n) - 1n, small: 0, whole: 0n }, bytes: [], should_error_on_encode: true },
+    { description: "One above the highest of 60 bits", value: { wide: 2n ** 59n, small: 0, whole: 0n }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "One below the lowest of 60 bits", value: { wide: -(2n ** 59n) - 1n, small: 0, whole: 0n }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -121,7 +121,7 @@ export const signedBitItemsTestSuite = defineTestSuite({
     { description: "Negative values everywhere", value: { samples: [-8, 7, -1, 0], level: -2, below: 9, extra: -3 }, bytes: [0x87, 0xf0, 0xfe, 0x09, 0xfd] },
     // 1 0111111
     { description: "A condition on a positive value", value: { samples: [1, 2, 3, 4], level: 2, extra: 63 }, bytes: [0x12, 0x34, 0x02, 0xbf] },
-    { description: "An item too large", value: { samples: [0, 0, 8, 0], level: 2, extra: 0 }, bytes: [], should_error_on_encode: true },
-    { description: "An optional too low", value: { samples: [0, 0, 0, 0], level: 2, extra: -65 }, bytes: [], should_error_on_encode: true },
+    { description: "An item too large", value: { samples: [0, 0, 8, 0], level: 2, extra: 0 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "An optional too low", value: { samples: [0, 0, 0, 0], level: 2, extra: -65 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });

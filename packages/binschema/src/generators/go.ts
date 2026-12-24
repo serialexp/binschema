@@ -407,7 +407,7 @@ function goSelectedItem(varName: string, { selector, arrayPath, filterType }: No
   return [
     `${indent}${varName}Item, ${varName}Ok := ctx.${selector === "first" ? "First" : "Last"}Item(${args})`,
     `${indent}if !${varName}Ok {`,
-    `${indent}\treturn nil, fmt.Errorf("${selector} ${filterType} not found in '${arrayPath}'")`,
+    `${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "${selector} ${filterType} not found in '${arrayPath}'")`,
     `${indent}}`,
   ];
 }
@@ -961,7 +961,7 @@ function generateComputedFieldEncoding(
   lines.push(`${indent}// Computed field with parent reference: ${target}`);
   lines.push(`${indent}${computedVarName}Raw, ${computedVarName}Ok := ctx.GetParentField(${levelsUp}, "${targetFieldName}")`);
   lines.push(`${indent}if !${computedVarName}Ok {`);
-  lines.push(`${indent}\treturn nil, fmt.Errorf("parent field '${targetFieldName}' not found in context (${levelsUp} level(s) up)")`);
+  lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorSchemaMismatch, "parent field '${targetFieldName}' not found in context (${levelsUp} level(s) up)")`);
   lines.push(`${indent}}`);
 
   // Generate code based on computed type
@@ -989,7 +989,7 @@ function generateComputedFieldEncoding(
       lines.push(`${indent}\tif rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {`);
       lines.push(`${indent}\t\t${computedVarName} = ${goType}(rv.Len())`);
       lines.push(`${indent}\t} else {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("parent field '${targetFieldName}' has unexpected type %T for count_of", v)`);
+      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorSchemaMismatch, "parent field '${targetFieldName}' has unexpected type %T for count_of", v)`);
       lines.push(`${indent}\t}`);
       lines.push(`${indent}}`);
       break;
@@ -1514,9 +1514,9 @@ function generateDiscriminatedUnion(name: string, typeDef: any, defaultEndiannes
     ]));
   } else if (discriminator.field) {
     // Standalone decode cannot access the parent's discriminator field; callers dispatch inline via generateDecodeStandaloneDUFieldDiscriminator.
-    lines.push(`\treturn nil, fmt.Errorf("field-based discriminator requires parent struct context")`);
+    lines.push(`\treturn nil, runtime.NewErrorf(runtime.ErrorSchemaMismatch, "field-based discriminator requires parent struct context")`);
   } else {
-    lines.push(`\treturn nil, fmt.Errorf("no discriminator specified for union")`);
+    lines.push(`\treturn nil, runtime.NewErrorf(runtime.ErrorSchemaMismatch, "no discriminator specified for union")`);
   }
 
   lines.push(`}`);
@@ -2541,7 +2541,7 @@ function generatePositionResolution(position: number | string, indent: string, t
     return [`${indent}position := ${position < 0 ? `len(decoder.Bytes()) + (${position})` : position}`];
   }
   return rootPath(position) !== undefined
-    ? goRootCount("position", position, indent)
+    ? [`${indent}position, err := decoder.RootValue("${position}").Count("${position}")`, `${indent}if err != nil {`, `${indent}\treturn nil, err`, `${indent}}`]
     : goCount("position", position, "result", fields, schema, typeName, indent);
 }
 
@@ -2586,7 +2586,7 @@ function generateInstanceFieldDecoding(
     if (instance.alignment && instance.alignment > 1) {
       const alignment = instance.alignment;
       lines.push(`${indent}\tif position % ${alignment} != 0 {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("Position %d is not aligned to ${alignment} bytes (%d %% ${alignment} = %d)", position, position, position % ${alignment})`);
+      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorAlignmentRequired, "position %d is not aligned to ${alignment} bytes (%d %% ${alignment} = %d)", position, position, position % ${alignment})`);
       lines.push(`${indent}\t}`);
     }
 
@@ -2600,7 +2600,7 @@ function generateInstanceFieldDecoding(
 
     // Decode the type at that position
     if (isInlineUnion) {
-      lines.push(...generateInlineDiscriminatedUnionDecode(instance, sequenceFields, schema, defaultEndianness, indent + "\t", decodeCall));
+      lines.push(...generateInlineDiscriminatedUnionDecode(instance, containingTypeName, sequenceFields, schema, defaultEndianness, indent + "\t", decodeCall));
     } else {
       lines.push(`${indent}\t${fieldName}Value, err := ${decodeCall(instanceType)}`);
       lines.push(`${indent}\tif err != nil {`);
@@ -2629,6 +2629,7 @@ function generateInstanceFieldDecoding(
  */
 function generateInlineDiscriminatedUnionDecode(
   instance: any,
+  containingTypeName: string,
   fields: Field[],
   schema: BinarySchema,
   defaultEndianness: string,
@@ -2641,7 +2642,7 @@ function generateInlineDiscriminatedUnionDecode(
   const fieldPath: string | undefined = discriminator.field?.replace(/^_root\./, "");
   const value = fieldPath ? `result.${toGoFieldPath(fieldPath)}` : "discriminator";
   const type = fieldPath ? discriminatorType(fieldPath, fields, schema) : peekedType(discriminator.peek);
-  const budget = goByteBudget(instance.type.byte_budget, `instance ${instance.name}`, indent);
+  const budget = goByteBudget(instance.type.byte_budget, `instance ${instance.name}`, containingTypeName, schema, indent);
   return [
     ...budget.enter,
     ...(fieldPath ? [] : goPeekDiscriminator(discriminator, "decoder", defaultEndianness, indent)),
@@ -2742,14 +2743,21 @@ function goRootPublisher(typeName: string, fields: Field[], instances: any[] | u
   });
 }
 
-/** Lines that declare `variable`, an int, as the length a `_root.` reference gives. */
-function goRootCount(variable: string, lengthField: string, indent: string): string[] {
-  return [
-    `${indent}${variable}, err := decoder.RootCount("${lengthField}")`,
-    `${indent}if err != nil {`,
-    `${indent}\treturn nil, err`,
-    `${indent}}`,
-  ];
+/**
+ * The length that a decoded field of this struct or of the message gives, as a
+ * `runtime.Int`, and the lines before it that check that the field is there.
+ */
+function goReferencedLength(lengthField: string, typeName: string | undefined, schema: BinarySchema, indent: string): { check: string[]; length: string } {
+  if (rootPath(lengthField) !== undefined) return { check: [], length: `decoder.RootValue("${lengthField}")` };
+  const { value, needed } = goCountValue(lengthField, "result", structFields(typeName, schema), schema, typeName);
+  return {
+    length: value,
+    check: needed.length ? [
+      `${indent}if !(${needed.join(" && ")}) {`,
+      `${indent}\treturn nil, runtime.NewError(runtime.ErrorInvalidValue, "'${lengthField}' is not there")`,
+      `${indent}}`,
+    ] : [],
+  };
 }
 
 /** Count a decode of a type that contains itself towards the nesting limit. */
@@ -3766,7 +3774,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
     if (schema && isStringTypeAlias(fieldType, schema)) {
       const typeDef = schema.types[fieldType] as any;
       const syntheticField = { name: field.name, ...typeDef };
-      lines.push(...generateDecodeString(syntheticField, fieldName, varName, endianness, indent));
+      lines.push(...generateDecodeString(syntheticField, fieldName, varName, endianness, indent, schema, parentTypeName));
       return lines;
     }
     // Special case: type reference to a standalone discriminated_union with a
@@ -3933,7 +3941,7 @@ function generateDecodeFieldImpl(field: Field, fieldName: string, varName: strin
       return lines;
 
     case "string":
-      lines.push(...generateDecodeString(field as any, fieldName, varName, endianness, indent));
+      lines.push(...generateDecodeString(field as any, fieldName, varName, endianness, indent, schema, parentTypeName));
       return lines; // Early return - string handling includes assignment
 
     case "array":
@@ -4074,7 +4082,7 @@ function generateDecodeOptional(field: any, fieldName: string, varName: string, 
 /**
  * Generates decoding code for string field
  */
-function generateDecodeString(field: any, fieldName: string, varName: string, endianness: string, indent: string): string[] {
+function generateDecodeString(field: any, fieldName: string, varName: string, endianness: string, indent: string, schema?: BinarySchema, parentTypeName?: string): string[] {
   const { kind, encoding = "utf8" } = field;
   const lines: string[] = [];
   const how = `"${encoding}", runtime.${mapEndianness(field.endianness || endianness)}`;
@@ -4097,14 +4105,12 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
       read = `ReadPaddedText(${field.length || 0}, ${how})`;
       break;
     // Another field, read before this one, holds the length
-    case "field_referenced":
-      if (rootPath(field.length_field) !== undefined) {
-        lines.push(...goRootCount(lengthVar, field.length_field, indent));
-        read = `ReadText(${lengthVar}, ${how})`;
-      } else {
-        read = `ReadText(int(result.${toGoFieldPath(field.length_field)}), ${how})`;
-      }
+    case "field_referenced": {
+      const { check, length } = goReferencedLength(field.length_field, parentTypeName, schema!, indent);
+      lines.push(...check, `${indent}${lengthVar}, err := decoder.CheckItemCount(${length}, 8)`, ...checkError(`${field.name} length`));
+      read = `ReadText(${lengthVar}, ${how})`;
       break;
+    }
     default:
       throw new Error(`Unknown string kind: ${kind}`);
   }
@@ -4123,6 +4129,7 @@ function generateDecodeString(field: any, fieldName: string, varName: string, en
  * items and the caller appends to it instead of assigning by index.
  *
  * @param slice - assignment target including its operator, e.g. `result.X =`
+ * @param count - the count as a `runtime.Int`
  */
 function goCountedLoop(options: {
   slice: string; itemType: string; count: string; minItemBits: number;
@@ -4132,7 +4139,7 @@ function goCountedLoop(options: {
   const countVar = `${varPrefix}_n`;
   const cursorVar = `${varPrefix}_cursor`;
   const lines = [
-    `${indent}${countVar}, err := decoder.CheckItemCount(uint64(${count}), ${minItemBits})`,
+    `${indent}${countVar}, err := decoder.CheckItemCount(${count}, ${minItemBits})`,
     `${indent}if err != nil {`,
     `${indent}\treturn nil, fmt.Errorf("failed to decode ${what} count: %w", err)`,
     `${indent}}`,
@@ -4226,7 +4233,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}if err != nil {`);
     lines.push(`${indent}\treturn nil, fmt.Errorf("failed to decode ${field.name} length: %w", err)`);
     lines.push(`${indent}}`);
-    lines.push(...countedLoop(lengthVar));
+    lines.push(...countedLoop(`runtime.UintOf(uint64(${lengthVar}))`));
 
     // An item of length_prefixed_items has to take exactly the bytes its prefix says.
     if (kind === "length_prefixed_items") {
@@ -4242,7 +4249,6 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
   } else if (kind === "field_referenced") {
     // Length is stored in another field - may be local or in context
     const lengthField = (field as any).length_field;
-    const lengthFieldGo = toGoFieldPath(lengthField);
 
     // Check if this field exists in the current type
     // For dotted paths like "header.content_size", check if the first part ("header") is local
@@ -4254,36 +4260,31 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     }
 
     if (rootPath(lengthField) !== undefined) {
-      lines.push(...goRootCount(`${varName}Length`, lengthField, indent));
-      lines.push(...countedLoop(`${varName}Length`));
+      lines.push(...countedLoop(goReferencedLength(lengthField, parentTypeName, schema!, indent).length));
     } else if (fieldIsLocal) {
-      // Field is local - access directly from result
-      lines.push(...countedLoop(`result.${lengthFieldGo}`));
+      const { check, length } = goReferencedLength(lengthField, parentTypeName, schema!, indent);
+      lines.push(...check, ...countedLoop(length));
     } else {
       // Field is in parent context - look it up from ctx
       lines.push(`${indent}// Length field "${lengthField}" is from parent context`);
-      lines.push(`${indent}var ${varName}Length int`);
+      lines.push(`${indent}var ${varName}Length runtime.Int`);
       lines.push(`${indent}if ctx != nil {`);
       lines.push(`${indent}\tif v, ok := ctx["${lengthField}"]; ok {`);
       lines.push(`${indent}\t\tswitch vv := v.(type) {`);
-      lines.push(`${indent}\t\tcase int:`);
-      lines.push(`${indent}\t\t\t${varName}Length = vv`);
-      lines.push(`${indent}\t\tcase uint8:`);
-      lines.push(`${indent}\t\t\t${varName}Length = int(vv)`);
-      lines.push(`${indent}\t\tcase uint16:`);
-      lines.push(`${indent}\t\t\t${varName}Length = int(vv)`);
-      lines.push(`${indent}\t\tcase uint32:`);
-      lines.push(`${indent}\t\t\t${varName}Length = int(vv)`);
-      lines.push(`${indent}\t\tcase uint64:`);
-      lines.push(`${indent}\t\t\t${varName}Length = int(vv)`);
+      for (const type of ["int", "int8", "int16", "int32", "int64"]) {
+        lines.push(`${indent}\t\tcase ${type}:`, `${indent}\t\t\t${varName}Length = runtime.IntOf(int64(vv))`);
+      }
+      for (const type of ["uint8", "uint16", "uint32", "uint64"]) {
+        lines.push(`${indent}\t\tcase ${type}:`, `${indent}\t\t\t${varName}Length = runtime.UintOf(uint64(vv))`);
+      }
       lines.push(`${indent}\t\tdefault:`);
-      lines.push(`${indent}\t\t\treturn nil, fmt.Errorf("context field '${lengthField}' has unexpected type: %T", v)`);
+      lines.push(`${indent}\t\t\treturn nil, runtime.NewErrorf(runtime.ErrorSchemaMismatch, "context field '${lengthField}' has unexpected type: %T", v)`);
       lines.push(`${indent}\t\t}`);
       lines.push(`${indent}\t} else {`);
-      lines.push(`${indent}\t\treturn nil, fmt.Errorf("context missing required field '${lengthField}'")`);
+      lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "context missing required field '${lengthField}'")`);
       lines.push(`${indent}\t}`);
       lines.push(`${indent}} else {`);
-      lines.push(`${indent}\treturn nil, fmt.Errorf("context required but not provided for field_referenced array '${field.name}'")`);
+      lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "context required but not provided for field_referenced array '${field.name}'")`);
       lines.push(`${indent}}`);
       lines.push(...countedLoop(`${varName}Length`));
     }
@@ -4294,7 +4295,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
 
     lines.push(`${indent}// Computed count expression: ${countExpr}`);
     lines.push(...goCount(countVarName, countExpr, "result", structFields(parentTypeName, schema), schema!, parentTypeName, indent));
-    lines.push(...countedLoop(countVarName));
+    lines.push(...countedLoop(`runtime.IntOf(int64(${countVarName}))`));
   } else if (kind === "packed_count") {
     // Thrift packed collection header: high nibble is the count (low nibble is
     // the element type tag, ignored on decode); 0xF high nibble escapes to a
@@ -4314,7 +4315,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     lines.push(`${indent}\t}`);
     lines.push(`${indent}\t${countVar} = ${countVar}Escaped`);
     lines.push(`${indent}}`);
-    lines.push(...countedLoop(countVar));
+    lines.push(...countedLoop(`runtime.UintOf(${countVar})`));
   } else if (kind === "byte_length_prefixed") {
     // The byte length bounds the items: decode them in a frame of that size.
     const byteLengthVar = `${varName}ByteLength`;
@@ -4517,7 +4518,7 @@ function generateDecodeArray(field: any, fieldName: string, varName: string, end
     }
 
     lines.push(`${indent}\tdefault:`);
-    lines.push(`${indent}\t\treturn nil, fmt.Errorf("unknown choice discriminator value: %d", discriminator)`);
+    lines.push(`${indent}\t\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown choice discriminator value: %d", discriminator)`);
     lines.push(`${indent}\t}`);
 
     // Assign to array (interface returned directly, no dereference needed)
@@ -5082,7 +5083,7 @@ function generateDecodeInlineChoice(
   }
 
   lines.push(`${inner}default:`);
-  lines.push(`${inner}\treturn nil, fmt.Errorf("unknown choice discriminator value: %d", discriminator)`);
+  lines.push(`${inner}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown choice discriminator value: %d", discriminator)`);
   lines.push(`${inner}}`);
   lines.push(`${indent}}`);
   lines.push(``);
@@ -5095,11 +5096,17 @@ function generateDecodeInlineChoice(
  * discriminator included, is decoded from exactly that many bytes, consumed whether
  * or not it uses them all.
  */
-function goByteBudget(budget: { field: string } | undefined, unionName: string, indent: string): { enter: string[]; leave: string[] } {
+function goByteBudget(budget: { field: string } | undefined, unionName: string, typeName: string | undefined, schema: BinarySchema, indent: string): { enter: string[]; leave: string[] } {
   if (!budget) return { enter: [], leave: [] };
+  const { check, length } = goReferencedLength(budget.field, typeName, schema, indent);
   return {
     enter: [
-      `${indent}budgetFrame, err := decoder.EnterFrame(uint64(result.${toGoFieldPath(budget.field)}))`,
+      ...check,
+      `${indent}budgetSize, err := decoder.CheckItemCount(${length}, 8)`,
+      `${indent}if err != nil {`,
+      `${indent}\treturn nil, fmt.Errorf("failed to read byte budget for ${unionName}: %w", err)`,
+      `${indent}}`,
+      `${indent}budgetFrame, err := decoder.EnterFrame(uint64(budgetSize))`,
       `${indent}if err != nil {`,
       `${indent}\treturn nil, fmt.Errorf("failed to read byte budget for ${unionName}: %w", err)`,
       `${indent}}`,
@@ -5178,7 +5185,7 @@ function generateDecodeInlineDiscriminatedUnion(
   }
 
   const unionName = field.name || "union";
-  const budget = goByteBudget(field.byte_budget, unionName, indent);
+  const budget = goByteBudget(field.byte_budget, unionName, parentTypeName, schema!, indent);
   lines.push(...budget.enter);
   if (discriminator.peek) {
     // Peek-based discriminator (e.g., DNS compression)
@@ -5306,7 +5313,7 @@ function generateEncodeInlineDiscriminatedUnion(
   }
 
   lines.push(`${indent}default:`);
-  lines.push(`${indent}\treturn nil, fmt.Errorf("unknown discriminated union variant type: %T", ${fieldName})`);
+  lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown discriminated union variant type: %T", ${fieldName})`);
   lines.push(`${indent}}`);
 
   return lines;
@@ -5337,7 +5344,7 @@ function generateEncodeInlineChoice(
   }
 
   lines.push(`${indent}default:`);
-  lines.push(`${indent}\treturn nil, fmt.Errorf("unknown choice variant type: %T", ${fieldName})`);
+  lines.push(`${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidVariant, "unknown choice variant type: %T", ${fieldName})`);
   lines.push(`${indent}}`);
 
   return lines;

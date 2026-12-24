@@ -796,8 +796,6 @@ export class BitStreamDecoder {
   private bitOrder: BitOrder;
   /** Stack for push/popPosition: a byte offset and a bit offset for each saved position. */
   private savedPositions: number[] = [];
-  /** Offsets of the back references being followed, to detect cycles. */
-  protected visitedOffsets?: Set<number>;
 
   // Position stack depth limit (prevents DoS via deeply nested pointers)
   private static readonly MAX_POSITION_STACK_DEPTH = 128;

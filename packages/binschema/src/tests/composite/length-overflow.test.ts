@@ -32,8 +32,8 @@ export const lengthOverflowArrayCountTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "255 elements fit", value: { items: fill(255) }, bytes: [255, ...fill(255)] },
-    { description: "256 elements would wrap to 0", value: { items: fill(256) }, bytes: [], should_error_on_encode: true },
-    { description: "300 elements would wrap to 44", value: { items: fill(300) }, bytes: [], should_error_on_encode: true },
+    { description: "256 elements would wrap to 0", value: { items: fill(256) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "300 elements would wrap to 44", value: { items: fill(300) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -54,7 +54,7 @@ export const lengthOverflowArrayBytesTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "127 uint16 (254 bytes) fit", value: { items: fill(127, 0x0101) }, bytes: [254, ...fill(254, 0x01)] },
-    { description: "128 uint16 (256 bytes) do not", value: { items: fill(128, 0x0101) }, bytes: [], should_error_on_encode: true },
+    { description: "128 uint16 (256 bytes) do not", value: { items: fill(128, 0x0101) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -84,6 +84,7 @@ export const lengthOverflowStructArrayBytesTestSuite = defineTestSuite({
       value: { chunks: [{ data: fill(200) }, { data: fill(52) }] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -122,12 +123,14 @@ export const lengthOverflowPrefixedItemsTestSuite = defineTestSuite({
       value: { chunks: [{ data: fill(254) }] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "256 items do not",
       value: { chunks: Array.from({ length: 256 }, () => ({ data: [] })) },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -149,8 +152,8 @@ export const lengthOverflowStringTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "255 ASCII characters fit", value: { text: "a".repeat(255) }, bytes: [255, ...fill(255, 0x61)] },
-    { description: "256 ASCII characters do not", value: { text: "a".repeat(256) }, bytes: [], should_error_on_encode: true },
-    { description: "128 two-byte characters (256 bytes) do not", value: { text: "é".repeat(128) }, bytes: [], should_error_on_encode: true },
+    { description: "256 ASCII characters do not", value: { text: "a".repeat(256) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
+    { description: "128 two-byte characters (256 bytes) do not", value: { text: "é".repeat(128) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -170,7 +173,7 @@ export const lengthOverflowBytesTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "255 bytes fit", value: { data: fill(255) }, bytes: [255, ...fill(255)] },
-    { description: "256 bytes do not", value: { data: fill(256) }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { data: fill(256) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -197,7 +200,7 @@ export const lengthOverflowStringItemsTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "255-byte item fits", value: { names: ["a".repeat(255)] }, bytes: [1, 255, ...fill(255, 0x61)] },
-    { description: "256-byte item does not", value: { names: ["b", "a".repeat(256)] }, bytes: [], should_error_on_encode: true },
+    { description: "256-byte item does not", value: { names: ["b", "a".repeat(256)] }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -223,7 +226,7 @@ export const lengthOverflowCompressedSizeTestSuite = defineTestSuite({
       value: { payload: { data: fill(253) } },
       bytes: [255, 0, 255, 0, 253, ...fill(253)],
     },
-    { description: "256 bytes do not", value: { payload: { data: fill(254) } }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { payload: { data: fill(254) } }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -248,7 +251,7 @@ export const lengthOverflowCompressedLengthTestSuite = defineTestSuite({
       value: { payload: { data: fill(253) } },
       bytes: [0, 255, 255, 0, 253, ...fill(253)],
     },
-    { description: "256 bytes do not", value: { payload: { data: fill(254) } }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { payload: { data: fill(254) } }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -274,7 +277,7 @@ export const lengthOverflowComputedLengthTestSuite = defineTestSuite({
       decoded_value: { len: 255, data: fill(255) },
       bytes: [255, ...fill(255)],
     },
-    { description: "256 bytes do not", value: { data: fill(256) }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { data: fill(256) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -302,7 +305,7 @@ export const lengthOverflowComputedOffsetTestSuite = defineTestSuite({
       decoded_value: { len: 255, unused_bits: 0, data: fill(254) },
       bytes: [255, 0, ...fill(254)],
     },
-    { description: "255 + 1 does not", value: { unused_bits: 0, data: fill(255) }, bytes: [], should_error_on_encode: true },
+    { description: "255 + 1 does not", value: { unused_bits: 0, data: fill(255) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -328,7 +331,7 @@ export const lengthOverflowNegativeOffsetTestSuite = defineTestSuite({
       decoded_value: { extra: 1n, data: fill(3) },
       bytes: [0, 0, 0, 0, 0, 0, 0, 1, ...fill(3)],
     },
-    { description: "1 - 2 is not", value: { data: fill(1) }, bytes: [], should_error_on_encode: true },
+    { description: "1 - 2 is not", value: { data: fill(1) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -355,7 +358,7 @@ export const lengthOverflowComputedStructTestSuite = defineTestSuite({
       decoded_value: { len: 255, body: { data: fill(253) } },
       bytes: [255, 0, 253, ...fill(253)],
     },
-    { description: "256 bytes do not", value: { body: { data: fill(254) } }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { body: { data: fill(254) } }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -383,7 +386,7 @@ export const lengthOverflowPositionTestSuite = defineTestSuite({
       decoded_value: { lead: fill(252), tail_pos: 255, tail: 7 },
       bytes: [0, 252, ...fill(252), 255, 7],
     },
-    { description: "Position 256 does not", value: { lead: fill(253), tail: 7 }, bytes: [], should_error_on_encode: true },
+    { description: "Position 256 does not", value: { lead: fill(253), tail: 7 }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -416,7 +419,7 @@ export const lengthOverflowParentLengthTestSuite = defineTestSuite({
       decoded_value: { header: { len: 255 }, data: fill(255) },
       bytes: [255, ...fill(255)],
     },
-    { description: "256 bytes do not", value: { header: {}, data: fill(256) }, bytes: [], should_error_on_encode: true },
+    { description: "256 bytes do not", value: { header: {}, data: fill(256) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -454,7 +457,7 @@ export const lengthOverflowSumOfSizesTestSuite = defineTestSuite({
       decoded_value: { header: { total: 200 }, first: fill(200), second: [] },
       bytes: [200, ...fill(200)],
     },
-    { description: "200 + 56 does not", value: { header: {}, first: fill(200), second: fill(56) }, bytes: [], should_error_on_encode: true },
+    { description: "200 + 56 does not", value: { header: {}, first: fill(200), second: fill(56) }, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -491,6 +494,7 @@ export const lengthOverflowSumOfTypeSizesTestSuite = defineTestSuite({
       value: { chunks: [{ data: fill(200) }, { data: fill(54) }], footer: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -532,6 +536,7 @@ export const lengthOverflowSelectorLengthTestSuite = defineTestSuite({
       value: { lead: [], chunks: [{ data: fill(256) }], footer: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -561,6 +566,7 @@ export const lengthOverflowSelectorPositionTestSuite = defineTestSuite({
       value: { lead: fill(253), chunks: [{ data: [9] }], footer: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
     {
       // "No such item" is all ones in the field's own width, not a position.
@@ -597,6 +603,7 @@ export const lengthOffsetSelectorTestSuite = defineTestSuite({
       value: { lead: [], chunks: [{ data: fill(255) }], footer: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -669,12 +676,14 @@ export const lengthOverflowUnionVariantTestSuite = defineTestSuite({
       value: { tag: 1, body: { type: "Computed", value: { data: fill(256) } } },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "256 elements do not fit in the prefix",
       value: { tag: 2, body: { type: "Prefixed", value: { data: fill(256) } } },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

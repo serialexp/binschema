@@ -55,6 +55,7 @@ export const recursiveConditionalTestSuite = defineTestSuite({
       value: { id: 5, has_next: 0 },
       bytes: [...repeat(LIMIT, [5, 1]), 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -95,6 +96,7 @@ export const recursiveOptionalTestSuite = defineTestSuite({
       value: { id: 5 },
       bytes: [...repeat(LIMIT, [0, 5, 1]), 0, 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -140,6 +142,7 @@ export const recursiveArrayTestSuite = defineTestSuite({
       value: { id: 5, children: [] },
       bytes: [...repeat(LIMIT, [5, 1]), 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -228,6 +231,7 @@ export const recursiveUnionTestSuite = defineTestSuite({
       value: { version: 9, body: { type: "Literal", value: { number: 5 } } },
       bytes: [9, ...repeat(LIMIT + 1, [2]), ...repeat(LIMIT + 2, [1, 5])],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "As deep as allowed",
@@ -288,6 +292,7 @@ export const recursiveMutualTestSuite = defineTestSuite({
       value: { id: 5, entries: [] },
       bytes: [...repeat(LIMIT / 2, [5, 1, 6, 1]), 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -345,6 +350,7 @@ export const recursiveChoiceTestSuite = defineTestSuite({
       value: { tag: 2, items: [] },
       bytes: [...repeat(LIMIT, [2, 1]), 2, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -399,6 +405,7 @@ export const recursiveCompressedTestSuite = defineTestSuite({
       value: { id: 5, full: 0 },
       bytes: storedBoxes(LIMIT + 1),
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -435,6 +442,7 @@ export const recursiveAliasTestSuite = defineTestSuite({
       value: { id: 7, root: [] },
       bytes: [7, ...repeat(LIMIT, [1]), 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -472,6 +480,7 @@ export const recursiveNamedAliasTestSuite = defineTestSuite({
       value: { id: 5, has_next: 0 },
       bytes: [...repeat(LIMIT, [5, 1]), 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -517,6 +526,7 @@ export const recursiveConstTestSuite = defineTestSuite({
       value: { flags: 0 },
       bytes: [...repeat(LIMIT, [7, 1]), 7, 0, ...repeat(LIMIT + 1, [0])],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -564,12 +574,14 @@ export const recursivePointerTestSuite = defineTestSuite({
       value: { first: { type: "Text", value: "a" }, second: { type: "Text", value: "b" } },
       bytes: [1, 97, 0xc0, 2],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Two pointers to each other",
       value: { first: { type: "Text", value: "a" }, second: { type: "Text", value: "b" } },
       bytes: [0xc0, 2, 0xc0, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -603,6 +615,7 @@ export const recursiveReservedNameTestSuite = defineTestSuite({
       value: { code: 5, has_cause: 0 },
       bytes: [...repeat(LIMIT, [5, 1]), 5, 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -634,6 +647,7 @@ export const recursiveReservedAliasTestSuite = defineTestSuite({
       value: { id: 7, root: [] },
       bytes: [7, ...repeat(LIMIT, [1]), 0],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

@@ -143,19 +143,21 @@ export const leb128CanonicalRejectsTestSuite = defineTestSuite({
   schema: canonicalScalarSchema,
   test_type: "Canonical",
   test_cases: [
-    { description: "Over-long zero (80 00)", bytes: [0x80, 0x00, 0x7e], should_error: true, error_message: "not minimal" },
-    { description: "Over-long 1 (81 00)", bytes: [0x81, 0x00, 0x7e], should_error: true, error_message: "not minimal" },
-    { description: "Over-long 127 (ff 00)", bytes: [0xff, 0x00, 0x7e], should_error: true, error_message: "not minimal" },
+    { description: "Over-long zero (80 00)", bytes: [0x80, 0x00, 0x7e], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
+    { description: "Over-long 1 (81 00)", bytes: [0x81, 0x00, 0x7e], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
+    { description: "Over-long 127 (ff 00)", bytes: [0xff, 0x00, 0x7e], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
     {
       description: "Tenth byte above bit 63",
       bytes: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x7e],
       should_error: true,
+      error_code: "INVALID_ENCODING",
       error_message: "too large",
     },
     {
       description: "Eleven bytes",
       bytes: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x81, 0x00, 0x7e],
       should_error: true,
+      error_code: "INVALID_ENCODING",
       error_message: "too large",
     },
   ],
@@ -176,7 +178,7 @@ export const leb128CanonicalPrefixRejectsTestSuite = defineTestSuite({
   },
   test_type: "Blob",
   test_cases: [
-    { description: "Over-long length 1 (81 00)", bytes: [0x81, 0x00, 0x2a], should_error: true, error_message: "not minimal" },
+    { description: "Over-long length 1 (81 00)", bytes: [0x81, 0x00, 0x2a], should_error: true, error_code: "INVALID_ENCODING", error_message: "not minimal" },
   ],
 });
 
@@ -203,12 +205,14 @@ export const leb128PlainOverflowTestSuite = defineTestSuite({
       description: "Tenth byte above bit 63",
       bytes: [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02],
       should_error: true,
+      error_code: "INVALID_ENCODING",
       error_message: "too large",
     },
     {
       description: "Bits past the tenth byte",
       bytes: [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
       should_error: true,
+      error_code: "INVALID_ENCODING",
       error_message: "too large",
     },
   ],

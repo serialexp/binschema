@@ -651,10 +651,10 @@ export const lengthPrefixedItemsWrongNumberSizeTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Right sizes", value: { values: [0x0102, 0x0304], after: 9 }, bytes: [2, 2, 1, 2, 2, 3, 4, 9] },
-    { description: "One byte short", value: undefined, bytes: [1, 1, 1, 2, 9], should_error: true },
-    { description: "One byte over", value: undefined, bytes: [1, 3, 1, 2, 3, 9], should_error: true },
-    { description: "Zero", value: undefined, bytes: [1, 0, 1, 2, 9], should_error: true },
-    { description: "More than there is", value: undefined, bytes: [1, 200, 1, 2, 9], should_error: true },
+    { description: "One byte short", value: undefined, bytes: [1, 1, 1, 2, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "One byte over", value: undefined, bytes: [1, 3, 1, 2, 3, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "Zero", value: undefined, bytes: [1, 0, 1, 2, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "More than there is", value: undefined, bytes: [1, 200, 1, 2, 9], should_error: true, error_code: "INCOMPLETE_DATA" },
   ],
 });
 
@@ -672,8 +672,8 @@ export const lengthPrefixedItemsWrongStructSizeTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Right size", value: { values: [{ id: 1, name: "ab" }], after: 9 }, bytes: [1, 4, 1, 2, 0x61, 0x62, 9] },
-    { description: "The name runs past the item", value: undefined, bytes: [1, 3, 1, 2, 0x61, 0x62, 9], should_error: true },
-    { description: "A byte is left over", value: undefined, bytes: [1, 5, 1, 2, 0x61, 0x62, 0x63, 9], should_error: true },
+    { description: "The name runs past the item", value: undefined, bytes: [1, 3, 1, 2, 0x61, 0x62, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "A byte is left over", value: undefined, bytes: [1, 5, 1, 2, 0x61, 0x62, 0x63, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -684,7 +684,7 @@ export const lengthPrefixedItemsInlineStringsTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Two strings", value: { values: ["ab", ""], after: 9 }, bytes: [2, 3, 2, 0x61, 0x62, 1, 0, 9] },
-    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true },
+    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -731,7 +731,7 @@ export const lengthPrefixedItemsNamedStringsTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "Two strings", value: { values: ["ab", ""], after: 9 }, bytes: [2, 3, 2, 0x61, 0x62, 1, 0, 9] },
-    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true },
+    { description: "A string that runs past its item", value: undefined, bytes: [1, 2, 2, 0x61, 0x62, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -742,8 +742,8 @@ export const lengthPrefixedItemsVarlengthTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "One and two bytes", value: { values: [1, 300], after: 9 }, bytes: [2, 1, 1, 2, 0xAC, 2, 9] },
-    { description: "The number ends before the item", value: undefined, bytes: [1, 2, 1, 1, 9], should_error: true },
-    { description: "The number goes on past the item", value: undefined, bytes: [1, 1, 0xAC, 2, 9], should_error: true },
+    { description: "The number ends before the item", value: undefined, bytes: [1, 2, 1, 1, 9], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "The number goes on past the item", value: undefined, bytes: [1, 1, 0xAC, 2, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -806,7 +806,7 @@ export const lengthPrefixedItemsPartialByteTestSuite = defineTestSuite({
   test_type: "Message",
   test_cases: [
     { description: "No items", value: { values: [], after: 9 }, bytes: [0, 9] },
-    { description: "An item of four bits", value: { values: [{ low: 5 }], after: 9 }, bytes: [], should_error_on_encode: true },
-    { description: "Four bits of a byte", value: undefined, bytes: [1, 1, 0x50, 9], should_error: true },
+    { description: "An item of four bits", value: { values: [{ low: 5 }], after: 9 }, bytes: [], should_error_on_encode: true, error_code: "ALIGNMENT_REQUIRED" },
+    { description: "Four bits of a byte", value: undefined, bytes: [1, 1, 0x50, 9], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });

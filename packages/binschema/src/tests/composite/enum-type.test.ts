@@ -172,12 +172,14 @@ export const invalidEnumValueTestSuite = defineTestSuite({
       description: "Invalid value 99 should error",
       bytes: [0x63],
       should_error: true,
+      error_code: "INVALID_VALUE",
       error_message: "Invalid Status value",
     },
     {
       description: "Invalid value 255 should error",
       bytes: [0xFF],
       should_error: true,
+      error_code: "INVALID_VALUE",
       error_message: "Invalid Status value",
     },
   ]
@@ -203,9 +205,9 @@ export const invalidEnumInStructTestSuite = defineTestSuite({
   test_type: "Report",
   test_cases: [
     { description: "Values it has", value: { status: 1, history: [0, 256], next: 1 }, bytes: [0, 1, 2, 0, 0, 1, 0, 1, 0, 1] },
-    { description: "Unknown value in the field", value: undefined, bytes: [0, 2, 0, 0], should_error: true, error_message: "Invalid Status value" },
-    { description: "Unknown value in an item", value: undefined, bytes: [0, 1, 1, 0, 9, 0], should_error: true, error_message: "Invalid Status value" },
-    { description: "Unknown value in the optional", value: undefined, bytes: [0, 1, 0, 1, 1, 1], should_error: true, error_message: "Invalid Status value" },
+    { description: "Unknown value in the field", value: undefined, bytes: [0, 2, 0, 0], should_error: true, error_code: "INVALID_VALUE", error_message: "Invalid Status value" },
+    { description: "Unknown value in an item", value: undefined, bytes: [0, 1, 1, 0, 9, 0], should_error: true, error_code: "INVALID_VALUE", error_message: "Invalid Status value" },
+    { description: "Unknown value in the optional", value: undefined, bytes: [0, 1, 0, 1, 1, 1], should_error: true, error_code: "INVALID_VALUE", error_message: "Invalid Status value" },
   ],
 });
 
@@ -257,6 +259,7 @@ export const unknownEnumOnEncodeTestSuite = defineTestSuite({
       value: { status: 0, state: 0, history: [], next: 0, mark: { level: 1 }, kind: 0, body: { type: "Level", value: 1 }, ...unknown },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE" as const,
       error_message: "Invalid",
     })),
   ],
@@ -272,7 +275,7 @@ export const unknownEnumMessageTestSuite = defineTestSuite({
   test_type: "Status",
   test_cases: [
     { description: "has", value: 1, bytes: [1] },
-    { description: "has not", value: 2, bytes: [], should_error_on_encode: true, error_message: "Invalid Status value" },
+    { description: "has not", value: 2, bytes: [], should_error_on_encode: true, error_code: "INVALID_VALUE", error_message: "Invalid Status value" },
   ],
 });
 

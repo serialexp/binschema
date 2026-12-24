@@ -747,6 +747,17 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     of variable width in front has no such answer: refuse it. Suites `nested_padding*`,
     `runPaddingBehindVarlengthTests`.
 
+40. **"It fails" is not enough: check which error it is.** The harnesses only looked for
+    an error, so a Python `KeyError`, a JavaScript stack overflow and a plain
+    `fmt.Errorf` all passed for a rejected message. A case that has to fail states its
+    `error_code`; the harness compares it with what the language reports. The meanings:
+    `INCOMPLETE_DATA` more input could help; `INVALID_VALUE` the data or the value is
+    wrong, also a length that is negative or not there, a selector without a match and
+    the nesting limit (a circular pointer runs into that); `SCHEMA_MISMATCH` an encoder
+    lacks the struct around it that a `../` names. A signed count cast to an unsigned
+    type looks like a huge one: check the sign first. Suites `untrusted_count_*`,
+    `conditional_length_missing`, `root_length_own`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

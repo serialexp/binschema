@@ -150,6 +150,7 @@ export const lengthsInOptionalArrayTestSuite = defineTestSuite({
       value: { summary: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -183,6 +184,7 @@ export const correspondingInOptionalArrayTestSuite = defineTestSuite({
       value: { directory: [{}] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

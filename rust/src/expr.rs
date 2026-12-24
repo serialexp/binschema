@@ -95,7 +95,8 @@ pub fn str_ne(a: Option<&str>, b: Option<&str>) -> bool {
     compare(a, b, |a, b| a != b)
 }
 
-/// The value of the `count_expr` `expression`, which has to be a count.
+/// The value of the `count_expr` `expression`, or of a field that holds the length of
+/// another one, which has to be a count.
 pub fn count(value: Option<i128>, expression: &str) -> Result<usize> {
     let value = value.ok_or_else(|| {
         BinSchemaError::InvalidValue(format!("count '{expression}' cannot be evaluated"))

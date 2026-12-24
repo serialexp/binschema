@@ -90,6 +90,8 @@ interface TestCase {
   bits?: number[];
   should_error?: boolean;
   should_error_on_encode?: boolean;
+  /** Set for every case that expects an error */
+  error_code?: string;
   round_trip_only?: boolean;
   decode_only?: boolean;
 }
@@ -506,31 +508,30 @@ function byteArrayLiteral(bytes: number[]): string {
   return `[_]u8{ ${bytes.map((b) => String(b & 0xff)).join(", ")} }`;
 }
 
-/**
- * Any error passes except OutOfMemory: running out of memory on a forged length
- * is the bug such a case is there to catch, not a rejection of the input.
- */
-const EXPECT_REJECTED = [
-  `    } else |e| {`,
-  `        const err: anyerror = e;`,
-  `        try std.testing.expect(err != error.OutOfMemory);`,
-  `    }`,
-];
+/** The end of a test: the error that `code` stands for, INVALID_VALUE for error.InvalidValue. */
+function expectRejected(code: string): string[] {
+  const name = code.toLowerCase().replace(/(?:^|_)(\w)/g, (_, letter: string) => letter.toUpperCase());
+  return [
+    `    } else |e| {`,
+    `        try std.testing.expectEqual(@as(anyerror, error.${name}), e);`,
+    `    }`,
+  ];
+}
 
 /** The bytes must not decode, and what was decoded before the error must be freed. */
-function decodeErrorTest(testName: string, decodeFn: string, bytes: number[]): string {
+function decodeErrorTest(testName: string, decodeFn: string, bytes: number[], code: string): string {
   return [
     `test ${zigTestName(testName)} {`,
     `    const bytes = ${byteArrayLiteral(bytes)};`,
     `    if (${decodeFn}(std.testing.allocator, &bytes)) |_| {`,
     `        return error.ExpectedDecodeError;`,
-    ...EXPECT_REJECTED,
+    ...expectRejected(code),
     `}`,
   ].join("\n");
 }
 
 /** The value must not encode. */
-function encodeErrorTest(testName: string, value: string, encodeCall: string): string {
+function encodeErrorTest(testName: string, value: string, encodeCall: string, code: string): string {
   return [
     `test ${zigTestName(testName)} {`,
     `    const a = std.testing.allocator;`,
@@ -538,7 +539,7 @@ function encodeErrorTest(testName: string, value: string, encodeCall: string): s
     `    if (${encodeCall}) |bytes| {`,
     `        a.free(bytes);`,
     `        return error.ExpectedEncodeError;`,
-    ...EXPECT_REJECTED,
+    ...expectRejected(code),
     `}`,
   ].join("\n");
 }
@@ -647,7 +648,7 @@ function main() {
         const testName = `${suite.name}__${ci}: ${tc.description ?? ""}`;
         if (tc.should_error) {
           const decodeCall = ttIsStruct ? `${alias}.${tn}.decode` : `${alias}.decode${tn}`;
-          testBlocks.push(decodeErrorTest(testName, decodeCall, tc.bytes ?? []));
+          testBlocks.push(decodeErrorTest(testName, decodeCall, tc.bytes ?? [], tc.error_code!));
         } else if (valueSuppliesComputed({ type: suite.test_type }, tc.value, suite.schema)) {
           inexpressible.push(tc.description ?? `#${ci}`);
           continue;
@@ -667,7 +668,7 @@ function main() {
             continue;
           }
           const encodeCall = ttIsStruct ? `v.encode(a)` : `${alias}.encode${tn}(v, a)`;
-          testBlocks.push(encodeErrorTest(testName, value, encodeCall));
+          testBlocks.push(encodeErrorTest(testName, value, encodeCall, tc.error_code!));
         }
         emitted++;
         continue;

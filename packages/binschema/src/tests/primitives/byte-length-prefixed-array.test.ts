@@ -103,13 +103,15 @@ export const byteLengthPrefixedUint16TestSuite: TestSuite = {
       description: "Second item crosses the end of the frame",
       value: { items: [], marker: 0 },
       bytes: [0x03, 0x01, 0x02, 0x03, 0x04, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     },
     {
       description: "Byte length exceeds the input",
       value: { items: [], marker: 0 },
       bytes: [0x06, 0x01, 0x02, 0x03, 0x04],
-      should_error: true
+      should_error: true,
+      error_code: "INCOMPLETE_DATA"
     }
   ]
 };
@@ -154,13 +156,15 @@ export const byteLengthPrefixedStructTestSuite: TestSuite = {
       description: "Entry data runs past the frame into the marker",
       value: { entries: [], marker: 0 },
       bytes: [0x00, 0x03, 0x01, 0x02, 0xAA, 0xBB, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     },
     {
       description: "Frame ends after an entry's tag",
       value: { entries: [], marker: 0 },
       bytes: [0x00, 0x04, 0x01, 0x01, 0xAA, 0x02, 0x00, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -208,7 +212,8 @@ export const byteLengthPrefixedNestedFramesTestSuite: TestSuite = {
       description: "Inner frame reaches past the outer frame",
       value: { groups: [], marker: 0 },
       bytes: [0x02, 0x02, 0x07, 0x08, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -249,7 +254,8 @@ export const byteLengthPrefixedZeroWidthTestSuite: TestSuite = {
       description: "Frame of one byte that no item consumes",
       value: { items: [], marker: 0 },
       bytes: [0x01, 0xAA, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -291,7 +297,8 @@ export const byteLengthPrefixedToFrameEndTestSuite: TestSuite = {
       description: "Half a word is left at the end of the frame",
       value: { records: [], marker: 0 },
       bytes: [0x04, 0x09, 0x01, 0x02, 0x03, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -327,7 +334,8 @@ export const byteLengthPrefixedNestedArrayTestSuite: TestSuite = {
       description: "Last row runs past the frame",
       value: { rows: [], marker: 0 },
       bytes: [0x02, 0x02, 0x01, 0x02, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -414,7 +422,8 @@ export const byteLengthPrefixedStringItemsTestSuite: TestSuite = {
       description: "Name runs past the frame",
       value: { names: [], marker: 0 },
       bytes: [0x00, 0x02, 0x02, 0x68, 0x32, 0xEE],
-      should_error: true
+      should_error: true,
+      error_code: "INVALID_VALUE"
     }
   ]
 };
@@ -481,7 +490,8 @@ export const byteLengthPrefixedBitItemsTestSuite: TestSuite = {
       description: "Three nibbles are not a whole number of bytes",
       value: { nibbles: [1, 2, 3], marker: 0xEE },
       bytes: [],
-      should_error_on_encode: true
+      should_error_on_encode: true,
+      error_code: "ALIGNMENT_REQUIRED"
     }
   ]
 };

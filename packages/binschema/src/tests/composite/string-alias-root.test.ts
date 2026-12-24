@@ -17,7 +17,7 @@ export const stringAliasRootNullTerminatedTestSuite = defineTestSuite({
   test_cases: [
     { description: "Characters of one to four bytes", value: "aé€😀", bytes: [0x61, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0] },
     { description: "Empty", value: "", bytes: [0] },
-    { description: "No terminator", value: undefined, bytes: [0x61, 0x62], should_error: true },
+    { description: "No terminator", value: undefined, bytes: [0x61, 0x62], should_error: true, error_code: "INCOMPLETE_DATA" },
   ],
 });
 
@@ -28,7 +28,7 @@ export const stringAliasRootUtf16TestSuite = defineTestSuite({
   test_type: "Text",
   test_cases: [
     { description: "A surrogate pair", value: "a😀", bytes: [0, 6, 0, 0x61, 0xd8, 0x3d, 0xde, 0x00] },
-    { description: "Shorter than its length", value: undefined, bytes: [0, 4, 0, 0x61], should_error: true },
+    { description: "Shorter than its length", value: undefined, bytes: [0, 4, 0, 0x61], should_error: true, error_code: "INCOMPLETE_DATA" },
   ],
 });
 

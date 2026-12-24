@@ -37,16 +37,19 @@ export const truncatedNestedTestSuite = defineTestSuite({
       description: "Ends in the second row",
       bytes: [2, 2, 0, 0x61, 2, 0, 1, 0, 2, 2, 0, 0x62, 2, 0, 3],
       should_error: true,
+      error_code: "INCOMPLETE_DATA",
     },
     {
       description: "Ends in the optional row",
       bytes: [1, 2, 0, 0x61, 2, 0, 1, 0, 2, 1, 2, 0, 0x62, 1, 0],
       should_error: true,
+      error_code: "INCOMPLETE_DATA",
     },
     {
       description: "Ends before the marker",
       bytes: [1, 2, 0, 0x61, 2, 0, 1, 0, 2, 1, 2, 0, 0x62, 1, 0, 3],
       should_error: true,
+      error_code: "INCOMPLETE_DATA",
     },
   ],
 });

@@ -214,6 +214,18 @@ def run_test_suite(suite: dict) -> list[dict]:
     return results
 
 
+def check_error(tc: dict, error: Exception) -> dict:
+    """The result of a case that expects an error, which must have the error code of the case."""
+    code = getattr(error, "code", None)
+    if code == tc["error_code"]:
+        return {"description": tc["description"], "pass": True}
+    return {
+        "description": tc["description"],
+        "pass": False,
+        "error": f"Expected an error with code {tc['error_code']}, got {code}: {error!r}",
+    }
+
+
 def run_single_test(
     tc: dict,
     encoder_class,
@@ -288,7 +300,7 @@ def run_single_test(
                 }
         except Exception as e:
             if should_error_encode:
-                return {"description": description, "pass": True}
+                return check_error(tc, e)
             return {
                 "description": description,
                 "pass": False,
@@ -326,7 +338,7 @@ def run_single_test(
             }
     except Exception as e:
         if should_error:
-            return {"description": description, "pass": True}
+            return check_error(tc, e)
         return {
             "description": description,
             "pass": False,

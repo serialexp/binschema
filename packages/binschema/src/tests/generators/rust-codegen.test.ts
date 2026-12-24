@@ -826,7 +826,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     const result = generateRust(schema, "Lists");
     // Item is at least 4 + 1 bytes (an absent optional is its presence byte).
     const cappedPrefixed = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(length, 5))");
-    const cappedReferenced = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(count_ as usize, 2))");
+    const cappedReferenced = result.code.includes("Vec::with_capacity(decoder.capacity_hint_sized(referenced_length, 2))");
     // One-byte items are capped by the bytes left alone.
     const cappedSigned = result.code.includes("let mut signed_ = Vec::with_capacity(decoder.capacity_hint(length));");
     const cappedTree = result.code.includes("let mut tree_ = Vec::with_capacity(decoder.capacity_hint_sized(length, 39));");
@@ -834,7 +834,7 @@ export function runRustGeneratorTests(): { passed: number; failed: number; check
     // Delta-transformed bytes keep the per-item running sum.
     const deltaNotBulk = !result.code.includes("let deltas_ = decoder.read_bytes_vec")
       && result.code.includes("item_delta_run");
-    const uncapped = /Vec::with_capacity\((length|count_ as usize)\)/.test(result.code);
+    const uncapped = /Vec::with_capacity\(\w*length\)/.test(result.code);
 
     if (cappedPrefixed && cappedReferenced && cappedSigned && cappedTree && bulkBlob && deltaNotBulk && !uncapped) {
       passed++;

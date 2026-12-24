@@ -78,12 +78,14 @@ const casesFor = (result: number, resultBytes: number[]) => [
     value: { items: [{ type: "MetaChunk", marker: 0x55 }], summary: {} },
     bytes: [],
     should_error_on_encode: true,
+    error_code: "INVALID_VALUE" as const,
   },
   {
     description: "Empty array",
     value: { items: [], summary: {} },
     bytes: [],
     should_error_on_encode: true,
+    error_code: "INVALID_VALUE" as const,
   },
 ];
 
@@ -173,6 +175,7 @@ export const selectorNoMatchForwardTestSuite = defineTestSuite({
       value: { summary: {}, items: [{ type: "MetaChunk", marker: 0x55 }] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -223,6 +226,7 @@ export const selectorNoMatchInVariantTestSuite = defineTestSuite({
       value: { items: [{ type: "Trailer" }] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -261,6 +265,7 @@ export const selectorNoMatchHomogeneousTestSuite = defineTestSuite({
       value: { chunks: [], summary: {} },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -310,6 +315,7 @@ export const selectorNoMatchCorrespondingTestSuite = defineTestSuite({
       value: { chunks: [{ payload: [0xAA] }], records: [{ id: 7 }, { id: 8 }] },
       bytes: [],
       should_error_on_encode: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

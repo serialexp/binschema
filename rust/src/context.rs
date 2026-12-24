@@ -597,7 +597,7 @@ impl EncodeContext {
             Some(item) if item.array == array && item.depth == depth => Ok(item.occurrence),
             Some(item) => Ok(item.index),
             None if self.measuring => Ok(0),
-            None => Err(BinSchemaError::ContextMissing(format!(
+            None => Err(BinSchemaError::InvalidValue(format!(
                 "corresponding selector on '{}' used outside of an array",
                 array
             ))),
@@ -795,7 +795,7 @@ mod tests {
     fn corresponding_fails_outside_an_array() {
         assert!(matches!(
             EncodeContext::new().corresponding_position("blocks", "Data"),
-            Err(BinSchemaError::ContextMissing(_))
+            Err(BinSchemaError::InvalidValue(_))
         ));
     }
 

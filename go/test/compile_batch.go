@@ -392,7 +392,10 @@ import (
 	"reflect"
 
 	"github.com/aeolun/json5"
+	"github.com/serialexp/binschema/runtime"
 )
+
+var _ = runtime.ErrorCode
 
 type TestResult struct {
 	Description  string      ` + "`json:\"description\"`" + `
@@ -532,8 +535,8 @@ func main() {
 			// Encode-error case: the value must not encode.
 			if tc.ShouldErrorOnEncode {
 				harness += generateValueConstructionWithSchema(prefixedType, tc.Value, "testValue", suite, typePrefix)
-				harness += fmt.Sprintf("\t\t\tif _, encErr := %s; encErr == nil {\n", encodeCall)
-				harness += "\t\t\t\tresult.Error = \"expected encode error but got none\"\n"
+				harness += fmt.Sprintf("\t\t\tif _, encErr := %s; encErr == nil || runtime.ErrorCode(encErr) != %q {\n", encodeCall, tc.ErrorCode)
+				harness += fmt.Sprintf("\t\t\t\tresult.Error = fmt.Sprintf(\"expected encode error %s, got %%v\", encErr)\n", tc.ErrorCode)
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n"
 				// It may give the size without finding out, but no size without an error either
@@ -550,8 +553,8 @@ func main() {
 			if tc.ShouldError {
 				harness += fmt.Sprintf("\t\t\texpectedBytes := []byte{%s}\n", formatByteSlice(tc.Bytes))
 				harness += fmt.Sprintf("\t\t\t_, decErr := Decode%s(expectedBytes)\n", prefixedType)
-				harness += "\t\t\tif decErr == nil {\n"
-				harness += "\t\t\t\tresult.Error = \"expected decode error but got none\"\n"
+				harness += fmt.Sprintf("\t\t\tif runtime.ErrorCode(decErr) != %q {\n", tc.ErrorCode)
+				harness += fmt.Sprintf("\t\t\t\tresult.Error = fmt.Sprintf(\"expected decode error %s, got %%v\", decErr)\n", tc.ErrorCode)
 				harness += "\t\t\t\tresult.Pass = false\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n"

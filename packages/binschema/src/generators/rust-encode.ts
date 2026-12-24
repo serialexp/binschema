@@ -1151,8 +1151,8 @@ function whileMeasuring(field: Field): string {
 }
 
 /** What to do about a target that is not there. A measuring encode goes on: its context may lack what the real one has. */
-function missingTarget(message: string, standIn = "0"): string {
-  return `if ctx.is_measuring() { ${standIn} } else { return Err(BinSchemaError::InvalidValue("${message}".to_string())) }`;
+function missingTarget(message: string, standIn = "0", error: "InvalidValue" | "ContextMissing" = "InvalidValue"): string {
+  return `if ctx.is_measuring() { ${standIn} } else { return Err(BinSchemaError::${error}("${message}".to_string())) }`;
 }
 
 function encodeComputed(field: Field, scope: EncodeScope, indent: string): string[] {
@@ -1200,7 +1200,7 @@ function computedValue(field: Field, variable: string, scope: EncodeScope, inden
     if (!parent) throw new Error(`${computed.type} target '${target}' must be a parent reference (../)`);
     const { levelsUp, fieldName } = parent;
     // It may be what is being measured, with this field in it
-    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, computed.type === "length_of" ? whileMeasuring(field) : "0");
+    const missing = missingTarget(`Parent field '${fieldName}' not found at level ${levelsUp}`, computed.type === "length_of" ? whileMeasuring(field) : "0", "ContextMissing");
     return `match ${context}.get_parent_field(${levelsUp}, "${readName(fieldName, computed)}") { Some(field) => field.${call}, None => ${missing} }`;
   };
   if (computed.type === "sum_of_sizes") {
@@ -1341,7 +1341,7 @@ function targetPosition(field: Field, target: string, scope: EncodeScope, indent
     return `match child_ctx.field_position(1, "${target}") { Some(position) => position, None => ${missing} }`;
   }
   if (parent) {
-    const missing = missingTarget(`Parent field '${parent.fieldName}' not found at level ${parent.levelsUp}`);
+    const missing = missingTarget(`Parent field '${parent.fieldName}' not found at level ${parent.levelsUp}`, "0", "ContextMissing");
     return `match ctx.field_position(${parent.levelsUp}, "${parent.fieldName}") { Some(position) => position, None => ${missing} }`;
   }
   const ownIndex = fields.findIndex((f) => f.name === field.name);

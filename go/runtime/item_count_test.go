@@ -31,14 +31,19 @@ func TestCheckItemCount(t *testing.T) {
 		{math.MaxInt, 64, ErrorIncompleteData},
 		{math.MaxInt, 0, ""},
 		{math.MaxInt + 1, 0, ErrorInvalidValue},
-		{math.MaxUint64, 8, ErrorInvalidValue},
+		{math.MaxUint64, 8, ErrorIncompleteData},
 	} {
-		n, err := d.CheckItemCount(c.count, c.bits)
+		n, err := d.CheckItemCount(UintOf(c.count), c.bits)
 		if got := errorCode(err); got != c.want {
 			t.Errorf("CheckItemCount(%d, %d): error %q, want %q", c.count, c.bits, got, c.want)
 		}
 		if err == nil && uint64(n) != c.count {
 			t.Errorf("CheckItemCount(%d, %d) = %d", c.count, c.bits, n)
+		}
+	}
+	for _, count := range []Int{{}, IntOf(-1)} {
+		if _, err := d.CheckItemCount(count, 8); errorCode(err) != ErrorInvalidValue {
+			t.Errorf("CheckItemCount(%+v): error %v, want %s", count, err, ErrorInvalidValue)
 		}
 	}
 	if got := d.ItemCapacity(math.MaxInt); got != 2 {

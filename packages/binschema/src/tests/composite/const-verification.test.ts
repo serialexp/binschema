@@ -32,18 +32,21 @@ export const constScalarMismatchTestSuite = defineTestSuite({
       value: undefined,
       bytes: [0x7E, 0xCA, 0xFE, 0xDE, 0xAD, 0xBE, 0xEF, 0x05],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong uint16",
       value: undefined,
       bytes: [0x7F, 0xCA, 0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x05],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong uint32",
       value: undefined,
       bytes: [0x7F, 0xCA, 0xFE, 0x5E, 0xAD, 0xBE, 0xEF, 0x05],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -87,6 +90,7 @@ export const constArrayMismatchTestSuite = defineTestSuite({
         5,
       ],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong first int16",
@@ -98,6 +102,7 @@ export const constArrayMismatchTestSuite = defineTestSuite({
         5,
       ],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong uint64 in its high half",
@@ -109,6 +114,7 @@ export const constArrayMismatchTestSuite = defineTestSuite({
         5,
       ],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -141,12 +147,14 @@ export const constStringMismatchTestSuite = defineTestSuite({
       value: undefined,
       bytes: [0x62, 0x22, 0x5C, 0x7B, 0x7D, 0x24, 0x60, 0x27, 0, 0, 0x01, 0x08, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "More text where the padding should be",
       value: undefined,
       bytes: [0x61, 0x22, 0x5C, 0x7B, 0x7D, 0x24, 0x60, 0x27, 0x61, 0, 0x01, 0x08, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -179,6 +187,7 @@ export const constUtf16TestSuite = defineTestSuite({
       value: undefined,
       bytes: [0x00, 0x48, 0x00, 0x69, 0, 0, 0x00, 0x48, 0x00, 0x69, 0, 0, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });
@@ -218,18 +227,21 @@ export const constConditionalMismatchTestSuite = defineTestSuite({
       value: undefined,
       bytes: [1, 0xCA, 0xFD, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong array",
       value: undefined,
       bytes: [2, 2, 2, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
     {
       description: "Wrong string",
       value: undefined,
       bytes: [4, 0x4F, 0x4A, 5],
       should_error: true,
+      error_code: "INVALID_VALUE",
     },
   ],
 });

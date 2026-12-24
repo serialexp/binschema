@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"fmt"
 	"maps"
 	"reflect"
 )
@@ -371,7 +370,7 @@ func (ctx *EncodingContext) GetParentFieldPosition(levelsUp int, fieldName strin
 			return position, nil
 		}
 	}
-	return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, fieldName)
+	return 0, NewErrorf(ErrorSchemaMismatch, "no struct %d levels up has a field '%s'", levelsUp, fieldName)
 }
 
 // SetFieldSize gives the size of a field of the struct this context was extended with.
@@ -407,14 +406,14 @@ func (ctx *EncodingContext) SummedSize(levelsUp int, path string) (uint64, error
 			return field.Get(ctx, 0)
 		}
 	}
-	return 0, NewErrorf(ErrorInvalidValue, "no struct %d levels up has a field '%s'", levelsUp, path)
+	return 0, NewErrorf(ErrorSchemaMismatch, "no struct %d levels up has a field '%s'", levelsUp, path)
 }
 
 // ParentText is LengthOf a field of the struct N levels up, also if it has a type of its own.
 func (ctx *EncodingContext) ParentText(levelsUp int, path, encoding string) (uint64, error) {
 	value, ok := ctx.GetParentField(levelsUp, path)
 	if !ok {
-		return 0, fmt.Errorf("no struct %d levels up has a field '%s'", levelsUp, path)
+		return 0, NewErrorf(ErrorSchemaMismatch, "no struct %d levels up has a field '%s'", levelsUp, path)
 	}
 	return LengthOf(value, encoding)
 }
@@ -497,7 +496,7 @@ func (ctx *EncodingContext) arrayNamed(name string) *TrackedArray {
 func (ctx *EncodingContext) ItemsOf(arrayName, itemType string) ([]TrackedItem, error) {
 	array := ctx.arrayNamed(arrayName)
 	if array == nil {
-		return nil, fmt.Errorf("no struct around this one has an array '%s'", arrayName)
+		return nil, NewErrorf(ErrorInvalidValue, "no struct around this one has an array '%s'", arrayName)
 	}
 	return array.items[itemType], nil
 }
@@ -525,7 +524,7 @@ func (ctx *EncodingContext) LastItem(arrayName, itemType string) (TrackedItem, b
 // with the nth item of another; between arrays, items with the same index go together.
 func (ctx *EncodingContext) CorrespondingItem(arrayName, itemType string) (TrackedItem, error) {
 	if ctx == nil || ctx.CurrentArray == nil {
-		return TrackedItem{}, fmt.Errorf("corresponding selector on '%s' used outside of an array", arrayName)
+		return TrackedItem{}, NewErrorf(ErrorInvalidValue, "corresponding selector on '%s' used outside of an array", arrayName)
 	}
 	var items []TrackedItem
 	index := ctx.CurrentArray.index
@@ -536,7 +535,7 @@ func (ctx *EncodingContext) CorrespondingItem(arrayName, itemType string) (Track
 		}
 	}
 	if index >= len(items) {
-		return TrackedItem{}, fmt.Errorf("corresponding<%s> selector: index %d out of bounds ('%s' has %d of them)", itemType, index, arrayName, len(items))
+		return TrackedItem{}, NewErrorf(ErrorInvalidValue, "corresponding<%s> selector: index %d out of bounds ('%s' has %d of them)", itemType, index, arrayName, len(items))
 	}
 	return items[index], nil
 }
@@ -574,7 +573,7 @@ func LengthOf(value interface{}, encoding string) (uint64, error) {
 		}
 		return uint64(v.Int()), nil
 	}
-	return 0, fmt.Errorf("a %T has no length", value)
+	return 0, NewErrorf(ErrorInvalidValue, "a %T has no length", value)
 }
 
 // RecordedOffset tells where these bytes, an encoded value, were written before.

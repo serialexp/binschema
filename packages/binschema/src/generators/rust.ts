@@ -621,7 +621,7 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
 
     // Generate decode_with_decoder method
     lines.push(`    pub fn decode_with_decoder(decoder: &mut BitStreamDecoder) -> Result<Self> {`);
-    lines.push(...generateDecodeString(stringField, "value", defaultEndianness, "        ", startsAligned(schemaTypeName, schema)));
+    lines.push(...generateDecodeString(stringField, "value", defaultEndianness, "        ", schema, schemaTypeName, startsAligned(schemaTypeName, schema)));
     lines.push(`        Ok(Self(value))`);
     lines.push(`    }`);
     lines.push(`}`);
@@ -921,7 +921,7 @@ function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDe
     lines.push(``);
 
     // Context-aware version
-    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
+    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, i128>>) -> Result<Self> {`);
   }
 
   const bodyStart = lines.length;
@@ -1172,7 +1172,7 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
     lines.push(``);
 
     // Context-aware version
-    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
+    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, i128>>) -> Result<Self> {`);
   }
   if (dispatch || byField) {
     lines.push(...(dispatch ? generatePeekDispatch(enumName, dispatch, schema) : [generateUnionNeedsField()]));
@@ -2212,7 +2212,7 @@ function generateSimpleImpl(name: string, schemaTypeName: string, fields: Field[
 /**
  * Generates the decode methods
  * If the type needs decode context (has field_referenced arrays with external fields),
- * generates decode_with_decoder_and_context that accepts a HashMap<std::string::String, u64> context.
+ * generates decode_with_decoder_and_context that accepts a HashMap<std::string::String, i128> context.
  */
 function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema, instances?: any[], schemaTypeName?: string): string[] {
   const lines: string[] = [];
@@ -2239,7 +2239,7 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     lines.push(``);
 
     // Context-aware version
-    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, u64>>) -> Result<Self> {`);
+    lines.push(`    pub fn decode_with_decoder_and_context(decoder: &mut BitStreamDecoder, ctx: Option<&HashMap<std::string::String, i128>>) -> Result<Self> {`);
   }
 
   const bodyStart = lines.length;
@@ -2384,7 +2384,7 @@ function generateInstanceFieldDecoding(
     if (instance.alignment && instance.alignment > 1) {
       const alignment = instance.alignment;
       lines.push(`${indent}if position % ${alignment} != 0 {`);
-      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::InvalidValue(format!("Position {} is not aligned to ${alignment} bytes", position)));`);
+      lines.push(`${indent}    return Err(binschema_runtime::BinSchemaError::AlignmentRequired(format!("position {} is not aligned to ${alignment} bytes", position)));`);
       lines.push(`${indent}}`);
     }
 
@@ -2551,14 +2551,6 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     // Generate: let field = if condition { Some(decode_value) } else { None };
     lines.push(`${indent}let ${varName} = if ${rustCondition} {`);
 
-    // A length that is conditional too is an Option, which this field needs the value of
-    const lengthName = fieldAny.length_field ?? fieldAny.count_field;
-    if (allFields?.some(f => f.name === lengthName && isFieldConditional(f))) {
-      const lengthVar = toRustLocalName(lengthName);
-      lines.push(`${indent}    let ${lengthVar} = ${lengthVar}.ok_or_else(|| binschema_runtime::BinSchemaError::InvalidValue(`);
-      lines.push(`${indent}        "'${field.name}' is present without its length '${lengthName}'".to_string()))?;`);
-    }
-
     // Generate the decode for the inner value
     const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);
     lines.push(...innerLines);
@@ -2638,7 +2630,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       break;
 
     case "string":
-      lines.push(...generateDecodeString(field as any, varName, endianness, indent, aligned));
+      lines.push(...generateDecodeString(field as any, varName, endianness, indent, schema, containingTypeName, aligned));
       break;
 
     case "array":
@@ -2699,7 +2691,8 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       // With a byte_budget the union, a peeked discriminator included, is decoded from
       // exactly that many bytes, consumed whether or not it uses them all
       if (byteBudget) {
-        lines.push(`${indent}let budget_frame = decoder.enter_frame(${toRustLocalName(byteBudget.field)} as usize)?;`);
+        lines.push(rustLength("budget", byteBudget.field, containingTypeName, schema, indent));
+        lines.push(`${indent}let budget_frame = decoder.enter_frame(budget)?;`);
       }
 
       if (discriminator.field) {
@@ -2714,14 +2707,14 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
           if (needsCtx && vNeedsCtx) {
             // Need context for this variant
             const ctxLines: string[] = [];
-            ctxLines.push(`${vi}let mut union_ctx: HashMap<std::string::String, u64> = HashMap::new();`);
+            ctxLines.push(`${vi}let mut union_ctx: HashMap<std::string::String, i128> = HashMap::new();`);
             if (allFields) {
               for (const prevField of allFields) {
                 if (prevField.name === field.name) break;
                 if (!prevField.name) continue;
                 const rustPrevFieldName = toRustLocalName(prevField.name);
                 if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(prevField.type as string)) {
-                  ctxLines.push(`${vi}union_ctx.insert("${prevField.name}".to_string(), ${rustPrevFieldName} as u64);`);
+                  ctxLines.push(`${vi}union_ctx.insert("${prevField.name}".to_string(), ${rustPrevFieldName} as i128);`);
                 }
               }
             }
@@ -2736,14 +2729,14 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       } else if (needsCtx) {
         // Peek-based with context - delegate to enum
         lines.push(`${indent}// Build context for discriminated union variants`);
-        lines.push(`${indent}let mut union_ctx: HashMap<std::string::String, u64> = HashMap::new();`);
+        lines.push(`${indent}let mut union_ctx: HashMap<std::string::String, i128> = HashMap::new();`);
         if (allFields) {
           for (const prevField of allFields) {
             if (prevField.name === field.name) break;
             if (!prevField.name) continue;
             const rustFieldName = toRustLocalName(prevField.name);
             if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"].includes(prevField.type as string)) {
-              lines.push(`${indent}union_ctx.insert("${prevField.name}".to_string(), ${rustFieldName} as u64);`);
+              lines.push(`${indent}union_ctx.insert("${prevField.name}".to_string(), ${rustFieldName} as i128);`);
             }
           }
         }
@@ -2901,7 +2894,7 @@ function generateDecodeFieldInner(field: Field, defaultEndianness: string, inden
       lines.push(...generateDecodeArray({ ...field, type: "array", items: { type: "uint8" } } as any, varName, endianness, rustEndianness, indent, schema, containingTypeName, false, aligned));
       break;
     case "string":
-      lines.push(...generateDecodeString(field as any, varName, endianness, indent, aligned));
+      lines.push(...generateDecodeString(field as any, varName, endianness, indent, schema, containingTypeName, aligned));
       break;
     case "array":
       // In conditional fields, we don't have context - these arrays should have local field refs
@@ -3024,7 +3017,7 @@ function generateDecodeOptional(field: any, varName: string, endianness: string,
 /**
  * Generates decoding code for string field
  */
-function generateDecodeString(field: any, varName: string, endianness: string, indent: string, byteAligned?: boolean): string[] {
+function generateDecodeString(field: any, varName: string, endianness: string, indent: string, schema: BinarySchema, containingTypeName?: string, byteAligned?: boolean): string[] {
   const how = rustTextEncoding(field, endianness);
   const read = (call: string) => `${indent}let ${varName} = decoder.${call}?;`;
   switch (field.kind) {
@@ -3040,7 +3033,7 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
     // Another field, read before this one, holds the length
     case "field_referenced":
       return [
-        `${indent}let length = ${rustLength(field.length_field)};`,
+        rustLength("length", field.length_field, containingTypeName, schema, indent),
         read(`read_text(length, ${how})`),
       ];
     default:
@@ -3048,11 +3041,11 @@ function generateDecodeString(field: any, varName: string, endianness: string, i
   }
 }
 
-/** The length that another field gives, as a usize: a decoded one of this struct, or one of the message. */
-function rustLength(lengthField: string): string {
-  return rootPath(lengthField) === undefined
-    ? `${toRustLocalName(lengthField)} as usize`
-    : `decoder.root_count("${lengthField}")?`;
+/** The line that declares `variable`, a usize, as the length that a decoded field of this struct or of the message gives. */
+function rustLength(variable: string, lengthField: string, typeName: string | undefined, schema: BinarySchema, indent: string): string {
+  if (rootPath(lengthField) !== undefined) return `${indent}let ${variable} = decoder.root_count("${lengthField}")?;`;
+  const fields: Field[] = (schema.types[typeName ?? ""] as any)?.sequence ?? [];
+  return rustCount(variable, lengthField, fields, schema, indent).join("\n");
 }
 
 /**
@@ -3124,30 +3117,19 @@ function generateDecodeArray(field: any, varName: string, endianness: string, ru
     }
 
     if (fieldIsLocal) {
-      // The decoder has a value of the message. Reading it borrows the decoder, so
-      // it gets a variable of its own.
-      let length = rustLength(lengthField);
-      if (isRootRef) {
-        lines.push(`${indent}let ${varName}length = ${length};`);
-        length = `${varName}length`;
-      }
-      if (bulkBytes) {
-        return [...lines, ...readBulkBytes(length)];
-      }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(length, items, schema)});`);
-      lines.push(`${indent}for _ in 0..${length} {`);
+      lines.push(rustLength(`${varName}length`, lengthField, containingTypeName, schema, indent));
     } else {
       lines.push(`${indent}// Length field "${lengthField}" is from parent context`);
       lines.push(`${indent}let ${varName}length = ctx`);
       lines.push(`${indent}    .and_then(|c| c.get("${lengthField}"))`);
-      lines.push(`${indent}    .copied()`);
-      lines.push(`${indent}    .ok_or_else(|| binschema_runtime::BinSchemaError::ContextMissing("${lengthField}".to_string()))? as usize;`);
-      if (bulkBytes) {
-        return [...lines, ...readBulkBytes(`${varName}length`)];
-      }
-      lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${varName}length`, items, schema)});`);
-      lines.push(`${indent}for _ in 0..${varName}length {`);
+      lines.push(`${indent}    .copied();`);
+      lines.push(`${indent}let ${varName}length = binschema_runtime::expr::count(${varName}length, "${lengthField}")?;`);
     }
+    if (bulkBytes) {
+      return [...lines, ...readBulkBytes(`${varName}length`)];
+    }
+    lines.push(`${indent}let mut ${varName} = Vec::with_capacity(${capacityHint(`${varName}length`, items, schema)});`);
+    lines.push(`${indent}for _ in 0..${varName}length {`);
   } else if (kind === "fixed") {
     const length = field.length || 0;
     if (bulkBytes) {
@@ -3383,7 +3365,7 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
       break;
     case "string":
       lines.push(`${indent}let item = {`);
-      lines.push(...generateDecodeString(items, "text", endianness, `${indent}    `, aligned));
+      lines.push(...generateDecodeString(items, "text", endianness, `${indent}    `, schema, containingTypeName, aligned));
       lines.push(`${indent}    text`);
       lines.push(`${indent}};`);
       break;

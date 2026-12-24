@@ -68,8 +68,8 @@ export const signedVarlengthComputedZigzagTestSuite = defineTestSuite({
       decoded_value: { total: 67, page: { count: 0, header: { size: 64 }, items: [], body: BYTES_64 } },
       bytes: [0x86, 0x01, 0, 0x80, 0x01, ...BYTES_64], // 67 -> 134 = 1 * 128 + 6, 64 -> 128
     },
-    { description: "A negative count", value: undefined, bytes: [4, 1, 0], should_error: true },
-    { description: "A negative length", value: undefined, bytes: [4, 0, 1], should_error: true },
+    { description: "A negative count", value: undefined, bytes: [4, 1, 0], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "A negative length", value: undefined, bytes: [4, 0, 1], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 
@@ -91,8 +91,8 @@ export const signedVarlengthComputedSlebTestSuite = defineTestSuite({
       decoded_value: { total: 67, page: { count: 0, header: { size: 64 }, items: [], body: BYTES_64 } },
       bytes: [0xc3, 0x00, 0, 0xc0, 0x00, ...BYTES_64],
     },
-    { description: "A negative count", value: undefined, bytes: [2, 0x7f, 0], should_error: true },
-    { description: "A negative length", value: undefined, bytes: [2, 0, 0x7f], should_error: true },
+    { description: "A negative count", value: undefined, bytes: [2, 0x7f, 0], should_error: true, error_code: "INVALID_VALUE" },
+    { description: "A negative length", value: undefined, bytes: [2, 0, 0x7f], should_error: true, error_code: "INVALID_VALUE" },
   ],
 });
 

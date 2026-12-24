@@ -206,7 +206,7 @@ export const fromAfterFieldPartialByteTestSuite = defineTestSuite({
   },
   test_type: "Message",
   test_cases: [
-    { description: "Three bits", value: { a: 5 }, bytes: [], should_error_on_encode: true },
+    { description: "Three bits", value: { a: 5 }, bytes: [], should_error_on_encode: true, error_code: "ALIGNMENT_REQUIRED" },
   ],
 });
 
