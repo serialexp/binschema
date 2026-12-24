@@ -104,8 +104,12 @@ jobs:
   # Whether this is the commit of a release: itself, or as a parent of the merge.
   # Asked of git because Gothab leaves `github.event.head_commit` empty when the
   # commit was on another branch before.
+  #
+  # The jobs that release all need this one, so its `if` keeps them out of pull
+  # requests. The ref alone does not: Gothab gives a pull request's run the ref of
+  # its base, so the release PR would publish before anybody merged it.
   commit:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.commit.outputs.release }}
