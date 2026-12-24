@@ -8,7 +8,7 @@ default: test
 
 # Run all tests: the TypeScript reference first (it exports the corpus the other
 # harnesses read), then every language and every runtime's own unit tests.
-test: test-ts test-ts-tsc test-go test-rust test-python test-zig test-runtimes test-bench-rust
+test: test-ts test-ts-tsc test-go test-rust test-python test-zig test-interop test-runtimes test-bench-rust
 
 # Run the TypeScript suites (exports the cross-language corpus) and Bun unit tests
 test-ts:
@@ -106,6 +106,13 @@ test-zig filter="" report="":
 # Run Zig tests with debug output (keeps generated code in zig/tmp-zig-debug/)
 test-zig-debug filter="" report="":
     DEBUG_GENERATED=tmp-zig-debug ZIG_TEST_FILTER="{{filter}}" ZIG_TEST_REPORT="{{report}}" bun zig/test/run_tests.ts
+
+# Have every language decode what each of the encoders wrote, for the cases whose
+# bytes may differ per language (compressed regions). All others have pinned
+# bytes, which every encoder has to write and every decoder reads. Reads the corpus
+# that test-ts exports.
+test-interop:
+    bun packages/binschema/src/test-runner/interop.ts
 
 # Run the Zig runtime's own unit tests (bitstream/context/codecs/errors)
 test-zig-runtime:

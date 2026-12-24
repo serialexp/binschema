@@ -45,6 +45,7 @@ type TestCase struct {
 	ShouldError         bool        `json:"should_error,omitempty"`           // Bytes must not decode
 	ShouldErrorOnEncode bool        `json:"should_error_on_encode,omitempty"` // Value must not encode
 	NeedsAbsentValue    bool        `json:"needs_absent_value,omitempty"`     // Value leaves out a conditional field whose condition holds
+	DecodeOnly          bool        `json:"decode_only,omitempty"`            // Only decode the bytes
 	RoundTripOnly       bool        `json:"round_trip_only,omitempty"` // Skip byte assertion; only assert encode->decode == value (non-deterministic codecs)
 }
 

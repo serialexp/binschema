@@ -18,7 +18,47 @@ import (
 )
 
 // testsDir holds the exported test corpus
-var testsDir = filepath.Join("..", "..", "packages", "binschema", ".generated", "tests-json")
+var testsDir = testsDirectory()
+
+func testsDirectory() string {
+	if dir := os.Getenv("BINSCHEMA_TESTS_DIR"); dir != "" {
+		return dir
+	}
+	return filepath.Join("..", "..", "packages", "binschema", ".generated", "tests-json")
+}
+
+// writeEncodings leaves what the encoders wrote for the cases without pinned bytes where
+// `just test-interop` asks for it.
+func writeEncodings(suites []*TestSuite, results map[string][]TestResult) error {
+	dir := os.Getenv("BINSCHEMA_ENCODINGS_DIR")
+	if dir == "" {
+		return nil
+	}
+	encodings := map[string]map[string][]int{}
+	for _, suite := range suites {
+		encodings[suite.Name] = map[string][]int{}
+		for _, tc := range suite.TestCases {
+			if !tc.RoundTripOnly {
+				continue
+			}
+			for _, result := range results[suite.Name] {
+				if result.Description != tc.Description {
+					continue
+				}
+				encoded := make([]int, len(result.EncodedBytes))
+				for i, b := range result.EncodedBytes {
+					encoded[i] = int(b)
+				}
+				encodings[suite.Name][tc.Description] = encoded
+			}
+		}
+	}
+	data, err := json.Marshal(encodings)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "go.json"), data, 0644)
+}
 
 // TestResult represents the result of a single test case
 type TestResult struct {
@@ -180,7 +220,7 @@ func CompileAndTestBatch(suites []*TestSuite) (map[string][]TestResult, error) {
 		}
 	}
 
-	return results, nil
+	return results, writeEncodings(suites, results)
 }
 
 // prefixTypeNames adds a prefix to ALL type names and functions to avoid conflicts
@@ -476,6 +516,8 @@ func main() {
 				continue
 			}
 
+			decodeOnly := hasInstanceFields || tc.DecodeOnly
+
 			harness += fmt.Sprintf("\t\t// Test case %d: %s\n", j, tc.Description)
 			harness += "\t\tfunc() {\n"
 			harness += fmt.Sprintf("\t\t\tresult := TestResult{Description: %q}\n", tc.Description)
@@ -522,7 +564,7 @@ func main() {
 			// Generate value construction with schema information
 			// For types with instance fields AND hasDecodedValue, we only need expectedDecoded
 			// Otherwise we need testValue for either encoding or comparison
-			needsTestValue := !hasInstanceFields || !hasDecodedValue
+			needsTestValue := !decodeOnly || !hasDecodedValue
 			if needsTestValue {
 				harness += generateValueConstructionWithSchema(prefixedType, tc.Value, "testValue", suite, typePrefix)
 			}
@@ -533,10 +575,9 @@ func main() {
 				harness += fmt.Sprintf("\t\t\texpectedBytes := []byte{%s}\n", formatByteSlice(tc.Bytes))
 			}
 
-			if hasInstanceFields {
-				// For types with instance fields, only test decoding
+			if decodeOnly {
 				// Instance fields are decode-only (data is at different positions in the file)
-				harness += "\t\t\t// Instance fields are decode-only - skip encoding comparison\n"
+				harness += "\t\t\t// Decode-only - skip encoding comparison\n"
 				harness += "\t\t\tresult.EncodedBytes = expectedBytes\n\n"
 
 				// Decode from expected bytes (which contains all data including instance positions)

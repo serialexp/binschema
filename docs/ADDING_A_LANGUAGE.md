@@ -838,3 +838,9 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     harness that is not written in TypeScript calls `generateCorpus`
     (`test-runner/generate-corpus.ts`) through one small script and builds
     unoptimised into a target directory it keeps: 203 s became 39 s for Rust.
+17. **Join `just test-interop`.** Pinned bytes prove that languages understand each
+    other; a `round_trip_only` case (a real deflate) proves only that a language
+    understands itself. A harness reads another corpus from `BINSCHEMA_TESTS_DIR`,
+    leaves what it encoded for those cases in `$BINSCHEMA_ENCODINGS_DIR/<language>.json`
+    (`{suite: {description: bytes}}`), and only decodes a case marked `decode_only`.
+    Then add it to `HARNESSES` in `test-runner/interop.ts`.

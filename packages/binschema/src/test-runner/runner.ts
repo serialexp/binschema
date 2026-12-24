@@ -38,7 +38,11 @@ export interface TestResult {
   failed: number;
   failures: TestFailure[];
   phase: "schema" | "generation" | "execution" | "pass";
+  /** What the encoder wrote for each `round_trip_only` case, by its description. */
+  encodings?: Encodings;
 }
+
+export type Encodings = Record<string, number[]>;
 
 export interface TestFailure {
   description: string;
@@ -201,7 +205,8 @@ export async function runTestSuite(suite: TestSuite, summaryMode = false): Promi
   // Run each test case
   for (const testCase of suite.test_cases ?? []) {
     // Run standard encode/decode test
-    const testResult = await runTestCase(testCase, EncoderClass, DecoderClass, hasInstanceFields);
+    const testResult = await runTestCase(testCase, EncoderClass, DecoderClass, hasInstanceFields || testCase.decode_only);
+    if (testResult.encoded) (result.encodings ??= {})[testCase.description] = testResult.encoded;
     if (testResult.passed) {
       result.passed++;
     } else {
@@ -353,7 +358,7 @@ async function runTestCase(
   EncoderClass: any,
   DecoderClass: any,
   skipEncoding: boolean = false
-): Promise<{ passed: boolean; failures: TestFailure[] }> {
+): Promise<{ passed: boolean; failures: TestFailure[]; encoded?: number[] }> {
   const failures: TestFailure[] = [];
 
   // Handle encoding error test cases (should_error_on_encode = true)
@@ -443,11 +448,12 @@ async function runTestCase(
   // aren't stable across implementations.
   if (testCase.round_trip_only) {
     const debugTest = process.env.DEBUG_TEST === "1" || process.env.DEBUG_TEST === "true";
+    let encoded: Uint8Array | undefined;
     try {
       const encoder = new EncoderClass();
-      const encoded = encoder.encode(testCase.value);
+      encoded = new Uint8Array(encoder.encode(testCase.value));
       failures.push(...checkCalculatedSize(EncoderClass, testCase, encoded.length));
-      const decoder = new DecoderClass(new Uint8Array(encoded));
+      const decoder = new DecoderClass(encoded);
       const decoded = decoder.decode();
       const expectedDecoded = testCase.decoded_value !== undefined ? testCase.decoded_value : testCase.value;
       if (!deepEqual(decoded, expectedDecoded)) {
@@ -471,7 +477,7 @@ async function runTestCase(
         message: `Round-trip exception: ${error}`,
       });
     }
-    return { passed: failures.length === 0, failures };
+    return { passed: failures.length === 0, failures, encoded: encoded && Array.from(encoded) };
   }
 
   // Normal test case (not error test)

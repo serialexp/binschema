@@ -5,7 +5,11 @@ and T7–T19 are done except T8 and T15, which need a decision by Bart, and T4/T
 are for Bart to close. The follow-ups below the items are next. Pushed up to `b9db73e`;
 later commits wait until Bart asks.
 
-**Next:** the known bugs at the top of `TODO.md`, then the follow-ups below its items.
+**Next:** what is left of the known bugs at the top of `TODO.md` are limits that the
+generators refuse or fail on, except the supplied lengths (silent). That one, Go `CalculateSize()`,
+T4/T5, T8 and T15 wait for a decision by Bart. Last commit of this run: nested padding, `7d3d1f6`,
+with all five languages passing. Without a decision needed: `vlq` positions without a match,
+the stack limit when encoding, the 2^depth cases, a Zig varlength length in a header.
 
 ---
 

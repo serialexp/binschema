@@ -40,7 +40,11 @@ export const TestCaseSchema = z.object({
   // Used for runtime-dependent encodings whose exact bytes aren't stable across
   // implementations (e.g. a real `deflate` codec on a compressed region).
   // Requires `value` only; `bytes`/`bits` are not needed.
+  // `just test-interop` has every language decode what the others encoded.
   round_trip_only: z.boolean().optional(),
+
+  // Optional: only decode `bytes`, which some encoder may write differently.
+  decode_only: z.boolean().optional(),
 
   // Optional: expect this test to error during decode
   should_error: z.boolean().optional(),

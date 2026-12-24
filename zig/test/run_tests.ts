@@ -43,7 +43,9 @@ import {
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..", "..");
-const TESTS_DIR = join(REPO_ROOT, "packages", "binschema", ".generated", "tests-json");
+const TESTS_DIR = process.env.BINSCHEMA_TESTS_DIR || join(REPO_ROOT, "packages", "binschema", ".generated", "tests-json");
+/** Where to leave what the encoders wrote for the cases without pinned bytes, for `just test-interop`. */
+const ENCODINGS_DIR = process.env.BINSCHEMA_ENCODINGS_DIR || "";
 const RUNTIME_ROOT = join(REPO_ROOT, "zig", "runtime", "binschema.zig");
 
 const FILTER_SRC = process.env.ZIG_TEST_FILTER || "";
@@ -89,6 +91,7 @@ interface TestCase {
   should_error?: boolean;
   should_error_on_encode?: boolean;
   round_trip_only?: boolean;
+  decode_only?: boolean;
 }
 
 interface Suite {
@@ -594,6 +597,8 @@ function main() {
   rootLines.push(`const std = @import("std");`);
   const imports: string[] = [];
   const testBlocks: string[] = [];
+  /** The cases of which the test program prints the encoding, by the number it prints with it. */
+  const printed: { suite: string; description: string }[] = [];
 
   let suiteIdx = 0;
   for (const suite of suites) {
@@ -670,10 +675,10 @@ function main() {
 
       // Instance suites: decode the full bytes and deep-compare to the expected
       // value (sequence fields + instance fields), no encode/re-encode.
-      if (ttHasInstances) {
+      if (ttHasInstances || tc.decode_only) {
         let expectedExpr: string;
         try {
-          expectedExpr = structValueExpr(alias, suite, tc.decoded_value ?? tc.value);
+          expectedExpr = decodedValueExpr(alias, suite, tc.decoded_value ?? tc.value, ttIsStruct);
         } catch (e:any) {
           if (process.env.DEBUG_CONSTRUCT) console.error(`CONSTRUCT-SKIP(inst) ${suite.name}#${ci}: ${e?.message}\n${e?.stack?.split("\n").slice(1,5).join("\n")}`);
           constructSkips++;
@@ -685,7 +690,7 @@ function main() {
         block.push(`test ${zigTestName(testName)} {`);
         block.push(`    const a = std.testing.allocator;`);
         block.push(`    const bytes = ${byteArrayLiteral(expected)};`);
-        block.push(`    const result = try ${alias}.${tn}.decode(a, &bytes);`);
+        block.push(`    const result = try ${ttIsStruct ? `${alias}.${tn}.decode` : `${alias}.decode${tn}`}(a, &bytes);`);
         block.push(`    defer result.deinit();`);
         block.push(`    const decoded = result.value;`);
         block.push(`    const expected = ${expectedExpr};`);
@@ -742,6 +747,10 @@ function main() {
       if (tc.round_trip_only) {
         // No byte pinning (output not stable across impls, e.g. real deflate):
         // assert encode -> decode -> re-encode reproduces the first encoding.
+        if (ENCODINGS_DIR) {
+          block.push(`    std.debug.print("\\nENCODED ${printed.length} {x}\\n", .{bytes});`);
+          printed.push({ suite: suite.name, description: tc.description ?? "" });
+        }
         block.push(`    const result = try ${decodeCall};`);
         block.push(`    defer result.deinit();`);
         block.push(`    const decoded = result.value;`);
@@ -789,7 +798,13 @@ function main() {
     `-Mbinschema=${RUNTIME_ROOT}`,
   ];
   const run = spawnSync("zig", args, { encoding: "utf-8" });
-  const output = (run.stdout ?? "") + (run.stderr ?? "");
+  const encodings: Record<string, Record<string, number[]>> = {};
+  const output = ((run.stdout ?? "") + (run.stderr ?? "")).replace(/\nENCODED (\d+) ([0-9a-f]*)\n/g, (_, index, hex) => {
+    const { suite, description } = printed[Number(index)]!;
+    (encodings[suite] ??= {})[description] = [...Buffer.from(hex, "hex")];
+    return "";
+  });
+  if (ENCODINGS_DIR) writeFileSync(join(ENCODINGS_DIR, "zig.json"), JSON.stringify(encodings));
 
   report(results, output, run.status ?? -1);
 

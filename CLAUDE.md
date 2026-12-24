@@ -283,6 +283,10 @@ When a type has computed fields (like `length_of` with `from_after_field`), the 
 - **ASN.1/DER encoding**: Length prefixes are computed from content but appear in decoded structures
 - **Metadata fields**: Any field that's automatically calculated during encoding but is part of the wire format
 
+**Encodings that differ per language:** set `round_trip_only: true` instead of `bytes` when the
+encoding is not the same everywhere (a real deflate). Each harness then checks that it reads its own
+output, and `just test-interop` has every language decode what all the others wrote.
+
 **When NOT to use `decoded_value`:**
 - Simple types without computed fields - decoder output matches encoder input
 - If omitted, test framework uses `value` as expected decoded output

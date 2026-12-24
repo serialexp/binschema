@@ -256,9 +256,11 @@ cases). Work through in order; each item is one commit.
   Follow-up:
   - [x] A finite value too large for a `float32` field encoded as infinity in TS and
     raised a plain `OverflowError` in Python. Both report `INVALID_VALUE`.
-- [ ] **T15 No cross-language interop test** (decision pending): every harness
-  checks its own encoder/decoder against pinned bytes; nothing encodes in one
-  language and decodes in another.
+- [x] **T15 No cross-language interop test.** A case with pinned bytes is one
+  already: every encoder has to write the bytes that every decoder reads. Left were
+  the `round_trip_only` cases (compressed regions), where each language read only
+  its own output. `just test-interop`, part of `just test`, has every language decode
+  what each of the five encoders wrote. CI has a job per language and does not run it.
 - [x] **T16 No recursion-depth guard in generated decoders.** Recursive types now
   generate in every language and decoders accept 128 nested values of them, a
   process-wide limit that can be changed (README, `recursive-types.test.ts`). The

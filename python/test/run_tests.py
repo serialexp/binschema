@@ -29,7 +29,7 @@ def find_project_root() -> Path:
 
 
 PROJECT_ROOT = find_project_root()
-TESTS_DIR = PROJECT_ROOT / "packages" / "binschema" / ".generated" / "tests-json"
+TESTS_DIR = Path(os.environ.get("BINSCHEMA_TESTS_DIR") or PROJECT_ROOT / "packages" / "binschema" / ".generated" / "tests-json")
 RUNTIME_DIR = PROJECT_ROOT / "python" / "runtime"
 
 
@@ -207,7 +207,7 @@ def run_test_suite(suite: dict) -> list[dict]:
     for tc in test_cases:
         result = run_single_test(
             tc, encoder_class, decoder_class, decode_func,
-            namespace, schema, test_type, has_instance_fields
+            namespace, schema, test_type, has_instance_fields or tc.get("decode_only", False)
         )
         results.append(result)
 
@@ -262,7 +262,7 @@ def run_single_test(
                 "pass": False,
                 "error": f"Round-trip mismatch: expected {decoded_value}, got {decoded}",
             }
-        return {"description": description, "pass": True}
+        return {"description": description, "pass": True, "encoded": list(encoded)}
 
     # Test encoding. Decode-error cases (should_error) carry no value, so they
     # must not reach the encoder: a failing encode would pass them without the
@@ -432,6 +432,15 @@ def main():
                 for r in results:
                     if not r["pass"]:
                         print(f"       FAIL: {r['description']}: {r.get('error', '')}")
+
+    # What the encoders wrote for the cases without pinned bytes, for `just test-interop`
+    encodings_dir = os.environ.get("BINSCHEMA_ENCODINGS_DIR")
+    if encodings_dir:
+        encodings = {
+            name: {r["description"]: r["encoded"] for r in results if "encoded" in r}
+            for name, results in suite_results.items()
+        }
+        (Path(encodings_dir) / "python.json").write_text(json.dumps(encodings))
 
     print(f"\nTotal: {total_passed} passed, {total_failed} failed")
     print(f"{len(suites)} test suites")

@@ -65,6 +65,9 @@ struct TestResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default)]
     error: Option<String>,
+    /// What the encoder wrote, for a `round_trip_only` case
+    #[serde(default)]
+    encoded: Option<Vec<u8>>,
 }
 
 /// Load a test suite from its JSON5 file
@@ -197,6 +200,7 @@ struct TestResult {
     pass: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    encoded: Option<Vec<u8>>,
 }
 
 /// Compares what `Debug` prints rather than using `==`, for which NaN differs from
@@ -285,7 +289,7 @@ fn main() {
             ));
             harness.push_str("        {\n");
             harness.push_str(&format!(
-                "            let mut result = TestResult {{ description: {:?}.to_string(), pass: false, error: None }};\n",
+                "            let mut result = TestResult {{ description: {:?}.to_string(), pass: false, error: None, encoded: None }};\n",
                 tc.description
             ));
 
@@ -316,7 +320,7 @@ fn main() {
                         harness.push_str("            results.push(result);\n");
                     }
                 }
-            } else if has_instances {
+            } else if has_instances || tc.decode_only {
                 // The expected decoded value, instance fields included; None when it cannot be stated.
                 let expected_code = generate_expected_output(
                     &output_type,
@@ -489,6 +493,7 @@ fn main() {
                     } else if round_trip_only {
                         // No byte pin (e.g. real deflate is non-deterministic across
                         // implementations): assert encode -> decode == value instead.
+                        harness.push_str("                    result.encoded = Some(encoded.clone());\n");
                         harness.push_str(&format!(
                             "                    match {}::decode(&encoded) {{\n",
                             output_type
@@ -2329,7 +2334,9 @@ fn test_compile_and_run_all() {
     }
 
     // Find ALL test files from all categories
-    let tests_dir = "../packages/binschema/.generated/tests-json";
+    let tests_dir = std::env::var("BINSCHEMA_TESTS_DIR")
+        .unwrap_or_else(|_| "../packages/binschema/.generated/tests-json".to_string());
+    let tests_dir = tests_dir.as_str();
     let test_files = find_test_files(tests_dir);
 
     println!("Found {} test files total", test_files.len());
@@ -2536,6 +2543,20 @@ debug = "line-tables-only"
             panic!("Rust harness: could not parse test results");
         }
     };
+
+    // What the encoders wrote for the cases without pinned bytes, for `just test-interop`
+    if let Ok(dir) = std::env::var("BINSCHEMA_ENCODINGS_DIR") {
+        let encodings: HashMap<&str, HashMap<&str, &Vec<u8>>> = results
+            .iter()
+            .enumerate()
+            .map(|(i, results)| {
+                let encoded = results.iter().filter_map(|r| Some((r.description.as_str(), r.encoded.as_ref()?)));
+                (all_suites[i].1.name.as_str(), encoded.collect())
+            })
+            .collect();
+        let json = serde_json::to_string(&encodings).expect("Encodings as JSON");
+        fs::write(Path::new(&dir).join("rust.json"), json).expect("Write encodings");
+    }
 
     let mut total_passed = 0;
     let mut total_failed = 0;
