@@ -20,8 +20,9 @@ import { hasPadding, refusePaddingBehindLength } from "./measurable-size.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
 import { convertConditionalToRust, isFieldConditional, isOptionByCondition, rustCountValue } from "./rust-expression.js";
 import { statedLength } from "./stated-length.js";
+import { type Direction, inlineEnumFor, rustTypeFor } from "./rust-direction.js";
 import {
-  inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName, toRustTypeName,
+  mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName, toRustTypeName,
 } from "./rust-names.js";
 
 /*
@@ -140,6 +141,8 @@ interface EncodeScope {
   schema: BinarySchema;
   /** The type in the schema, which the enums of its inline unions are named after. */
   typeName: string;
+  /** Which of the Rust types of that type the value has. */
+  direction: Direction;
   endianness: string;
   bitOrder: string;
   /** What the value's fields are read from: `self`, or the binding of a variant. */
@@ -155,13 +158,13 @@ interface EncodeScope {
 /** The part of it that says where the fields of a struct are. */
 type StructPlace = Pick<EncodeScope, "fields" | "schema" | "base">;
 
-function encodeScope(fields: Field[], typeName: string, schema: BinarySchema): EncodeScope {
+function encodeScope(fields: Field[], typeName: string, schema: BinarySchema, direction: Direction): EncodeScope {
   // Only a struct has fields for `../` to refer to
   const definition = schema.types[typeName] as any;
   const framed = definition?.sequence !== undefined
     && (findsPathsIntoSiblings(fields) || fields.some((field) => contextNeeds(field, schema).parents));
   return {
-    fields, schema, typeName,
+    fields, schema, typeName, direction,
     endianness: schema.config?.endianness || "big_endian",
     bitOrder: mapBitOrder(schema.config?.bit_order || "msb_first"),
     base: "self",
@@ -236,14 +239,14 @@ function structNeeds(fields: Field[], typeName: string, schema: BinarySchema): C
 }
 
 /** The encoding functions of a struct, or of the struct around what an alias stands for. */
-export function generateStructEncoder(fields: Field[], typeName: string, schema: BinarySchema): string[] {
-  const body = encodeBody(fields.map((_, index) => index), encodeScope(fields, typeName, schema), "        ");
+export function generateStructEncoder(fields: Field[], typeName: string, schema: BinarySchema, direction: Direction): string[] {
+  const body = encodeBody(fields.map((_, index) => index), encodeScope(fields, typeName, schema, direction), "        ");
   return encodeFunctions(structNeeds(fields, typeName, schema), schema, body);
 }
 
 /** The encoding functions of a tuple struct around a string. */
 export function generateStringNewtypeEncoder(definition: any, typeName: string, schema: BinarySchema): string[] {
-  const scope = encodeScope([], typeName, schema);
+  const scope = encodeScope([], typeName, schema, "Output");
   return encodeFunctions(typeContextNeeds(typeName, schema), schema, encodeValue(definition, "self.0", scope, "        ", false));
 }
 
@@ -316,8 +319,8 @@ export function generateUnionEncoder(enumName: string, memberTypes: string[], sc
 }
 
 /** The encoding functions of a tuple struct around the target of a back reference. */
-export function generateBackReferenceEncoder(definition: any, typeName: string, schema: BinarySchema): string[] {
-  const body = encodeBackReference(definition, "self.0", encodeScope([], typeName, schema), "        ");
+export function generateBackReferenceEncoder(definition: any, typeName: string, schema: BinarySchema, direction: Direction): string[] {
+  const body = encodeBackReference(definition, "self.0", encodeScope([], typeName, schema, direction), "        ");
   return encodeFunctions(typeContextNeeds(typeName, schema), schema, body);
 }
 
@@ -366,7 +369,7 @@ function encodeBackReference(definition: any, value: string, scope: EncodeScope,
  * what it covers. The conversion from Input to Output takes the length from it.
  */
 export function generateFromAfterContentHelpers(fields: Field[], typeName: string, schema: BinarySchema): string[] {
-  const scope = encodeScope(fields, typeName, schema);
+  const scope = encodeScope(fields, typeName, schema, "Input");
   return fields.flatMap((field) => {
     const fromAfter = fromAfterIndexOf(field, fields);
     if (fromAfter === undefined) return [];
@@ -955,8 +958,8 @@ function unionOf(shape: any, schema: BinarySchema): any {
 }
 
 /** The Rust enum of the union that this shape is; an inline one is named after the type it is in. */
-function enumNameOf(shape: any, typeName: string): string {
-  return isBuiltinFieldType(shape.type) ? inlineEnumName(typeName, shape.name ?? "") : toRustTypeName(shape.type);
+function enumNameOf(shape: any, { typeName, schema, direction }: EncodeScope): string {
+  return isBuiltinFieldType(shape.type) ? inlineEnumFor(typeName, shape, schema, direction) : rustTypeFor(shape.type, schema, direction);
 }
 
 function encodeArray(field: any, place: string, scope: EncodeScope, indent: string, aligned: boolean): string[] {
@@ -1021,7 +1024,7 @@ function arrayStatements(field: any, place: string, scope: EncodeScope, indent: 
   // An item of a terminal variant ends the array by itself
   const terminator = `${emitEncoderWrite("uint8", "0", rustEndianness, aligned)}`;
   if (!field.terminal_variants?.length || !unionOf(items, schema)) return [...lines, `${indent}${terminator}`];
-  const enumName = enumNameOf(itemField(field), scope.typeName);
+  const enumName = enumNameOf(itemField(field), scope);
   const terminal = field.terminal_variants.map((type: string) => `${enumName}::${toRustTypeName(type)}(_)`).join(" | ");
   return [
     ...lines,
@@ -1655,7 +1658,7 @@ function arrayItems(field: any, place: string, read: ItemReads, placed: boolean,
   const union = unionOf(items, schema);
   let fields: string;
   if (union) {
-    const enumName = enumNameOf(items, scope.typeName);
+    const enumName = enumNameOf(items, scope);
     const members = unionMembers(union);
     const arms = members.flatMap((type) => {
       const values = readFields(type, "v", deeper(innermost));
@@ -1762,7 +1765,7 @@ function passInside([name, ...inside]: string[], scope: EncodeScope, indent: str
   const fields = fieldsOf(field.type, schema);
   const index = fields.findIndex((candidate) => candidate.name === inside[0]);
   const pass = (place: string, at: string): string[] => {
-    const own = { ...encodeScope(fields, field.type, schema), base: receiver(place) };
+    const own = { ...encodeScope(fields, field.type, schema, scope.direction), base: receiver(place) };
     const lines = prepared([...passFields(fields.slice(0, index).map((_, before) => before), own, at), ...passInside(inside, own, at)], own, at);
     // What is the context of a nested type here is that of the struct itself there
     return mentions(lines, "ctx") ? [`${at}let ctx = &child_ctx;`, ...lines] : lines;

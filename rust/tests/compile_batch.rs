@@ -147,19 +147,38 @@ fn generate_rust_code(tests_dir: &str) -> HashMap<String, Result<String, String>
         .collect()
 }
 
-/// Check if a sequence type needs separate Input/Output structs.
-/// Returns true only when the type has any field with computed or const values.
-/// Types without these get a single unified struct (no Input/Output suffix).
+/// Whether a type has an Input and an Output type in the generated code: if it has an instance
+/// or a field with a computed or const value, or holds a type that does, at any depth.
 fn type_needs_input_output_split(type_name: &str, schema: &Schema) -> bool {
-    match schema.types.get(type_name) {
-        Some(TypeDef::Sequence { sequence, .. }) => {
-            sequence.iter().any(|f| {
-                if f.name.is_none() { return false; }
-                f.computed.is_some() || f.r#const.is_some()
-            })
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![type_name];
+    while let Some(name) = pending.pop() {
+        let Some(type_def) = schema.types.get(name) else { continue };
+        if !seen.insert(name) {
+            continue;
         }
-        _ => false,
+        if let TypeDef::Sequence { sequence, instances, .. } = type_def {
+            let has_instances = instances.as_ref().is_some_and(|instances| !instances.is_empty());
+            if has_instances || sequence.iter().any(|f| f.name.is_some() && (f.computed.is_some() || f.r#const.is_some())) {
+                return true;
+            }
+        }
+        held_types(type_def, &mut pending);
     }
+    false
+}
+
+/// The path of the Rust type of a schema type. `suffix` is "Input" or "Output", for a type
+/// that has both.
+fn rust_type_path(type_name: &str, schema: &Schema, prefix: &str, suffix: &str) -> String {
+    let suffix = if type_needs_input_output_split(type_name, schema) { suffix } else { "" };
+    format!("{}::{}{}", prefix, rust_type_name(type_name), suffix)
+}
+
+/// The same for the enum of a union that is defined in a field.
+fn inline_enum_path(containing_type_name: &str, field_name: &str, variant_types: &[String], schema: &Schema, prefix: &str, suffix: &str) -> String {
+    let is_split = variant_types.iter().any(|name| type_needs_input_output_split(name, schema));
+    format!("{}::{}{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name), if is_split { suffix } else { "" })
 }
 
 
@@ -216,21 +235,9 @@ fn main() {
     );
 
     for (prefix, suite) in suites {
-        // Convert test_type to PascalCase to match Rust generator naming
-        let type_pascal = rust_type_name(&suite.test_type);
-        let prefixed_type = format!("{}::{}", prefix, type_pascal);
-        // Check if the test type needs Input/Output separation (has computed or const fields)
         let uses_input_output = type_needs_input_output_split(&suite.test_type, &suite.schema);
-        let input_type = if uses_input_output {
-            format!("{}Input", prefixed_type)
-        } else {
-            prefixed_type.clone()
-        };
-        let output_type = if uses_input_output {
-            format!("{}Output", prefixed_type)
-        } else {
-            prefixed_type.clone()
-        };
+        let input_type = rust_type_path(&suite.test_type, &suite.schema, prefix, "Input");
+        let output_type = rust_type_path(&suite.test_type, &suite.schema, prefix, "Output");
 
         let nested_values_need_message = uses_input_output && nested_values_need_message(&suite.test_type, &suite.schema);
 
@@ -260,12 +267,7 @@ fn main() {
                 && value_supplies_computed(&tc.value, &suite.test_type, &suite.schema)
             {
                 not_run_cases += 1;
-                let reason = if top_level_supplies_computed(&tc.value, &suite.test_type, &suite.schema) {
-                    "compile-time: the Input type has no such field"
-                } else {
-                    "DIVERGES: a nested Output type accepts the field and the encoder ignores it"
-                };
-                not_run_names.push(format!("{}: {} [{}]", suite.name, tc.description, reason));
+                not_run_names.push(format!("{}: {} [compile-time: the Input types have no such field]", suite.name, tc.description));
                 continue;
             }
 
@@ -388,7 +390,7 @@ fn main() {
                 }
 
                 // Generate value construction using Input type for composite types
-                let construction = generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type);
+                let construction = generate_value_construction(&input_type, &tc.value, "test_value", &suite.schema, prefix, &suite.test_type, "Input");
 
                 // Encode (handle Result)
                 if should_error_on_encode {
@@ -443,6 +445,12 @@ fn main() {
                             harness.push_str("                                } else {\n");
                         }
                         if uses_input_output {
+                            // A decoded value encodes as it is, whatever its computed fields hold
+                            harness.push_str("                                let decoded_encodes = decoded.encode();\n");
+                            harness.push_str("                                if !matches!(&decoded_encodes, Ok(bytes) if *bytes == expected) {\n");
+                            harness.push_str("                                    result.error = Some(format!(\"the decoded value encodes differently: got {:?}, want {:?}\", decoded_encodes, expected));\n");
+                            harness.push_str("                                    results.push(result);\n");
+                            harness.push_str("                                } else {\n");
                             // Verify From<Input> for Output populates computed/const fields
                             // identically to what decode produces. The assertion runs
                             // for every type whose computed fields can be known without a
@@ -468,6 +476,7 @@ fn main() {
                             harness.push_str("                                } else {\n");
                             harness.push_str("                                    result.pass = true;\n");
                             harness.push_str("                                    results.push(result);\n");
+                            harness.push_str("                                }\n");
                             harness.push_str("                                }\n");
                         } else {
                             harness.push_str("                                let _ = decoded;\n");
@@ -599,6 +608,7 @@ fn generate_value_construction(
     schema: &Schema,
     prefix: &str,
     current_type_name: &str,
+    suffix: &str,
 ) -> String {
     // Check if the type is an enum — construct via from_value
     if let Some(TypeDef::Enum { repr, .. }) = schema.types.get(current_type_name) {
@@ -615,7 +625,7 @@ fn generate_value_construction(
     }
 
     if is_discriminated_union(schema, current_type_name) {
-        return format!("            let {} = {};\n", var_name, format_discriminated_union_value(value, current_type_name, schema, prefix));
+        return format!("            let {} = {};\n", var_name, format_discriminated_union_value(value, current_type_name, schema, prefix, suffix));
     }
 
     // Handle non-object values (e.g., string for newtype wrappers)
@@ -640,38 +650,8 @@ fn generate_value_construction(
             return format!("            let {} = {}({});\n", var_name, type_name, b);
         }
         serde_json::Value::Array(arr) => {
-            // Array type - look up item type from schema
-            // Array types generate structs with a `value` field, so use struct syntax
-            if let Some(TypeDef::Array { items: item_def, .. }) = schema.types.get(current_type_name) {
-                let item_type = &item_def.field_type;
-                // Check if items are a named type in the schema
-                if let Some(item_type_def) = schema.types.get(item_type) {
-                    match item_type_def {
-                        TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
-                            let formatted: Vec<String> = arr.iter()
-                                .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
-                                .collect();
-                            return format!("            let {} = {} {{ value: vec![{}] }};\n", var_name, type_name, formatted.join(", "));
-                        }
-                        TypeDef::Sequence { .. } => {
-                            let formatted: Vec<String> = arr.iter()
-                                .map(|v| format_nested_struct(v, item_type, schema, prefix))
-                                .collect();
-                            return format!("            let {} = {} {{ value: vec![{}] }};\n", var_name, type_name, formatted.join(", "));
-                        }
-                        TypeDef::Direct { .. } => {
-                            // Item is a Direct type (newtype) - format as newtype
-                            let formatted: Vec<String> = arr.iter()
-                                .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
-                                .collect();
-                            return format!("            let {} = {} {{ value: vec![{}] }};\n", var_name, type_name, formatted.join(", "));
-                        }
-                        _ => {}
-                    }
-                }
-                // Fallback for primitive items
-                let items: Vec<String> = arr.iter().map(format_value_simple).collect();
-                return format!("            let {} = {} {{ value: vec![{}] }};\n", var_name, type_name, items.join(", "));
+            if let Some(TypeDef::Array { items, .. }) = schema.types.get(current_type_name) {
+                return format!("            let {} = {};\n", var_name, format_array_alias(value, current_type_name, items, schema, prefix, suffix));
             }
             // Non-Array type alias, fallback to simple vec
             let items: Vec<String> = arr.iter().map(format_value_simple).collect();
@@ -729,15 +709,7 @@ fn generate_value_construction(
             }
         };
 
-        // Determine suffix for nested types: if the parent type is unified (no split),
-        // child types that DO need a split are typed as ChildOutput in the unified struct.
-        // If the parent needs a split, we're constructing an Input struct, so children use "Input".
-        let child_suffix = if type_needs_input_output_split(current_type_name, schema) {
-            "Input"
-        } else {
-            "Output"
-        };
-        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, current_type_name, child_suffix);
+        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, current_type_name, suffix);
         result.push_str(&format!("                {}: {},\n", rust_field_name, formatted_value));
     }
 
@@ -752,56 +724,47 @@ thread_local! {
     static EXPECTED_GAP: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
-/// True when the expected value, at any depth, supplies a computed field of its type.
-/// Rust's Input types have no such field, so such a value cannot be encoded in Rust.
+/// Whether a value supplies a computed field of its type or of any type inside it. Rust's
+/// Input types have no such field, so such a value cannot be encoded in Rust.
 fn value_supplies_computed(value: &serde_json::Value, type_name: &str, schema: &Schema) -> bool {
-    let Some(TypeDef::Sequence { sequence, .. }) = schema.types.get(type_name) else {
-        return false;
-    };
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    sequence.iter().any(|field| {
-        let Some(name) = field.name.as_deref() else {
-            return false;
-        };
-        match obj.get(name) {
-            Some(field_value) => {
+    match (schema.types.get(type_name), value) {
+        (Some(TypeDef::Sequence { sequence, .. }), serde_json::Value::Object(object)) => sequence.iter().any(|field| {
+            field.name.as_ref().and_then(|name| object.get(name)).is_some_and(|field_value| {
                 field.computed.is_some() || field_supplies_computed(field_value, field, schema)
-            }
-            None => false,
+            })
+        }),
+        (Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. }), _) => variant_supplies_computed(value, schema),
+        (Some(TypeDef::BackReference { target_type, .. }), _) => value_supplies_computed(value, target_type, schema),
+        (Some(TypeDef::Array { items, .. }), serde_json::Value::Array(elements)) => {
+            elements.iter().any(|element| field_supplies_computed(element, items, schema))
         }
+        (Some(TypeDef::Direct { type_name, .. }), _) => value_supplies_computed(value, type_name, schema),
+        _ => false,
+    }
+}
+
+/// `value_supplies_computed` for a union's value, whose variant is its `type`. The payload is
+/// under `value`, or next to the `type`.
+fn variant_supplies_computed(value: &serde_json::Value, schema: &Schema) -> bool {
+    value.get("type").and_then(|variant| variant.as_str()).is_some_and(|variant| {
+        value_supplies_computed(value.get("value").unwrap_or(value), variant, schema)
     })
 }
 
-/// True when the value sets a computed field of the test type itself. Rust's Input type has
-/// no such field, so this is rejected at compile time. A computed field set only in a nested
-/// value goes through that type's Output struct, which does have the field.
-fn top_level_supplies_computed(value: &serde_json::Value, type_name: &str, schema: &Schema) -> bool {
-    let (Some(TypeDef::Sequence { sequence, .. }), Some(obj)) = (schema.types.get(type_name), value.as_object()) else {
-        return false;
-    };
-    sequence.iter().any(|field| {
-        field.computed.is_some() && field.name.as_deref().map_or(false, |name| obj.contains_key(name))
-    })
-}
-
-/// `value_supplies_computed` for one field's value. Recurses through arrays, inline
-/// choices and unions (the variant is the value's `type`), and named types.
+/// `value_supplies_computed` for the value of a field or array item
 fn field_supplies_computed(value: &serde_json::Value, field: &Field, schema: &Schema) -> bool {
-    match field.field_type.as_str() {
-        "array" => match (&field.items, value.as_array()) {
-            (Some(items), Some(elements)) => {
-                elements.iter().any(|element| field_supplies_computed(element, items, schema))
-            }
-            _ => false,
+    match (field.field_type.as_str(), value) {
+        ("array", serde_json::Value::Array(elements)) => field.items.as_ref().is_some_and(|items| {
+            elements.iter().any(|element| field_supplies_computed(element, items, schema))
+        }),
+        ("choice" | "discriminated_union", _) => variant_supplies_computed(value, schema),
+        ("optional" | "compressed", _) => match (field.value_type_name(), field.inline_value()) {
+            (Some(held), _) => value_supplies_computed(value, held, schema),
+            (None, Some(held)) => field_supplies_computed(value, &held, schema),
+            (None, None) => false,
         },
-        "choice" | "discriminated_union" => match value.get("type").and_then(|t| t.as_str()) {
-            // The payload is either under `value` or the variant's fields are flat.
-            Some(variant) => value_supplies_computed(value.get("value").unwrap_or(value), variant, schema),
-            None => false,
-        },
-        named => value_supplies_computed(value, named, schema),
+        ("back_reference", _) => field.target_type.as_deref().is_some_and(|target| value_supplies_computed(value, target, schema)),
+        (named, _) => value_supplies_computed(value, named, schema),
     }
 }
 
@@ -846,7 +809,7 @@ fn format_expected_instances(
                 match (value_map.get(&instance.name), inline_union_variant_types(&instance.instance_type)) {
                     (Some(value), Some(variant_types)) => {
                         let formatted = format_inline_discriminated_union_value(
-                            value, &variant_types, schema, prefix, parent_type_name, &instance.name,
+                            value, &variant_types, schema, prefix, parent_type_name, &instance.name, "Output",
                         );
                         if formatted.starts_with("/*") {
                             EXPECTED_GAP.with(|g| g.set(true));
@@ -861,14 +824,14 @@ fn format_expected_instances(
         };
         match (value_map.get(&instance.name), schema.types.get(instance_type)) {
             (Some(value), Some(TypeDef::Direct { .. })) => {
-                fields.push((field_name, format_value_as_newtype(value, instance_type, prefix, schema)));
+                fields.push((field_name, format_value_as_newtype(value, instance_type, prefix, schema, "Output")));
             }
             (Some(value), Some(TypeDef::Sequence { .. })) => {
                 let formatted = format_nested_struct_with_suffix(value, instance_type, schema, prefix, "Output");
                 fields.push((field_name, formatted));
             }
             (Some(value), Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. })) => {
-                let formatted = format_discriminated_union_value(value, instance_type, schema, prefix);
+                let formatted = format_discriminated_union_value(value, instance_type, schema, prefix, "Output");
                 // The formatter's fallback is not valid Rust; treat it as a gap.
                 if formatted.starts_with("/*") {
                     EXPECTED_GAP.with(|g| g.set(true));
@@ -898,12 +861,10 @@ fn generate_expected_output(
     EXPECTED_GAP.with(|g| g.set(false));
     let (sequence, instances) = match schema.types.get(current_type_name)? {
         TypeDef::Sequence { sequence, instances, .. } => (sequence, instances.as_deref().unwrap_or(&[])),
-        // Non-struct types have no computed or const fields, so their Input and
-        // Output forms are the same type.
         _ => {
             return Some(generate_value_construction(
-                output_type, expected, var_name, schema, prefix, current_type_name,
-            ))
+                output_type, expected, var_name, schema, prefix, current_type_name, "Output",
+            )).filter(|_| !EXPECTED_GAP.with(|g| g.get()))
         }
     };
     let value_map = expected.as_object()?;
@@ -977,30 +938,6 @@ fn generate_value_construction_from_json(
     result
 }
 
-/// Format a value using the field definition from the schema
-/// This is the main formatting function - it uses the field's type info
-fn format_value_with_field(
-    value: &serde_json::Value,
-    field: &Field,
-    schema: &Schema,
-    prefix: &str,
-) -> String {
-    // Call with default empty containing type name
-    format_value_with_field_and_context(value, field, schema, prefix, "")
-}
-
-/// Format a value with full context including containing type name
-fn format_value_with_field_and_context(
-    value: &serde_json::Value,
-    field: &Field,
-    schema: &Schema,
-    prefix: &str,
-    containing_type_name: &str,
-) -> String {
-    // Default to Input suffix for regular struct fields
-    format_value_with_field_and_suffix(value, field, schema, prefix, containing_type_name, "Input")
-}
-
 /// Names of the types a type holds, directly or in its fields' items and variants.
 fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
     /// The names in a type that is defined in place
@@ -1044,7 +981,8 @@ fn held_types<'a>(type_def: &'a TypeDef, held: &mut Vec<&'a str>) {
 /// it can tell, like a `length_of ../body`. `From<Input> for Output` has no message, so it
 /// leaves those fields zero, and `encode` computes them. The same goes for a back reference:
 /// whether it is a pointer, and with that its size, depends on what is written before it. And
-/// how much padding a value has depends on where in the message it starts.
+/// how much padding a value has depends on where in the message it starts. An instance is read
+/// from the message.
 fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
     fn needs_message(computed: &serde_json::Value) -> bool {
         // A position counts from the start of the message, wherever the value with it is
@@ -1067,7 +1005,10 @@ fn nested_values_need_message(type_name: &str, schema: &Schema) -> bool {
         if let TypeDef::BackReference { .. } = type_def {
             return true;
         }
-        if let TypeDef::Sequence { sequence, .. } = type_def {
+        if let TypeDef::Sequence { sequence, instances, .. } = type_def {
+            if instances.as_ref().is_some_and(|instances| !instances.is_empty()) {
+                return true;
+            }
             if sequence.iter().any(|field| field.field_type == "padding" || field.computed.as_ref().is_some_and(needs_message)) {
                 return true;
             }
@@ -1139,7 +1080,7 @@ fn format_unboxed_value(
             if let Some(type_def) = schema.types.get(value_type) {
                 let inner = match type_def {
                     TypeDef::Sequence { .. } => format_nested_struct_with_suffix(value, value_type, schema, prefix, suffix),
-                    _ => format_variant_payload(value, value_type, schema, prefix),
+                    _ => format_variant_payload(value, value_type, schema, prefix, suffix),
                 };
                 return format!("Some({})", inner);
             }
@@ -1227,7 +1168,7 @@ fn format_present_value(
                 .map(|v| v.type_name.clone())
                 .collect();
             let field_name = field.name.as_deref().unwrap_or("");
-            return format_inline_discriminated_union_value(value, &variant_types, schema, prefix, containing_type_name, field_name);
+            return format_inline_discriminated_union_value(value, &variant_types, schema, prefix, containing_type_name, field_name, suffix);
         }
     }
 
@@ -1238,7 +1179,7 @@ fn format_present_value(
                 .map(|c| c.type_name.clone())
                 .collect();
             let field_name = field.name.as_deref().unwrap_or("");
-            return format_choice_value(value, &variant_types, schema, prefix, containing_type_name, field_name);
+            return format_choice_value(value, &variant_types, schema, prefix, containing_type_name, field_name, suffix);
         }
     }
 
@@ -1252,7 +1193,7 @@ fn format_present_value(
                         return format_nested_struct_with_suffix(value, value_type, schema, prefix, suffix);
                     }
                     TypeDef::Direct { .. } => {
-                        return format_value_as_newtype(value, value_type, prefix, schema);
+                        return format_value_as_newtype(value, value_type, prefix, schema, suffix);
                     }
                     _ => {}
                 }
@@ -1268,18 +1209,18 @@ fn format_present_value(
                 return format_nested_struct_with_suffix(value, field_type, schema, prefix, suffix);
             }
             TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
-                return format_discriminated_union_value(value, field_type, schema, prefix);
+                return format_discriminated_union_value(value, field_type, schema, prefix, suffix);
             }
             TypeDef::BackReference { .. } => {
                 // Back reference - format as the target type newtype wrapper
-                return format_value_as_newtype(value, field_type, prefix, schema);
+                return format_value_as_newtype(value, field_type, prefix, schema, suffix);
             }
             TypeDef::Array { items: item_def, .. } => {
                 return format_array_alias(value, field_type, item_def, schema, prefix, suffix);
             }
             TypeDef::Direct { .. } => {
                 // Direct type reference (newtype wrapper like String, InlineString)
-                return format_value_as_newtype(value, field_type, prefix, schema);
+                return format_value_as_newtype(value, field_type, prefix, schema, suffix);
             }
             TypeDef::Enum { repr, .. } => {
                 return format_enum_value(value, field_type, repr, prefix);
@@ -1300,7 +1241,7 @@ fn format_array_alias(
     prefix: &str,
     suffix: &str,
 ) -> String {
-    let rust_type = format!("{}::{}", prefix, rust_type_name(type_name));
+    let rust_type = rust_type_path(type_name, schema, prefix, suffix);
     // The enum of an inline union is named after the field that holds the array
     let items = Field { name: Some("value".to_string()), ..items.clone() };
     match value {
@@ -1316,14 +1257,15 @@ fn format_array_alias(
 
 /// Format a value as a newtype wrapper
 /// For string type aliases: TypeName("value") - tuple constructor
-/// For composite type aliases: TypeNameOutput { value: ... } - struct literal
+/// For other type aliases: TypeName { value: ... } - struct literal
 fn format_value_as_newtype(
     value: &serde_json::Value,
     type_name: &str,
     prefix: &str,
     schema: &Schema,
+    suffix: &str,
 ) -> String {
-    let rust_type = format!("{}::{}", prefix, rust_type_name(type_name));
+    let rust_type = rust_type_path(type_name, schema, prefix, suffix);
 
     // Look up the type definition to see what it wraps
     if let Some(type_def) = schema.types.get(type_name) {
@@ -1335,31 +1277,20 @@ fn format_value_as_newtype(
                     return format!("{}({})", rust_type, inner_value);
                 }
 
-                // Check if the wrapped type is a composite (Sequence) type
-                if let Some(wrapped_def) = schema.types.get(wrapped_type) {
-                    if let TypeDef::Sequence { .. } = wrapped_def {
-                        // Composite wrapper - has an Output of its own if the struct does
-                        let inner = format_nested_struct_with_suffix(value, wrapped_type, schema, prefix, "Output");
-                        let suffix = if type_needs_input_output_split(wrapped_type, schema) { "Output" } else { "" };
-                        return format!("{}{} {{ value: {} }}", rust_type, suffix, inner);
-                    }
-                }
-
                 // Wrapper of a builtin type (e.g. `Uint8 = uint8`): the generated struct holds
                 // the number or the bytes in `value`
                 if !schema.types.contains_key(wrapped_type) {
                     return format!("{} {{ value: {} }}", rust_type, format_value_typed(value, wrapped_type));
                 }
 
-                // Non-composite wrapper - recursively format the inner value
-                let inner = format_value_as_newtype(value, wrapped_type, prefix, schema);
+                let inner = format_variant_payload(value, wrapped_type, schema, prefix, suffix);
                 return format!("{} {{ value: {} }}", rust_type, inner);
             }
             TypeDef::BackReference { .. } => {
-                return format_nested_struct_with_suffix(value, type_name, schema, prefix, "Output");
+                return format_nested_struct_with_suffix(value, type_name, schema, prefix, suffix);
             }
             TypeDef::Array { items, .. } => {
-                return format_array_alias(value, type_name, items, schema, prefix, "Output");
+                return format_array_alias(value, type_name, items, schema, prefix, suffix);
             }
             TypeDef::Enum { repr, .. } => return format_enum_value(value, type_name, repr, prefix),
             _ => {}
@@ -1371,16 +1302,6 @@ fn format_value_as_newtype(
     format!("{}({})", rust_type, inner_value)
 }
 
-/// Format a nested struct value (recursive)
-fn format_nested_struct(
-    value: &serde_json::Value,
-    type_name: &str,
-    schema: &Schema,
-    prefix: &str,
-) -> String {
-    format_nested_struct_with_suffix(value, type_name, schema, prefix, "Input")
-}
-
 /// How the expression for an enum value ends, for a value that the enum should have
 const ENUM_VALUE_END: &str = ").unwrap()";
 
@@ -1390,18 +1311,19 @@ fn format_enum_value(value: &serde_json::Value, type_name: &str, repr: &str, pre
     format!("{}::{}::from_value({} as {}{}", prefix, rust_type_name(type_name), value.as_u64().unwrap_or(0), rust_repr, ENUM_VALUE_END)
 }
 
-/// Format the payload of a union's variant, which holds the decoded form of its type
+/// Format a value of a named type, whichever kind of type it is
 fn format_variant_payload(
     value: &serde_json::Value,
     type_name: &str,
     schema: &Schema,
     prefix: &str,
+    suffix: &str,
 ) -> String {
     match schema.types.get(type_name) {
         Some(TypeDef::Enum { repr, .. }) => format_enum_value(value, type_name, repr, prefix),
-        Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. }) => format_discriminated_union_value(value, type_name, schema, prefix),
-        Some(TypeDef::Direct { .. } | TypeDef::Array { .. }) => format_value_as_newtype(value, type_name, prefix, schema),
-        _ => format_nested_struct_with_suffix(value, type_name, schema, prefix, "Output"),
+        Some(TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. }) => format_discriminated_union_value(value, type_name, schema, prefix, suffix),
+        Some(TypeDef::Direct { .. } | TypeDef::Array { .. }) => format_value_as_newtype(value, type_name, prefix, schema, suffix),
+        _ => format_nested_struct_with_suffix(value, type_name, schema, prefix, suffix),
     }
 }
 
@@ -1436,7 +1358,7 @@ fn format_nested_struct_with_suffix(
                 }
                 TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                     // Wrapped discriminated union - format as union value
-                    return format_discriminated_union_value(value, wrapped_type, schema, prefix);
+                    return format_discriminated_union_value(value, wrapped_type, schema, prefix, suffix);
                 }
                 _ => {}
             }
@@ -1447,14 +1369,13 @@ fn format_nested_struct_with_suffix(
 
     // Handle BackReference types - they wrap a target type (e.g., LabelPointer wraps Label)
     if let Some(TypeDef::BackReference { target_type, .. }) = type_def {
-        let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
+        let rust_type_name = rust_type_path(type_name, schema, prefix, suffix);
         // Format the value as the target type first, then wrap in BackReference
         let inner = if is_discriminated_union(schema, target_type) {
             // Boxed if the union can hold the pointer
-            format!("({}).into()", format_discriminated_union_value(value, target_type, schema, prefix))
+            format!("({}).into()", format_discriminated_union_value(value, target_type, schema, prefix, suffix))
         } else {
-            // The wrapper holds the decoded form, whichever form the value around it has
-            format_nested_struct_with_suffix(value, target_type, schema, prefix, "Output")
+            format_nested_struct_with_suffix(value, target_type, schema, prefix, suffix)
         };
         return format!("{}({})", rust_type_name, inner);
     }
@@ -1485,15 +1406,7 @@ fn format_nested_struct_with_suffix(
         }
     };
 
-    // Composite types use the specified suffix only if they need Input/Output split
-    let rust_type_name = format!("{}::{}", prefix, rust_type_name(type_name));
-    let needs_split = type_needs_input_output_split(type_name, schema);
-    let rust_type_name = if needs_split {
-        format!("{}{}", rust_type_name, suffix)
-    } else {
-        rust_type_name
-    };
-    let mut result = format!("{} {{ ", rust_type_name);
+    let mut result = format!("{} {{ ", rust_type_path(type_name, schema, prefix, suffix));
 
     for field in sequence {
         let field_name_lower = match &field.name {
@@ -1575,11 +1488,7 @@ fn format_nested_struct_with_suffix(
             }
         };
 
-        // Determine suffix for child types: if the current type is unified (no split),
-        // its fields reference split children as ChildOutput, so children need "Output".
-        // If the current type is split, propagate the existing suffix.
-        let child_suffix = if needs_split { suffix } else { "Output" };
-        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, type_name, child_suffix);
+        let formatted_value = format_value_with_field_and_suffix(field_value, field, schema, prefix, type_name, suffix);
         result.push_str(&format!("{}: {}, ", rust_field_name, formatted_value));
     }
 
@@ -1635,106 +1544,6 @@ fn format_optional_items(
     format!("vec![{}]", formatted.join(", "))
 }
 
-/// Format an array using field definition
-fn format_array_with_field(
-    arr: &[serde_json::Value],
-    field: &Field,
-    schema: &Schema,
-    prefix: &str,
-    containing_type_name: &str,
-) -> String {
-    if arr.is_empty() {
-        return "vec![]".to_string();
-    }
-
-    // Get item type from field definition
-    let items = match &field.items {
-        Some(items) => items,
-        None => {
-            // No items definition - format as simple array
-            let items: Vec<String> = arr.iter().map(format_value_simple).collect();
-            return format!("vec![{}]", items.join(", "));
-        }
-    };
-
-    let item_type = &items.field_type;
-
-    // Check if it's a choice type
-    if item_type == "choice" {
-        if let Some(ref choices) = items.choices {
-            let variant_types: Vec<String> = choices.iter()
-                .map(|c| c.type_name.clone())
-                .collect();
-            let field_name = field.name.as_deref().unwrap_or("");
-            let formatted: Vec<String> = arr.iter()
-                .map(|v| format_choice_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
-                .collect();
-            return format!("vec![{}]", formatted.join(", "));
-        }
-    }
-
-    // Inline discriminated union: the enum is named after the array field
-    if let ("discriminated_union", Some(variants)) = (item_type.as_str(), &items.variants) {
-        let variant_types: Vec<String> = variants.iter().map(|v| v.type_name.clone()).collect();
-        let field_name = field.name.as_deref().unwrap_or("");
-        let formatted: Vec<String> = arr.iter()
-            .map(|v| format_inline_discriminated_union_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
-            .collect();
-        return format!("vec![{}]", formatted.join(", "));
-    }
-
-    // Check if items are a named type in the schema
-    if let Some(type_def) = schema.types.get(item_type) {
-        match type_def {
-            TypeDef::Sequence { .. } => {
-                let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_nested_struct(v, item_type, schema, prefix))
-                    .collect();
-                return format!("vec![{}]", formatted.join(", "));
-            }
-            TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
-                let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
-                    .collect();
-                return format!("vec![{}]", formatted.join(", "));
-            }
-            TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
-                let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
-                    .collect();
-                return format!("vec![{}]", formatted.join(", "));
-            }
-            TypeDef::Enum { repr, .. } => {
-                let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_enum_value(v, item_type, repr, prefix))
-                    .collect();
-                return format!("vec![{}]", formatted.join(", "));
-            }
-            _ => {}
-        }
-    }
-
-    // Nested array - the rows are formatted by their own item definition
-    if item_type == "array" {
-        let rows: Vec<String> = arr.iter()
-            .map(|row| format_array_with_field(row.as_array().expect("nested array value"), items, schema, prefix, containing_type_name))
-            .collect();
-        return format!("vec![{}]", rows.join(", "));
-    }
-
-    if item_type == "optional" {
-        return format_optional_items(arr, items, schema, prefix, containing_type_name, "");
-    }
-
-    // Primitive array — pass the item type so JSON integers (which serde_json
-    // parses as Int even when the source spelled them `1.0`) get an explicit
-    // `_f32`/`_f64` suffix; otherwise `vec![1]` won't typecheck against `Vec<f32>`.
-    let items: Vec<String> = arr.iter()
-        .map(|v| format_value_typed(v, item_type))
-        .collect();
-    format!("vec![{}]", items.join(", "))
-}
-
 /// Format an array using field definition with suffix propagation
 fn format_array_with_field_and_suffix(
     arr: &[serde_json::Value],
@@ -1765,7 +1574,7 @@ fn format_array_with_field_and_suffix(
 
     let item_type = &items.field_type;
 
-    // Check if it's a choice type - choice items always use Output suffix
+    // Check if it's a choice type
     if item_type == "choice" {
         if let Some(ref choices) = items.choices {
             let variant_types: Vec<String> = choices.iter()
@@ -1773,7 +1582,7 @@ fn format_array_with_field_and_suffix(
                 .collect();
             let field_name = field.name.as_deref().unwrap_or("");
             let formatted: Vec<String> = arr.iter()
-                .map(|v| format_choice_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
+                .map(|v| format_choice_value(v, &variant_types, schema, prefix, containing_type_name, field_name, suffix))
                 .collect();
             return format!("vec![{}]", formatted.join(", "));
         }
@@ -1784,7 +1593,7 @@ fn format_array_with_field_and_suffix(
         let variant_types: Vec<String> = variants.iter().map(|v| v.type_name.clone()).collect();
         let field_name = field.name.as_deref().unwrap_or("");
         let formatted: Vec<String> = arr.iter()
-            .map(|v| format_inline_discriminated_union_value(v, &variant_types, schema, prefix, containing_type_name, field_name))
+            .map(|v| format_inline_discriminated_union_value(v, &variant_types, schema, prefix, containing_type_name, field_name, suffix))
             .collect();
         return format!("vec![{}]", formatted.join(", "));
     }
@@ -1800,13 +1609,13 @@ fn format_array_with_field_and_suffix(
             }
             TypeDef::DiscriminatedUnion { .. } | TypeDef::Choice { .. } => {
                 let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_discriminated_union_value(v, item_type, schema, prefix))
+                    .map(|v| format_discriminated_union_value(v, item_type, schema, prefix, suffix))
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
             TypeDef::Direct { .. } | TypeDef::BackReference { .. } => {
                 let formatted: Vec<String> = arr.iter()
-                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema))
+                    .map(|v| format_value_as_newtype(v, item_type, prefix, schema, suffix))
                     .collect();
                 return format!("vec![{}]", formatted.join(", "));
             }
@@ -2092,6 +1901,7 @@ fn format_discriminated_union_value(
     enum_type_name: &str,
     schema: &Schema,
     prefix: &str,
+    suffix: &str,
 ) -> String {
     if let serde_json::Value::Object(map) = value {
         // Get the variant type from the "type" field
@@ -2106,12 +1916,11 @@ fn format_discriminated_union_value(
         };
 
         if !variant_type.is_empty() {
-            let prefixed_enum = format!("{}::{}", prefix, rust_type_name(enum_type_name));
+            let prefixed_enum = rust_type_path(enum_type_name, schema, prefix, suffix);
             let variant_pascal = rust_type_name(variant_type);
 
             if let Some(payload_val) = payload {
-                // Enum variants use Output types (with const fields)
-                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix);
+                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix, suffix);
                 return format!("{}::{}({})", prefixed_enum, variant_pascal, payload_str);
             } else {
                 // No payload - unit variant (shouldn't happen for discriminated unions but handle it)
@@ -2131,6 +1940,7 @@ fn format_inline_discriminated_union_value(
     prefix: &str,
     containing_type_name: &str,
     field_name: &str,
+    suffix: &str,
 ) -> String {
     if let serde_json::Value::Object(map) = value {
         // Get the variant type from the "type" field
@@ -2143,12 +1953,11 @@ fn format_inline_discriminated_union_value(
 
         if !variant_type.is_empty() {
             // Build the enum name from parent type + field name
-            let enum_name = format!("{}::{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
+            let enum_name = inline_enum_path(containing_type_name, field_name, variant_types, schema, prefix, suffix);
             let variant_pascal = rust_type_name(variant_type);
 
             if let Some(payload_val) = payload {
-                // Format the variant payload - use Output suffix for enum variants
-                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix);
+                let payload_str = format_variant_payload(payload_val, variant_type, schema, prefix, suffix);
                 return format!("{}::{}({})", enum_name, variant_pascal, payload_str);
             } else {
                 // No payload - unit variant
@@ -2158,73 +1967,6 @@ fn format_inline_discriminated_union_value(
     }
     // Fallback
     "/* unknown inline discriminated union */".to_string()
-}
-
-/// Get a default value for a given field type (for conditional fields)
-fn get_default_value_for_type(field_type: &str, schema: &Schema, prefix: &str) -> String {
-    match field_type {
-        // Primitive types
-        "uint8" | "uint16" | "uint32" | "uint64" |
-        "int8" | "int16" | "int32" | "int64" => "0".to_string(),
-        "float32" => "0.0f32".to_string(),
-        "float64" => "0.0f64".to_string(),
-        "bool" => "false".to_string(),
-        "string" => "String::new()".to_string(),
-        // Array types
-        "array" => "vec![]".to_string(),
-        // Check if it's a named type in the schema
-        _ => {
-            if let Some(type_def) = schema.types.get(field_type) {
-                match type_def {
-                    TypeDef::Sequence { sequence, .. } => {
-                        // Create a struct with default values for all fields
-                        let rust_type_name = format!("{}::{}", prefix, rust_type_name(field_type));
-                        let mut fields = Vec::new();
-                        for field in sequence {
-                            if let Some(ref name) = field.name {
-                                // Skip computed and const fields
-                                if field.computed.is_some() || field.r#const.is_some() {
-                                    continue;
-                                }
-                                // Skip padding fields
-                                if field.field_type == "padding" {
-                                    continue;
-                                }
-                                let field_name = escape_rust_keyword(&to_snake_case(name));
-                                let default_val = get_default_value_for_type(&field.field_type, schema, prefix);
-                                fields.push(format!("{}: {}", field_name, default_val));
-                            }
-                        }
-                        let type_suffix = if type_needs_input_output_split(field_type, schema) { "Input" } else { "" };
-                        format!("{}{} {{ {} }}", rust_type_name, type_suffix, fields.join(", "))
-                    }
-                    TypeDef::Direct { type_name: wrapped_type, .. } => {
-                        // Type alias - generate proper default based on wrapped type
-                        let rust_type_name = format!("{}::{}", prefix, rust_type_name(field_type));
-                        // Check what the wrapped type is
-                        if wrapped_type == "string" {
-                            // String wrapper - use tuple struct constructor
-                            format!("{}(String::new())", rust_type_name)
-                        } else if let Some(wrapped_def) = schema.types.get(wrapped_type) {
-                            match wrapped_def {
-                                TypeDef::Sequence { .. } => {
-                                    // Wrapped composite - create struct with value field
-                                    let inner_default = get_default_value_for_type(wrapped_type, schema, prefix);
-                                    format!("{} {{ value: {} }}", rust_type_name, inner_default)
-                                }
-                                _ => format!("{} {{ value: Default::default() }}", rust_type_name)
-                            }
-                        } else {
-                            format!("{} {{ value: Default::default() }}", rust_type_name)
-                        }
-                    }
-                    _ => "Default::default()".to_string()
-                }
-            } else {
-                "Default::default()".to_string()
-            }
-        }
-    }
 }
 
 /// Format a choice type value (inline enum)
@@ -2237,6 +1979,7 @@ fn format_choice_value(
     prefix: &str,
     containing_type_name: &str,
     field_name: &str,
+    suffix: &str,
 ) -> String {
     let value_map = match value {
         serde_json::Value::Object(map) => map,
@@ -2250,7 +1993,7 @@ fn format_choice_value(
     };
 
     // Build the choice enum name from parent type + field name
-    let prefixed_enum = format!("{}::{}{}", prefix, to_pascal_case(containing_type_name), to_pascal_case(field_name));
+    let prefixed_enum = inline_enum_path(containing_type_name, field_name, variant_types, schema, prefix, suffix);
 
     // The variant name in Rust is PascalCase
     let variant_pascal = rust_type_name(variant_type);
@@ -2263,8 +2006,7 @@ fn format_choice_value(
         .collect();
     let payload_value = serde_json::Value::Object(payload_map);
 
-    // Format the payload struct - enum variants use Output types (with const fields)
-    let payload_str = format_variant_payload(&payload_value, variant_type, schema, prefix);
+    let payload_str = format_variant_payload(&payload_value, variant_type, schema, prefix, suffix);
 
     format!("{}::{}({})", prefixed_enum, variant_pascal, payload_str)
 }

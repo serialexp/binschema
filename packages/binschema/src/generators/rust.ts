@@ -12,8 +12,7 @@ import { impliedLengths } from "../schema/implied-lengths.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import {
-  countOfTarget, callOnTarget, itemField, optionalValue,
-  rustLengthPrefixSizeExpr, textPath,
+  countOfTarget, itemField, optionalValue, rustLengthPrefixSizeExpr,
 } from "./rust-common.js";
 import {
   checksumAtPath, generateBackReferenceEncoder, generateFromAfterContentHelpers, generateNumberEnumEncoder, generateStringNewtypeEncoder,
@@ -22,8 +21,9 @@ import {
 import { fieldAlignments, itemsAligned, startsAligned } from "./rust-alignment.js";
 import { unionMembers } from "./rust-encode-context.js";
 import { convertConditionalToRust, convertWhenToRust, isFieldConditional, isOptionByCondition, rustCount, rustCountValue, rustDiscriminator } from "./rust-expression.js";
+import { type Direction, holdsSplit, inlineEnumFor, isSplit, rustTypeFor } from "./rust-direction.js";
 import {
-  inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName,
+  inlineEnumName, mapBitOrder, mapEndianness, rustConstItems, rustStringLiteral, toRustFieldName,
   toRustLocalName, toRustTypeName,
 } from "./rust-names.js";
 import { pointerLayout } from "./back-reference.js";
@@ -647,24 +647,34 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
 
   // Special handling for back_reference type aliases
   if (typeDef.type === "back_reference") {
-    const targetType = typeDef.target_type;
-    // Get the Rust type name for the target type
-    const targetRustTypeName = toRustTypeName(targetType);
-    const targetTypeDef = schema.types[targetType];
-    const targetIsComposite = targetTypeDef && "sequence" in targetTypeDef;
-    const targetNeedsSplit = targetIsComposite && typeNeedsInputOutputSplit(targetType, schema);
-    const targetDecodeName = targetNeedsSplit ? `${targetRustTypeName}Output` : targetRustTypeName;
-
-    // Generate a newtype wrapper for back_reference
-    lines.push(`#[derive(Debug, Clone, PartialEq)]`);
     // Boxed on a cycle that no struct is part of, such as a name that may be a
     // pointer to a name: elsewhere the field of a struct has the box.
     const boxed = nestingTypes(schema).has(schemaTypeName);
-    lines.push(`pub struct ${name}(pub ${boxed ? `${BOX}<${targetDecodeName}>` : targetDecodeName});`);
-    lines.push(``);
-    lines.push(`impl ${name} {`);
-
-    lines.push(...generateBackReferenceEncoder(typeDef, schemaTypeName, schema));
+    const split = isSplit(schemaTypeName, schema);
+    /** A newtype wrapper around the target, up to where its impl goes on. */
+    const wrapper = (direction: Direction): string[] => {
+      const target = rustTypeFor(typeDef.target_type, schema, direction);
+      const wrapperName = rustTypeFor(schemaTypeName, schema, direction);
+      return [
+        `#[derive(Debug, Clone, PartialEq)]`,
+        `pub struct ${wrapperName}(pub ${boxed ? `${BOX}<${target}>` : target});`,
+        ``,
+        `impl ${wrapperName} {`,
+        ...generateBackReferenceEncoder(typeDef, schemaTypeName, schema, direction),
+      ];
+    };
+    if (split) {
+      lines.push(...wrapper("Input"), `}`, ``, ...generateOutputAlias(name));
+      for (const [from, to] of [["Input", "Output"], ["Output", "Input"]]) {
+        lines.push(
+          `impl From<${name}${from}> for ${name}${to} {`,
+          `    fn from(pointer: ${name}${from}) -> Self { Self(${boxed ? `${BOX}::new((*pointer.0).into())` : "pointer.0.into()"}) }`,
+          `}`,
+          ``,
+        );
+      }
+    }
+    lines.push(...wrapper("Output"));
 
     // Generate decode method
     lines.push(`    pub fn decode(bytes: &[u8]) -> Result<Self> {`);
@@ -698,8 +708,8 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
   const wrappedTypeDef = schema.types[typeDef.type];
   const wrappedIsComposite = wrappedTypeDef && "sequence" in wrappedTypeDef;
 
-  if (wrappedIsComposite) {
-    // Use Input/Output separation for wrappers of composite types
+  if (wrappedIsComposite || isSplit(schemaTypeName, schema)) {
+    // Like a struct with the one field, which may need Input/Output separation
     lines.push(...generateStructs(name, schemaTypeName, [field], schema));
     lines.push(...generateImpl(name, schemaTypeName, [field], defaultEndianness, defaultBitOrder, schema));
   } else {
@@ -716,63 +726,6 @@ function generateTypeAlias(name: string, schemaTypeName: string, typeDef: any, d
   }
 
   return lines;
-}
-
-/**
- * Check if a type needs Input/Output suffix (i.e., is composite or alias to composite)
- */
-/**
- * Determines if a sequence type needs separate Input/Output structs.
- * Returns true only when the type's sequence contains fields with computed or const values,
- * meaning Input (for encoding, excludes computed/const) differs from Output (includes all).
- * Types without computed/const fields get a single unified struct.
- */
-function typeNeedsInputOutputSplit(typeName: string, schema: BinarySchema): boolean {
-  const typeDef = schema.types[typeName];
-  if (!typeDef) return false;
-
-  if ("sequence" in typeDef) {
-    const sequence = (typeDef as any).sequence as Field[];
-    return sequence.some((f: any) => {
-      if (!f.name || !f.type || f.type === "padding") return false;
-      return (f.computed != null) || (f.const != null);
-    });
-  }
-
-  // Type alias - follow the chain
-  if ("type" in typeDef) {
-    const innerType = (typeDef as any).type;
-    if (innerType === "string" || innerType === "back_reference" || innerType === "array") {
-      return false;
-    }
-    return typeNeedsInputOutputSplit(innerType, schema);
-  }
-
-  return false;
-}
-
-function typeNeedsInputOutputSuffix(typeName: string, schema: BinarySchema): boolean {
-  const typeDef = schema.types[typeName];
-  if (!typeDef) return false;
-
-  // Direct sequence type - needs suffix only if it needs the Input/Output split
-  if ("sequence" in typeDef) return typeNeedsInputOutputSplit(typeName, schema);
-
-  // Discriminated union - doesn't need suffix (uses its own type name)
-  if ("variants" in typeDef) return false;
-
-  // Type alias - check if it wraps a composite type that needs the split
-  if ("type" in typeDef) {
-    const innerType = (typeDef as any).type;
-    // Special types that don't need suffix
-    if (innerType === "string" || innerType === "back_reference" || innerType === "array") {
-      return false;
-    }
-    // Check if it's a reference to another composite type that needs the split
-    return typeNeedsInputOutputSuffix(innerType, schema);
-  }
-
-  return false;
 }
 
 /**
@@ -842,10 +795,6 @@ function generateRustEnumType(name: string, typeDef: any, defaultEndianness: str
 }
 
 /**
- * Generates a discriminated union as a Rust enum
- * Uses Output types for variants that have Input/Output separation
- */
-/**
  * Post-emission helper: if the body of a match arm (or any block) doesn't
  * reference its bound variable name, rewrite the binding to `_` so rustc
  * doesn't warn about an unused variable.
@@ -875,37 +824,56 @@ function rewriteBindingIfUnused(
   }
 }
 
+/**
+ * The enum of a union, with its encoding functions, up to where the impl goes on that is to
+ * decode it. If a variant holds a type with an Input and an Output, so does the enum have
+ * one of each, with a conversion between them.
+ */
+function generateUnionTypes(name: string, memberTypes: string[], schema: BinarySchema): string[] {
+  const split = memberTypes.some((type) => isSplit(type, schema));
+  const enumFor = (direction: Direction): string[] => {
+    const enumName = split ? `${name}${direction}` : name;
+    return [
+      `#[derive(Debug, Clone, PartialEq)]`,
+      `pub enum ${enumName} {`,
+      ...memberTypes.map((type) => `    ${toRustTypeName(type)}(${rustTypeFor(type, schema, direction)}),`),
+      `}`,
+      ``,
+      `impl ${enumName} {`,
+      ...generateUnionEncoder(enumName, memberTypes, schema),
+    ];
+  };
+  if (!split) return enumFor("Output");
+
+  const conversion = (from: Direction, to: Direction): string[] => [
+    `impl From<${name}${from}> for ${name}${to} {`,
+    `    fn from(union: ${name}${from}) -> Self {`,
+    `        match union {`,
+    ...memberTypes.map((type) => {
+      const variant = toRustTypeName(type);
+      return `            ${name}${from}::${variant}(held) => Self::${variant}(${convertValue({ type }, "held", schema)}),`;
+    }),
+    `        }`,
+    `    }`,
+    `}`,
+    ``,
+  ];
+  return [
+    ...enumFor("Input"), `}`, ``,
+    ...generateOutputAlias(name),
+    ...conversion("Output", "Input"),
+    ...conversion("Input", "Output"),
+    ...enumFor("Output"),
+  ];
+}
+
 function generateDiscriminatedUnion(name: string, unionTypeName: string, unionDef: any, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
   const lines: string[] = [];
   const discriminator = unionDef.discriminator;
   const variants = unionDef.variants || [];
   const bitOrder = mapBitOrder(defaultBitOrder);
 
-  // Deduplicate variants by target type (multiple discriminator values may map to the same variant type)
-  const uniqueVariants: any[] = [];
-  const seenVariantTypes = new Set<string>();
-  for (const variant of variants) {
-    if (seenVariantTypes.has(variant.type)) continue;
-    seenVariantTypes.add(variant.type);
-    uniqueVariants.push(variant);
-  }
-
-  // Generate enum definition - variants wrap Output types for composite types, plain types otherwise
-  lines.push(`#[derive(Debug, Clone, PartialEq)]`);
-  lines.push(`pub enum ${name} {`);
-  for (const variant of uniqueVariants) {
-    const variantTypeName = toRustTypeName(variant.type);
-    const needsSuffix = typeNeedsInputOutputSuffix(variant.type, schema);
-    const wrappedType = needsSuffix ? `${variantTypeName}Output` : variantTypeName;
-    lines.push(`    ${variantTypeName}(${wrappedType}),`);
-  }
-  lines.push(`}`);
-  lines.push(``);
-
-  // Generate impl block
-  lines.push(`impl ${name} {`);
-
-  lines.push(...generateUnionEncoder(name, unionMembers(unionDef), schema));
+  lines.push(...generateUnionTypes(name, unionMembers(unionDef), schema));
 
   // Check if any variant needs decode context
   const typesNeedingContext = getTypesNeedingDecodeContext(schema);
@@ -1011,9 +979,7 @@ function generateFieldUnionDecode(
   schema: BinarySchema,
 ): string[] {
   return generateFieldDispatch(union, varName, indent, containingTypeName, schema, (variant, inner) => {
-    const variantName = toRustTypeName(variant.type);
-    const decodeName = typeNeedsInputOutputSuffix(variant.type, schema) ? `${variantName}Output` : variantName;
-    return [`${inner}${enumName}::${variantName}(${decodeName}::decode_with_decoder(decoder)?)`];
+    return [`${inner}${enumName}::${toRustTypeName(variant.type)}(${rustTypeFor(variant.type, schema, "Output")}::decode_with_decoder(decoder)?)`];
   });
 }
 
@@ -1029,12 +995,10 @@ function generateUnionNeedsField(): string {
 function generatePeekDispatch(enumName: string, dispatch: PeekDispatch, schema: BinarySchema): string[] {
   const typesNeedingContext = getTypesNeedingDecodeContext(schema);
   const decodeArm = (typeName: string): string => {
-    const rustTypeName = toRustTypeName(typeName);
-    const decodeType = typeNeedsInputOutputSuffix(typeName, schema) ? `${rustTypeName}Output` : rustTypeName;
     const call = typesNeedingContext.has(typeName)
       ? `decode_with_decoder_and_context(decoder, ctx)`
       : `decode_with_decoder(decoder)`;
-    return `Ok(${enumName}::${rustTypeName}(${decodeType}::${call}?))`;
+    return `Ok(${enumName}::${toRustTypeName(typeName)}(${rustTypeFor(typeName, schema, "Output")}::${call}?))`;
   };
 
   const peekArg = dispatch.peek === "uint8" ? "" : `Endianness::${mapEndianness(dispatch.endianness)}`;
@@ -1136,7 +1100,6 @@ function collectInlineUnionTypes(schema: BinarySchema): Record<string, InlineUni
 
 /**
  * Generates an enum for inline union types (choice or discriminated_union)
- * Uses Output types for variants since these are created during decoding
  */
 function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema): string[] {
   const { variantTypes, dispatch, byField } = union;
@@ -1147,20 +1110,7 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
   const typesNeedingContext = getTypesNeedingDecodeContext(schema);
   const anyVariantNeedsContext = variantTypes.some(t => typesNeedingContext.has(t));
 
-  // Generate enum definition - variants wrap Output types for composite types, plain types otherwise
-  lines.push(`#[derive(Debug, Clone, PartialEq)]`);
-  lines.push(`pub enum ${enumName} {`);
-  for (const typeName of variantTypes) {
-    const rustTypeName = toRustTypeName(typeName);
-    const needsSuffix = typeNeedsInputOutputSuffix(typeName, schema);
-    const wrappedType = needsSuffix ? `${rustTypeName}Output` : rustTypeName;
-    lines.push(`    ${rustTypeName}(${wrappedType}),`);
-  }
-  lines.push(`}`);
-  lines.push(``);
-
-  lines.push(`impl ${enumName} {`);
-  lines.push(...generateUnionEncoder(enumName, variantTypes, schema));
+  lines.push(...generateUnionTypes(enumName, variantTypes, schema));
 
   // Generate decode method
   lines.push(`    pub fn decode(bytes: &[u8]) -> Result<Self> {`);
@@ -1202,8 +1152,7 @@ function generateUnionEnum(enumName: string, union: InlineUnion, defaultEndianne
       // Only needed when there's a follow-up variant to seek back for.
       lines.push(`        let start = decoder.save();`);
     }
-    const variantNeedsSplit = typeNeedsInputOutputSplit(typeName, schema);
-    const decodeType = variantNeedsSplit ? `${rustTypeName}Output` : rustTypeName;
+    const decodeType = rustTypeFor(typeName, schema, "Output");
     if (variantNeedsContext && anyVariantNeedsContext) {
       lines.push(`        if let Ok(v) = ${decodeType}::decode_with_decoder_and_context(decoder, ctx) {`);
     } else {
@@ -1358,7 +1307,7 @@ function generateInputStruct(name: string, schemaTypeName: string, fields: Field
     if (field.type === "bitfield" && (field as any).fields && Array.isArray((field as any).fields) && (field as any).fields.length > 0) {
       rustType = inlineEnumName(name, field.name);
     } else {
-      rustType = mapFieldToRustTypeForInput(field, schema, schemaTypeName);
+      rustType = mapFieldToRustType(field, schema, schemaTypeName, "Input");
     }
     const fieldName = toRustFieldName(field.name);
     lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, field, schema)},`);
@@ -1416,11 +1365,8 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
   return lines;
 }
 
-/**
- * Generates a backward-compatible type alias
- * The main type name refers to the Output struct
- */
-function generateBackwardCompatAlias(name: string): string[] {
+/** Of a type with an Input and an Output, the name without either is that of the Output. */
+function generateOutputAlias(name: string): string[] {
   return [
     `pub type ${name} = ${name}Output;`,
     ``
@@ -1429,7 +1375,7 @@ function generateBackwardCompatAlias(name: string): string[] {
 
 /**
  * Generates a unified Rust struct definition (no Input/Output split)
- * Used when the type has no computed or const fields, so Input and Output are identical.
+ * Used when the type has no computed or const fields at any depth, so Input and Output are identical.
  * The struct name has no suffix (just the type name).
  */
 function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, instances?: any[]): string[] {
@@ -1469,15 +1415,15 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
 
 /**
  * Generates struct definitions for a sequence type.
- * If the type needs Input/Output split (has computed/const fields), generates both plus alias.
+ * If the type needs Input/Output split (see isSplit), generates both plus alias.
  * Otherwise generates a single unified struct.
  */
 function generateStructs(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, instances?: any[]): string[] {
   const lines: string[] = [];
-  if (typeNeedsInputOutputSplit(schemaTypeName, schema)) {
+  if (isSplit(schemaTypeName, schema)) {
     lines.push(...generateInputStruct(name, schemaTypeName, fields, schema));
     lines.push(...generateOutputStruct(name, schemaTypeName, fields, schema, instances));
-    lines.push(...generateBackwardCompatAlias(name));
+    lines.push(...generateOutputAlias(name));
   } else {
     lines.push(...generateUnifiedStruct(name, schemaTypeName, fields, schema, instances));
   }
@@ -1522,10 +1468,10 @@ function generateSimpleStruct(name: string, fields: Field[], schemaTypeName?: st
 function generateImpl(name: string, schemaTypeName: string, fields: Field[], defaultEndianness: string, defaultBitOrder: string, schema: BinarySchema, instances?: any[]): string[] {
   const lines: string[] = [];
 
-  if (typeNeedsInputOutputSplit(schemaTypeName, schema)) {
+  if (isSplit(schemaTypeName, schema)) {
     // Split mode: encode on Input, decode on Output, From conversion
     lines.push(`impl ${name}Input {`);
-    lines.push(...generateStructEncoder(fields, schemaTypeName, schema));
+    lines.push(...generateStructEncoder(fields, schemaTypeName, schema, "Input"));
     // For each from_after_field computed length field, also emit a helper
     // method that encodes the post-`from_after_field` content (excluding the
     // computed length field itself) and returns the resulting bytes. The
@@ -1537,23 +1483,22 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
 
     lines.push(`impl ${name}Output {`);
     lines.push(...generateDecodeMethod(name, fields, defaultEndianness, defaultBitOrder, schema, instances, schemaTypeName));
-    // So a decoded value, or one held by a union, encodes without a conversion
-    lines.push(...generateStructEncoder(fields, schemaTypeName, schema));
+    // So a decoded value encodes without a conversion
+    lines.push(...generateStructEncoder(fields, schemaTypeName, schema, "Output"));
     lines.push(`}`);
     lines.push(``);
 
     // Generate From<Output> for Input conversion (drops computed/const fields)
-    // This enables encoding from Output structs (e.g., in choice variant encoding)
+    // So a decoded value can be changed and encoded as one that was made for it
     lines.push(...generateFromOutputToInput(name, schemaTypeName, fields, schema));
 
     // Generate From<Input> for Output conversion (fills in const, placeholder
-    // for computed). Lets callers construct discriminated_union / choice
-    // variants directly from Input structs via `MyVariant(input.into())`.
+    // for what can't be computed here): what decoding the encoded value gives.
     lines.push(...generateFromInputToOutput(name, schemaTypeName, fields, schema, defaultEndianness, instances));
   } else {
     // Unified mode: single impl with both encode and decode
     lines.push(`impl ${name} {`);
-    lines.push(...generateStructEncoder(fields, schemaTypeName, schema));
+    lines.push(...generateStructEncoder(fields, schemaTypeName, schema, "Output"));
     lines.push(...generateDecodeMethod(name, fields, defaultEndianness, defaultBitOrder, schema, instances, schemaTypeName));
     lines.push(`}`);
     lines.push(``);
@@ -1562,128 +1507,24 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
   return lines;
 }
 
-/**
- * Determines if a field needs type conversion in From<Output> for Input impl.
- * Returns the conversion expression for the field value.
- * Composite types need .into(), arrays of composites need .into_iter().map().collect(), etc.
- */
-function generateFromFieldConversion(fieldName: string, containingType: string, field: Field, schema: BinarySchema): string {
-  const isConditional = isOptionByCondition(field);
-
-  // Helper: check if an array item type needs conversion. A type only
-  // needs `.into()` when its Output and Input differ — i.e. when it has
-  // an Input/Output split. Non-split composites (sequences with no
-  // const/computed fields, type aliases, enums) emit the same Rust type
-  // for both, so `.into()` would be a useless self-conversion (clippy
-  // warns).
-  function arrayItemNeedsConversion(items: any): boolean {
-    if (!items || !items.type) return false;
-    const itemType = items.type;
-    // Primitive types don't need conversion
-    if (["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64",
-         "float32", "float64", "string", "bit", "bitfield", "varlength"].includes(itemType)) {
-      return false;
-    }
-    // Choice and discriminated_union enums don't have Input/Output split
-    if (itemType === "choice" || itemType === "discriminated_union") {
-      return false;
-    }
-    // Array of arrays - check recursively
-    if (itemType === "array") {
-      return arrayItemNeedsConversion(items.items);
-    }
-    // Named type reference - only convert if it actually has a split.
-    return typeNeedsInputOutputSuffix(itemType, schema);
+/** An expression that converts `value`, of the type that a shape has in one direction, to its type in the other. */
+function convertValue(shape: any, value: string, schema: BinarySchema): string {
+  if (!holdsSplit(shape, schema)) return value;
+  switch (shape.type) {
+    case "array": return `${value}.into_iter().map(|item| ${convertValue(shape.items, "item", schema)}).collect()`;
+    case "optional": return `${value}.map(|held| ${convertValue(optionalValue(shape), "held", schema)})`;
+    default: return `${value}.into()`;
   }
+}
 
-  // Helper: determine if the base (unwrapped) field type needs conversion
-  function baseFieldNeedsConversion(): boolean {
-    switch (field.type) {
-      case "uint8": case "uint16": case "uint32": case "uint64":
-      case "int8": case "int16": case "int32": case "int64":
-      case "float32": case "float64":
-      case "string": case "bit": case "bitfield": case "varlength":
-        return false;
-      case "choice":
-      case "discriminated_union":
-        // Enums don't have Input/Output split
-        return false;
-      case "array":
-        return arrayItemNeedsConversion((field as any).items);
-      case "optional": {
-        const value = optionalValue(field);
-        return value.type === "array" ? arrayItemNeedsConversion(value.items) : typeNeedsInputOutputSuffix(value.type, schema);
-      }
-      case "back_reference": {
-        const targetType = (field as any).target_type;
-        if (!targetType) return false;
-        return typeNeedsInputOutputSuffix(targetType, schema);
-      }
-      case "compressed":
-        return typeNeedsInputOutputSuffix((field as any).value_type, schema);
-      default: {
-        // Named type reference - convert only when there's an actual split.
-        return typeNeedsInputOutputSuffix(field.type, schema);
-      }
-    }
-  }
-
-  // Helper: generate the conversion expression for a non-optional value
-  function baseConversion(accessor: string): string {
-    switch (field.type) {
-      case "array": {
-        if (arrayItemNeedsConversion((field as any).items)) {
-          return `${accessor}.into_iter().map(|x| x.into()).collect()`;
-        }
-        return accessor;
-      }
-      case "optional": {
-        if (!baseFieldNeedsConversion()) return accessor;
-        return optionalValue(field).type === "array"
-          ? `${accessor}.map(|items| items.into_iter().map(|x| x.into()).collect())`
-          : `${accessor}.map(|x| x.into())`;
-      }
-      case "back_reference":
-      default: {
-        // For composite type references, use .into()
-        if (baseFieldNeedsConversion()) {
-          return `${accessor}.into()`;
-        }
-        return accessor;
-      }
-    }
-  }
-
-  const accessor = `o.${fieldName}`;
-
-  if (!baseFieldNeedsConversion()) {
-    // No conversion needed (including conditional wrapping, since Option<Primitive> = Option<Primitive>)
-    return accessor;
-  }
-
+/** The same for the value of a struct field, which may be conditional, and in a box. */
+function convertField(field: Field, value: string, containingType: string, schema: BinarySchema): string {
+  if (!holdsSplit(field, schema)) return value;
   // `into` does not reach into a box, so the value is converted and boxed again.
   if (fieldIsRecursive(containingType, field, schema)) {
-    return fieldIsOption(field) ? `${accessor}.map(|x| ${BOX}::new((*x).into()))` : `${BOX}::new((*${accessor}).into())`;
+    return fieldIsOption(field) ? `${value}.map(|held| ${BOX}::new((*held).into()))` : `${BOX}::new((*${value}).into())`;
   }
-
-  // For conditional fields: the field is Option<T> in both Input and Output,
-  // but the inner T differs. Need to .map() the conversion.
-  if (isConditional) {
-    switch (field.type) {
-      case "array": {
-        if (arrayItemNeedsConversion((field as any).items)) {
-          return `${accessor}.map(|v| v.into_iter().map(|x| x.into()).collect())`;
-        }
-        return accessor;
-      }
-      default: {
-        // Conditional composite type: Option<TypeOutput> -> Option<TypeInput>
-        return `${accessor}.map(|x| x.into())`;
-      }
-    }
-  }
-
-  return baseConversion(accessor);
+  return isOptionByCondition(field) ? `${value}.map(|held| ${convertValue(field, "held", schema)})` : convertValue(field, value, schema);
 }
 
 /**
@@ -1700,8 +1541,7 @@ function generateFromOutputToInput(name: string, schemaTypeName: string, fields:
   lines.push(`        Self {`);
   for (const field of inputFields) {
     const fieldName = toRustFieldName(field.name!);
-    const conversion = generateFromFieldConversion(fieldName, schemaTypeName, field, schema);
-    lines.push(`            ${fieldName}: ${conversion},`);
+    lines.push(`            ${fieldName}: ${convertField(field, `o.${fieldName}`, schemaTypeName, schema)},`);
   }
   lines.push(`        }`);
   lines.push(`    }`);
@@ -2012,9 +1852,6 @@ function generateComputedFieldPlaceholder(field: Field, schema: BinarySchema): s
  * (with the same composite-type `.into()` rules used by the reverse direction);
  * const fields are filled in from the schema; computed fields get a
  * placeholder that will be overwritten on the next .encode() call.
- *
- * The point is to make `Some(my_input.into())` work when assembling
- * discriminated_union / choice variants that hold Output structs.
  */
 function generateFromInputToOutput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, defaultEndianness: string, instances: any[] = []): string[] {
   const lines: string[] = [];
@@ -2077,22 +1914,7 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
         }
       }
     } else {
-      // Regular Input field — same conversion logic as Output→Input direction,
-      // but with `i.` accessor. Both From directions exist for any split type,
-      // so `.into()` resolves correctly in both directions.
-      //
-      // Special case: an inline choice/discriminated_union, or an array of
-      // them, whose variant payload types have an Input/Output split. The variants wrap Output
-      // structs by design; an identity copy would leak their
-      // constructor's placeholder-zeroed computed fields into the result.
-      // Emit an explicit per-variant `Output::from(Input::from(p))` refresh
-      // so each variant's computed fields are recomputed from its Input data.
-      const refreshExpr = generateVariantRefresh(fieldName, schemaTypeName, field, schema, "i");
-      if (refreshExpr !== null) {
-        expr = refreshExpr;
-      } else {
-        expr = generateFromFieldConversion(fieldName, schemaTypeName, field, schema).replace(/\bo\./g, "i.");
-      }
+      expr = convertField(field, `i.${fieldName}`, schemaTypeName, schema);
     }
     const present = presence.get(field.name!);
     if (present) expr = `if ${present.variable} { ${present.hasInput ? expr : `Some(${expr})`} } else { None }`;
@@ -2110,49 +1932,6 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
   rewriteBindingIfUnused(lines, fromSigIdx, "i");
 
   return lines;
-}
-
-/**
- * For a field that is an inline choice/discriminated_union, or an array of them, with
- * variants that have Input/Output split payloads, generate a per-variant
- * refresh expression that maps each `Variant(p)` to
- * `Variant(<PayloadOutput>::from(<PayloadInput>::from(p)))`. This forces a
- * recomputation of the payload's computed fields when constructing the outer
- * Output via `From<Input>`.
- *
- * Returns null when the field is not of such a shape, or when no
- * variant payload has a split (identity copy is correct in that case).
- */
-function generateVariantRefresh(
-  rustFieldName: string,
-  containingSchemaTypeName: string,
-  field: Field,
-  schema: BinarySchema,
-  selfRef: string,
-): string | null {
-  const isArray = field.type === "array";
-  const union: any = isArray ? field.items : field;
-  if (union?.type !== "choice" && union?.type !== "discriminated_union") return null;
-
-  const variantTypes = new Set<string>((union.choices ?? union.variants ?? []).map((variant: any) => variant.type));
-  if (![...variantTypes].some((type) => typeNeedsInputOutputSuffix(type, schema))) return null;
-
-  // Inline enum names are derived from the parent type + the field name in
-  // the schema. The Input/Output suffix is not part of the enum name.
-  const enumName = inlineEnumName(containingSchemaTypeName, field.name!);
-  const arms = [...variantTypes].map((type) => {
-    const rustName = toRustTypeName(type);
-    const payload = typeNeedsInputOutputSuffix(type, schema) ? `${rustName}Output::from(${rustName}Input::from(p))` : "p";
-    return `\n                ${enumName}::${rustName}(p) => ${enumName}::${rustName}(${payload}),`;
-  });
-  const refreshed = (value: string) => `match ${value} {${arms.join("")}\n            }`;
-
-  let convert = refreshed;
-  if (isArray) convert = (value) => `${value}.into_iter().map(|v| ${refreshed("v")}).collect()`;
-  else if (fieldIsRecursive(containingSchemaTypeName, field, schema)) convert = (value) => `${BOX}::new(${refreshed(`*${value}`)})`;
-
-  const accessor = `${selfRef}.${rustFieldName}`;
-  return isOptionByCondition(field) ? `${accessor}.map(|held| ${convert("held")})` : convert(accessor);
 }
 
 /**
@@ -2186,7 +1965,7 @@ function generateSimpleImpl(name: string, schemaTypeName: string, fields: Field[
 
   lines.push(`impl ${name} {`);
 
-  lines.push(...generateStructEncoder(fields, schemaTypeName, schema));
+  lines.push(...generateStructEncoder(fields, schemaTypeName, schema, "Output"));
 
   // Generate decode methods
   lines.push(...generateDecodeMethod(name, fields, defaultEndianness, defaultBitOrder, schema, undefined, schemaTypeName));
@@ -2395,21 +2174,7 @@ function generateInstanceFieldDecoding(
     }
 
     // Decode the type at that position
-    const rustTypeName = toRustTypeName(instanceType);
-    const typeDef = schema.types[instanceType];
-
-    if (typeDef && "sequence" in typeDef) {
-      // Composite type - use appropriate decode_with_decoder (Output if split, plain if unified)
-      const instNeedsSplit = typeNeedsInputOutputSplit(instanceType, schema);
-      const instDecodeType = instNeedsSplit ? `${rustTypeName}Output` : rustTypeName;
-      lines.push(`${indent}let ${fieldName} = ${instDecodeType}::decode_with_decoder(decoder)?;`);
-    } else if (typeDef && "variants" in typeDef) {
-      // Discriminated union
-      lines.push(`${indent}let ${fieldName} = ${rustTypeName}::decode_with_decoder(decoder)?;`);
-    } else {
-      // Type alias or other
-      lines.push(`${indent}let ${fieldName} = ${rustTypeName}::decode_with_decoder(decoder)?;`);
-    }
+    lines.push(`${indent}let ${fieldName} = ${rustTypeFor(instanceType, schema, "Output")}::decode_with_decoder(decoder)?;`);
 
     lines.push(...publish(instance.name));
     lines.push(``);
@@ -2444,11 +2209,7 @@ function rustReadSizeStmt(sizeType: string, target: string, rustEndianness: stri
 function generateDecodeCompressed(field: Field, varName: string, defaultEndianness: string, indent: string, schema: BinarySchema): string[] {
   const f = field as any;
   const vt = f.value_type;
-  const innerTypeName = toRustTypeName(vt);
-  const typeDef = schema.types[vt];
-  const isComposite = typeDef && "sequence" in typeDef;
-  const needsSplit = isComposite && typeNeedsInputOutputSplit(vt, schema);
-  const decodeName = needsSplit ? `${innerTypeName}Output` : innerTypeName;
+  const decodeName = rustTypeFor(vt, schema, "Output");
   const codec: string = f.codec;
   const sizeType: string = f.size_type || "uint32";
   const lengthType: string = f.length_type || "uint32";
@@ -2688,8 +2449,7 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
         // Helper to generate variant decode expression
         function rustVariantDecodeExpr(variant: any, vi: string): string[] {
           const vTypeName = toRustTypeName(variant.type);
-          const vNeedsSuffix = typeNeedsInputOutputSuffix(variant.type, schema);
-          const vDecodeTypeName = vNeedsSuffix ? `${vTypeName}Output` : vTypeName;
+          const vDecodeTypeName = rustTypeFor(variant.type, schema, "Output");
           const vNeedsCtx = typesNeedingContext.has(variant.type);
 
           if (needsCtx && vNeedsCtx) {
@@ -2802,10 +2562,7 @@ function generateDecodeTypeReferenceField(
     return generateFieldUnionDecode(typeDef, typeName, varName, indent, containingTypeName, schema);
   }
 
-  const isComposite = typeDef && "sequence" in typeDef;
-  const needsSplit = isComposite && typeNeedsInputOutputSplit(field.type, schema);
-  const decodeName = needsSplit ? `${typeName}Output` : typeName;
-  lines.push(`${indent}let ${varName} = ${decodeName}::decode_with_decoder(decoder)?;`);
+  lines.push(`${indent}let ${varName} = ${rustTypeFor(field.type, schema, "Output")}::decode_with_decoder(decoder)?;`);
   return lines;
 }
 
@@ -2820,12 +2577,7 @@ function generateDecodeBackReference(field: any, varName: string, endianness: st
   const storageEndianness = field.endianness || endianness;
   const rustEndianness = mapEndianness(storageEndianness);
 
-  // Get the Rust type name for the target type
-  const targetRustTypeName = toRustTypeName(targetType);
-  const targetTypeDef = schema.types[targetType];
-  const targetIsComposite = targetTypeDef && "sequence" in targetTypeDef;
-  const targetNeedsSplit = targetIsComposite && typeNeedsInputOutputSplit(targetType, schema);
-  const targetDecodeName = targetNeedsSplit ? `${targetRustTypeName}Output` : targetRustTypeName;
+  const targetDecodeName = rustTypeFor(targetType, schema, "Output");
 
   // Read the reference value
   lines.push(`${indent}// Read back_reference storage value (${storage})`);
@@ -3253,160 +3005,6 @@ function generateDecodeArrayItem(items: any, defaultEndianness: string, indent: 
 }
 
 /**
- * Maps a field to its Rust type for Input structs
- * Composite types get Input suffix, type aliases stay as-is
- */
-function mapFieldToRustTypeForInput(field: Field, schema: BinarySchema, containingTypeName?: string): string {
-  // User-defined type references resolve before the switch; see the note in
-  // mapFieldToRustType.
-  const fieldType = field.type;
-  if (!isBuiltinFieldType(fieldType)) {
-    // Type reference - check if composite or type alias
-    const typeName = toRustTypeName(fieldType);
-    const isComposite = isCompositeType(fieldType, schema);
-    // Only use Input suffix if the type needs the Input/Output split
-    const needsSplit = isComposite && typeNeedsInputOutputSplit(fieldType, schema);
-    return needsSplit ? `${typeName}Input` : typeName;
-  }
-
-  // Handle primitive types first
-  switch (fieldType) {
-    case "uint8": return "u8";
-    case "uint16": return "u16";
-    case "uint32": return "u32";
-    case "uint64": return "u64";
-    case "int8": return "i8";
-    case "int16": return "i16";
-    case "int32": return "i32";
-    case "int64": return "i64";
-    case "float32": return "f32";
-    case "float64": return "f64";
-    case "bool": return "bool";
-    case "bytes": return "Vec<u8>";
-    case "varlength": return isSignedVarlengthEncoding((field as any).encoding) ? "i64" : "u64";
-    case "string": return "std::string::String";
-    case "bit": {
-      const size = (field as any).size || 1;
-      if (size <= 8) return "u8";
-      if (size <= 16) return "u16";
-      if (size <= 32) return "u32";
-      return "u64";
-    }
-    case "bitfield": {
-      // Bitfields without sub-fields are packed integers
-      const size = (field as any).size || 8;
-      if (size <= 8) return "u8";
-      if (size <= 16) return "u16";
-      if (size <= 32) return "u32";
-      return "u64";
-    }
-    case "array": {
-      const items = (field as any).items;
-      if (!items) {
-        throw new Error(`Array field ${field.name || 'unknown'} missing items definition`);
-      }
-      // Give items the array field's name so choice/union items get the right enum name
-      const itemsWithName = { ...items, name: field.name };
-      const itemsType = mapFieldToRustTypeForInput(itemsWithName, schema, containingTypeName);
-      return `Vec<${itemsType}>`;
-    }
-    case "choice": {
-      // Choice type - enum name from parent type + field name
-      const choices = (field as any).choices || [];
-      if (choices.length === 0) {
-        throw new Error(`Choice field has no choices`);
-      }
-      return inlineEnumName(containingTypeName || "", field.name || "");
-    }
-    case "discriminated_union": {
-      // Discriminated union - enum name from parent type + field name
-      const variants = (field as any).variants || [];
-      if (variants.length === 0) {
-        throw new Error(`Discriminated union field has no variants`);
-      }
-      return inlineEnumName(containingTypeName || "", field.name || "");
-    }
-    case "optional":
-      return `Option<${mapFieldToRustTypeForInput(optionalValue(field), schema, containingTypeName)}>`;
-    case "back_reference": {
-      // Back reference - use the target type (with Input suffix only if it needs the split)
-      const targetType = (field as any).target_type;
-      if (!targetType) {
-        throw new Error(`back_reference field ${field.name} missing target_type`);
-      }
-      const typeName = toRustTypeName(targetType);
-      const backRefIsComposite = isCompositeType(targetType, schema);
-      const backRefNeedsSplit = backRefIsComposite && typeNeedsInputOutputSplit(targetType, schema);
-      return backRefNeedsSplit ? `${typeName}Input` : typeName;
-    }
-    case "compressed": {
-      // Compressed region: the input is the inner type (Input flavour if split).
-      const vt = (field as any).value_type;
-      const typeName = toRustTypeName(vt);
-      const isComposite = isCompositeType(vt, schema);
-      const needsSplit = isComposite && typeNeedsInputOutputSplit(vt, schema);
-      return needsSplit ? `${typeName}Input` : (isComposite ? typeName : mapPrimitiveToRustType(vt));
-    }
-    case "int": {
-      // Arbitrary-width *signed* integer — the signed counterpart of `bit`.
-      // Mirrors mapFieldToRustType so the Input and Output structs agree.
-      const intSize = (field as any).size || 8;
-      if (intSize <= 8) return "i8";
-      if (intSize <= 16) return "i16";
-      if (intSize <= 32) return "i32";
-      return "i64";
-    }
-    case "padding":
-      // Structural: no value, filtered out before the Input struct is emitted.
-      throw new Error(
-        "mapFieldToRustTypeForInput: alignment padding has no Rust type and must be filtered out by the caller",
-      );
-    default:
-      // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
-      return assertNever(fieldType, "Rust Input type mapping");
-  }
-}
-
-/**
- * Checks if a type is composite (has sequence) or is a type alias to a composite type.
- * Follows type alias chains to determine if the ultimate type is composite.
- */
-function isCompositeType(typeName: string, schema: BinarySchema): boolean {
-  const visited = new Set<string>();
-  let currentType = typeName;
-
-  while (currentType && !visited.has(currentType)) {
-    visited.add(currentType);
-    const typeDef = schema.types[currentType];
-
-    if (!typeDef) {
-      // Not defined in schema - must be a primitive
-      return false;
-    }
-
-    if (isEnumType(typeDef)) {
-      // Enum types are not composite
-      return false;
-    }
-
-    if ("sequence" in typeDef) {
-      // Direct composite type with sequence
-      return true;
-    }
-
-    if ("type" in typeDef && typeof typeDef.type === "string") {
-      // Type alias - follow the reference
-      currentType = typeDef.type;
-    } else {
-      // Not a type alias, not a sequence - not composite
-      return false;
-    }
-  }
-
-  return false;
-}
-
-/**
  * Gets the Rust type for an instance field.
  * Instance fields can be simple type references or inline discriminated unions
  * (whose enum is named after the parent type and the instance).
@@ -3415,51 +3013,23 @@ function getInstanceFieldRustType(instance: any, schema: BinarySchema, parentTyp
   const instanceType = instance.type;
 
   if (typeof instanceType === "object") {
-    return inlineEnumName(parentTypeName, instance.name);
+    return inlineEnumFor(parentTypeName, instanceAsField(instance), schema, "Output");
   }
-
-  // Named type reference
-  const rustName = toRustTypeName(instanceType);
-  const typeDef = schema.types[instanceType];
-  if (!typeDef) {
-    // Unknown type - assume it needs Output suffix for safety
-    return `${rustName}Output`;
-  }
-
-  if ("sequence" in typeDef) {
-    const needsSplit = typeNeedsInputOutputSplit(instanceType, schema);
-    return needsSplit ? `${rustName}Output` : rustName;
-  } else if ("variants" in typeDef) {
-    // Discriminated union - these are enums
-    return rustName;
-  } else if ("type" in typeDef) {
-    // Type alias
-    return rustName;
-  }
-
-  return rustName;
+  return rustTypeFor(instanceType, schema, "Output");
 }
 
 /**
  * Maps a field to its Rust type
- * The schema parameter is optional - when provided, composite types get Output suffix
+ * The schema parameter is optional - when provided, types that are split get the suffix of the direction
  */
-function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeName?: string): string {
+function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeName?: string, direction: Direction = "Output"): string {
   // User-defined type references resolve before the switch so the switch stays
   // exhaustive over the built-in keywords (see schema/field-types.ts): sharing
   // a `default:` between "user type" and "keyword I forgot" hides the second.
   const fieldType = field.type;
   if (!isBuiltinFieldType(fieldType)) {
     // Type reference (nested struct or type alias)
-    const typeName = toRustTypeName(fieldType);
-    if (schema) {
-      const typeDef = schema.types[fieldType];
-      const isComposite = typeDef && "sequence" in typeDef;
-      // Use Output suffix only for composite types that need the Input/Output split
-      const needsSplit = isComposite && typeNeedsInputOutputSplit(fieldType, schema);
-      return needsSplit ? `${typeName}Output` : typeName;
-    }
-    return typeName;
+    return schema ? rustTypeFor(fieldType, schema, direction) : toRustTypeName(fieldType);
   }
 
   switch (fieldType) {
@@ -3519,7 +3089,7 @@ function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeN
       const items = (field as any).items;
       // Give items the array field's name so choice/union items get the right enum name
       const itemsWithName = { ...items, name: field.name };
-      const itemsType = mapFieldToRustType(itemsWithName, schema, containingTypeName);
+      const itemsType = mapFieldToRustType(itemsWithName, schema, containingTypeName, direction);
       return `Vec<${itemsType}>`;
     }
     case "choice": {
@@ -3528,7 +3098,7 @@ function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeN
       if (choices.length === 0) {
         throw new Error(`Choice field has no choices`);
       }
-      return inlineEnumName(containingTypeName || "", field.name || "");
+      return schema ? inlineEnumFor(containingTypeName || "", field, schema, direction) : inlineEnumName(containingTypeName || "", field.name || "");
     }
     case "discriminated_union": {
       // Discriminated union - enum name from parent type + field name
@@ -3536,36 +3106,22 @@ function mapFieldToRustType(field: Field, schema?: BinarySchema, containingTypeN
       if (variants.length === 0) {
         throw new Error(`Discriminated union field has no variants`);
       }
-      return inlineEnumName(containingTypeName || "", field.name || "");
+      return schema ? inlineEnumFor(containingTypeName || "", field, schema, direction) : inlineEnumName(containingTypeName || "", field.name || "");
     }
     case "optional":
-      return `Option<${mapFieldToRustType(optionalValue(field), schema, containingTypeName)}>`;
+      return `Option<${mapFieldToRustType(optionalValue(field), schema, containingTypeName, direction)}>`;
     case "back_reference": {
-      // Back reference - use the target type (with Output suffix only if it needs the split)
+      // Back reference - use the target type
       const targetType = (field as any).target_type;
       if (!targetType) {
         throw new Error(`back_reference field ${field.name} missing target_type`);
       }
-      const typeName = toRustTypeName(targetType);
-      if (schema) {
-        const typeDef = schema.types[targetType];
-        const isComposite = typeDef && "sequence" in typeDef;
-        const needsSplit = isComposite && typeNeedsInputOutputSplit(targetType, schema);
-        return needsSplit ? `${typeName}Output` : typeName;
-      }
-      return typeName;
+      return schema ? rustTypeFor(targetType, schema, direction) : toRustTypeName(targetType);
     }
     case "compressed": {
-      // Compressed region decodes to its inner type (Output flavour if split).
+      // A compressed region is its inner type.
       const vt = (field as any).value_type;
-      const typeName = toRustTypeName(vt);
-      if (schema) {
-        const typeDef = schema.types[vt];
-        const isComposite = typeDef && "sequence" in typeDef;
-        const needsSplit = isComposite && typeNeedsInputOutputSplit(vt, schema);
-        return needsSplit ? `${typeName}Output` : typeName;
-      }
-      return typeName;
+      return schema ? rustTypeFor(vt, schema, direction) : toRustTypeName(vt);
     }
     case "padding":
       // Alignment padding occupies wire space but has no value in the struct;

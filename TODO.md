@@ -41,8 +41,11 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   nothing were written before them, and padding as if they came first. A sibling varlength size that
   depends on them can be off by a byte. A value that its condition leaves out stays
   in a nested type that is the same type in the output (no computed or const fields). `encode()` computes all of them. The
-  harness compares such cases by re-encoding and lists them. Belongs with the API
-  decision in T5.
+  harness compares such cases by re-encoding and lists them.
+
+- **Rust types whose names collide**: a type `Foo` that needs an `Input` and an `Output`
+  next to a type of the schema that is itself called `FooInput` or `FooOutput`. The
+  generated code would define the name twice. Not tried.
 
 - **A length of a field inside another struct** (`head.name`, `../head.name`,
   `../items[first<T>].name`) whose size depends on its place (a varlength computed
@@ -117,19 +120,18 @@ cases). Work through in order; each item is one commit.
   comparison. Also fixed on the way: the `_has_nested_instances` marker is stated
   like any other instance (it is a real `uint8` value in the corpus), and a
   primitive newtype (`Uint8 = uint8`) is formatted as `{ value: n }`.
-- [ ] **T5 Rust `should_error_on_encode` always passed** (12 cases). Fixed to run
+- [x] **T5 Rust `should_error_on_encode` always passed** (12 cases). Fixed to run
   what Rust can express (`value_supplies_computed` in `rust/tests/compile_batch.rs`):
   the 5 `context_error_*` cases now run and encoding must fail (5/5 pass). Three of
   them failed because a `corresponding<T>` lookup that found nothing was encoded as
   a `0xFFFFFFFF` placeholder. Now `EncodeContext` carries a `measuring` flag, every
   generated type has `encode_measuring()` (size-only call sites use it), and
   `corresponding_position` / the `length_of`/`crc32_of` corresponding arms error
-  unless measuring. Unit tests in `rust/src/context.rs`. The other 7 cases supply a
-  computed field and are listed as "not generated": 6 are compile-time errors (the
-  Input type has no such field), 1 DIVERGES: `error_user_provides_nested_computed`
-  sets it through a nested `HeaderOutput`, which carries the field; the encoder
-  recomputes it and ignores the value, where TypeScript throws. That one needs an
-  API decision (a unified struct holding Output types accepts computed values).
+  unless measuring. Unit tests in `rust/src/context.rs`. The other cases supply a
+  computed field and are listed as "not generated": they are compile-time errors.
+  A type that holds one with an Input and an Output has both itself, at any depth
+  (`rust-direction.ts`), so no Input type has a computed field anywhere in it
+  (`computed_inside_*`, `runRustComputedInsideTests`).
   The `first<T>`/`last<T>` fallbacks of the same class are fixed under T19. Not
   fixed: `From<Input> for Output` sizes use
   `unwrap_or(0)` because `From` cannot fail.
@@ -640,12 +642,8 @@ data when constructing Output via `.into()`:
   strings (`.len()` / `.chars().count()`) and composites
   (`.encode().map(|b| b.len()).unwrap_or(0)`).
 
-Array-of-choice / array-of-discriminated_union fields whose variant
-payloads have an Input/Output split now emit a per-variant refresh in
-`generateArrayVariantRefresh` — each `Variant(p)` is replaced with
-`Variant(<Payload>Output::from(<Payload>Input::from(p)))` so the
-payload's computed fields are recomputed instead of inheriting the
-test constructor's placeholder zeros.
+Unions have an Input and an Output enum if a variant does, with conversions
+between them, so the computed fields of a payload are filled in like any other.
 
 Cases the helper still returns null for (will surface as failures
 when a test schema uses them):

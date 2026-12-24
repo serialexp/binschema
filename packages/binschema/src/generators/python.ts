@@ -1023,6 +1023,7 @@ function generateChoiceEncode(field: any, fieldAccess: string, indent: string, e
         // A struct of its own, so that `../` in it starts from the struct around the choice
         const scope = structScope(choice.type, typeDef.sequence, fieldAccess, schema, endianness, bitOrder);
         code += indentLines(scope.enter, indent + '    ');
+        code += refuseComputedFields(typeDef.sequence, fieldAccess, indent + '    ').map((line) => `${line}\n`).join('');
         for (const subfield of typeDef.sequence) {
           code += indentLines(positionRecording(subfield, choice.type, schema), indent + '    ');
           code += generateStructFieldEncode(subfield, fieldAccess, indent + '    ', endianness, schema, bitOrder, typeDef.sequence);
@@ -2495,6 +2496,14 @@ export function generatePython(
   };
 }
 
+/** The statements that refuse a value for a field that the encoder computes. */
+function refuseComputedFields(fields: any[], struct: string, indent: string): string[] {
+  return fields.filter((field) => field.computed).flatMap(({ name }) => [
+    `${indent}if "${name}" in ${struct}:`,
+    `${indent}    raise BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${name}' is computed and cannot be set manually")`,
+  ]);
+}
+
 /**
  * Generate encoder class and decode function for a struct type
  */
@@ -2518,14 +2527,7 @@ function generateStructCode(name: string, typeDef: any, schema: BinarySchema, en
   if (scope.enter) lines.push(indentLines(scope.enter, "        ").trimEnd());
   if (pathsForOuter(fields, schema).length > 0) lines.push(`        _inside = _ctx.take_inside()`);
 
-  // Validate: error if user provides computed fields
-  const computedFields = fields.filter((f: any) => f.computed);
-  if (computedFields.length > 0) {
-    for (const cf of computedFields) {
-      lines.push(`        if "${cf.name}" in value:`);
-      lines.push(`            raise BinSchemaError(ErrorCode.INVALID_VALUE, "Field '${cf.name}' is computed and cannot be set manually")`);
-    }
-  }
+  lines.push(...refuseComputedFields(fields, "value", "        "));
 
   // Collect position_of fields for back-patching
   const positionOfFields = fields.filter((f: any) => f.computed?.type === "position_of");

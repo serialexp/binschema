@@ -550,6 +550,10 @@ function valueSuppliesComputed(field: any, value: any, schema: any): boolean {
   if (field.type === "array") {
     return Array.isArray(value) && value.some((v) => valueSuppliesComputed(itemField(field.items), v, schema));
   }
+  if (field.type === "optional" || field.type === "compressed") {
+    const inside = field.value_type;
+    return valueSuppliesComputed(typeof inside === "string" ? { type: inside } : inside, value, schema);
+  }
   if (field.type === "choice" || field.type === "discriminated_union") {
     return value.type !== undefined && valueSuppliesComputed({ type: value.type }, value.value ?? value, schema);
   }

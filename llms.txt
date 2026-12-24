@@ -741,10 +741,12 @@ Exception: string types used as discriminated union variants retain a struct wra
 
 The Rust code generator produces idiomatic Rust with the following design choices:
 
-**Unified vs Split Types.** Types without `const` or `computed` fields generate a single unified struct (e.g., `Point`). Types with `const` or `computed` fields generate an Input/Output pair: `FooInput` (for encoding, omits const/computed fields) and `FooOutput` (for decoding, includes all fields), with `type Foo = FooOutput` and a `From<FooOutput> for FooInput` conversion.
+**Unified vs Split Types.** Decoding a type with `const` or `computed` fields or `instances` gives more than the encoder takes, so it generates an Input/Output pair: `FooInput` (for encoding, omits those) and `FooOutput` (from decoding, includes everything), with `type Foo = FooOutput` and `From` conversions both ways. The same goes for every struct, array, alias and union that holds such a type at any depth: an `Input` holds only `Input` types, so supplying a computed value does not compile anywhere. All other types generate a single unified struct (e.g., `Point`).
+
+A decoded value can be encoded again as it is (`FooOutput` has `encode()` too, which computes the computed fields anew). To put a decoded value inside one that you build, convert it with `.into()`.
 
 ```rust
-// Unified type (no const/computed fields)
+// Unified type (no const/computed fields at any depth)
 pub struct Point {
     pub x: u16,
     pub y: u16,
@@ -763,18 +765,19 @@ pub struct SparseFloorOutput {
 pub type SparseFloor = SparseFloorOutput;
 ```
 
-**Enum Naming.** Inline `choice` and `discriminated_union` fields generate an enum named `{ParentType}{FieldName}` in PascalCase, with each variant named after the variant type. For example, a `FloorEntry` struct with an inline choice field `data` generates `FloorEntryData`:
+**Enum Naming.** Inline `choice` and `discriminated_union` fields generate an enum named `{ParentType}{FieldName}` in PascalCase, with each variant named after the variant type. For example, a `FloorEntry` struct with an inline choice field `data` generates `FloorEntryData`. Here the variants have a const tag, so there are two of each:
 
 ```rust
-pub enum FloorEntryData {
-    SparseFloor(SparseFloorOutput),
-    DenseFloor(DenseFloorOutput),
+pub enum FloorEntryDataInput {
+    SparseFloor(SparseFloorInput),
+    DenseFloor(DenseFloorInput),
 }
 
-pub struct FloorEntry {
+pub struct FloorEntryInput {
     pub floor_num: u8,
-    pub data: FloorEntryData,
+    pub data: FloorEntryDataInput,
 }
+// and FloorEntryDataOutput and FloorEntryOutput, which hold the Output types
 ```
 
 **Zero-Copy Encoding with `encode_into`.** Every type provides both `encode()` (returns `Result<Vec<u8>>`) and `encode_into(&self, encoder: &mut BitStreamEncoder) -> Result<()>`. The `encode()` method is a thin wrapper around `encode_into`. Nested structs, arrays, and unions use `encode_into` internally to write directly into the parent's encoder, avoiding intermediate `Vec<u8>` allocations:

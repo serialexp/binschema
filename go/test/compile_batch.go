@@ -664,6 +664,20 @@ func main() {
 // valueSuppliesComputed reports whether a value sets a computed field anywhere.
 func valueSuppliesComputed(value interface{}, field map[string]interface{}, schema map[string]interface{}) bool {
 	fieldType, _ := field["type"].(string)
+	types, _ := schema["types"].(map[string]interface{})
+	if typeDef, ok := types[fieldType].(map[string]interface{}); ok && typeDef["sequence"] == nil {
+		if aliasOf, _ := typeDef["type"].(string); aliasOf == fieldType {
+			return false
+		}
+		return valueSuppliesComputed(value, typeDef, schema)
+	}
+	if fieldType == "optional" || fieldType == "compressed" {
+		inside, ok := field["value_type"].(map[string]interface{})
+		if !ok {
+			inside = map[string]interface{}{"type": field["value_type"]}
+		}
+		return valueSuppliesComputed(value, inside, schema)
+	}
 	if elements, ok := value.([]interface{}); ok {
 		items, _ := field["items"].(map[string]interface{})
 		for _, element := range elements {
@@ -685,18 +699,8 @@ func valueSuppliesComputed(value interface{}, field map[string]interface{}, sche
 		}
 		return variant != "" && valueSuppliesComputed(payload, map[string]interface{}{"type": variant}, schema)
 	}
-	types, _ := schema["types"].(map[string]interface{})
-	typeDef, ok := types[fieldType].(map[string]interface{})
-	if !ok {
-		return false
-	}
-	sequence, ok := typeDef["sequence"].([]interface{})
-	if !ok {
-		if aliasOf, _ := typeDef["type"].(string); aliasOf != fieldType {
-			return valueSuppliesComputed(value, typeDef, schema)
-		}
-		return false
-	}
+	typeDef, _ := types[fieldType].(map[string]interface{})
+	sequence, _ := typeDef["sequence"].([]interface{})
 	for _, entry := range sequence {
 		member, _ := entry.(map[string]interface{})
 		name, _ := member["name"].(string)

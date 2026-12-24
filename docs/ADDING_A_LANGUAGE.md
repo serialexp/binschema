@@ -763,7 +763,9 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     can state a length that contradicts the data. A generator that skips it asks for the
     length, and the corpus cases do not give one. More structs have an input type of
     their own through it, also ones with `instances`: a value made to be encoded has no
-    instance to give, so those are optional in the generated type. Suites
+    instance to give. If a language has such types, whatever holds one needs an input type
+    too, unions included: Rust had one struct for both directions around a nested output
+    type, which took a computed value and ignored it (`computed_inside_*`). Suites
     `implied_lengths`, `implied_byte_budget`, `implied_header_lengths`. A length that
     does stay the caller's has to be checked: `statedLength` (`src/generators/stated-length.ts`)
     gives it as a count expression over the struct that is being encoded. Check a size in

@@ -1,13 +1,14 @@
 # Working through TODO.md
 
 Bart asked to work through the open items of `TODO.md`, one commit per item. C1–C17
-and T7–T19 are done, except T5. Pushed up to `b9db73e`; later commits wait until Bart asks.
+and T1–T19 are done. Pushed up to `22f84d8`; later commits wait until Bart asks.
 
 Bart's answers of December 2026 are worked in: `CalculateSize()` returns an error (`c747c81`),
 error codes are the same in every language (`c807ea1`), languages decode each other's output
 (`7c19f4c`), lengths are computed (`e8fba14`) and the ones that callers still give are checked.
+Rust's Input types hold only Input types, so that a computed value cannot be supplied at any depth.
 
-**Next:** T5: a nested struct with computed fields in a Rust input type should be its Input type. What is left of the known bugs at the top of
+**Next:** What is left of the known bugs at the top of
 `TODO.md` are limits that the generators refuse or fail on, except the lengths that are not
 checked. Without a decision needed: `vlq` positions without a match, the stack limit when
 encoding, the 2^depth cases, a Zig varlength length in a header.
