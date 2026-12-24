@@ -444,12 +444,17 @@ func (ctx *EncodingContext) WithByteOffset(offset int) *EncodingContext {
 }
 
 // SizeAt gives the encoded size of a value that starts at this byte of the message. That
-// matters for values with padding in them.
-func SizeAt(value interface{ CalculateSize() int }, start int) int {
-	if padded, ok := value.(interface{ CalculateSizeAt(start int) int }); ok {
-		return padded.CalculateSizeAt(start)
+// matters for values with padding in them. A union without a value has no size.
+func SizeAt(value any, start int) (int, error) {
+	switch sized := value.(type) {
+	case interface {
+		CalculateSizeAt(start int) (int, error)
+	}:
+		return sized.CalculateSizeAt(start)
+	case interface{ CalculateSize() (int, error) }:
+		return sized.CalculateSize()
 	}
-	return value.CalculateSize()
+	return 0, NewErrorf(ErrorInvalidValue, "cannot measure a union that holds %T", value)
 }
 
 // TrackArray adds an array of the struct this context was extended with. The

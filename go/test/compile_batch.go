@@ -536,6 +536,11 @@ func main() {
 				harness += "\t\t\t\tresult.Error = \"expected encode error but got none\"\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n"
+				// It may give the size without finding out, but no size without an error either
+				harness += fmt.Sprintf("\t\t\tif size, sizeErr := %s; size == 0 && sizeErr == nil {\n", sizeCall)
+				harness += "\t\t\t\tresult.Error = \"CalculateSize() hides the error\"\n"
+				harness += "\t\t\t\treturn\n"
+				harness += "\t\t\t}\n"
 				harness += "\t\t\tresult.Pass = true\n"
 				harness += "\t\t}()\n\n"
 				continue
@@ -597,8 +602,8 @@ func main() {
 				harness += "\t\t\t}\n"
 				harness += "\t\t\tresult.EncodedBytes = encoded\n\n"
 
-				harness += fmt.Sprintf("\t\t\tif size := %s; size != len(encoded) {\n", sizeCall)
-				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"CalculateSize() is %d for a value of %d bytes\", size, len(encoded))\n"
+				harness += fmt.Sprintf("\t\t\tif size, sizeErr := %s; sizeErr != nil || size != len(encoded) {\n", sizeCall)
+				harness += "\t\t\t\tresult.Error = fmt.Sprintf(\"CalculateSize() is %d (%v) for a value of %d bytes\", size, sizeErr, len(encoded))\n"
 				harness += "\t\t\t\treturn\n"
 				harness += "\t\t\t}\n\n"
 

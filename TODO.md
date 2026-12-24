@@ -16,9 +16,6 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   (`{ n: 3, items: [7] }` gives `03 07`). Decision for Bart: fail the encode, or let the
   generators compute such a field, which takes it out of the input types.
 
-- **Go `CalculateSize()` swallows encode errors** and returns 0. No generated encoder
-  uses it for a computed field.
-
 - **`sum_of_sizes` of an inline array or optional whose items depend on their place**
   (a back reference, or a varlength computed from `../`) is a generation error in
   every language but Zig. A field of a named type can be summed wherever it is.
