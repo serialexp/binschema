@@ -23,7 +23,7 @@ COPY packages/zod-metadata-extractor/src/ ./packages/zod-metadata-extractor/src/
 COPY packages/binschema/src/ ./packages/binschema/src/
 
 # Build workspace packages
-RUN pnpm -r --filter binschema... run build
+RUN pnpm -r --filter @serialexp/binschema... run build
 
 # Copy website source and repo assets
 COPY website/ ./website/

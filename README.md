@@ -12,15 +12,26 @@ Binary protocol schema definition and code generation tool. Define binary format
 
 ## Installation
 
+The package is published on Gothab, as `@serialexp/binschema`. Tell npm, pnpm or Bun where to find the `@serialexp` scope with a line in your project's `.npmrc`:
+
+```ini
+@serialexp:registry=https://gothab.io/api/v1/npm/serialexp/
+```
+
+Then install it, which gives you the `binschema` command:
+
 ```bash
-# Install dependencies
-npm install
+npm install @serialexp/binschema
+npx binschema help
+```
 
-# Build
-npm run build
+Versions up to 0.8.0 are on npmjs.com as `binschema`. Newer ones are only on Gothab.
 
-# Link globally (optional)
-npm link
+To work on BinSchema itself:
+
+```bash
+pnpm install
+pnpm build
 ```
 
 ## CLI Usage
@@ -382,7 +393,7 @@ in memory.
 Enable streaming codegen with the `generate_streaming` option:
 
 ```ts
-import { generateTypeScript } from "binschema";
+import { generateTypeScript } from "@serialexp/binschema";
 
 const code = generateTypeScript(schema, { generate_streaming: true });
 ```

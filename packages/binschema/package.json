@@ -1,5 +1,5 @@
 {
-  "name": "binschema",
+  "name": "@serialexp/binschema",
   "version": "0.8.0",
   "description": "Bit-level binary serialization schema and code generator",
   "type": "module",
@@ -48,6 +48,10 @@
   ],
   "author": "",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://gothab.io/api/v1/npm/serialexp/"
+  },
   "repository": "https://github.com/serialexp/binschema",
   "devDependencies": {
     "@types/node": "^24.7.1",
@@ -55,9 +59,9 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@serialexp/zod-metadata-extractor": "workspace:*",
     "json5": "^2.2.3",
     "kleur": "^4.1.5",
-    "zod": "^4.1.12",
-    "zod-metadata-extractor": "workspace:*"
+    "zod": "^4.1.12"
   }
 }

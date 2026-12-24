@@ -3,7 +3,7 @@
  *
  * @example
  * ```typescript
- * import { generateTypeScript, validateSchema } from 'binschema';
+ * import { generateTypeScript, validateSchema } from '@serialexp/binschema';
  *
  * const schema = {
  *   config: { endianness: 'big_endian' },

@@ -22,7 +22,7 @@ import {
   generateZig,
   BinarySchemaSchema,
   validateSchema,
-} from 'binschema';
+} from '@serialexp/binschema';
 
 // =============================================================================
 // Example Schemas

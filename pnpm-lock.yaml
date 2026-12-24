@@ -17,6 +17,9 @@ importers:
 
   packages/binschema:
     dependencies:
+      '@serialexp/zod-metadata-extractor':
+        specifier: workspace:*
+        version: link:../zod-metadata-extractor
       json5:
         specifier: ^2.2.3
         version: 2.2.3
@@ -26,9 +29,6 @@ importers:
       zod:
         specifier: ^4.1.12
         version: 4.1.12
-      zod-metadata-extractor:
-        specifier: workspace:*
-        version: link:../zod-metadata-extractor
     devDependencies:
       '@types/node':
         specifier: ^24.7.1
@@ -63,7 +63,7 @@ importers:
       '@codemirror/theme-one-dark':
         specifier: ^6.0.0
         version: 6.1.3
-      binschema:
+      '@serialexp/binschema':
         specifier: workspace:*
         version: link:../packages/binschema
       codemirror:

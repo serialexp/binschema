@@ -1,4 +1,4 @@
-// ABOUTME: Re-export metadata extraction from zod-metadata-extractor library
+// ABOUTME: Re-export metadata extraction from @serialexp/zod-metadata-extractor
 // ABOUTME: Provides binschema-specific type aliases and utilities
 
 import type { z } from "zod";
@@ -7,7 +7,7 @@ import {
   walkUnion as libWalkUnion,
   type ExtractedMetadata as LibExtractedMetadata,
   type FieldInfo as LibFieldInfo,
-} from "zod-metadata-extractor";
+} from "@serialexp/zod-metadata-extractor";
 
 /**
  * BinSchema-specific metadata interface

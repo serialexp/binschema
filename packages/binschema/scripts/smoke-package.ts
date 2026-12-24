@@ -91,19 +91,19 @@ try {
     name: "binschema-package-smoke",
     private: true,
     type: "module",
-    dependencies: { binschema: `file:${binschema}`, "zod-metadata-extractor": `file:${extractor}` },
+    dependencies: { "@serialexp/binschema": `file:${binschema}`, "@serialexp/zod-metadata-extractor": `file:${extractor}` },
     // The version binschema asks for may not be released yet.
-    overrides: { "zod-metadata-extractor": `file:${extractor}` },
+    overrides: { "@serialexp/zod-metadata-extractor": `file:${extractor}` },
   }));
   run("bun", ["install", "--no-save"], project);
-  const installed = join(project, "node_modules", "binschema");
+  const installed = join(project, "node_modules", "@serialexp", "binschema");
   if (existsSync(join(installed, "src"))) throw new Error("The package contains src/, so it takes itself for the repository");
   console.log("✓ installed");
 
   // The command has a node shebang; Bun stands in where Node is not installed.
   const js = Bun.which("node") ?? "bun";
   writeFileSync(join(project, "main.js"), [
-    'import * as binschema from "binschema";',
+    'import * as binschema from "@serialexp/binschema";',
     'for (const name of ["generateTypeScript", "validateSchema", "BitStreamEncoder", "registerCodec"]) {',
     '  if (typeof binschema[name] !== "function") throw new Error(`binschema does not export ${name}`);',
     "}",

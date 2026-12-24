@@ -1,5 +1,5 @@
 {
-  "name": "zod-metadata-extractor",
+  "name": "@serialexp/zod-metadata-extractor",
   "version": "0.8.0",
   "description": "Extract and work with metadata from Zod v4 schemas",
   "type": "module",
@@ -29,6 +29,10 @@
   ],
   "author": "",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://gothab.io/api/v1/npm/serialexp/"
+  },
   "repository": "https://github.com/serialexp/binschema",
   "peerDependencies": {
     "zod": "^4.0.0"

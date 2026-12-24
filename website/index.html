@@ -152,8 +152,11 @@
       <div class="container">
         <h2>Installation</h2>
 
-        <h3>From npm</h3>
-        <pre><code class="language-bash">npm install binschema</code></pre>
+        <h3>From Gothab</h3>
+        <pre><code class="language-bash"># Where npm, pnpm and Bun find @serialexp packages
+echo "@serialexp:registry=https://gothab.io/api/v1/npm/serialexp/" &gt;&gt; .npmrc
+
+npm install @serialexp/binschema</code></pre>
 
         <h3>Usage</h3>
         <div class="code-tabs">
@@ -183,7 +186,7 @@ binschema docs build --schema protocol.bschema.json --out docs.html</code></pre>
           </div>
 
           <div class="tab-panel" data-tab="api" hidden>
-            <pre><code class="language-typescript">import { generateTypeScript, generateGo, validateSchema } from 'binschema';
+            <pre><code class="language-typescript">import { generateTypeScript, generateGo, validateSchema } from '@serialexp/binschema';
 
 const schema = {
   config: { endianness: 'big_endian' },

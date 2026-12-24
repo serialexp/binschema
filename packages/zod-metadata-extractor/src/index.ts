@@ -1,4 +1,4 @@
-// ABOUTME: Main entry point for zod-metadata-extractor library
+// ABOUTME: Main entry point for @serialexp/zod-metadata-extractor
 // ABOUTME: Re-exports all public APIs and types
 
 export {

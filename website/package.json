@@ -13,7 +13,7 @@
     "vite": "^7.1.8"
   },
   "dependencies": {
-    "binschema": "workspace:*",
+    "@serialexp/binschema": "workspace:*",
     "prismjs": "^1.30.0",
     "codemirror": "^6.0.0",
     "@codemirror/lang-json": "^6.0.0",

@@ -2,7 +2,7 @@
   "lockfileVersion": 1,
   "workspaces": {
     "": {
-      "name": "zod-metadata-extractor",
+      "name": "@serialexp/zod-metadata-extractor",
       "devDependencies": {
         "@types/bun": "latest",
         "typescript": "^5.0.0",

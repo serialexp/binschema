@@ -1,17 +1,19 @@
 # Working through TODO.md
 
 Bart asked to work through the open items of `TODO.md`, one commit per item. C1–C17
-and T1–T19 are done. Pushed up to `22f84d8`; later commits wait until Bart asks.
+and T1–T19 are done. Everything is pushed.
 
 Bart's answers of December 2026 are worked in: `CalculateSize()` returns an error (`c747c81`),
 error codes are the same in every language (`c807ea1`), languages decode each other's output
 (`7c19f4c`), lengths are computed (`e8fba14`) and the ones that callers still give are checked.
 Rust's Input types hold only Input types, so that a computed value cannot be supplied at any depth.
 
-**Releases** are made on Gothab by `.gothab/workflows/ci.yml` (just-release, npm with the
-`NPM_TOKEN` secret). 0.8.0 is on npm but was never tagged: `v0.8.0` belongs on `a1eca9b`.
-Without that tag just-release 0.20.0 takes 0.7.0 for the last version, because it only looks
-for a release commit in the last 100.
+**Releases** are made on Gothab by `.gothab/workflows/ci.yml` (just-release) and published to
+Gothab's npm registry, as `@serialexp/binschema` and `@serialexp/zod-metadata-extractor`.
+Bart decided this in December 2026: npm is ending direct publishing with tokens, and its
+trusted publishing does not accept Gothab. npmjs.com keeps the versions up to 0.8.0 under the
+old names. The first release this way is 0.9.0: check then that both install without a login.
+just-release 0.20.0 only looks for a release commit in the last 100, so keep the version tags.
 
 **Next:** What is left of the known bugs at the top of
 `TODO.md` are limits that the generators refuse or fail on, except the lengths that are not

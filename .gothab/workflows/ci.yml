@@ -6,13 +6,14 @@ name: CI
 #     the next version, from the conventional commits since the last release, and
 #     the changelogs.
 #   - Merging that PR puts a `release: X.Y.Z` commit on main. That publishes the
-#     packages to npm and creates the vX.Y.Z tag and release here.
+#     packages to Gothab's npm registry and creates the vX.Y.Z tag and release.
 #
 # Gothab exports main and the tags to GitHub. The workflow there tests too and
 # deploys the website, but releases nothing.
 #
-# Needs the NPM_TOKEN secret: npm's trusted publishing accepts GitHub and GitLab
-# only, so a job here publishes with a token, and without provenance.
+# Publishing needs no secret. The serialexp namespace has this file as a trusted
+# publisher of both packages, for pushes to main (`gt publisher list -N serialexp`),
+# so renaming the file or a package needs a new publisher.
 
 on:
   push:
@@ -92,7 +93,7 @@ jobs:
           echo "$RUNNER_TEMP/uv" >> "$GITHUB_PATH"
 
       - name: Test zod-metadata-extractor
-        run: pnpm --filter zod-metadata-extractor test
+        run: pnpm --filter @serialexp/zod-metadata-extractor test
 
       - name: Test every language
         run: just test
@@ -165,6 +166,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # What makes the job's own token good for publishing these.
+    publishes:
+      - registry: npm
+        package: '@serialexp/binschema'
+      - registry: npm
+        package: '@serialexp/zod-metadata-extractor'
     # Not the group of release-pr, where a later commit would take its place.
     concurrency:
       group: publish
@@ -178,7 +185,8 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-          registry-url: https://registry.npmjs.org
+          registry-url: https://gothab.io/api/v1/npm/serialexp/
+          scope: '@serialexp' # everything else still comes from npmjs
 
       - uses: oven-sh/setup-bun@v2
 
@@ -188,14 +196,14 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # Not left to just-release, which would ask for provenance: npm refuses that
-      # from here. just-release finds `pnpm publish`, spelled like that, in this file
-      # and then only creates the release. Versions that npm has already are skipped,
-      # so a run that failed halfway can run again.
-      - name: Publish to npm
+      # Not left to just-release, which fails on a version that is there already.
+      # This skips those, so a run that failed halfway can run again. just-release
+      # finds `pnpm publish`, spelled like that, in this file and then only creates
+      # the release.
+      - name: Publish to Gothab
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: pnpm publish -r --access public --no-git-checks
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm publish -r --no-git-checks
 
       - name: Create the tag and the release
         env:

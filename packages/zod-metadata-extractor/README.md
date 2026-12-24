@@ -1,4 +1,4 @@
-# zod-metadata-extractor
+# @serialexp/zod-metadata-extractor
 
 Extract and work with metadata from Zod v4 schemas. Perfect for generating documentation, building schema introspection tools, or creating code generators.
 
@@ -15,17 +15,24 @@ Extract and work with metadata from Zod v4 schemas. Perfect for generating docum
 
 ## Installation
 
+The package is published on Gothab. Tell npm, pnpm or Bun where to find the
+`@serialexp` scope with a line in your project's `.npmrc`:
+
+```ini
+@serialexp:registry=https://gothab.io/api/v1/npm/serialexp/
+```
+
 ```bash
-npm install zod-metadata-extractor
+npm install @serialexp/zod-metadata-extractor
 # or
-bun add zod-metadata-extractor
+bun add @serialexp/zod-metadata-extractor
 ```
 
 ## Quick Start
 
 ```typescript
 import { z } from "zod";
-import { extractMetadata, extractFields, walkUnion } from "zod-metadata-extractor";
+import { extractMetadata, extractFields, walkUnion } from "@serialexp/zod-metadata-extractor";
 
 // Extract metadata from a simple schema
 const UserSchema = z.object({
