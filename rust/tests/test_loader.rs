@@ -74,7 +74,7 @@ fn test_primitive_suite_structure() {
 
     // Find a uint8 test as an example
     let uint8_file = test_files.iter()
-        .find(|p| p.file_name().unwrap().to_str().unwrap().contains("uint8.test"))
+        .find(|path| path.ends_with("uint8.test.json"))
         .expect("Should find uint8 test file");
 
     let suite = load_test_suite(uint8_file).expect("Should load uint8 suite");
