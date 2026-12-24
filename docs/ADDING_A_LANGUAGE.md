@@ -764,7 +764,10 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     length, and the corpus cases do not give one. More structs have an input type of
     their own through it, also ones with `instances`: a value made to be encoded has no
     instance to give, so those are optional in the generated type. Suites
-    `implied_lengths`, `implied_byte_budget`, `implied_header_lengths`.
+    `implied_lengths`, `implied_byte_budget`, `implied_header_lengths`. A length that
+    does stay the caller's has to be checked: `statedLength` (`src/generators/stated-length.ts`)
+    gives it as a count expression over the struct that is being encoded. Check a size in
+    bytes after the write, and not in a run that only measures. Suites `stated_length_*`.
 
 ### Zig-specific
 

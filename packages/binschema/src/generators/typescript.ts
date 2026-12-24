@@ -11,7 +11,7 @@ import { getFieldDocumentation, generateJSDoc } from "./typescript/documentation
 import { assertNever, isBuiltinFieldType } from "../schema/field-types.js";
 import { nestingTypes } from "./recursion.js";
 import { fixedWidthOf } from "./measurable-size.js";
-import { convertConditionalToTypeScript, convertCountToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, generatePresenceCheck, isFieldConditional } from "./typescript/conditional.js";
+import { convertConditionalToTypeScript, convertCountToTypeScript, convertWhenToTypeScript, EXPRESSION_HELPERS, generatePresenceCheck, isFieldConditional, statedArguments } from "./typescript/conditional.js";
 import {
   generateEncodeBitfield,
   generateDecodeBitfield
@@ -46,7 +46,8 @@ import {
   schemaUsesCompression
 } from "./typescript/compressed-support.js";
 import { isPointedTo, needsEncodeContext, pointsToLatest } from "./encode-context.js";
-import { mayMeasureItself, placedSizeFields } from "./length-target.js";
+import { mayMeasureItself, measuresInContext, placedSizeFields, usesEncodeContext } from "./length-target.js";
+import { statedLength } from "./stated-length.js";
 import { backReferenceKey, fieldSizeVar, generateContextInterface, generateFieldSizes, generateHeldContents, generateHeldWrite, generateNestedContext, nestedContextArgument, nestedContextVar, trialCondition } from "./typescript/encode-context.js";
 import { generateInterfaces, getFieldTypeScriptType as getFieldTypeScriptTypeFromInterface } from "./typescript/interface-generation.js";
 import { generateStreamingWrappers } from "./typescript/streaming-codegen.js";
@@ -1001,7 +1002,21 @@ function generateEncodeField(
   const valuePath = `value.${fieldName}`;
 
   // generateEncodeFieldCore handles both conditional and non-conditional fields
-  return generateEncodeFieldCore(field, schema, globalEndianness, valuePath, indent, undefined, undefined, contextVar, addTraceLogs);
+  return generateEncodeFieldCore(field, schema, globalEndianness, valuePath, indent, undefined, undefined, contextVar, addTraceLogs,
+    (code, at) => withStatedLength(field, allFields, schema, contextVar, at, code));
+}
+
+/** The code that writes a field, with a check that it has the length that the caller states for it. */
+function withStatedLength(field: Field, fields: Field[], schema: BinarySchema, contextVar: string, indent: string, code: string): string {
+  const stated = statedLength(field, fields, schema);
+  if (!stated) return code;
+  const length = statedArguments(stated, "value");
+  if (stated.unit === "items") return `${indent}__bs_check_count(${length}, value.${field.name}.length);\n${code}`;
+  const start = uniqueName(`${field.name}_from`);
+  // While a value is only measured, what it takes from around it may not be known yet
+  const unlessMeasuring = usesEncodeContext(field, schema) && measuresInContext(schema) ? `if (!${contextVar}.measuring) ` : "";
+  return `${indent}const ${start} = this.bitPosition;\n${code}`
+    + `${indent}${unlessMeasuring}__bs_check_size(${length}, this.bitPosition - ${start});\n`;
 }
 
 /**
@@ -1034,7 +1049,9 @@ function generateEncodeFieldCore(
   typeName?: string,
   containingFields?: Field[],
   contextVar: string = "context",
-  addTraceLogs: boolean = false
+  addTraceLogs: boolean = false,
+  /** What to put around the code that writes the value. */
+  around: (code: string, indent: string) => string = (code) => code
 ): string {
   if (!('type' in field)) return "";
 
@@ -1072,11 +1089,11 @@ function generateEncodeFieldCore(
     const tsCondition = convertConditionalToTypeScript(condition, basePath, containingFields && { fields: containingFields, schema });
     code += `${indent}if (${tsCondition}) {\n`;
     code += generatePresenceCheck(field, valuePath, `${indent}  `);
-    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", contextVar);
+    code += around(generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent + "  ", contextVar), indent + "  ");
     code += `${indent}}\n`;
   }
   else {
-    code += generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent, contextVar);
+    code += around(generateEncodeFieldCoreImpl(field, schema, globalEndianness, valuePath, indent, contextVar), indent);
   }
 
   if (shouldLog) {

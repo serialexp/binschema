@@ -162,3 +162,23 @@ func (a Int) Count(expression string) (int, error) {
 	}
 	return int(a.magnitude), nil
 }
+
+// CheckCount refuses a number of items that is not a, the value of the expression that
+// states how many there are.
+func (a Int) CheckCount(expression string, items int) error {
+	stated, err := a.Count(expression)
+	if err == nil && stated != items {
+		err = NewErrorf(ErrorInvalidValue, "'%s' is %d, but there are %d items", expression, stated, items)
+	}
+	return err
+}
+
+// CheckSize refuses a number of bits that is not that of a bytes, the value of the
+// expression that states how many there are.
+func (a Int) CheckSize(expression string, bits int) error {
+	stated, err := a.Count(expression)
+	if err == nil && (bits%8 != 0 || stated != bits/8) {
+		err = NewErrorf(ErrorInvalidValue, "'%s' is %d, but there are %d bits", expression, stated, bits)
+	}
+	return err
+}

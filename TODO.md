@@ -9,10 +9,11 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
 
-- **An encoder writes a length that is the caller's to give as it is**, also when it
-  contradicts the data, and then no decoder reads the result. Lengths are computed
-  (`src/schema/implied-lengths.ts`), except where several fields or a condition depend on
-  one, its type cannot hold it, or it is further out. Those have to be checked.
+- **An encoder does not check every length that the caller gives.** Those in the same
+  struct are computed (`src/schema/implied-lengths.ts`) or checked
+  (`src/generators/stated-length.ts`). Not checked: one found through `_root.` or further
+  out (DNS `qdcount`), one for an array inside an optional or another array (rows that
+  share a width), and a `count_expr` with a computed field in it.
 
 - **`sum_of_sizes` of an inline array or optional whose items depend on their place**
   (a back reference, or a varlength computed from `../`) is a generation error in

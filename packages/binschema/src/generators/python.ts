@@ -13,7 +13,8 @@ import { missingConditionalMessage, needsConditionalValue } from "./conditional-
 import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
-import { convertConditionalToPython, convertCountToPython, convertWhenToPython } from "./python-expression.js";
+import { convertConditionalToPython, convertCountToPython, convertWhenToPython, statedArguments } from "./python-expression.js";
+import { statedLength } from "./stated-length.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, definitionContextNeeds, encodeContextNeeds, finalType, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedFields, positionedPaths, selectedArrays } from "./encode-context.js";
 import { fixedWidthOf, hasPadding } from "./measurable-size.js";
@@ -266,7 +267,17 @@ function generateFieldEncode(field: any, valuePath: string, indent: string, endi
     return code;
   }
 
-  return code + generateValueEncode(field, fieldAccess, indent, endianness, schema, bitOrder);
+  const encode = generateValueEncode(field, fieldAccess, indent, endianness, schema, bitOrder);
+  const stated = field.const === undefined ? statedLength(field, parentFields, schema) : undefined;
+  if (!stated) return code + encode;
+
+  // It has to have the length that the caller states for it
+  const length = statedArguments(stated, valuePath.split('.')[0]);
+  if (stated.unit === "items") return `${code}${indent}_expr.check_count(${length}, len(${fieldAccess}))\n${encode}`;
+  const { references, offsets } = definitionContextNeeds(field, schema);
+  return `${code}${indent}_from_${field.name} = encoder.bit_position\n${encode}`
+    // While a value is only measured, what it takes from around it may not be known yet
+    + `${indent}${references || offsets ? "if not _ctx.trial_mode: " : ""}_expr.check_size(${length}, encoder.bit_position - _from_${field.name})\n`;
 }
 
 /** Generate the Python code that encodes the value `fieldAccess` as the type of a field, which may be that in an optional. */

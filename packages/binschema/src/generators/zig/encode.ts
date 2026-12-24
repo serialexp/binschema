@@ -1,7 +1,8 @@
 // ABOUTME: Field-level encode emission for the Zig generator.
 // ABOUTME: Phase 2: primitives, bit fields, strings, bytes, byte-aligned arrays, struct refs.
 
-import { translateConditional } from "./expression.js";
+import { translateConditional, translateCountValue } from "./expression.js";
+import { statedLength } from "../stated-length.js";
 import { RT, ENC, CTX } from "./context.js";
 import { zigFieldLocal, zigFieldName, zigTypeName, uniqueVar } from "./naming.js";
 import {
@@ -106,7 +107,7 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
     return [
       `${indent}if (${cond}) {`,
       `${indent}    const ${value} = ${path} orelse return error.InvalidValue;`,
-      ...emitEncodeValue(unconditional, value, ctx, indent + "    "),
+      ...withStatedLength(field, value, ctx, indent + "    ", emitEncodeValue(unconditional, value, ctx, indent + "    ")),
       `${indent}}`,
     ];
   }
@@ -116,7 +117,21 @@ export function generateFieldEncode(field: any, ctx: EmitCtx, indent = "        
   if (field.const !== undefined) return emitConstEncode(field, ctx, indent);
   const fname = zigFieldName(field.name);
   const value = `${ctx.selfPath}.${fname}`;
-  return emitEncodeValue(field, value, ctx, indent);
+  return withStatedLength(field, value, ctx, indent, emitEncodeValue(field, value, ctx, indent));
+}
+
+/** The statements that write a field, with a check that it has the length that the caller states for it. */
+function withStatedLength(field: any, value: string, ctx: EmitCtx, indent: string, lines: string[]): string[] {
+  const stated = statedLength(field, ctx.fields, ctx.schema);
+  if (!stated) return lines;
+  const length = translateCountValue(stated.expression, ctx.selfPath, ctx.fields, ctx.schema);
+  if (stated.unit === "items") return [`${indent}try ${RT}.expr.checkCount(${length}, ${value}.len);`, ...lines];
+  const start = uniqueVar("_from");
+  return [
+    `${indent}const ${start} = ${ENC}.bitPosition();`,
+    ...lines,
+    `${indent}try ${RT}.expr.checkSize(${length}, ${ENC}.bitPosition() - ${start});`,
+  ];
 }
 
 /**

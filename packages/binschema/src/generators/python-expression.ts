@@ -6,6 +6,7 @@ import {
   parseCondition, parseCount, resolveCondition,
   type ComparisonOperator, type Condition, type Operand,
 } from "../schema/expression.js";
+import type { StatedLength } from "./stated-length.js";
 
 const OPERATIONS = { "+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem", "&": "and_", "|": "or_", "^": "xor" } as const;
 
@@ -68,4 +69,9 @@ export function convertWhenToPython(when: string, value: string, isNumber: boole
 /** The Python for a `count_expr` over the fields in the dict `basePath`: an int, or it raises. */
 export function convertCountToPython(expression: string, basePath: string): string {
   return `_expr.count(${operandToPython(parseCount(expression), accessIn(basePath))}, ${JSON.stringify(expression)})`;
+}
+
+/** The arguments that tell the runtime about a stated length: its value in the dict `basePath`, and its expression. */
+export function statedArguments({ expression }: StatedLength, basePath: string): string {
+  return `${operandToPython(parseCount(expression), accessIn(basePath))}, ${JSON.stringify(expression)}`;
 }

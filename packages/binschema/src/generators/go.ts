@@ -15,12 +15,13 @@ import { missingConditionalMessage, needsConditionalValue } from "./conditional-
 import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
 import { constMismatchMessage } from "./const-message.js";
-import { convertConditionalToGo, convertWhenToGo, goCount, goCountValue } from "./go-expression.js";
+import { convertConditionalToGo, convertWhenToGo, goCheckStated, goCount, goCountValue } from "./go-expression.js";
 import { minArrayItemBits } from "./min-encoded-bits.js";
 import { arrayDefinition, arraysNamed, contextReferencedNames, definitionContextNeeds, encodeContextNeeds, hasBackReferences, isPointedTo, isRequiredPointer, needsEncodeContext, pointsToLatest, positionedArrays, positionedPaths, selectedArrays } from "./encode-context.js";
 import { nestingTypes } from "./recursion.js";
+import { statedLength } from "./stated-length.js";
 import { readsRoot, rootFields, rootPath, rootPathsBelow } from "./root-values.js";
-import { type MeasuredParentField, fieldOfType, hasEncodedLength, heldFields, isLeftOutOfTrials, isMeasuredBeforeWritten, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition } from "./length-target.js";
+import { type MeasuredParentField, fieldOfType, hasEncodedLength, heldFields, isLeftOutOfTrials, isMeasuredBeforeWritten, isNumberField, isPathIntoSibling, isPlacedItem, itemsMayMeasure, lengthTargetEncoding, mayMeasureItself, measuresItems, measuredParentFields, measuresInContext, optionalValue, parentPath, parentTargetPaths, pathSteps, placedSizeFields, usesEncodeContext, withoutCondition } from "./length-target.js";
 import { bitWidthOf, fieldsBeforeValue, fixedWidthOf, joinBitRuns, dependsOnSurroundings, hasPadding, isMeasuredByEncoding, mayStartMidByte, measurableFields, measuredSibling, mustEncodeToMeasure, refusePaddingBehindLength } from "./measurable-size.js";
 
 /**
@@ -2982,7 +2983,7 @@ function generateEncodeField(
       lines.push(`${indent}\t}`);
     }
     const innerLines = generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent + "\t", schema);
-    lines.push(...innerLines);
+    lines.push(...withStatedLength(field, fieldName, containingTypeName, schema, indent + "\t", innerLines));
     lines.push(`${indent}}`);
     return lines;
   }
@@ -2992,7 +2993,26 @@ function generateEncodeField(
     return generateEncodeOptional(field as any, fieldName, endianness, runtimeEndianness, indent, schema);
   }
 
-  return generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent, schema);
+  return withStatedLength(field, fieldName, containingTypeName, schema, indent,
+    generateEncodeFieldImpl(field, fieldName, endianness, runtimeEndianness, indent, schema));
+}
+
+/** The lines that write a field, with a check that it has the length that the caller states for it. */
+function withStatedLength(field: Field, value: string, typeName: string | undefined, schema: BinarySchema | undefined, indent: string, lines: string[]): string[] {
+  const fields = structFields(typeName, schema);
+  const stated = schema && statedLength(field, fields, schema);
+  if (!stated) return lines;
+  if (stated.unit === "items") return [...goCheckStated(stated, `len(${value})`, "m", fields, schema, typeName, indent), ...lines];
+  const start = `${toGoFieldName(field.name)}_from`;
+  const check = (at: string) => goCheckStated(stated, `encoder.BitPosition()-${start}`, "m", fields, schema, typeName, at);
+  return [
+    `${indent}${start} := encoder.BitPosition()`,
+    ...lines,
+    // While a value is only measured, what it takes from around it may not be known yet
+    ...(usesEncodeContext(field, schema) && measuresInContext(schema)
+      ? [`${indent}if !childCtx.IsMeasuring() {`, ...check(indent + "\t"), `${indent}}`]
+      : check(indent)),
+  ];
 }
 
 /**

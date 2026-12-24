@@ -86,6 +86,16 @@ pub fn count(value: ?i128) Error!usize {
     return std.math.cast(usize, value orelse return error.InvalidValue) orelse error.InvalidValue;
 }
 
+/// Refuses a number of items that is not the one that `value`, a `count_expr`, states.
+pub fn checkCount(value: ?i128, items: usize) Error!void {
+    if (try count(value) != items) return error.InvalidValue;
+}
+
+/// Refuses a number of bits that is not that of the bytes that `value`, a `count_expr`, states.
+pub fn checkSize(value: ?i128, size_in_bits: u64) Error!void {
+    if (size_in_bits % 8 != 0 or try count(value) != size_in_bits / 8) return error.InvalidValue;
+}
+
 const testing = std.testing;
 
 test "exact up to the limit" {
@@ -128,4 +138,14 @@ test "a count is not negative" {
     try testing.expectEqual(3, try count(3));
     try testing.expectError(error.InvalidValue, count(null));
     try testing.expectError(error.InvalidValue, count(-1));
+}
+
+test "a stated length is that of the data" {
+    try checkCount(3, 3);
+    try checkSize(3, 24);
+    try testing.expectError(error.InvalidValue, checkCount(3, 2));
+    try testing.expectError(error.InvalidValue, checkCount(-1, 0));
+    try testing.expectError(error.InvalidValue, checkSize(3, 25));
+    try testing.expectError(error.InvalidValue, checkSize(3, 16));
+    try testing.expectError(error.InvalidValue, checkSize(null, 0));
 }

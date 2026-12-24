@@ -633,7 +633,7 @@
             <li>Use count-prefixed when all elements are the same fixed size. Use byte-length-prefixed when elements have variable sizes.</li>
             <li>For inline count (no separate field), use <code>"kind": "length_prefixed"</code> with <code>"length_type": "uint16"</code> &mdash; the count prefix is built into the array.</li>
             <li>The <code>length_field</code> supports dot notation for nested references: <code>"length_field": "header.num_records"</code>.</li>
-            <li>The <code>computed</code> on a field that a <code>length_field</code> or <code>byte_budget</code> names is implied. Such a field is only yours to supply when several fields use it, or a condition or union tag depends on it.</li>
+            <li>The <code>computed</code> on a field that a <code>length_field</code> or <code>byte_budget</code> names is implied. Such a field is only yours to supply when several fields use it, or a condition or union tag depends on it. Encoding fails if it is not the length of the data.</li>
           </ul>
         </div>
       </article>

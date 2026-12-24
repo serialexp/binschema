@@ -1,15 +1,16 @@
 # Working through TODO.md
 
 Bart asked to work through the open items of `TODO.md`, one commit per item. C1–C17
-and T7–T19 are done except T8 and T15, which need a decision by Bart, and T4/T5, which
-are for Bart to close. The follow-ups below the items are next. Pushed up to `b9db73e`;
-later commits wait until Bart asks.
+and T7–T19 are done, except that T4/T5 are for Bart to close. Pushed up to `b9db73e`; later commits wait until Bart asks.
 
-**Next:** what is left of the known bugs at the top of `TODO.md` are limits that the
-generators refuse or fail on, except the supplied lengths (silent). That one, Go `CalculateSize()`,
-T4/T5, T8 and T15 wait for a decision by Bart. Last commit of this run: nested padding, `7d3d1f6`,
-with all five languages passing. Without a decision needed: `vlq` positions without a match,
-the stack limit when encoding, the 2^depth cases, a Zig varlength length in a header.
+Bart's answers of December 2026 are worked in: `CalculateSize()` returns an error (`c747c81`),
+error codes are the same in every language (`c807ea1`), languages decode each other's output
+(`7c19f4c`), lengths are computed (`e8fba14`) and the ones that callers still give are checked.
+
+**Next:** T4/T5 wait for Bart to close them. What is left of the known bugs at the top of
+`TODO.md` are limits that the generators refuse or fail on, except the lengths that are not
+checked. Without a decision needed: `vlq` positions without a match, the stack limit when
+encoding, the 2^depth cases, a Zig varlength length in a header.
 
 ---
 

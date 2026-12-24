@@ -249,7 +249,8 @@ Encoders compute the field that a `length_field` or `byte_budget` names, so it i
 (`computed: { "type": "count_of" | "length_of", ... }` is implied). It stays an input when several fields
 take their length from it, when a condition or a union tag depends on it, when its type is not
 `uint8`-`uint64` or `varlength`, when its header struct is conditional or used in several places, and when it
-is found through `_root.` or in a struct further out.
+is found through `_root.` or in a struct further out. A length that stays an input has to be that of the
+data, or encoding fails with `INVALID_VALUE` (not checked for a struct further out).
 
 **`computed_count`** - Element count computed from an expression:
 ```json5

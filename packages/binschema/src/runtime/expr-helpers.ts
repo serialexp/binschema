@@ -123,6 +123,20 @@ export function __bs_false(value: unknown): boolean {
   return isThere(value) && !value;
 }
 
+/** Refuse a number of items that is not the one that `expression`, with this `value`, states. */
+export function __bs_check_count(value: unknown, expression: string, items: number): void {
+  const stated = __bs_count(value, expression);
+  if (stated === items) return;
+  throw new BinSchemaError(ErrorCode.INVALID_VALUE, `'${expression}' is ${stated}, but there are ${items} items`);
+}
+
+/** Refuse a number of bits that is not that of the bytes that `expression`, with this `value`, states. */
+export function __bs_check_size(value: unknown, expression: string, bits: number): void {
+  const stated = __bs_count(value, expression);
+  if (stated === bits / 8) return;
+  throw new BinSchemaError(ErrorCode.INVALID_VALUE, `'${expression}' is ${stated}, but there are ${bits / 8} bytes`);
+}
+
 /** The value of a `count_expr`, which has to be a count. */
 export function __bs_count(value: unknown, expression: string): number {
   const count = Number(integer(value) ?? NaN);

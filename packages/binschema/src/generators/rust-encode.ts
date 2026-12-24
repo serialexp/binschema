@@ -18,7 +18,8 @@ import { arrayDefinition, isPointedTo, isRequiredPointer, pointsToLatest } from 
 import { fieldByPath, fieldsOf, heldFields, holdsEncodedSize, isNumberField, isPathIntoSibling, isPlacedItem, measuredParentFields, measuredParentPaths, measuresItems, pathSteps, placedSizeFields, summedContent } from "./length-target.js";
 import { hasPadding, refusePaddingBehindLength } from "./measurable-size.js";
 import { fieldAlignments, itemsAligned } from "./rust-alignment.js";
-import { convertConditionalToRust, isFieldConditional, isOptionByCondition } from "./rust-expression.js";
+import { convertConditionalToRust, isFieldConditional, isOptionByCondition, rustCountValue } from "./rust-expression.js";
+import { statedLength } from "./stated-length.js";
 import {
   inlineEnumName, mapBitOrder, mapEndianness, mapPrimitiveToRustType, rustConstItems, rustStringLiteral, toRustFieldName, toRustTypeName,
 } from "./rust-names.js";
@@ -625,7 +626,27 @@ function encodeField(field: Field, aligned: boolean, scope: EncodeScope, indent:
   }
 
   const valueScope = { ...scope, context: contextFor(field, scope) };
-  return onValue(field, scope, indent, (place, inner) => encodeValue(field, place, valueScope, inner, aligned));
+  return onValue(field, scope, indent, (place, inner) =>
+    withStatedLength(field, place, scope, inner, encodeValue(field, place, valueScope, inner, aligned)));
+}
+
+/** The statements that write the value of a field, with a check that it has the length that the caller states for it. */
+function withStatedLength(field: Field, place: string, scope: EncodeScope, indent: string, lines: string[]): string[] {
+  const { fields, schema, base } = scope;
+  const stated = statedLength(field, fields, schema);
+  if (!stated) return lines;
+  const value = rustCountValue(stated.expression, fields, schema, `${base}.`);
+  const check = (kind: "count" | "size", actual: string) =>
+    `binschema_runtime::expr::check_${kind}(${value.startsWith("if ") ? `{ ${value} }` : value}, ${JSON.stringify(stated.expression)}, ${actual})?;`;
+  if (stated.unit === "items") return [`${indent}${check("count", `${receiver(place)}.len()`)}`, ...lines];
+  const start = `${field.name}_from`;
+  const checkSize = check("size", `encoder.bit_offset() - ${start}`);
+  return [
+    `${indent}let ${start} = encoder.bit_offset();`,
+    ...lines,
+    // While a value is only measured, what it takes from around it may not be known yet
+    `${indent}${takesContext(contextNeeds(field, schema)) ? `if !${scope.context.replace(/^&/, "")}.is_measuring() { ${checkSize} }` : checkSize}`,
+  ];
 }
 
 /** The statements of `emit` on the value of a field, if it is there. */

@@ -7,6 +7,7 @@ import {
   type ComparisonOperator, type Condition, type Operand,
 } from "../../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "../conditional-value.js";
+import type { StatedLength } from "../stated-length.js";
 
 /** Whether the field is only there when its `conditional` holds. */
 export function isFieldConditional(field: Field): boolean {
@@ -25,6 +26,7 @@ const COMPARISONS: Record<ComparisonOperator, string> = {
 /** The functions of `runtime/expr-helpers.ts` that generated code may call. */
 export const EXPRESSION_HELPERS: readonly string[] = [
   ...Object.values(OPERATIONS), ...Object.values(COMPARISONS), "__bs_true", "__bs_false", "__bs_count",
+  "__bs_check_count", "__bs_check_size",
 ];
 
 /** The code that reads the field at a path, `undefined` when it is not there. */
@@ -89,6 +91,11 @@ export function convertWhenToTypeScript(when: string, value: string, isNumber: b
 /** The TypeScript for a `count_expr` over the fields of the object at `basePath`: a number, or it throws. */
 export function convertCountToTypeScript(expression: string, basePath: string): string {
   return `__bs_count(${operandToTypeScript(parseCount(expression), accessIn(basePath))}, ${JSON.stringify(expression)})`;
+}
+
+/** The arguments that tell the runtime about a stated length: its value in the object at `basePath`, and its expression. */
+export function statedArguments({ expression }: StatedLength, basePath: string): string {
+  return `${operandToTypeScript(parseCount(expression), accessIn(basePath))}, ${JSON.stringify(expression)}`;
 }
 
 /** Code that refuses a value without this field, for where its condition holds. */

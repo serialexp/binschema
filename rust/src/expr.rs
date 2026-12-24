@@ -105,6 +105,25 @@ pub fn count(value: Option<i128>, expression: &str) -> Result<usize> {
         .map_err(|_| BinSchemaError::InvalidValue(format!("count '{expression}' is {value}")))
 }
 
+/// Refuses a number of items that is not the one that `expression`, with this `value`, states.
+pub fn check_count(value: Option<i128>, expression: &str, items: usize) -> Result<()> {
+    let stated = count(value, expression)?;
+    if stated == items {
+        return Ok(());
+    }
+    Err(BinSchemaError::InvalidValue(format!("'{expression}' is {stated}, but there are {items} items")))
+}
+
+/// Refuses a number of bits that is not that of the bytes that `expression`, with this `value`,
+/// states.
+pub fn check_size(value: Option<i128>, expression: &str, bits: usize) -> Result<()> {
+    let stated = count(value, expression)?;
+    if bits % 8 == 0 && stated == bits / 8 {
+        return Ok(());
+    }
+    Err(BinSchemaError::InvalidValue(format!("'{expression}' is {stated}, but there are {bits} bits")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +178,21 @@ mod tests {
         assert_eq!(count(Some(3), "n").unwrap(), 3);
         for value in [None, Some(-1)] {
             assert!(matches!(count(value, "n"), Err(BinSchemaError::InvalidValue(_))));
+        }
+    }
+
+    #[test]
+    fn a_stated_length_is_that_of_the_data() {
+        assert!(check_count(Some(3), "n", 3).is_ok());
+        assert!(check_size(Some(3), "n", 24).is_ok());
+        for result in [
+            check_count(Some(3), "n", 2),
+            check_count(Some(-1), "n", 0),
+            check_size(Some(3), "n", 25),
+            check_size(Some(3), "n", 16),
+            check_size(None, "n", 0),
+        ] {
+            assert!(matches!(result, Err(BinSchemaError::InvalidValue(_))));
         }
     }
 }

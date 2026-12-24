@@ -105,3 +105,15 @@ def count(value, expression):
     if value < 0:
         raise BinSchemaError(ErrorCode.INVALID_VALUE, f"count '{expression}' is {value}")
     return int(value)
+
+
+def check_count(value, expression, items):
+    """Refuse a number of items that is not the one that ``expression`` states."""
+    if count(value, expression) != items:
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"'{expression}' is {value}, but there are {items} items")
+
+
+def check_size(value, expression, bits):
+    """Refuse a number of bits that is not that of the bytes that ``expression`` states."""
+    if count(value, expression) * 8 != bits:
+        raise BinSchemaError(ErrorCode.INVALID_VALUE, f"'{expression}' is {value}, but there are {bits / 8:g} bytes")

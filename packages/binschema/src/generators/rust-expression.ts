@@ -150,10 +150,13 @@ export function rustDiscriminator(path: string, fields: Field[], schema: BinaryS
   return { value: accessIn("", schema)(target), type: target.type };
 }
 
-/** The value of a `count_expr` over decoded fields as an `Option<i128>`: None without the fields that it needs. */
-export function rustCountValue(expression: string, fields: Field[], schema: BinarySchema): string {
+/**
+ * The value of a `count_expr` as an `Option<i128>`: None without the fields that it needs.
+ * `base` is that of `accessIn`, by default for decoded fields.
+ */
+export function rustCountValue(expression: string, fields: Field[], schema: BinarySchema, base = ""): string {
   const { count, present } = resolveCount(expression, fields, schema);
-  const access = accessIn("", schema);
+  const access = accessIn(base, schema);
   const value = optionOperand(count, access);
   const needed = present.map((condition) => conditionToRust(condition, access, present.length > 1)).join(" && ");
   return needed ? `if ${needed} { ${value} } else { None }` : value;

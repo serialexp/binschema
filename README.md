@@ -127,6 +127,10 @@ The field stays a value that you give when it cannot follow from one other field
 - it is in a header struct that is conditional or used in several places
 - it is found through `_root.` or in a struct further out
 
+A length that you give has to be that of the data, or encoding fails with `INVALID_VALUE`.
+The same goes for the fields in a `count_expr`. Encoders do not check a length in a struct
+further out, nor one for an array inside an optional or inside another array.
+
 ### Array Transforms
 
 The optional `transform` slot rewrites how array elements are laid out on the

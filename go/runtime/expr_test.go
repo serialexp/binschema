@@ -98,3 +98,19 @@ func TestIntCount(t *testing.T) {
 		}
 	}
 }
+
+func TestIntChecks(t *testing.T) {
+	for _, failure := range []error{IntOf(3).CheckCount("a", 3), IntOf(3).CheckSize("a", 24)} {
+		if failure != nil {
+			t.Error(failure)
+		}
+	}
+	for _, failure := range []error{
+		IntOf(3).CheckCount("a", 2), IntOf(-1).CheckCount("a", 0), Int{}.CheckCount("a", 0),
+		IntOf(3).CheckSize("a", 25), IntOf(3).CheckSize("a", 16), IntOf(-1).CheckSize("a", 0),
+	} {
+		if err, ok := failure.(*BinSchemaError); !ok || err.Code != ErrorInvalidValue {
+			t.Errorf("got %v, want %s", failure, ErrorInvalidValue)
+		}
+	}
+}

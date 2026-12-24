@@ -6,6 +6,7 @@ import {
   comparesStrings, fitsFieldType, resolveCondition, resolveCount, resolveWhen,
   type ComparisonOperator, type Condition, type Operand, type ResolvedPath, type ScalarType,
 } from "../schema/expression.js";
+import type { StatedLength } from "./stated-length.js";
 import { goFieldIsPointer, isStringTypeAlias, toGoFieldName } from "./go.js";
 
 const OPERATIONS = { "+": "Add", "-": "Sub", "*": "Mul", "/": "Div", "%": "Rem", "&": "And", "|": "Or", "^": "Xor" } as const;
@@ -128,5 +129,26 @@ export function goCount(variable: string, expression: string, struct: string, fi
     `${indent}if err != nil {`,
     `${indent}\treturn nil, err`,
     `${indent}}`,
+  ];
+}
+
+/**
+ * Lines that refuse a field whose length, given by the Go expression `actual`, is not the one that
+ * the fields of `struct` state.
+ */
+export function goCheckStated({ expression, unit }: StatedLength, actual: string, struct: string, fields: Field[], schema: BinarySchema, containingType: string | undefined, indent: string): string[] {
+  const { value, needed } = goCountValue(expression, struct, fields, schema, containingType);
+  const text = JSON.stringify(expression);
+  const check = (at: string): string[] => [
+    `${at}if err := ${value}.${unit === "items" ? "CheckCount" : "CheckSize"}(${text}, ${actual}); err != nil {`,
+    `${at}\treturn nil, err`,
+    `${at}}`,
+  ];
+  if (needed.length === 0) return check(indent);
+  return [
+    `${indent}if !(${needed.join(" && ")}) {`,
+    `${indent}\treturn nil, runtime.NewErrorf(runtime.ErrorInvalidValue, "count '%s' cannot be evaluated", ${text})`,
+    `${indent}}`,
+    ...check(indent),
   ];
 }
