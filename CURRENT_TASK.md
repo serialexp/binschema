@@ -8,6 +8,11 @@ error codes are the same in every language (`c807ea1`), languages decode each ot
 (`7c19f4c`), lengths are computed (`e8fba14`) and the ones that callers still give are checked.
 Rust's Input types hold only Input types, so that a computed value cannot be supplied at any depth.
 
+**Releases** are made on Gothab by `.gothab/workflows/ci.yml` (just-release, npm with the
+`NPM_TOKEN` secret). 0.8.0 is on npm but was never tagged: `v0.8.0` belongs on `a1eca9b`.
+Without that tag just-release 0.20.0 takes 0.7.0 for the last version, because it only looks
+for a release commit in the last 100.
+
 **Next:** What is left of the known bugs at the top of
 `TODO.md` are limits that the generators refuse or fail on, except the lengths that are not
 checked. Without a decision needed: `vlq` positions without a match, the stack limit when

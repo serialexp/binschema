@@ -1,5 +1,8 @@
 name: CI
 
+# Runs on the copy of the repository that Gothab exports to GitHub: tests, and
+# deploys the website. Releases are made on Gothab, by .gothab/workflows/ci.yml.
+
 on:
   push:
     branches:
@@ -7,8 +10,7 @@ on:
   pull_request:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   test-typescript:
@@ -167,7 +169,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.0
 
       - uses: extractions/setup-just@v3
 
@@ -222,35 +224,3 @@ jobs:
           VERSION: ${{ github.sha }}
           DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
         run: VERSION=$VERSION depot bake --push --project gnp39p759s
-
-  release:
-    runs-on: depot-ubuntu-24.04
-    needs: [test-typescript, test-go, test-rust, test-python, test-zig]
-    # Only run on main branch, skip if this is already a release commit
-    if: github.ref == 'refs/heads/main' && !startsWith(github.event.head_commit.message, 'release:')
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # Required to get all commits
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: oven-sh/setup-bun@v2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'pnpm'
-
-      - run: pnpm install
-
-      - name: Build packages
-        run: pnpm build
-
-      - name: Create release PR
-        env:
-          CI: 1
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: pnpm just-release

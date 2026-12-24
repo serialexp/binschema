@@ -261,7 +261,8 @@ cases). Work through in order; each item is one commit.
   already: every encoder has to write the bytes that every decoder reads. Left were
   the `round_trip_only` cases (compressed regions), where each language read only
   its own output. `just test-interop`, part of `just test`, has every language decode
-  what each of the five encoders wrote. CI has a job per language and does not run it.
+  what each of the five encoders wrote. CI on Gothab runs all of
+  `just test`; the copy on GitHub has a job per language and does not run this one.
 - [x] **T16 No recursion-depth guard in generated decoders.** Recursive types now
   generate in every language and decoders accept 128 nested values of them, a
   process-wide limit that can be changed (README, `recursive-types.test.ts`). The

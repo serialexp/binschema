@@ -10,6 +10,6 @@
   },
   "devDependencies": {
     "husky": "^9.1.7",
-    "just-release": "^0.8.2"
+    "just-release": "^0.20.0"
   }
 }

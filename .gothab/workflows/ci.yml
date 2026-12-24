@@ -1,0 +1,204 @@
+name: CI
+
+# Tests every push to main and every pull request, and releases from main:
+#
+#   - After an ordinary commit just-release opens the release PR, or updates it:
+#     the next version, from the conventional commits since the last release, and
+#     the changelogs.
+#   - Merging that PR puts a `release: X.Y.Z` commit on main. That publishes the
+#     packages to npm and creates the vX.Y.Z tag and release here.
+#
+# Gothab exports main and the tags to GitHub. The workflow there tests too and
+# deploys the website, but releases nothing.
+#
+# Needs the NPM_TOKEN secret: npm's trusted publishing accepts GitHub and GitLab
+# only, so a job here publishes with a token, and without provenance.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # No git hooks: the test job runs what they would.
+  HUSKY: 0
+
+jobs:
+  test:
+    runs-on: 2xheavy
+    timeout-minutes: 60
+    env:
+      # The digest is the one that ziglang.org/download/index.json gives for the
+      # x86_64-linux tarball. Change both together, and the version in
+      # .github/workflows/ci.yml.
+      ZIG_VERSION: 0.17.0
+      ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+      UV_VERSION: 0.13.12
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      # `rust-just` is how just is published on npm.
+      - name: Install dependencies and build
+        run: |
+          npm install --global pnpm@10 rust-just@1
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # From a mirror, as ziglang.org asks of CI.
+      - name: Install Zig
+        run: |
+          set -euo pipefail
+          tarball="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/mirrors.txt" https://ziglang.org/download/community-mirrors.txt
+          installed=
+          while read -r mirror; do
+            [ -n "$mirror" ] || continue
+            curl -fsSL --max-time 180 -o "$RUNNER_TEMP/zig.tar.xz" "$mirror/$tarball" || continue
+            if echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -; then
+              installed=1
+              break
+            fi
+          done < "$RUNNER_TEMP/mirrors.txt"
+          if [ -z "$installed" ]; then
+            echo "::error::no mirror served $tarball with the pinned digest"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Install uv
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://astral.sh/uv/${UV_VERSION}/install.sh" | env UV_INSTALL_DIR="$RUNNER_TEMP/uv" sh
+          echo "$RUNNER_TEMP/uv" >> "$GITHUB_PATH"
+
+      - name: Test zod-metadata-extractor
+        run: pnpm --filter zod-metadata-extractor test
+
+      - name: Test every language
+        run: just test
+
+      - name: Install the packed packages outside the repository and generate code
+        run: just test-package
+
+  # Whether this is the commit of a release: itself, or as a parent of the merge.
+  # Asked of git because Gothab leaves `github.event.head_commit` empty when the
+  # commit was on another branch before.
+  commit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.commit.outputs.release }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - id: commit
+        run: |
+          set -euo pipefail
+          commits=HEAD
+          if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            commits='HEAD HEAD^1 HEAD^2'
+          fi
+          release=false
+          for commit in $commits; do
+            subject=$(git log -1 --format=%s "$commit")
+            echo "$commit: $subject"
+            if [[ "$subject" =~ ^release:\ [0-9]+\.[0-9]+\.[0-9]+ ]]; then release=true; fi
+          done
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  release-pr:
+    needs: [test, commit]
+    if: needs.commit.outputs.release == 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    # Two at once would race for the release branch.
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # just-release reads the history since the last release
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: |
+          npm install --global pnpm@10
+          pnpm install --frozen-lockfile
+
+      - name: Open or update the release PR
+        env:
+          CI: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm just-release
+
+  publish:
+    needs: [test, commit]
+    if: needs.commit.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Not the group of release-pr, where a later commit would take its place.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies and build
+        run: |
+          npm install --global pnpm@10
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      # Not left to just-release, which would ask for provenance: npm refuses that
+      # from here. just-release finds `pnpm publish`, spelled like that, in this file
+      # and then only creates the release. Versions that npm has already are skipped,
+      # so a run that failed halfway can run again.
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: pnpm publish -r --access public --no-git-checks
+
+      - name: Create the tag and the release
+        env:
+          CI: 1
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm just-release
