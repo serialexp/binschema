@@ -170,3 +170,38 @@ export const twoPeekingUnionsTestSuite = defineTestSuite({
     },
   ],
 });
+
+export const byteBudgetConditionalTestSuite = defineTestSuite({
+  name: "byte_budget_conditional",
+  description: "A union with a budget that is only there under a condition",
+  schema: {
+    config: { endianness: "big_endian" },
+    types: {
+      "Word": { sequence: [{ name: "word", type: "uint16" }] },
+      "Rest": { sequence: [rest] },
+      "Message": {
+        sequence: [
+          { name: "tag", type: "uint8" },
+          { name: "size", type: "uint8" },
+          { ...budgeted([{ when: "value == 1", type: "Word" }, { when: "value == 2", type: "Rest" }]), conditional: "tag != 0" },
+          { name: "after", type: "uint8" },
+        ],
+      },
+    },
+  },
+  test_type: "Message",
+  test_cases: [
+    {
+      description: "The variant ends where the budget does",
+      value: { tag: 2, size: 3, body: { type: "Rest", value: { rest: [4, 5, 6] } }, after: 7 },
+      bytes: [2, 3, 4, 5, 6, 7],
+    },
+    {
+      description: "The variant leaves a byte of the budget",
+      value: { tag: 1, size: 3, body: { type: "Word", value: { word: 0x0405 } }, after: 7 },
+      bytes: [1, 3, 4, 5, 6, 7],
+      decode_only: true,
+    },
+    { description: "Not there", value: { tag: 0, size: 0, after: 7 }, bytes: [0, 0, 7] },
+  ],
+});

@@ -758,6 +758,14 @@ runtime unit tests 28/28; TS reference 1194/1194 (no existing bytes edited).
     type looks like a huge one: check the sign first. Suites `untrusted_count_*`,
     `conditional_length_missing`, `root_length_own`.
 
+41. **Start from the shared schema passes, `impliedLengths` among them.** It marks the
+    field that a `length_field` or `byte_budget` names as `computed`, so that no caller
+    can state a length that contradicts the data. A generator that skips it asks for the
+    length, and the corpus cases do not give one. More structs have an input type of
+    their own through it, also ones with `instances`: a value made to be encoded has no
+    instance to give, so those are optional in the generated type. Suites
+    `implied_lengths`, `implied_byte_budget`, `implied_header_lengths`.
+
 ### Zig-specific
 
 - **`ArrayList.shrinkRetainingCapacity` makes the bytes behind the new end undefined**

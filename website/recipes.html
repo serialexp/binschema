@@ -633,6 +633,7 @@
             <li>Use count-prefixed when all elements are the same fixed size. Use byte-length-prefixed when elements have variable sizes.</li>
             <li>For inline count (no separate field), use <code>"kind": "length_prefixed"</code> with <code>"length_type": "uint16"</code> &mdash; the count prefix is built into the array.</li>
             <li>The <code>length_field</code> supports dot notation for nested references: <code>"length_field": "header.num_records"</code>.</li>
+            <li>The <code>computed</code> on a field that a <code>length_field</code> or <code>byte_budget</code> names is implied. Such a field is only yours to supply when several fields use it, or a condition or union tag depends on it.</li>
           </ul>
         </div>
       </article>
@@ -666,7 +667,7 @@
 <pre><code class="language-json">{ "name": "text_length", "type": "uint16" },
 { "name": "text", "type": "string", "kind": "field_referenced",
   "length_field": "text_length", "encoding": "utf8" }</code></pre>
-        <p>String length comes from a separate, previously decoded field. Use when the length field is shared or at a different position from the string.</p>
+        <p>String length comes from a separate, previously decoded field. Use when the length field is at a different position from the string. Encoders compute <code>text_length</code> from the text, so you never supply it.</p>
 
         <h3>Encodings</h3>
         <ul>

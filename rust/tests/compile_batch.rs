@@ -879,7 +879,7 @@ fn format_expected_instances(
             _ => EXPECTED_GAP.with(|g| g.set(true)),
         }
     }
-    fields.into_iter().map(|(name, formatted)| (name, format!("({}).into()", formatted))).collect()
+    fields.into_iter().map(|(name, formatted)| (name, format!("Some(({}).into())", formatted))).collect()
 }
 
 /// Expected decoded value for a case, as an Output-typed literal bound to
@@ -1083,6 +1083,7 @@ fn is_recursive_field(field: &Field, containing_type_name: &str, schema: &Schema
     let mut pending: Vec<&str> = match field.field_type.as_str() {
         "optional" | "compressed" => field.value_type_name().into_iter().collect(),
         "back_reference" => field.target_type.as_deref().into_iter().collect(),
+        "discriminated_union" => field.variants.iter().flatten().map(|v| v.type_name.as_str()).collect(),
         name => vec![name],
     };
     while let Some(name) = pending.pop() {

@@ -8,6 +8,7 @@ import { fieldIdBits } from "../schema/field-id.js";
 import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { impliedLengths } from "../schema/implied-lengths.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
 import { requiredItems, wrongLengthMessage } from "./fixed-length.js";
 import { nothingToPointTo, pointerLayout } from "./back-reference.js";
@@ -2429,7 +2430,7 @@ export function generatePython(
   typeName: string,
   options?: PythonGeneratorOptions
 ): GeneratedPythonCode {
-  const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
+  const schema = inlineComputedNumbers(inlineOptionals(impliedLengths(monomorphizeTemplates(schemaInput))));
   const runtimeModule = options?.runtimeModule || "binschema_runtime";
 
   if (!schema.types[typeName]) {

@@ -8,6 +8,7 @@ import { inlineNumbers } from "../schema/inline-numbers.js";
 import { namedChoicesAsUnions } from "../schema/named-choices.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { impliedLengths } from "../schema/implied-lengths.js";
 import { peekedType } from "../schema/expression.js";
 import { constMismatchMessage } from "./const-message.js";
 import {
@@ -123,7 +124,7 @@ export function generateRust(
 
   // Pre-pass: monomorphize parameterized templates (e.g. Optional<T>) into
   // concrete types so the rest of the generator only deals with plain names.
-  const schema = namedChoicesAsUnions(inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput))));
+  const schema = namedChoicesAsUnions(inlineNumbers(inlineOptionals(impliedLengths(monomorphizeTemplates(schemaInput)))));
 
   // Verify the requested type exists
   if (!schema.types[typeName]) {
@@ -446,6 +447,14 @@ function structFieldType(valueType: string, containingType: string | undefined, 
   if (isOptionByCondition(field)) return boxed ? `Option<${BOX}<${valueType}>>` : `Option<${valueType}>`;
   if (!boxed) return valueType;
   return field.type === "optional" ? valueType.replace(/^Option<(.*)>$/, `Option<${BOX}<$1>>`) : `${BOX}<${valueType}>`;
+}
+
+/**
+ * The type of the struct field for an instance. It is read from its position when
+ * decoding and never encoded, so a value made to be encoded has none to give.
+ */
+function instanceFieldType(instance: any, containingType: string, schema: BinarySchema): string {
+  return `Option<${structFieldType(getInstanceFieldRustType(instance, schema, containingType), containingType, instanceAsField(instance), schema)}>`;
 }
 
 // ===== Decode Context Helpers =====
@@ -1397,8 +1406,7 @@ function generateOutputStruct(name: string, schemaTypeName: string, fields: Fiel
   if (instances && instances.length > 0) {
     for (const instance of instances) {
       const fieldName = toRustFieldName(instance.name);
-      const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
-      lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, instanceAsField(instance), schema)},`);
+      lines.push(`    pub ${fieldName}: ${instanceFieldType(instance, schemaTypeName, schema)},`);
     }
   }
 
@@ -1449,8 +1457,7 @@ function generateUnifiedStruct(name: string, schemaTypeName: string, fields: Fie
   if (instances && instances.length > 0) {
     for (const instance of instances) {
       const fieldName = toRustFieldName(instance.name);
-      const rustType = getInstanceFieldRustType(instance, schema, schemaTypeName);
-      lines.push(`    pub ${fieldName}: ${structFieldType(rustType, schemaTypeName, instanceAsField(instance), schema)},`);
+      lines.push(`    pub ${fieldName}: ${instanceFieldType(instance, schemaTypeName, schema)},`);
     }
   }
 
@@ -1542,7 +1549,7 @@ function generateImpl(name: string, schemaTypeName: string, fields: Field[], def
     // Generate From<Input> for Output conversion (fills in const, placeholder
     // for computed). Lets callers construct discriminated_union / choice
     // variants directly from Input structs via `MyVariant(input.into())`.
-    lines.push(...generateFromInputToOutput(name, schemaTypeName, fields, schema, defaultEndianness));
+    lines.push(...generateFromInputToOutput(name, schemaTypeName, fields, schema, defaultEndianness, instances));
   } else {
     // Unified mode: single impl with both encode and decode
     lines.push(`impl ${name} {`);
@@ -2009,7 +2016,7 @@ function generateComputedFieldPlaceholder(field: Field, schema: BinarySchema): s
  * The point is to make `Some(my_input.into())` work when assembling
  * discriminated_union / choice variants that hold Output structs.
  */
-function generateFromInputToOutput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, defaultEndianness: string): string[] {
+function generateFromInputToOutput(name: string, schemaTypeName: string, fields: Field[], schema: BinarySchema, defaultEndianness: string, instances: any[] = []): string[] {
   const lines: string[] = [];
   const outputFields = fields.filter(f => f.name && f.type && f.type !== "padding");
 
@@ -2074,13 +2081,13 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
       // but with `i.` accessor. Both From directions exist for any split type,
       // so `.into()` resolves correctly in both directions.
       //
-      // Special case: array of choice/discriminated_union whose variant
-      // payload types have an Input/Output split. The variants wrap Output
-      // structs by design; an identity copy of the Vec would leak the test
+      // Special case: an inline choice/discriminated_union, or an array of
+      // them, whose variant payload types have an Input/Output split. The variants wrap Output
+      // structs by design; an identity copy would leak their
       // constructor's placeholder-zeroed computed fields into the result.
       // Emit an explicit per-variant `Output::from(Input::from(p))` refresh
       // so each variant's computed fields are recomputed from its Input data.
-      const refreshExpr = generateArrayVariantRefresh(fieldName, schemaTypeName, field, schema, "i");
+      const refreshExpr = generateVariantRefresh(fieldName, schemaTypeName, field, schema, "i");
       if (refreshExpr !== null) {
         expr = refreshExpr;
       } else {
@@ -2090,6 +2097,9 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
     const present = presence.get(field.name!);
     if (present) expr = `if ${present.variable} { ${present.hasInput ? expr : `Some(${expr})`} } else { None }`;
     lines.push(`            ${fieldName}: ${expr},`);
+  }
+  for (const instance of instances) {
+    lines.push(`            ${toRustFieldName(instance.name)}: None,`);
   }
   lines.push(`        }`);
   lines.push(`    }`);
@@ -2103,68 +2113,46 @@ function generateFromInputToOutput(name: string, schemaTypeName: string, fields:
 }
 
 /**
- * For array fields whose items are an inline choice/discriminated_union with
+ * For a field that is an inline choice/discriminated_union, or an array of them, with
  * variants that have Input/Output split payloads, generate a per-variant
  * refresh expression that maps each `Variant(p)` to
  * `Variant(<PayloadOutput>::from(<PayloadInput>::from(p)))`. This forces a
  * recomputation of the payload's computed fields when constructing the outer
  * Output via `From<Input>`.
  *
- * Returns null when the field is not an applicable array shape, or when no
+ * Returns null when the field is not of such a shape, or when no
  * variant payload has a split (identity copy is correct in that case).
  */
-function generateArrayVariantRefresh(
+function generateVariantRefresh(
   rustFieldName: string,
   containingSchemaTypeName: string,
   field: Field,
   schema: BinarySchema,
   selfRef: string,
 ): string | null {
-  if ((field.type as string) !== "array") return null;
-  const items: any = (field as any).items;
-  if (!items) return null;
-  if (items.type !== "choice" && items.type !== "discriminated_union") return null;
+  const isArray = field.type === "array";
+  const union: any = isArray ? field.items : field;
+  if (union?.type !== "choice" && union?.type !== "discriminated_union") return null;
 
-  const variantList: any[] = items.choices || items.variants || [];
-  if (variantList.length === 0) return null;
-
-  const variantNeedsSplit: boolean[] = variantList.map((v) =>
-    typeNeedsInputOutputSuffix(v.type, schema),
-  );
-  if (!variantNeedsSplit.some((b) => b)) return null;
+  const variantTypes = new Set<string>((union.choices ?? union.variants ?? []).map((variant: any) => variant.type));
+  if (![...variantTypes].some((type) => typeNeedsInputOutputSuffix(type, schema))) return null;
 
   // Inline enum names are derived from the parent type + the field name in
   // the schema. The Input/Output suffix is not part of the enum name.
-  const schemaFieldName = field.name!;
-  const enumName = inlineEnumName(containingSchemaTypeName, schemaFieldName);
+  const enumName = inlineEnumName(containingSchemaTypeName, field.name!);
+  const arms = [...variantTypes].map((type) => {
+    const rustName = toRustTypeName(type);
+    const payload = typeNeedsInputOutputSuffix(type, schema) ? `${rustName}Output::from(${rustName}Input::from(p))` : "p";
+    return `\n                ${enumName}::${rustName}(p) => ${enumName}::${rustName}(${payload}),`;
+  });
+  const refreshed = (value: string) => `match ${value} {${arms.join("")}\n            }`;
 
-  const arms: string[] = [];
-  for (let idx = 0; idx < variantList.length; idx++) {
-    const v = variantList[idx];
-    const variantTypeName = v.type as string;
-    const variantRustName = toRustTypeName(variantTypeName);
-    if (variantNeedsSplit[idx]) {
-      arms.push(
-        `${enumName}::${variantRustName}(p) => ` +
-        `${enumName}::${variantRustName}(` +
-        `${variantRustName}Output::from(${variantRustName}Input::from(p))` +
-        `),`,
-      );
-    } else {
-      arms.push(
-        `${enumName}::${variantRustName}(p) => ` +
-        `${enumName}::${variantRustName}(p),`,
-      );
-    }
-  }
+  let convert = refreshed;
+  if (isArray) convert = (value) => `${value}.into_iter().map(|v| ${refreshed("v")}).collect()`;
+  else if (fieldIsRecursive(containingSchemaTypeName, field, schema)) convert = (value) => `${BOX}::new(${refreshed(`*${value}`)})`;
 
   const accessor = `${selfRef}.${rustFieldName}`;
-  let out = `${accessor}.into_iter().map(|v| match v {`;
-  for (const arm of arms) {
-    out += `\n                ${arm}`;
-  }
-  out += `\n            }).collect()`;
-  return out;
+  return isOptionByCondition(field) ? `${accessor}.map(|held| ${convert("held")})` : convert(accessor);
 }
 
 /**
@@ -2299,7 +2287,7 @@ function generateDecodeMethod(name: string, fields: Field[], defaultEndianness: 
     for (const instance of instances!) {
       const localName = toRustLocalName(instance.name);
       const boxed = fieldIsRecursive(schemaTypeName, instanceAsField(instance), schema);
-      lines.push(`            ${toRustFieldName(instance.name)}: ${boxed ? `${BOX}::new(${localName})` : localName},`);
+      lines.push(`            ${toRustFieldName(instance.name)}: Some(${boxed ? `${BOX}::new(${localName})` : localName}),`);
     }
   }
   lines.push(`        })`);
@@ -2539,28 +2527,18 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     // Pass allFields so we can detect conditional parent fields for Option-safe access
     const rustCondition = convertConditionalToRust(condition, "", allFields ?? [], schema);
 
-    if (field.type === "padding") {
-      const { conditional, ...unconditional } = fieldAny;
-      return [
-        `${indent}if ${rustCondition} {`,
-        ...generateDecodeField(unconditional, defaultEndianness, `${indent}    `, containingTypeName, schema, allFields, hasContext, byteAligned),
-        `${indent}}`,
-      ];
-    }
+    const { conditional, ...unconditional } = fieldAny;
+    const decode = generateDecodeField(unconditional, defaultEndianness, `${indent}    `, containingTypeName, schema, allFields, hasContext, byteAligned);
+    if (field.type === "padding") return [`${indent}if ${rustCondition} {`, ...decode, `${indent}}`];
 
-    // Generate: let field = if condition { Some(decode_value) } else { None };
-    lines.push(`${indent}let ${varName} = if ${rustCondition} {`);
-
-    // Generate the decode for the inner value
-    const innerLines = generateDecodeFieldInner(field, defaultEndianness, `${indent}    `, containingTypeName, schema, aligned);
-    lines.push(...innerLines);
-    lines.push(...generateConstCheck(field, `${varName}inner_`, defaultEndianness, `${indent}    `));
-    lines.push(`${indent}    ${isOptionByCondition(field) ? `Some(${varName}inner_)` : `${varName}inner_`}`);
-    lines.push(`${indent}} else {`);
-    lines.push(`${indent}    None`);
-    lines.push(`${indent}};`);
-
-    return lines;
+    return [
+      `${indent}let ${varName} = if ${rustCondition} {`,
+      ...decode,
+      `${indent}    ${isOptionByCondition(field) ? `Some(${varName})` : varName}`,
+      `${indent}} else {`,
+      `${indent}    None`,
+      `${indent}};`,
+    ];
   }
 
   // field_id_delta: read wire delta, reconstruct absolute id via accumulator.
@@ -2569,7 +2547,17 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
     return lines;
   }
 
-  switch (field.type) {
+  // User-defined type references resolve here so the switch below stays
+  // exhaustive over the built-in keywords (see schema/field-types.ts).
+  const fieldType = field.type;
+  if (!isBuiltinFieldType(fieldType)) {
+    return [
+      ...generateDecodeTypeReferenceField(field, varName, indent, containingTypeName, schema),
+      ...generateConstCheck(field, varName, defaultEndianness, indent),
+    ];
+  }
+
+  switch (fieldType) {
     case "uint8":
     case "uint16":
     case "uint32":
@@ -2751,10 +2739,9 @@ function generateDecodeField(field: Field, defaultEndianness: string, indent: st
       break;
     }
 
-    default: {
-      lines.push(...generateDecodeTypeReferenceField(field, varName, indent, containingTypeName, schema));
-      break;
-    }
+    default:
+      // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
+      return assertNever(fieldType, "Rust field decoding");
   }
 
   lines.push(...generateConstCheck(field, varName, defaultEndianness, indent));
@@ -2819,132 +2806,6 @@ function generateDecodeTypeReferenceField(
   const needsSplit = isComposite && typeNeedsInputOutputSplit(field.type, schema);
   const decodeName = needsSplit ? `${typeName}Output` : typeName;
   lines.push(`${indent}let ${varName} = ${decodeName}::decode_with_decoder(decoder)?;`);
-  return lines;
-}
-
-/**
- * Generates decoding code for a field's inner value (used for conditional fields)
- * Uses an inner_ suffix for the variable name to avoid conflicts
- */
-function generateDecodeFieldInner(field: Field, defaultEndianness: string, indent: string, containingTypeName: string, schema: BinarySchema, byteAligned?: boolean): string[] {
-  const lines: string[] = [];
-  const varName = `${toRustLocalName(field.name)}inner_`;
-  const endianness = (field as any).endianness || defaultEndianness;
-  const rustEndianness = mapEndianness(endianness);
-  const aligned = byteAligned === true;
-
-  // field_id_delta: read wire delta, reconstruct absolute id via accumulator.
-  if ((field as any).computed?.type === "field_id_delta") {
-    lines.push(...generateDecodeFieldIdDelta(field, varName, rustEndianness, indent, aligned));
-    return lines;
-  }
-
-  // User-defined type references resolve here so the switch below stays
-  // exhaustive over the built-in keywords (see schema/field-types.ts).
-  const fieldType = field.type;
-  if (!isBuiltinFieldType(fieldType)) {
-    return generateDecodeTypeReferenceField(field, varName, indent, containingTypeName, schema);
-  }
-
-  switch (fieldType) {
-    case "uint8":
-    case "uint16":
-    case "uint32":
-    case "uint64":
-    case "int8":
-    case "int16":
-    case "int32":
-    case "int64":
-    case "float32":
-    case "float64":
-      lines.push(`${indent}let ${varName} = ${emitDecoderRead(field.type, rustEndianness, aligned)};`);
-      break;
-    case "bit": {
-      const bitSize = (field as any).size || 1;
-      const rustType = mapFieldToRustType(field);
-      lines.push(`${indent}let ${varName} = decoder.read_bits(${bitSize})? as ${rustType};`);
-      break;
-    }
-    case "int": {
-      const rustType = mapFieldToRustType(field);
-      lines.push(`${indent}let ${varName} = decoder.read_signed_bits(${(field as any).size})? as ${rustType};`);
-      break;
-    }
-    case "varlength": {
-      const encoding = (field as any).encoding || "vlq";
-      lines.push(emitRustVarlengthRead(indent, varName, encoding));
-      break;
-    }
-    case "bitfield": {
-      const subFields = (field as any).fields;
-      if (subFields && Array.isArray(subFields) && subFields.length > 0 && containingTypeName) {
-        const bitfieldStructName = inlineEnumName(containingTypeName, field.name);
-        lines.push(`${indent}let ${varName} = ${bitfieldStructName}::decode(decoder)?;`);
-      } else {
-        const bitSize = (field as any).size || 8;
-        const rustType = mapFieldToRustType(field);
-        lines.push(`${indent}let ${varName} = decoder.read_bits(${bitSize})? as ${rustType};`);
-      }
-      break;
-    }
-    case "bool":
-      lines.push(`${indent}let ${varName} = ${emitDecoderRead("uint8", rustEndianness, aligned)} != 0;`);
-      break;
-    case "bytes":
-      lines.push(...generateDecodeArray({ ...field, type: "array", items: { type: "uint8" } } as any, varName, endianness, rustEndianness, indent, schema, containingTypeName, false, aligned));
-      break;
-    case "string":
-      lines.push(...generateDecodeString(field as any, varName, endianness, indent, schema, containingTypeName, aligned));
-      break;
-    case "array":
-      // In conditional fields, we don't have context - these arrays should have local field refs
-      lines.push(...generateDecodeArray(field as any, varName, endianness, rustEndianness, indent, schema, containingTypeName, false, aligned));
-      break;
-    case "optional":
-      lines.push(...generateDecodeOptional(field as any, varName, endianness, indent, containingTypeName, schema));
-      break;
-    case "padding": {
-      const alignTo2 = (field as any).align_to || 4;
-      lines.push(`${indent}// Skip alignment padding to ${alignTo2}-byte boundary`);
-      lines.push(`${indent}{`);
-      lines.push(`${indent}    let current_pos = decoder.position();`);
-      lines.push(`${indent}    let padding_bytes = (${alignTo2} - (current_pos % ${alignTo2})) % ${alignTo2};`);
-      lines.push(`${indent}    decoder.seek(current_pos + padding_bytes)?;`);
-      lines.push(`${indent}}`);
-      break;
-    }
-    case "back_reference":
-      lines.push(...generateDecodeBackReference(field as any, varName, endianness, indent, schema));
-      break;
-    case "choice": {
-      // Inline choice type - generate the choice enum name from choices
-      const innerChoices = (field as any).choices || [];
-      if (innerChoices.length === 0) {
-        throw new Error(`Inline choice field '${field.name}' has no choices`);
-      }
-      const innerChoiceEnumName = inlineEnumName(containingTypeName, field.name || "");
-      lines.push(`${indent}let ${varName} = ${innerChoiceEnumName}::decode_with_decoder(decoder)?;`);
-      break;
-    }
-    case "discriminated_union": {
-      // Inline discriminated union - generate the union enum name from variants
-      const innerVariants = (field as any).variants || [];
-      if (innerVariants.length === 0) {
-        throw new Error(`Inline discriminated union field '${field.name}' has no variants`);
-      }
-      const innerEnumName = inlineEnumName(containingTypeName, field.name || "");
-      lines.push(`${indent}let ${varName} = ${innerEnumName}::decode_with_decoder(decoder)?;`);
-      break;
-    }
-    case "compressed":
-      lines.push(...generateDecodeCompressed(field, varName, defaultEndianness, indent, schema));
-      break;
-
-    default:
-      // Exhaustive: a new BUILTIN_FIELD_TYPES entry breaks the build here.
-      return assertNever(fieldType, "Rust conditional field decoding");
-  }
-
   return lines;
 }
 

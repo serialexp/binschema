@@ -8,6 +8,7 @@ import { inlineNumbers } from "../schema/inline-numbers.js";
 import { namedChoicesAsUnions } from "../schema/named-choices.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { impliedLengths } from "../schema/implied-lengths.js";
 import { aliasDepth, arrayAliasDepth } from "../schema/type-alias.js";
 import { type ScalarType, discriminatorType, peekedType } from "../schema/expression.js";
 import { missingConditionalMessage, needsConditionalValue } from "./conditional-value.js";
@@ -1175,7 +1176,7 @@ export function generateGo(
   typeName: string,
   options?: GoGeneratorOptions
 ): GeneratedGoCode {
-  const schema = namedChoicesAsUnions(inlineNumbers(inlineOptionals(monomorphizeTemplates(schemaInput))));
+  const schema = namedChoicesAsUnions(inlineNumbers(inlineOptionals(impliedLengths(monomorphizeTemplates(schemaInput)))));
   const pkg = options?.packageName || "main";
   const runtimePkg = options?.runtimeImport || "github.com/serialexp/binschema/runtime";
 

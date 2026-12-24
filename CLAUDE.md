@@ -278,6 +278,10 @@ When a type has computed fields (like `length_of` with `from_after_field`), the 
 }
 ```
 
+The export leaves computed fields out of `value`, so a case may also state the whole message once, as it
+is decoded, and no `decoded_value`. A field that a `length_field` or `byte_budget` names is computed too,
+unless something else depends on it (`src/schema/implied-lengths.ts`).
+
 **When to use `decoded_value`:**
 - **Computed fields**: Types with `length_of`, `position_of`, `count_of` fields that are computed during encoding but appear during decoding
 - **ASN.1/DER encoding**: Length prefixes are computed from content but appear in decoded structures

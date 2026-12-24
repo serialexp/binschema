@@ -1712,7 +1712,7 @@ const ArrayFieldSchema = z.strictObject({
   },
   notes: [
     "length_prefixed is most common for variable-length arrays",
-    "field_referenced allows dynamic sizing based on earlier fields",
+    "field_referenced takes its size from an earlier field. Encoders compute that field from the data, unless something else depends on it too",
     "null_terminated useful for variable-length lists with terminator value",
     "length_prefixed_items used when each item has individual length prefix (e.g., array of strings)"
   ],
@@ -1921,7 +1921,8 @@ const DiscriminatedUnionFieldSchema = z.strictObject({
     "Conditions support **string literals** (e.g., `value == 'SIZE'`) for matching ASCII chunk IDs",
     "The last variant may omit **when** to act as a **fallback/default** for unrecognized discriminator values",
     "**byte_budget**: Limits variant decoding to N bytes from a referenced numeric field. The variant cannot read past them, and decoding goes on behind them even if it does not use them all. Essential for RIFF/IFF-style chunk formats.",
-    "byte_budget pairs naturally with **eof_terminated** arrays in fallback variants — such an array ends where the budget does"
+    "byte_budget pairs naturally with **eof_terminated** arrays in fallback variants — such an array ends where the budget does",
+    "Encoders compute the field that byte_budget names from the encoded variant, unless something else depends on it too"
   ],
   examples: [
     {

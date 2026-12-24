@@ -3,6 +3,7 @@ import { fieldIdBits } from "../schema/field-id.js";
 import { inlineComputedNumbers } from "../schema/inline-numbers.js";
 import { inlineOptionals } from "../schema/inline-optionals.js";
 import { monomorphizeTemplates } from "../schema/monomorphize.js";
+import { impliedLengths } from "../schema/implied-lengths.js";
 import type { GeneratedCode, DocInput, DocBlock } from "./typescript/shared.js";
 import { ARRAY_ITER_SUFFIX } from "./typescript/shared.js";
 import { isTypeAlias, getTypeFields, isBackReferenceTypeDef, isBackReferenceType, sanitizeTypeName, sanitizeEnumMemberName, encoderClassName, decoderClassName, arrayTypeOf, integerType, unionPayloadTypes } from "./typescript/type-utils.js";
@@ -79,7 +80,7 @@ export interface GenerateTypeScriptOptions {
 
 export function generateTypeScript(schemaInput: BinarySchema, options?: GenerateTypeScriptOptions): string {
   resetUniqueNames();
-  const schema = inlineComputedNumbers(inlineOptionals(monomorphizeTemplates(schemaInput)));
+  const schema = inlineComputedNumbers(inlineOptionals(impliedLengths(monomorphizeTemplates(schemaInput))));
   const globalEndianness = schema.config?.endianness || "big_endian";
   const globalBitOrder = schema.config?.bit_order || "msb_first";
   const addTraceLogs = options?.debug || options?.addTraceLogs || false;

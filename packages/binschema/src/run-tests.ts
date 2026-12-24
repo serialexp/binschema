@@ -8,7 +8,9 @@ import { runTestSuite, printTestResults, TestResult } from "./test-runner/runner
 import { readdirSync, statSync, readFileSync, mkdirSync, writeFileSync, copyFileSync, rmSync, existsSync, renameSync } from "fs";
 import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
-import { TestSuite } from "./schema/test-schema.js";
+import type { TestCase, TestSuite } from "./schema/test-schema.js";
+import { impliedLengths } from "./schema/implied-lengths.js";
+import { leaveOutComputed } from "./test-runner/leave-out-computed.js";
 import { inlineNumbers } from "./schema/inline-numbers.js";
 import { inlineOptionals } from "./schema/inline-optionals.js";
 import { monomorphizeTemplates } from "./schema/monomorphize.js";
@@ -78,7 +80,7 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
       const exportedSchema =
         (suite as any).schema_validation_error
           ? (suite as any).schema
-          : monomorphizeTemplates((suite as any).schema);
+          : impliedLengths(monomorphizeTemplates((suite as any).schema));
       // Fields of a named optional have the optional itself, and in Go and Rust those
       // of a named number type the number. Their
       // harnesses build values from this schema, where it differs.
@@ -88,7 +90,8 @@ async function exportTestsToJson(filter?: string): Promise<{ filtered: FunctionT
       const { tests: aliasTests, ...suiteWithoutAlias } = suite as any;
       const exportedSuite = {
         ...suiteWithoutAlias,
-        test_cases: suiteWithoutAlias.test_cases ?? aliasTests,
+        test_cases: (suiteWithoutAlias.test_cases ?? aliasTests)?.map((testCase: TestCase) =>
+          (suite.schema_validation_error ? testCase : leaveOutComputed(testCase, suite.test_type, exportedSchema))),
         schema: exportedSchema,
         ...(inlinedSchema !== exportedSchema && { value_schema: inlinedSchema }),
       };

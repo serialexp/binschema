@@ -108,10 +108,24 @@ Supports all array kinds: `fixed`, `length_prefixed`, `field_referenced`, `null_
 | `fixed` | Fixed-length array (`length` property) |
 | `length_prefixed` | Count prefix before elements (`length_type` property: `uint8`–`uint64`, or `varlength` with `length_encoding`: `der`, `leb128`, `leb128_canonical`, `ebml` or `vlq`) |
 | `byte_length_prefixed` | Byte-length prefix (ASN.1/DER style) |
-| `field_referenced` | Length from earlier field (`length_field` property) |
+| `field_referenced` | Length from earlier field (`length_field` property). Encoders compute that field, see [Lengths in a field of their own](#lengths-in-a-field-of-their-own) |
 | `null_terminated` | Read until 0x00 byte |
 | `variant_terminated` | Read until terminal variant type (`terminal_variants` property) |
 | `eof_terminated` | Read until end of stream |
+
+### Lengths in a field of their own
+
+A field that a `length_field` or a `byte_budget` names holds the length of something
+else, so encoders compute it from the data and the types you encode do not have it. The
+example above would work the same without its `computed`. Decoded values do have the field.
+
+The field stays a value that you give when it cannot follow from one other field:
+
+- several fields take their length from it
+- a condition or the tag of a union depends on it
+- its type cannot hold a computed length (`int32`, or a member of a bitfield)
+- it is in a header struct that is conditional or used in several places
+- it is found through `_root.` or in a struct further out
 
 ### Array Transforms
 

@@ -9,12 +9,10 @@ Completed historical work lives in `docs/finished/COMPLETED_TODO_ITEMS.md`.
   generation error in TypeScript, so `data_page_offset` in the Parquet example is
   a value the writer supplies.
 
-- **An encoder writes a supplied `byte_budget` length as it is**, also when the variant
-  takes more or fewer bytes, and then no decoder reads the result. With
-  `computed: { type: "length_of" }` on that field it is always right. The same goes for
-  the `length_field` of a `field_referenced` array, string or bytes, in every language
-  (`{ n: 3, items: [7] }` gives `03 07`). Decision for Bart: fail the encode, or let the
-  generators compute such a field, which takes it out of the input types.
+- **An encoder writes a length that is the caller's to give as it is**, also when it
+  contradicts the data, and then no decoder reads the result. Lengths are computed
+  (`src/schema/implied-lengths.ts`), except where several fields or a condition depend on
+  one, its type cannot hold it, or it is further out. Those have to be checked.
 
 - **`sum_of_sizes` of an inline array or optional whose items depend on their place**
   (a back reference, or a varlength computed from `../`) is a generation error in

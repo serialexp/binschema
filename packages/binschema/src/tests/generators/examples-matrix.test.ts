@@ -17,6 +17,8 @@ import { transformProtocolToBinary } from "../../schema/protocol-to-binary.js";
 import { describeSchemaIssues } from "../../schema/schema-issues.js";
 import type { TestSuite } from "../../schema/test-schema.js";
 import { validateSchema } from "../../schema/validator.js";
+import { impliedLengths } from "../../schema/implied-lengths.js";
+import { leaveOutComputed } from "../../test-runner/leave-out-computed.js";
 import { runTestSuite } from "../../test-runner/runner.js";
 import * as shippedExamples from "../examples/shipped-examples.test.js";
 
@@ -71,7 +73,8 @@ export async function runExamplesMatrixTests(): Promise<{
     check(`${file}: in the shared corpus`, problem);
 
     if (!schema.protocol) continue;
-    const { protocol: _, ...types } = schema;
+    const { protocol: _, ...rest } = schema;
+    const types = impliedLengths(rest as BinarySchema);
     for (const message of schema.protocol.messages) {
       const example = message.example;
       if (!example?.decoded) continue;
@@ -79,9 +82,15 @@ export async function runExamplesMatrixTests(): Promise<{
         {
           name: `example_message_${message.name}`,
           description: "Example in the protocol section",
-          schema: types as BinarySchema,
+          schema: types,
           test_type: message.payload_type,
-          test_cases: [{ description: message.name, value: example.decoded, bytes: example.bytes }],
+          test_cases: [
+            leaveOutComputed(
+              { description: message.name, value: example.decoded, bytes: example.bytes },
+              message.payload_type,
+              types,
+            ),
+          ],
         },
         true,
       );

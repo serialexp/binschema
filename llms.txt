@@ -245,6 +245,12 @@ Supports `length_type: "varlength"` with `length_encoding: "der"` for ASN.1 DER 
 ```
 Supports dot notation for nested fields: `"length_field": "header.num_tracks"`.
 
+Encoders compute the field that a `length_field` or `byte_budget` names, so it is not in the input types
+(`computed: { "type": "count_of" | "length_of", ... }` is implied). It stays an input when several fields
+take their length from it, when a condition or a union tag depends on it, when its type is not
+`uint8`-`uint64` or `varlength`, when its header struct is conditional or used in several places, and when it
+is found through `_root.` or in a struct further out.
+
 **`computed_count`** - Element count computed from an expression:
 ```json5
 { "name": "values", "type": "array", "kind": "computed_count", "count_expr": "max - min + 1", "items": { "type": "uint8" } }
@@ -470,7 +476,7 @@ The `byte_budget.field` must reference a numeric field (`uint8`, `uint16`, `uint
 
 This pairs naturally with `eof_terminated` arrays in fallback variants — the sub-slice EOF boundary becomes the byte budget boundary, so unknown chunks can safely read all remaining bytes.
 
-The byte budget field works with `length_of` computed fields: during encoding, `length_of` targeting a discriminated_union with byte_budget computes the encoded size of the variant payload.
+Encoders compute the byte budget field: it is the encoded size of the variant payload.
 
 ### `choice` - Flat Union (No Wrapper)
 
