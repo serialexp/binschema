@@ -103,11 +103,11 @@ cases). Work through in order; each item is one commit.
   `test_cases` at the corpus writer (`packages/binschema/src/run-tests.ts`), the
   model accepts inline `value_type` objects, and `just test-rust` propagates
   cargo's exit status (`pipefail`). Remaining case failures are T17 and T18.
-- [ ] **T4 Rust never checks decoded values.** Every Rust case now compares
+- [x] **T4 Rust never checks decoded values.** Every Rust case now compares
   `decoded` with the expected Output value (`decoded_value`, else `value`;
   computed, const and instance fields stated). The harness lists any case it
   cannot state; the Rust run reports 0 such cases. The `should_error_on_encode`
-  cases are tracked under T5. Kept open until Bart closes it.
+  cases are tracked under T5.
 - [x] **T19 Rust generator skipped inline discriminated-union instances.** An
   instance whose `type` is an inline union is now generated like an inline union
   field: an enum named `<Parent><Instance>` (`collectInlineUnionTypes`), an Output
